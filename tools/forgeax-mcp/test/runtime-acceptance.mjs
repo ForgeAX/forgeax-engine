@@ -17,7 +17,10 @@ const { hostStartupDocument, hostStartupScript } = await import(
   `data:text/javascript;base64,${Buffer.from(source.outputFiles[0].text).toString('base64')}`
 );
 // Bootstrap modules also run from data URLs; vector bytes must travel with the code.
-const logo = hostStartupDocument('Logo transport').match(/id="forgeax-loading-logo" src="data:image\/svg\+xml;base64,([^"]+)"/)?.[1];
+const loadingDoc = hostStartupDocument('Logo transport');
+assert.match(loadingDoc, /id="forgeax-loading"/, 'the default Host document must carry its loading shell');
+assert.match(loadingDoc, /id="forgeax-loading-title">Logo transport</, 'the default Host document must carry its title');
+const logo = loadingDoc.match(/id="forgeax-loading-logo" src="data:image\/svg\+xml;base64,([^"]+)"/)?.[1];
 assert.ok(logo, 'the default Host document must carry its SVG logo');
 assert.equal(Buffer.from(logo, 'base64').toString('utf8'), await readFile(
   resolve(import.meta.dirname, '../../../packages/app/src/forgeax-logo.svg'), 'utf8'));

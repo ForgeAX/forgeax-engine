@@ -203,7 +203,8 @@ struct VfxParameters { intensity: f32, position: vec3<f32>, }`,
     const topologyStride = /12u \+ \(materialLanes(?:_\d+)? \* 4u\)/gu;
     expect(wgsl.match(billboardStride)).toHaveLength(2);
     expect(wgsl.match(meshStride)).toHaveLength(2);
-    expect(wgsl.match(topologyStride)).toHaveLength(3);
+    // Ribbon and trail projection topologies share the 12-word stride after beam retirement.
+    expect(wgsl.match(topologyStride)).toHaveLength(2);
     expect(wgsl).not.toMatch(/(?:31u|18u|12u) \+ \(materialLanes(?:_\d+)?\)/u);
   });
 

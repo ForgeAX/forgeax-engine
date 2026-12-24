@@ -12,7 +12,11 @@ import {
   meshAttributeChannels,
 } from '@forgeax/engine-geometry';
 import { serializeCookedMaterialRecord } from '@forgeax/engine-pack';
-import { MeshFilter } from '@forgeax/engine-render';
+import { Materials, MeshFilter } from '@forgeax/engine-render';
+import {
+  isOwnedRenderFeatureProgramData,
+  ownRenderFeatureProgramData,
+} from '@forgeax/engine-render/internal';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import {
   type Asset,
@@ -38,23 +42,18 @@ import { materialRecordFixture } from '../../../../assets-runtime/src/__tests__/
 import { prepareRuntimeMaterialTemplate } from '../../../../assets-runtime/src/__tests__/fixtures/runtime-material';
 import { publishRuntimeAssets } from '../../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { materialContribution } from '../../../../render/src/assets/asset-decoders';
-import { renderMaterialContext } from '../../../../render/src/extract/material-context';
+import { prepareAssetPatch } from '../../../../runtime/src/publication/asset-patch';
+import { renderMaterialContext } from '../../../../runtime/src/publication/prepared-mesh-source';
+import { createReceivedAssetTable } from '../../../../runtime/src/publication/received-asset-table';
 import {
-  isOwnedRenderFeatureProgramData,
-  ownRenderFeatureProgramData,
-} from '../../../../render/src/features/prepared-gpu-work';
-import { Materials } from '../../../../render/src/materials';
-import { prepareAssetPatch } from '../../../../render/src/publication/asset-patch';
-import type { RenderPublication } from '../../../../render/src/publication/contract';
-import { createRenderPublisher } from '../../../../render/src/publication/publisher';
-import { createReceivedAssetTable } from '../../../../render/src/publication/received-asset-table';
-import {
+  createRenderPublisher,
   decodeRenderPublication,
   encodeRenderPublication,
+  type RenderPublication,
   type RenderPublicationMessage,
   renderPublicationAssetTransfers,
   renderPublicationTransfers,
-} from '../../../../render/src/publication/record';
+} from '../../../../runtime/src/publication/record';
 import { prepareShaderProgramCompiler } from '../../../../shader-compiler/src/program';
 import { cookedEffectFixture } from '../../__tests__/cooked-effect-fixture';
 import {
@@ -108,7 +107,6 @@ const seedEffect = {
             'forgeax_vfx_mesh_main',
             'forgeax_vfx_ribbon_main',
             'forgeax_vfx_trail_main',
-            'forgeax_vfx_beam_main',
             'forgeax_vfx_spawn_main',
             'forgeax_vfx_update_main',
             'forgeax_vfx_billboard_main',

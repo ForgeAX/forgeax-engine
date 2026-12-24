@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   chmod,
   cp,
@@ -443,7 +444,7 @@ describe('newCommand', () => {
   });
 
   it('pins the supported package manager in shipped templates', async () => {
-    for (const template of ['empty', 'game-2d', 'game-3d']) {
+    for (const template of ['empty', 'game-3d']) {
       const packageJson = JSON.parse(
         await readFile(
           resolve(import.meta.dirname, '../../../../templates', template, 'package.json'),
@@ -677,9 +678,10 @@ describe('newCommand', () => {
             argv: ['pnpm', 'exec', 'forgeax', 'help', '--tree', '--json'],
           },
         },
-        engineUpdate: { status: 'skipped', currentVersion: '0.0.0-test', reason: 'offline' },
       }),
     });
+    if (!defaultResult.ok) throw new Error('expected empty template creation to succeed');
+    expect('engineUpdate' in (defaultResult.value as Record<string, unknown>)).toBe(false);
     expect(JSON.parse(await readFile(resolve(defaultRoot, 'forge.json'), 'utf8'))).toEqual(
       expect.objectContaining({ id: 'default-game', name: 'default-game' }),
     );
@@ -700,6 +702,29 @@ describe('newCommand', () => {
       ok: false,
       error: expect.objectContaining({ code: 'engine-template-not-found' }),
     });
+  });
+
+  it('rejects the retired game-2d template with last supported release guidance without touching existing files', async () => {
+    const sdk = await sdkFixture(false);
+    const existingRoot = resolve(sdk.root, '..', 'existing-2d-project');
+    await mkdir(existingRoot, { recursive: true });
+    await writeFile(resolve(existingRoot, 'keep.txt'), 'user-owned-file\n');
+
+    const retiredResult = await newCommand({ root: existingRoot, template: 'game-2d' });
+    expect(retiredResult).toEqual({
+      ok: false,
+      error: expect.objectContaining({
+        code: 'engine-template-retired',
+        hint: expect.stringContaining('v4'),
+        detail: expect.objectContaining({
+          template: 'game-2d',
+          lastSupportedRelease: 'v4',
+          templates: ['empty', 'game-3d'],
+        }),
+      }),
+    });
+    expect(await readdir(existingRoot)).toEqual(['keep.txt']);
+    expect(await readFile(resolve(existingRoot, 'keep.txt'), 'utf8')).toBe('user-owned-file\n');
   });
 
   it('installs template dependencies from the registry without frozen lockfile', async () => {
@@ -1258,6 +1283,125 @@ describe('doctorCommand', () => {
     expect(result).toMatchObject({
       ok: false,
       error: { code: 'project-file-dependency-unsupported' },
+    });
+  });
+
+  it('accepts an integrity-locked local @forgeax/engine .tgz without an Engine binding and rejects tampering or spoofed directories', async () => {
+    const sdk = await sdkFixture(false);
+    const project = sdk.template;
+    const tarballDir = resolve(project, '..', 'engine-packages');
+    const tarballPath = resolve(tarballDir, 'forgeax-engine-0.8.0.tgz');
+    const specifier = 'file:../engine-packages/forgeax-engine-0.8.0.tgz';
+    const archiveBytes = Buffer.from('sealed-forgeax-engine-tarball-payload');
+    const integrity = `sha512-${createHash('sha512').update(archiveBytes).digest('base64')}`;
+    await mkdir(tarballDir, { recursive: true });
+    await writeFile(tarballPath, archiveBytes);
+
+    const storeEntry = '@forgeax+engine@file+..+engine-packages+forgeax-engine-0.8.0.tgz';
+    const installedEngine = resolve(
+      project,
+      'node_modules',
+      '.pnpm',
+      storeEntry,
+      'node_modules',
+      '@forgeax',
+      'engine',
+    );
+    await mkdir(resolve(installedEngine, 'dist'), { recursive: true });
+    await mkdir(resolve(installedEngine, 'node_modules', '@forgeax', 'engine-types'), {
+      recursive: true,
+    });
+    await writeFile(
+      resolve(installedEngine, 'package.json'),
+      `${JSON.stringify({
+        name: '@forgeax/engine',
+        version: '0.8.0',
+        main: './dist/index.mjs',
+        dependencies: { '@forgeax/engine-types': '0.8.0' },
+        bundledDependencies: ['@forgeax/engine-types'],
+      })}\n`,
+    );
+    await writeFile(resolve(installedEngine, 'dist', 'index.mjs'), 'export const ok = true;\n');
+    await writeFile(
+      resolve(installedEngine, 'node_modules', '@forgeax', 'engine-types', 'package.json'),
+      `${JSON.stringify({ name: '@forgeax/engine-types', version: '0.8.0' })}\n`,
+    );
+    await mkdir(resolve(project, 'node_modules', '@forgeax'), { recursive: true });
+    await symlink(
+      installedEngine,
+      resolve(project, 'node_modules', '@forgeax', 'engine'),
+      'junction',
+    );
+
+    await writeFile(
+      resolve(project, 'package.json'),
+      `${JSON.stringify({
+        name: 'tarball-game',
+        version: '0.0.0',
+        packageManager: 'pnpm@12.15.0',
+        dependencies: { '@forgeax/engine': specifier },
+      })}\n`,
+    );
+    const lockYaml = [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@forgeax/engine':",
+      `        specifier: ${specifier}`,
+      `        version: ${specifier}`,
+      'packages:',
+      `  '@forgeax/engine@${specifier}':`,
+      `    resolution: {integrity: ${integrity}, tarball: ${specifier}}`,
+      '    version: 0.8.0',
+      'snapshots:',
+      `  '@forgeax/engine@${specifier}': {}`,
+      '',
+    ].join('\n');
+    await writeFile(resolve(project, 'pnpm-lock.yaml'), lockYaml);
+    await writeFile(resolve(project, 'node_modules', '.pnpm', 'lock.yaml'), lockYaml);
+    await writeWorkspaceInstallState(project, [project], []);
+    await writeFile(
+      resolve(project, 'node_modules', '.modules.yaml'),
+      [
+        'packageManager: pnpm@12.15.0',
+        'virtualStoreDir: .pnpm',
+        'virtualStoreDirMaxLength: 120',
+        '',
+      ].join('\n'),
+    );
+
+    // 1. Valid integrity-locked local tarball passes without .forgeax/engine-binding.json.
+    expect(await doctorCommand({ root: project })).toMatchObject({ ok: true });
+
+    // 2. Tampering with the archive bytes on disk fails integrity verification.
+    await writeFile(tarballPath, Buffer.from('tampered-tarball-payload'));
+    expect(await doctorCommand({ root: project })).toMatchObject({
+      ok: false,
+      error: { code: 'project-file-dependency-unverified' },
+    });
+    await writeFile(tarballPath, archiveBytes);
+
+    // 3. Installed version drift against the lockfile version is rejected.
+    await writeFile(
+      resolve(installedEngine, 'package.json'),
+      `${JSON.stringify({
+        name: '@forgeax/engine',
+        version: '0.8.1',
+        main: './dist/index.mjs',
+      })}\n`,
+    );
+    expect(await doctorCommand({ root: project })).toMatchObject({
+      ok: false,
+      error: { code: 'project-engine-version-mismatch' },
+    });
+
+    // 4. A directory masquerading as a .tgz without an Engine binding still requires a binding.
+    await rm(tarballPath);
+    await mkdir(tarballPath, { recursive: true });
+    expect(await doctorCommand({ root: project })).toMatchObject({
+      ok: false,
+      error: { code: 'project-local-dependency', detail: { dependencies: ['@forgeax/engine'] } },
     });
   });
 

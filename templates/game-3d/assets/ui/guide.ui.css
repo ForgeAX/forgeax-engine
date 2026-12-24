@@ -40,6 +40,13 @@
 .touch-actions button.held, .move-stick.held, .look-pad.held { background: #426681; border-color: #ffdf76; }
 :host(.touch) .guide { top: 52px; left: 20px; right: 20px; gap: 3px; font-size: 12px; }
 :host(.touch) .guide small { font-size: 11px; }
+/* Reserve separate thumb zones even on a 320px portrait viewport. */
+@media (max-width: 420px) and (orientation: portrait) {
+  .move-stick { left: 12px; width: 30vw; height: 30vw; }
+  .touch-actions { right: 12px; gap: 6px; }
+  .touch-actions button { width: 18vw; padding: 2px; font-size: 11px; }
+  .look-pad { right: 12px; }
+}
 @media (orientation: landscape) {
   :host(.touch) .guide { top: 22px; left: 56px; right: auto; width: 290px; }
   .move-stick { left: 56px; bottom: 28px; }

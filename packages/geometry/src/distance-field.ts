@@ -15,19 +15,12 @@ export type {
   FieldBounds,
   FieldVec3,
   MeshDistanceField,
-  MeshDistanceFieldSurface,
 } from '@forgeax/engine-types';
 
-import type { DistanceFieldPolicy, FieldVec3, MeshDistanceField } from '@forgeax/engine-types';
-export const MAX_VISIBILITY_DISTANCE_FIELD_AXIS = 514;
+import type { FieldVec3, MeshDistanceField } from '@forgeax/engine-types';
 /** Advance when the builder policy changes, independently of artifact encoding. */
 export const MESH_DISTANCE_FIELD_GENERATION_VERSION = 6;
-export type GeometricDistanceField = Extract<
-  MeshDistanceField,
-  {
-    readonly policy: Extract<DistanceFieldPolicy, { readonly errorBound: number }>;
-  }
->;
+export type GeometricDistanceField = MeshDistanceField;
 export interface DistanceFieldError {
   readonly code: 'distance-field-invalid' | 'distance-field-unsupported' | 'distance-field-limit';
   readonly expected: string;
@@ -40,8 +33,7 @@ export function distanceFieldFailure(
 ): Result<never, DistanceFieldError> {
   return err({
     code,
-    expected:
-      'bounded resolved geometry with an explicit distance-bound or sampled-visibility policy',
+    expected: 'bounded resolved geometry with an explicit geometric distance-bound policy',
     hint:
       code === 'distance-field-limit'
         ? 'Inspect the declared bounds; reduce resolution or geometry workload on preparation-budget exhaustion, then rebuild.'

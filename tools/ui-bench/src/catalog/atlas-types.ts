@@ -258,6 +258,8 @@ export const SPECIMEN_BASE_CSS = `
     line-height: 1.42;
     overflow: hidden;
   }
+  button, input, select { font-family: "DejaVu Sans", sans-serif; }
+  textarea { font-family: "DejaVu Sans Mono", monospace; }
   .sp-root {
     padding: 11px 14px;
     display: flex;

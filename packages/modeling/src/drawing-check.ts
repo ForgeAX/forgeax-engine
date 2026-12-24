@@ -23,7 +23,7 @@ import {
   type ResolvedDrawing,
   type Segment2,
 } from './drawing';
-import { LINE_COVERAGE } from './edge-flow';
+
 import {
   invalidArgument,
   type ModelingError,
@@ -57,7 +57,8 @@ import {
  * 3D against the session's design drawings (`validate({ drawing })`): drawn sections against
  * the state cut at their station, closed silhouettes against the state's projection (IoU),
  * feature curves against the session feature line their `link` names, and dimensions against
- * the span their refs draw. Tolerances live on the items.
+ * the span their refs draw. Spatial tolerances live on each item (`item.tolerance`); silhouette
+ * IoU and feature coverage thresholds are checked only when explicitly requested via options.
  */
 
 export type DrawingCheck = 'section' | 'silhouette' | 'feature' | 'dimension' | 'material';
@@ -65,8 +66,10 @@ export type DrawingCheck = 'section' | 'silhouette' | 'feature' | 'dimension' | 
 export interface DrawingCheckOptions {
   /** How far (m) a cut or projected point may lie from a drawn piece and still count against it (default 0.05). */
   readonly reach?: number;
-  /** Least share of a drawn feature curve (inside its insets) the session line must cover (default 0.98). */
+  /** Explicit minimum share in [0, 1] of a drawn feature curve (inside its insets) the session line must cover; omitted skips coverage gating. */
   readonly coverage?: number;
+  /** Explicit minimum silhouette IoU in [0, 1] for closed silhouette curves; omitted skips silhouette IoU gating. */
+  readonly minIoU?: number;
 }
 
 /** One failed drawing check, in the `detail` of a `drawing` validation warning. */
@@ -75,7 +78,8 @@ export interface DrawingFinding {
   readonly drawing: string;
   readonly item: string;
   readonly view: string;
-  readonly tolerance: number;
+  /** Item's declared spatial tolerance (m, or rad for angle dimensions), when specified. */
+  readonly tolerance?: number;
   /** section: largest drawn-to-3D distance (m); feature: the same over the span both share. */
   readonly max?: number;
   /** section, feature: largest 3D-to-drawn distance (m), inside the piece's span. */
@@ -95,9 +99,42 @@ export interface DrawingFinding {
   readonly found?: string;
 }
 
-/** IoU floor of a silhouette (C-100 criterion 9). */
-const SILHOUETTE_IOU = 0.93;
-const DEFAULT_TOLERANCE = 0.002;
+/** Validate caller-supplied `DrawingCheckOptions`, returning an error on non-finite or out-of-range values. */
+export function validateDrawingCheckOptions(
+  options: DrawingCheckOptions,
+): ModelingError | undefined {
+  if (
+    options.reach !== undefined &&
+    (typeof options.reach !== 'number' || !Number.isFinite(options.reach) || !(options.reach > 0))
+  ) {
+    return invalidArgument('drawing.reach is a finite positive number', {
+      reach: options.reach,
+    }).error;
+  }
+  if (
+    options.coverage !== undefined &&
+    (typeof options.coverage !== 'number' ||
+      !Number.isFinite(options.coverage) ||
+      options.coverage < 0 ||
+      options.coverage > 1)
+  ) {
+    return invalidArgument('drawing.coverage is a finite number in [0, 1]', {
+      coverage: options.coverage,
+    }).error;
+  }
+  if (
+    options.minIoU !== undefined &&
+    (typeof options.minIoU !== 'number' ||
+      !Number.isFinite(options.minIoU) ||
+      options.minIoU < 0 ||
+      options.minIoU > 1)
+  ) {
+    return invalidArgument('drawing.minIoU is a finite number in [0, 1]', {
+      minIoU: options.minIoU,
+    }).error;
+  }
+  return undefined;
+}
 
 /** Overlap of two equal-size boolean masks (nonzero = inside): IoU and the cells only one holds. */
 export interface MaskIoU {
@@ -367,7 +404,7 @@ interface FindingBase {
   readonly drawing: string;
   readonly item: string;
   readonly view: string;
-  readonly tolerance: number;
+  readonly tolerance?: number;
 }
 
 function checkFeatureItem(
@@ -377,10 +414,11 @@ function checkFeatureItem(
   base: FindingBase,
   featureLines: readonly FeatureLine[],
   reach: number,
-  minCoverage: number,
+  minCoverage: number | undefined,
 ): DrawingFinding | undefined {
   const line = featureLines.find((f) => f.name === item.link);
   if (line === undefined) return { check: 'feature', ...base };
+  if (base.tolerance === undefined && minCoverage === undefined) return undefined;
   const frame: ViewFrame = drawingViewFrame(view).frame;
   const k = line.curve.knots;
   const t0 = k[line.curve.degree] as number;
@@ -389,12 +427,29 @@ function checkFeatureItem(
     const q = toView(frame, curvePoint(line.curve, t0 + ((t1 - t0) * i) / 256));
     return [q[0], q[1]];
   });
-  // Compared over the span both share; `coverage` guards against a line that stops short,
-  // and `inset` declares a designed shortfall at each end (a line inset at a panel shut).
+  // Compared over the span both share; `coverage` guards against a line that stops short
+  // when explicitly requested, and `inset` declares a designed shortfall at each end.
   const r = compareLines(points, projected, { reach, inset: item.inset ?? 0 });
-  if (r.max > base.tolerance || r.back > base.tolerance || r.coverage < minCoverage) {
+  const exceedsTol =
+    base.tolerance !== undefined && (r.max > base.tolerance || r.back > base.tolerance);
+  const missesCoverage = minCoverage !== undefined && r.coverage < minCoverage;
+  if (exceedsTol || missesCoverage) {
     return { check: 'feature', ...base, ...r };
   }
+  return undefined;
+}
+
+function checkSection(
+  points: readonly Point2[],
+  cut: Point2[][],
+  base: FindingBase,
+  reach: number,
+): DrawingFinding | undefined {
+  if (cut.length === 0) return { check: 'section', ...base };
+  if (base.tolerance === undefined) return undefined;
+  const r = compare(points, cut, reach, base.tolerance);
+  if (r === undefined) return { check: 'section', ...base };
+  if (r.max > base.tolerance || r.back > base.tolerance) return { check: 'section', ...base, ...r };
   return undefined;
 }
 
@@ -407,25 +462,23 @@ function checkCurveItem(
   rustMeshOf: () => RustEditMesh | undefined,
   featureLines: readonly FeatureLine[],
   reach: number,
-  minCoverage: number,
+  minCoverage: number | undefined,
+  minIoU: number | undefined,
 ): DrawingFinding | undefined {
   const open = resolved?.points ?? [];
   // A closed piece is compared along its closing segment too.
   const points = resolved?.closed === true && open.length > 0 ? [...open, open[0] as Point2] : open;
   if (item.role === 'section' && 'section' in view) {
-    const r = compare(points, cutAt(view), reach, base.tolerance);
-    if (r === undefined) return { check: 'section', ...base };
-    if (r.max > base.tolerance || r.back > base.tolerance)
-      return { check: 'section', ...base, ...r };
-    return undefined;
+    return checkSection(points, cutAt(view), base, reach);
   }
   if (item.role === 'silhouette' && item.closed === true && ('ortho' in view || 'toward' in view)) {
-    const cell = Math.min(0.01, Math.max(0.001, base.tolerance));
+    if (minIoU === undefined) return undefined;
+    const cell = Math.min(0.01, Math.max(0.001, base.tolerance ?? 0.005));
     const rustMesh = rustMeshOf();
     if (rustMesh === undefined) return undefined;
     const targetView = 'ortho' in view ? view.ortho : drawingViewFrame(view).frame;
     const iou = rustSilhouetteIoU(rustMesh, targetView, [open], cell);
-    if (iou.ok && iou.value.iou < SILHOUETTE_IOU) {
+    if (iou.ok && iou.value.iou < minIoU) {
       return { check: 'silhouette', ...base, iou: iou.value.iou };
     }
     return undefined;
@@ -450,7 +503,8 @@ export function checkDrawings(
   options: DrawingCheckOptions = {},
 ): DrawingFinding[] {
   const reach = options.reach ?? 0.05;
-  const minCoverage = options.coverage ?? LINE_COVERAGE;
+  const minCoverage = options.coverage;
+  const minIoU = options.minIoU;
   const out: DrawingFinding[] = [];
   let syncedStore: RustEditMeshStore | undefined;
   let syncFailed = false;
@@ -489,12 +543,12 @@ export function checkDrawings(
       for (const item of d.items) {
         if ('explode' in (views.get(item.view) as DrawingView)) continue;
         const view = drawingBaseView(views.get(item.view) as DrawingView, d.views);
-        const tol = item.tolerance ?? DEFAULT_TOLERANCE;
+        const tol = item.tolerance;
         const base: FindingBase = {
           drawing: d.name,
           item: item.id,
           view: item.view,
-          tolerance: tol,
+          ...(tol === undefined ? {} : { tolerance: tol }),
         };
         if (item.kind === 'curve') {
           const finding = checkCurveItem(
@@ -507,6 +561,7 @@ export function checkDrawings(
             featureLines,
             reach,
             minCoverage,
+            minIoU,
           );
           if (finding !== undefined) out.push(finding);
         } else if (item.kind === 'note' && item.role === 'material') {
@@ -520,10 +575,13 @@ export function checkDrawings(
             });
           }
         } else if (item.kind === 'dimension') {
-          const span = d.dimensions.find((x) => x.id === item.id) ?? {};
-          const measured = item.measure === 'angle' ? angleAt(item, d) : dimensionSpan(item, span);
-          if (measured !== undefined && Math.abs(measured - item.value) > tol) {
-            out.push({ check: 'dimension', ...base, measured, value: item.value });
+          if (tol !== undefined) {
+            const span = d.dimensions.find((x) => x.id === item.id) ?? {};
+            const measured =
+              item.measure === 'angle' ? angleAt(item, d) : dimensionSpan(item, span);
+            if (measured !== undefined && Math.abs(measured - item.value) > tol) {
+              out.push({ check: 'dimension', ...base, measured, value: item.value });
+            }
           }
         }
       }

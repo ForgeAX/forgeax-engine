@@ -2,10 +2,7 @@ import type { AssetHandle } from '@forgeax/engine-types';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import {
   buildMeshCardLayout,
-  buildVisibilityDistanceField,
   createBoxGeometry,
-  encodeMeshDistanceField,
-  MESH_VISIBILITY_DISTANCE_FIELD_CODEC,
 } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import {
@@ -176,35 +173,14 @@ export async function createGiBoxMesh(): Promise<MeshAsset> {
  */
 export async function withTracedRepresentations(
   mesh: MeshAsset,
-  voxelSize: number,
+  _voxelSize: number,
 ): Promise<MeshAsset> {
   const positions = mesh.attributes.position as Float32Array;
   const indices = mesh.indices;
   if (indices === undefined) throw new Error('hello-gi: indexed geometry required');
-  const field = (
-    await buildVisibilityDistanceField(positions, indices, {
-      voxelSize,
-      triangleSidedness: new Uint8Array(indices.length / 3),
-    })
-  ).unwrap();
-  const bytes = (await encodeMeshDistanceField(field)).unwrap();
-  const digest = new Uint8Array(
-    await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>),
-  );
   return {
     ...mesh,
     cardLayout: (await buildMeshCardLayout(positions, indices)).unwrap(),
-    distanceField: {
-      ...field,
-      sectionSidedness: mesh.submeshes.map(() => 0),
-      artifact: {
-        integrity: {
-          algorithm: 'sha256',
-          digest: `sha256:${Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')}`,
-        },
-        assetCodec: { ...MESH_VISIBILITY_DISTANCE_FIELD_CODEC },
-      },
-    },
   };
 }
 

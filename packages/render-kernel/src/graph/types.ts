@@ -140,8 +140,14 @@ export interface KernelGraphFrameResources {
   bindSceneTlas(builder: BindingSetBuilder, slot: number): void;
   /** Binds the engine-owned `SceneRtInstance` storage buffer into `builder`. */
   bindSceneRtInstances(builder: BindingSetBuilder, slot: number): void;
-  /** Binds the engine-owned packed triangle face-normal storage buffer into `builder`. */
+  /** Binds the engine-owned packed 48-byte triangle attribute storage buffer into `builder`. */
   bindSceneRtTriangles(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the engine-owned bindless RT sampled texture array (`binding_array<texture_2d<f32>, 1024>`) into `builder`. */
+  bindSceneRtTexTable(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the engine-owned `SceneLightGpu` storage buffer into `builder`. */
+  bindSceneLights(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the engine-owned world-space 3D `LightTreeNode` BVH storage buffer into `builder`. */
+  bindSceneLightTree(builder: BindingSetBuilder, slot: number): void;
   /** Binds the engine-owned world bounds of the scene's object rows into `builder`. */
   bindSceneBounds(builder: BindingSetBuilder, slot: number): void;
   /** Binds the engine-owned instance-row indirection buffer into `builder`. */
@@ -254,6 +260,8 @@ export interface KernelGraphRasterPassDesc<Frame> {
   readonly reads?: readonly KernelGraphTextureRef[];
   readonly bufferReads?: readonly KernelGraphBufferHandle[];
   readonly when?: (frame: Frame) => boolean;
+  /** A pure frame predicate may run before preceding batch members prepare or encode. */
+  readonly allowEarlyWhen?: boolean;
   /** Optional pre-pass hook for defining `BindingSet`s and writing frame uniforms before `beginRenderPass`. */
   readonly prepare?: (frame: Frame, resources: KernelGraphFrameResources) => void;
   readonly encode: (
@@ -336,12 +344,29 @@ export interface KernelGraphReadbackPassDesc<Frame> {
   readonly when?: (frame: Frame) => boolean;
 }
 
+export interface KernelGraphSurfaceCachePrepareParams {
+  readonly atlasSize: number;
+  readonly defaultCardShaderId: ShaderProgramId;
+  readonly cameraPos: readonly [number, number, number];
+  readonly cachedPreExposure?: number | undefined;
+  readonly maxCapturesPerFrame?: number | undefined;
+  readonly customQueues?:
+    | readonly { readonly queue: number; readonly shaderId: ShaderProgramId }[]
+    | undefined;
+}
+
+export interface KernelGraphSurfaceCachePreparePassDesc<Frame> {
+  readonly getParams: (frame: Frame) => KernelGraphSurfaceCachePrepareParams | undefined;
+  readonly when?: (frame: Frame) => boolean;
+}
+
 export type KernelGraphPassKind =
   | 'raster'
   | 'compute'
   | 'copy-texture'
   | 'copy-texture-to-buffer'
   | 'native-ui'
+  | 'surface-cache-prepare'
   | 'copy-buffer'
   | 'mipgen'
   | 'readback';
@@ -396,6 +421,8 @@ export interface KernelGraphRasterBatchInfo {
   readonly last: number;
   readonly name: string;
   readonly names: readonly string[];
+  /** GPU label when the final, optional color draw is skipped. */
+  readonly nameWithoutTail?: string;
   readonly colorAttachments: readonly KernelGraphColorAttachmentInfo[];
   readonly depthAttachment?: KernelGraphDepthAttachmentInfo | undefined;
 }
@@ -463,17 +490,22 @@ export interface KernelPipelineTargets {
   readonly sceneScale?: number;
   /** Aligned render-domain extent when `sceneScale < 1` (matches `render-extent.ts` 8-px alignment). */
   readonly sceneExtent?: { readonly width: number; readonly height: number };
+  /** Output surface extent known at graph compilation time when available. */
+  readonly surfaceExtent?: { readonly width: number; readonly height: number } | undefined;
   /** True when the compiled graph includes post-opaque transparent draws. */
   readonly hasTransparent?: boolean | undefined;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
   readonly extraBuffers?: Readonly<Record<string, KernelGraphBufferHandle>>;
   readonly extraBufferResolvers?: Readonly<Record<string, () => BufferId>>;
+  readonly extraMeta?: Readonly<Record<string, unknown>>;
   /** Advance the active color texture so subsequent features and output passes read `next`. */
   setCurrentColor?(next: KernelGraphTextureHandle): void;
   /** Publish a named intermediate texture handle for downstream features. */
   setExtra?(name: string, handle: KernelGraphTextureHandle): void;
   /** Publish a named intermediate buffer handle and per-frame resolver for downstream passes. */
   setExtraBuffer?(name: string, handle: KernelGraphBufferHandle, resolveId?: () => BufferId): void;
+  /** Publish named non-resource metadata for downstream features and passes. */
+  setExtraMeta?(name: string, value: unknown): void;
 }
 
 /** Mutable pipeline target carrier constructed by pipeline builders for ping-pong handoff. */
@@ -488,12 +520,15 @@ export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   hdrFormat?: GPUTextureFormat | undefined;
   readonly sceneScale?: number;
   readonly sceneExtent?: { readonly width: number; readonly height: number };
+  readonly surfaceExtent?: { readonly width: number; readonly height: number } | undefined;
   readonly extras: Record<string, KernelGraphTextureHandle>;
   readonly extraBuffers: Record<string, KernelGraphBufferHandle>;
   readonly extraBufferResolvers: Record<string, () => BufferId>;
+  readonly extraMeta: Record<string, unknown>;
   setCurrentColor(next: KernelGraphTextureHandle): void;
   setExtra(name: string, handle: KernelGraphTextureHandle): void;
   setExtraBuffer(name: string, handle: KernelGraphBufferHandle, resolveId?: () => BufferId): void;
+  setExtraMeta(name: string, value: unknown): void;
 }
 
 export interface KernelRenderFeature<Frame> {
@@ -507,6 +542,15 @@ export interface KernelRenderFeature<Frame> {
   readonly after?: readonly string[];
   /** When explicitly `false`, this feature is skipped during graph compilation. */
   readonly enabled?: boolean;
+  /** Optional structural cache key suffix evaluated before graph cache lookup. */
+  readonly topologyKey?:
+    | ((topology: {
+        readonly surfaceWidth?: number | undefined;
+        readonly surfaceHeight?: number | undefined;
+        readonly renderScale?: number | undefined;
+        readonly hasTransparent?: boolean | undefined;
+      }) => string)
+    | undefined;
   /**
    * When true on a `before-present` feature, the feature consumes an unblitted `targets.currentColor`
    * directly into `targets.outputTarget` (e.g. TBDR fused 3D upscale + native UI), allowing the
@@ -528,10 +572,20 @@ export interface KernelRenderFeature<Frame> {
    * intermediate LDR tonemap target and skip the redundant built-in `standard-tonemap` pass.
    */
   readonly replacesTonemap?: boolean;
+  /** Optional auto-exposure state reader exposed by the auto-exposure feature for zero-stall PreExposure feedback. */
+  readonly autoExposureSource?: {
+    readonly getReadStateBuffer: () => BufferId;
+    readonly getMode: (cameraAutoMode?: string) => string;
+  };
   install(
     builder: KernelRenderGraphBuilderLike<Frame>,
     targets: KernelPipelineTargets,
   ): Result<void, KernelError>;
+  /** Called only after the prepared frame is accepted by GPU submission. */
+  onFrameSubmitted?(): void;
+  /** Called when a prepared frame is aborted or GPU submission fails before taking effect. */
+  onFrameDiscarded?(): void;
+  getOpaqueIndirectOwnership?(): { readonly diffuse: boolean; readonly specular: boolean };
 }
 
 export interface KernelRenderPipeline<Frame> {
@@ -573,6 +627,10 @@ export interface KernelRenderGraphBuilderLike<Frame> {
     desc: KernelGraphCopyTexturePassDesc<Frame>,
   ): Result<void, KernelError>;
   addNativeUiPass(name: string, desc: KernelGraphNativeUiPassDesc): Result<void, KernelError>;
+  addSurfaceCachePreparePass?(
+    name: string,
+    desc: KernelGraphSurfaceCachePreparePassDesc<Frame>,
+  ): Result<void, KernelError>;
   addCopyBufferPass(
     name: string,
     desc: KernelGraphCopyBufferPassDesc<Frame>,

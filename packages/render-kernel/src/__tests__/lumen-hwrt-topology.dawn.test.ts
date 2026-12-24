@@ -1,10 +1,10 @@
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { BINDING_KIND_SCENE_RT_TRIANGLES, FrameRecorder } from '../command-stream.js';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 describe('Lumen HWRT feature topology on the standard kernel graph', () => {
@@ -96,7 +96,6 @@ describe('Lumen HWRT feature topology on the standard kernel graph', () => {
     lumenRes.value.setParams({
       giEnabled: true,
       mode: 'irradiance-field',
-      hardwareRayQuery: true,
       reflectionsEnabled: false,
       giIntensity: 1.5,
       raysPerProbe: 4,

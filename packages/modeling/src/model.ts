@@ -1,11 +1,9 @@
 import { AssetGuid, isValidPackSourceKey, type PackageId } from '@forgeax/engine-pack/guid';
 import { err, type MaterialAsset, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import type { ModelingIntent, RustEditMesh } from '@forgeax/modeling-kernel/poly';
-import type { ArrayOptions } from './array';
-import { maxOf, replaceAll } from './arrays';
+import type { RustEditMesh } from '@forgeax/modeling-kernel/poly';
+import { replaceAll } from './arrays';
 import { type BevelOptions, bevelOnRustStore, resolveWidthsOnRustStore } from './bevel';
 import type { BooleanOptions } from './boolean';
-import type * as exact from './brep';
 import {
   authorSite,
   type CaptureOptions,
@@ -20,9 +18,8 @@ import type {
   ComputePolicy,
 } from './compute/job';
 import type { FlowGuide } from './compute/line-field';
-import { growOutline } from './contour';
-import { type Contour, type Drawing, type ResolvedDrawing, resolveDrawing } from './drawing';
-import { ModelingError, modelingError } from './errors';
+import type { Contour, ResolvedDrawing } from './drawing';
+import { type ModelingError, modelingError } from './errors';
 import {
   type ExportOptions,
   type ExportReport,
@@ -34,7 +31,6 @@ import { notePoisonedSnapshot } from './fxem';
 import { type Axis, axisIndex, newell, normalize, type SignedAxis, type Tuple3 } from './geom';
 import { type Generations, invariantChecksEnabled } from './invariants';
 import { type PatchLayoutSpec, resolveLayout } from './layout';
-import { type LowpolyOptions, lowpolyOnRustStore } from './lowpoly';
 import {
   type CornerChannelName,
   EditMesh,
@@ -43,7 +39,6 @@ import {
   FACE_ROLE_SHIFT,
   NONE,
   PART_ROLES,
-  type PartRole,
 } from './mesh';
 import {
   type MeshQualityLimits,
@@ -51,22 +46,35 @@ import {
   meshQuality,
   resolveFlowGuides,
 } from './mesh-quality';
-import type { EditMeshStore, MeshSnapshotToken } from './mesh-store-rust';
+import type {
+  EditMeshStore,
+  MeshSnapshotToken,
+  ModelSnapshot,
+  SnapshotReadOptions,
+} from './mesh-store-rust';
 import {
   createEditMeshStore,
   kernelErrorToModelingError,
+  projectMutableMeshFromStore,
+  projectStoreSnapshot,
   RustEditMeshStore,
   resolveAuthorSelector,
-  syncRustToTs,
   syncTsToRust,
 } from './mesh-store-rust';
 import {
+  type AffineMatrix,
+  type AttributeChanges,
+  applyModelAttributes,
+  type CutPlaneOptions,
+  type EdgeAttributeChanges,
+  type FaceAttributeChanges,
+  parseAffineMatrix,
+  summarizeFailureOutputSegments,
+  type TransformOptions,
+} from './model-attributes';
+import {
   type Checkpoint,
-  checkedStage,
-  contourItem,
   decodeOperand,
-  type ExactStage,
-  type ExtrudeContourOptions,
   type FinishOptions,
   InvariantError,
   internalError,
@@ -74,28 +82,22 @@ import {
   type ModelDiagnostics,
   type ModelInspection,
   type ModelOptions,
-  noExactStage,
   type OpReport,
   type OpStatus,
   PRODUCING_OPS,
   poisonedOperand,
   type SmoothOperation,
   type StepSnapshot,
-  shapeSize,
-  type ThreeViewOptions,
 } from './model-helpers';
 import type {
   BendOptions,
   CageOptions,
   CurveDeformOptions,
-  CutPlane,
   HoleCutOptions,
   KnifeOptions,
   LatticeOptions,
   LayerOptions,
-  PlaneCutOptions,
   SmoothOptions,
-  SupportLoopOptions,
   TaperOptions,
   TwistOptions,
 } from './model-op-types';
@@ -111,8 +113,6 @@ import {
   type RustPeerMesh,
   resolveRustFaces,
   rustAppend,
-  rustArrayFaces,
-  rustArrayPeer,
   rustBox,
   rustCone,
   rustCylinder,
@@ -126,7 +126,6 @@ import {
   rustTorus,
 } from './model-rust';
 import {
-  applyModelIntent,
   emitRustTube,
   rustApplyDraft,
   rustArap,
@@ -178,7 +177,6 @@ import {
   rustStoreExportMesh,
   rustStoreMeshQuality,
   rustStoreSeamVisibility,
-  rustStoreShutLines,
 } from './model-rust-queries';
 import { createModelUvOps } from './model-uv-ops';
 import {
@@ -188,10 +186,18 @@ import {
 } from './model-validation';
 import type { ApplyDraftOptions } from './shell';
 
+export type {
+  AffineMatrix,
+  AttributeChanges,
+  CutPlaneKeepBoth,
+  CutPlaneKeepSide,
+  CutPlaneOptions,
+  EdgeAttributeChanges,
+  FaceAttributeChanges,
+  TransformOptions,
+} from './model-attributes';
 export {
   type Checkpoint,
-  type ExactStage,
-  type ExtrudeContourOptions,
   type FinishOptions,
   InvariantError,
   type JournalEntry,
@@ -202,17 +208,13 @@ export {
   type OpStatus,
   type SmoothOperation,
   type StepSnapshot,
-  type ThreeViewOptions,
 } from './model-helpers';
 
 import type {
   PathExtrudeOptions,
-  PipeNetworkOptions,
   RemeshOptions,
   SimplifyOptions,
-  SoftOptions,
   SpherizeOptions,
-  StrandsOptions,
   TilingOptions,
   WeightedTransform,
 } from './model-op-types';
@@ -222,12 +224,8 @@ import {
   rustKnife,
   rustLayer,
   rustPathExtrude,
-  rustPipeNetwork,
-  rustSheet,
   rustSnapToLimit,
-  rustStrands,
   rustSubdivisionLimit,
-  rustSupportLoops,
   rustWeldEdgeSequence,
 } from './model-rust-ops';
 import {
@@ -246,7 +244,6 @@ import type {
   RepairSink,
   RoleCounts,
 } from './ops';
-import { assignBakeGroupsOnRustStore, type BakeGroupsOptions } from './part-groups';
 import type { QuadOptions } from './planar';
 import type {
   BoxOptions,
@@ -263,28 +260,18 @@ import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibil
 import {
   type Domain,
   type EdgeSelector,
+  extractSelectorTargets,
   type FaceSelector,
   recordSelectors,
+  type SelectionCandidateDiagnostic,
   Selector,
   type SelectorLog,
   sel,
   type VertSelector,
 } from './selectors';
-import type { SheetMetalSpec } from './sheet';
 import type { ShrinkwrapOptions } from './shell';
-import {
-  type PanelLineOptions,
-  panelLineOnRustStore,
-  type ShellFlange,
-  type ShellOptions,
-  shellOnRustStore,
-} from './shell';
-import type {
-  ShutLineOptions,
-  ShutLineReport,
-  VisibilityAudit,
-  VisibilityOptions,
-} from './shut-lines';
+import { type ShellFlange, type ShellOptions, shellOnRustStore } from './shell';
+import type { VisibilityAudit, VisibilityOptions } from './shut-lines';
 import type { LimitOptions, LimitSurface } from './subd-limit';
 import { type SubdivideOptions, subdivide, subdivideOnRustStore } from './subdivide';
 import {
@@ -300,8 +287,12 @@ import {
   type SurfaceSeam,
 } from './surface-analysis';
 import { type LoftOptions, prepareLoft, prepareSweep, type SweepOptions } from './sweep';
-import type { Carrier, UvContext } from './uv';
-import { fromView, ORTHO_VIEWS } from './views';
+import {
+  type ParametricSurfaceFn,
+  runTessellateOnRustStore,
+  type TessellateOptions,
+} from './tessellate';
+import type { UvContext } from './uv';
 import type { ProcessContext } from './voxel';
 
 /** A shell flange; `at` limits it to the open boundary edges of those faces (default all). */
@@ -324,23 +315,76 @@ interface Placement {
  * operation poisons the session: later operations are skipped and finish()
  * returns that first cause, so authors never stack geometry on a broken state.
  */
+export type { ModelSnapshot, SnapshotReadOptions } from './mesh-store-rust';
+
+/** Version- and session-bound resolved selection token rejecting cross-model or stale writes. */
+export interface ModelBoundSelection<D extends Domain = Domain> {
+  readonly kind: 'bound-selection';
+  readonly modelId: number;
+  readonly version: number;
+  readonly domain: D;
+  readonly ids: readonly number[];
+  readonly description: string;
+}
+
+/** @internal Module-private bridge used by extracted authoring recipes in `./recipes`. */
+export const INTERNAL_MODEL_KERNEL = Symbol('ModelKernel');
+
+/** @internal */
+export interface InternalModelKernelHost {
+  readonly tolerance: number;
+  readonly faceBudget: number;
+  readonly workBudget: number | undefined;
+  readonly contours: Contour[];
+  readonly drawings: ResolvedDrawing[];
+  peerRustOperand(other: Model): RustPeerMesh;
+  adoptPeerSurfaces(part: Model, transformPoint?: (p: Tuple3) => Tuple3): void;
+  runRust(
+    op: string,
+    args: unknown,
+    placement: Placement,
+    body: (
+      store: RustEditMeshStore,
+      attribution: Attribution,
+      diagnostics: OpDiagnostic[],
+      repair: RepairSink,
+    ) => Result<RoleCounts, ModelingError>,
+  ): OpReport;
+  runRustSelected(
+    op: string,
+    selector: Selector<'face' | 'edge'>,
+    args: object,
+    body: (
+      store: RustEditMeshStore,
+      ids: number[],
+      diagnostics: OpDiagnostic[],
+      attribution: Attribution,
+      repair: RepairSink,
+    ) => Result<RoleCounts, ModelingError>,
+  ): OpReport;
+  runMeta(
+    op: string,
+    args: unknown,
+    placement: Placement,
+    body: (diagnostics: OpDiagnostic[]) => Result<RoleCounts, ModelingError>,
+  ): OpReport;
+}
+
 export class Model {
+  private static nextModelId = 1;
+  readonly modelId = Model.nextModelId++;
   readonly tolerance: number;
   private readonly signal: ModelOptions['signal'];
   private readonly faceBudget: number;
   private readonly workBudget: number | undefined;
   private readonly compute: ComputePolicy;
   private readonly native: ComputeBackend | undefined;
-  private exactStage: ExactStage | undefined;
   private readonly rollbackOnInternal: boolean | undefined;
   private rustStore: RustEditMeshStore | undefined;
   private readonly heldRustSnapshots = new Map<RustEditMeshStore, number>();
   private rustMutationEpoch = 0;
-  private meshMirror: EditMesh | undefined;
-  private meshMirrorEpoch = -1;
-  private meshMirrorTopologyStamp = -1;
-  private meshMirrorShapeStamp = -1;
-  private meshMirrorDirty = false;
+  /** Strictly monotonic version allocator; never rewound by `restoreState`, so rolled-back branch versions are never reused. */
+  private nextVersionId = 0;
   private failure: ModelingError | undefined;
   private readonly entries: JournalEntry[] = [];
   private readonly capture: CaptureOptions | undefined;
@@ -350,23 +394,8 @@ export class Model {
   private readonly drawings: ResolvedDrawing[] = [];
   private readonly contours: Contour[] = [];
   private readonly surfaces: NamedSurface[] = [];
-  /** Corner channel holding the patch domain `m.surface` writes (BK56); moves with `uv.lightmap`. */
-  private domainChannel: CornerChannelName = 'uv1';
-  /**
-   * The session holds patch-domain data it did not record itself: a join adopted a carrier from
-   * a patched operand. Together with its own surfaces it makes the session patch-holding, so the
-   * next join compares carriers instead of adopting again, whether the session is the host or
-   * the operand of that join. Rolled back with the session state.
-   */
-  private adoptedCarrier = false;
-  /**
-   * Names of the patches adopted from operand sessions (their recorded surfaces and, nested,
-   * their own adopted names); the uv guards read them with `surfaces`. A snapshot records no
-   * patch names, so a carrier adopted from a snapshot protects nothing. Rolled back like the flag.
-   */
-  private adoptedPatches: string[] = [];
+
   private readonly featureLines: FeatureLine[] = [];
-  private readonly shapes = new Map<string, exact.Shape>();
   /** Operation index that declared each surface and feature line, for located reports. */
   private readonly qualitySources = new Map<string, number>();
   /** Declared patch layouts, with their matched patches once `surface({ layout })` built them. */
@@ -385,11 +414,6 @@ export class Model {
     this.workBudget = options.budget?.work;
     this.compute = options.compute ?? 'auto';
     this.native = options.native;
-    if (options.exact !== undefined || 'exact' in options) {
-      const checked = checkedStage(options.exact);
-      if (checked instanceof ModelingError) this.failure = checked;
-      else this.exactStage = checked;
-    }
     this.rollbackOnInternal = options.rollbackOnInternal;
     this.capture = registerCapturedSession(this);
   }
@@ -450,7 +474,7 @@ export class Model {
     readonly surfaces: readonly NamedSurface[];
     readonly domain: CornerChannelName;
   } {
-    return { surfaces: [...this.surfaces], domain: this.domainChannel };
+    return { surfaces: [...this.surfaces], domain: 'domain' };
   }
 
   /** The first failure, if any. */
@@ -462,89 +486,251 @@ export class Model {
     return this.entries;
   }
 
-  private createMeshMirror(): EditMesh {
-    const mirror = new EditMesh();
-    const markDirty = () => {
-      this.meshMirrorDirty = true;
-    };
-    const wrap = <K extends keyof EditMesh>(name: K): void => {
-      const orig = EditMesh.prototype[name] as (...args: unknown[]) => unknown;
-      Object.defineProperty(mirror, name, {
-        configurable: true,
-        writable: true,
-        enumerable: false,
-        value: (...args: unknown[]) => {
-          markDirty();
-          return orig.apply(mirror, args);
-        },
-      });
-    };
-    for (const name of [
-      'addVertex',
-      'removeVertex',
-      'setPosition',
-      'addFace',
-      'removeFace',
-      'addTag',
-      'setCorner',
-      'assign',
-    ] as const) {
-      wrap(name);
-    }
-    const origTagIndex = EditMesh.prototype.tagIndex;
-    Object.defineProperty(mirror, 'tagIndex', {
-      configurable: true,
-      writable: true,
-      enumerable: false,
-      value: (name: string, create: boolean) => {
-        const prevLen = mirror.tagNames.length;
-        const idx = origTagIndex.call(mirror, name, create);
-        if (create && mirror.tagNames.length !== prevLen) markDirty();
-        return idx;
-      },
+  /** Monotonic mutation version of this session, incremented on each committed operation. */
+  get version(): number {
+    return this.rustMutationEpoch;
+  }
+
+  /**
+   * Project an independent `ModelSnapshot` copy carrying `modelId`, `version` and
+   * `requestedAttributes`. Each call projects a fresh snapshot from the Rust store; mutating
+   * methods on the snapshot throw `ModelingError('model-precondition')`, while its typed-array
+   * buffers are caller-local copies that never affect the live `Model` or other snapshots.
+   * Reuse one snapshot across unchanged reads instead of calling repeatedly inside loops.
+   */
+  readSnapshot(options?: SnapshotReadOptions): ModelSnapshot {
+    return projectStoreSnapshot(this.rustStore, {
+      modelId: this.modelId,
+      version: this.rustMutationEpoch,
+      ...(options?.attributes === undefined ? {} : { attributes: options.attributes }),
     });
-    return mirror;
   }
 
-  private syncMirrorFromStore(store: RustEditMeshStore): EditMesh {
-    this.meshMirror ??= this.createMeshMirror();
-    const mirror = this.meshMirror;
-    if (
-      !this.meshMirrorDirty &&
-      (this.meshMirrorEpoch !== this.rustMutationEpoch ||
-        this.meshMirrorTopologyStamp !== store.topologyStamp ||
-        this.meshMirrorShapeStamp !== store.shapeStamp)
-    ) {
-      syncRustToTs(store, mirror);
-      this.meshMirrorEpoch = this.rustMutationEpoch;
-      this.meshMirrorTopologyStamp = store.topologyStamp;
-      this.meshMirrorShapeStamp = store.shapeStamp;
-    }
-    return mirror;
+  /**
+   * Independent `ModelSnapshot` projection of the session's Rust-authoritative mesh.
+   * Each read calls `readSnapshot()` and allocates a fresh copy; capture into a local variable
+   * when inspecting multiple faces or vertices of an unchanged state.
+   */
+  get editMesh(): ModelSnapshot {
+    return this.readSnapshot();
   }
 
-  /** @internal Compatibility setter for frozen test fixtures that install a decoded EditMesh. */
-  set mesh(next: EditMesh) {
-    const synced = syncTsToRust(next);
-    if (!synced.ok) throw synced.error;
-    this.swapRustStore(synced.value);
-    this.meshMirrorDirty = false;
-    this.meshMirrorEpoch = -1;
+  /**
+   * Resolve a selector into a version- and session-bound selection token. Passing this token
+   * to another `Model` or after further edits is deterministically rejected with `model-precondition`.
+   */
+  select<D extends Domain>(selector: Selector<D>): Result<ModelBoundSelection<D>, ModelingError> {
+    if (this.failure !== undefined) return err(this.failure);
+    const ensured = this.ensureRustStore();
+    if (!ensured.ok) return ensured;
+    const log: SelectorLog = { uses: [], truncated: false };
+    const resolved = resolveOnRustStore(ensured.value, selector, log);
+    if (!resolved.ok) return resolved;
+    return ok(
+      Object.freeze({
+        kind: 'bound-selection' as const,
+        modelId: this.modelId,
+        version: this.rustMutationEpoch,
+        domain: selector.domain,
+        ids: Object.freeze([...resolved.value]),
+        description: selector.description,
+      }),
+    );
   }
 
-  /** Lazy read-only EditMesh snapshot of the session's Rust-authoritative mesh. */
-  get editMesh(): EditMesh {
-    if (this.rustStore === undefined) {
-      this.meshMirror ??= this.createMeshMirror();
-      const mirror = this.meshMirror;
-      if (!this.meshMirrorDirty) {
-        this.meshMirrorEpoch = this.rustMutationEpoch;
-        this.meshMirrorTopologyStamp = -1;
-        this.meshMirrorShapeStamp = -1;
+  /**
+   * Explicitly import a standalone `EditMesh` or FXEM `Uint8Array` into this session as a single
+   * audited operation (preserving tag, label, role and material tables).
+   */
+  importMesh(
+    source: EditMesh | Uint8Array,
+    options: Placement = {},
+  ): Result<{ readonly importedFaces: number; readonly version: number }, ModelingError> {
+    if (this.poisoned !== undefined) return err(this.poisoned);
+    let imported: Result<RustEditMeshStore, ModelingError>;
+    if (source instanceof Uint8Array) {
+      imported = decodeOperandToRustStore(source);
+    } else {
+      if (!(source instanceof EditMesh)) {
+        return err(
+          modelingError('model-invalid-argument', 'source is an EditMesh or FXEM Uint8Array', {}),
+        );
       }
-      return mirror;
+      if (hasCorruptHalfEdgeTopology(source)) {
+        return err(
+          modelingError('model-precondition', 'imported EditMesh has valid half-edge topology', {}),
+        );
+      }
+      imported = syncTsToRust(source);
     }
-    return this.syncMirrorFromStore(this.rustStore);
+    if (!imported.ok) return imported;
+    const nextStore = imported.value;
+    if (
+      options.label !== undefined ||
+      options.material !== undefined ||
+      options.tag !== undefined
+    ) {
+      const labelIdx = options.label === undefined ? 0 : nextStore.internLabel(options.label);
+      const matIdx =
+        options.material === undefined ? 0 : nextStore.internMaterial(options.material);
+      const tagIdx = options.tag === undefined ? -1 : nextStore.internTag(options.tag, true);
+      const v = nextStore.views();
+      for (let f = 0; f < v.faceHighWater; f++) {
+        if (((v.fGen[f] ?? 0) & 0x80000000) === 0) continue;
+        if (labelIdx !== 0) v.fLabel[f] = labelIdx;
+        if (matIdx !== 0) v.fMaterial[f] = matIdx;
+        if (tagIdx >= 0) {
+          const idx = f * v.tagWords + (tagIdx >>> 5);
+          v.fTags[idx] = (v.fTags[idx] ?? 0) | (1 << (tagIdx & 31));
+        }
+      }
+    }
+    const importedFaces = nextStore.faceCount;
+    this.swapRustStore(nextStore);
+    const version = this.advanceVersion();
+    return ok({ importedFaces, version });
+  }
+
+  #validateSnapshotSource(
+    snapshot: ModelSnapshot,
+    options: { readonly selection?: ModelBoundSelection<Domain> },
+    store: RustEditMeshStore,
+    expectedEpoch: number,
+  ): Result<void, ModelingError> {
+    if (
+      snapshot === null ||
+      typeof snapshot !== 'object' ||
+      typeof snapshot.modelId !== 'number' ||
+      typeof snapshot.version !== 'number'
+    ) {
+      return err(
+        modelingError(
+          'model-invalid-argument',
+          'snapshot is a ModelSnapshot from readSnapshot()',
+          {},
+        ),
+      );
+    }
+    const activeLabels = store.labelNames.filter((lbl) => lbl.length > 0);
+    if (snapshot.modelId !== this.modelId) {
+      return err(
+        modelingError(
+          'model-precondition',
+          'snapshot belongs to this modeling session',
+          {
+            expectedModelId: this.modelId,
+            snapshotModelId: snapshot.modelId,
+            reselectParts: [...store.tagNames],
+            reselectLabels: activeLabels,
+          },
+          'take a snapshot from the target Model session before editing',
+        ),
+      );
+    }
+    if (options.selection !== undefined && options.selection.modelId !== this.modelId) {
+      return err(
+        modelingError(
+          'model-precondition',
+          'bound selection belongs to this modeling session',
+          {
+            expectedModelId: this.modelId,
+            selectionModelId: options.selection.modelId,
+            domain: options.selection.domain,
+            ids: options.selection.ids,
+            reselectParts: [...store.tagNames],
+          },
+          'resolve the selector on the target Model session instead of reusing another model selection',
+        ),
+      );
+    }
+    if (snapshot.version !== expectedEpoch) {
+      return err(
+        modelingError(
+          'model-precondition',
+          'snapshot version matches current session version; reselect affected parts',
+          {
+            expectedVersion: expectedEpoch,
+            snapshotVersion: snapshot.version,
+            reselectParts: [...store.tagNames],
+            reselectLabels: activeLabels,
+          },
+          'call readSnapshot() again and reselect target parts on the updated geometry',
+        ),
+      );
+    }
+    if (options.selection !== undefined && options.selection.version !== expectedEpoch) {
+      return err(
+        modelingError(
+          'model-precondition',
+          'bound selection version matches current session version; reselect affected parts',
+          {
+            expectedVersion: expectedEpoch,
+            selectionVersion: options.selection.version,
+            reselectParts: [...store.tagNames],
+            reselectLabels: activeLabels,
+          },
+          're-evaluate the selector at the current session version',
+        ),
+      );
+    }
+    return ok(undefined);
+  }
+
+  /**
+   * Apply an atomic local write transaction derived from `snapshot`. Rejects cross-model snapshots,
+   * cross-model bound selections, and stale versions (returning affected parts to reselect).
+   */
+  editSnapshot(
+    snapshot: ModelSnapshot,
+    mutate: (draft: EditMesh) => void | Result<void, ModelingError>,
+    options: { readonly selection?: ModelBoundSelection<Domain> } = {},
+  ): Result<{ readonly editedFaces: number; readonly version: number }, ModelingError> {
+    if (this.poisoned !== undefined) return err(this.poisoned);
+    const storeRes = this.ensureRustStore();
+    if (!storeRes.ok) return storeRes;
+    const store = storeRes.value;
+    const expectedEpoch = this.rustMutationEpoch;
+    const expectedNext = this.nextVersionId;
+    const source = this.#validateSnapshotSource(snapshot, options, store, expectedEpoch);
+    if (!source.ok) return source;
+    const projected = projectMutableMeshFromStore(store);
+    if (!projected.ok) return projected;
+    const draft = projected.value;
+    const res = mutate(draft);
+    if (res !== undefined && !res.ok) return res;
+    if (this.poisoned !== undefined) return err(this.poisoned);
+    if (this.rustMutationEpoch !== expectedEpoch || this.nextVersionId !== expectedNext) {
+      const liveStore = this.rustStore;
+      return err(
+        modelingError(
+          'model-precondition',
+          'session was mutated during editSnapshot; reselect affected parts',
+          {
+            reason: 'concurrent-mutation',
+            expectedVersion: expectedEpoch,
+            currentVersion: this.rustMutationEpoch,
+            reselectParts: liveStore === undefined ? [] : [...liveStore.tagNames],
+            reselectLabels:
+              liveStore === undefined ? [] : liveStore.labelNames.filter((lbl) => lbl.length > 0),
+          },
+          'do not mutate the Model session inside editSnapshot; call readSnapshot() again after mutations',
+        ),
+      );
+    }
+    if (hasCorruptHalfEdgeTopology(draft)) {
+      return err(
+        modelingError(
+          'model-precondition',
+          'editSnapshot transaction preserves valid half-edge topology',
+          {},
+        ),
+      );
+    }
+    const synced = syncTsToRust(draft);
+    if (!synced.ok) return synced;
+    this.swapRustStore(synced.value);
+    const version = this.advanceVersion();
+    return ok({ editedFaces: synced.value.faceCount, version });
   }
 
   /** Zero-copy storage view over the session's active Rust editable mesh. */
@@ -569,7 +755,6 @@ export class Model {
       this.disposeRustStoreIfUnheld(this.rustStore);
     }
     this.rustStore = next;
-    this.rustMutationEpoch++;
     this.storeReplaceEpoch++;
   }
 
@@ -585,11 +770,6 @@ export class Model {
     this.rustMutationEpoch++;
     this.storeReplaceEpoch++;
     this.generations = undefined;
-    this.meshMirror = undefined;
-    this.meshMirrorEpoch = -1;
-    this.meshMirrorTopologyStamp = -1;
-    this.meshMirrorShapeStamp = -1;
-    this.meshMirrorDirty = false;
   }
 
   private retainRustSnapshot(store: RustEditMeshStore): void {
@@ -612,18 +792,8 @@ export class Model {
   }
 
   private ensureRustStore(): Result<RustEditMeshStore, ModelingError> {
-    if (this.meshMirrorDirty && this.meshMirror !== undefined) {
-      const synced = syncTsToRust(this.meshMirror);
-      if (!synced.ok) return synced;
-      this.swapRustStore(synced.value);
-      this.meshMirrorDirty = false;
-      this.meshMirrorEpoch = this.rustMutationEpoch;
-      this.meshMirrorTopologyStamp = synced.value.topologyStamp;
-      this.meshMirrorShapeStamp = synced.value.shapeStamp;
-      return ok(synced.value);
-    }
     if (this.rustStore !== undefined) return ok(this.rustStore);
-    const created = createEditMeshStore('rust');
+    const created = createEditMeshStore();
     if (!created.ok) return created;
     this.rustStore = created.value as RustEditMeshStore;
     return ok(this.rustStore);
@@ -709,18 +879,6 @@ export class Model {
   }
 
   /**
-   * Fold a sheet-metal flat pattern (`outline`, `bends`, `thickness`, `kFactor`) into a
-   * solid: the pattern is the source, the body derived. Roles `sheet`, `bend` and
-   * `sheet-edge`; a pattern that cannot fold is `model-precondition` with
-   * `reason: 'not-sheet'`. `sheet.dxf` / `sheet.drawing` project the same pattern.
-   */
-  sheet(spec: SheetMetalSpec & Placement): OpReport {
-    return this.runRust('sheet', spec, spec, (store, attribution) =>
-      rustSheet(store, spec, attribution, this.tolerance),
-    );
-  }
-
-  /**
    * Sweep a closed `[x, y]` section (or several, morphed by arc length) along a
    * path: polyline (optionally with bent corners), Catmull-Rom, arc or helix. Frames
    * are rotation-minimizing ('rmf', default) or keep `up` ('up'); twist and scale
@@ -740,31 +898,6 @@ export class Model {
     );
   }
 
-  /**
-   * Pipe network from a skeleton graph (`nodes`, `edges`, one `radius`): a convex-hull
-   * polyhedron per branching node, an equal-ring quad band per strut, a cap per leaf, one
-   * Catmull-Clark round into an all-quad mesh. Faces carry label `node:<i>` (role `node`,
-   * `cap` on a leaf) or `strut:<i>` (role `strut`). Branches closer than 15 degrees and
-   * struts too short or too close are `model-precondition` (`detail.reason`).
-   */
-  pipeNetwork(options: PipeNetworkOptions): OpReport {
-    return this.runRust('pipeNetwork', options, {}, (store, _attribution, diagnostics) =>
-      rustPipeNetwork(
-        store,
-        options,
-        this.tolerance,
-        this.faceBudget,
-        this.workBudget,
-        diagnostics,
-      ),
-    );
-  }
-
-  /**
-   * Loft through two or more closed planar 3D sections; vertex counts may differ
-   * (match 'arclength' resamples them, keeping every corner). Roles `side`, `start`
-   * and `end`; `segments` > 1 interpolates rows on a Catmull-Rom curve.
-   */
   loft(options: LoftOptions & Placement): OpReport {
     return this.runRust('loft', options, options, (store, attribution, diagnostics) =>
       emitRustTube(
@@ -782,7 +915,7 @@ export class Model {
    * `angle` degrees. Trims cut holes and imprints split faces off, both as regions of
    * the normalized parameter domain or as view outlines projected onto the patch;
    * patches that share a boundary weld watertight. Roles: the patch `name` (default
-   * 'surface') and each imprint's role; uv0 in meters, uv1 the normalized domain. The
+   * 'surface') and each imprint's role; uv0 in meters, normalized coordinates in the domain channel. The
    * journal records a summary of each control net, not its points.
    */
   /**
@@ -834,12 +967,46 @@ export class Model {
         runSurfaceOnRustStore(store, options, attribution, diagnostics, {
           layouts: this.layouts,
           surfaces: this.surfaces,
-          domainChannel: this.domainChannel,
           tolerance: this.tolerance,
           compute: this.computeOptions(),
           recordSurface: (name, surface, facts) => this.recordSurface(name, surface, facts),
         }),
     );
+  }
+
+  /**
+   * Tessellate a functional parametric surface `P(u, v)` into the session mesh, evaluating
+   * analytic derivatives when supplied or central / one-sided finite differences otherwise,
+   * supporting optional color, curved thin-shell `thickness`, `mask` and independent `(patchId, u, v)`
+   * surface-domain tracking.
+   */
+  tessellate(surface: ParametricSurfaceFn, options: TessellateOptions = {}): OpReport {
+    const args = {
+      across: options.across ?? 16,
+      along: options.along ?? 16,
+      ...(options.domainU === undefined ? {} : { domainU: options.domainU }),
+      ...(options.domainV === undefined ? {} : { domainV: options.domainV }),
+      ...(options.closedU === true ? { closedU: true } : {}),
+      ...(options.closedV === true ? { closedV: true } : {}),
+      ...(options.flip === true ? { flip: true } : {}),
+      ...(options.thickness === undefined
+        ? {}
+        : {
+            thickness: typeof options.thickness === 'number' ? options.thickness : 'fn(u,v)',
+          }),
+      ...(options.shellOffset === undefined ? {} : { shellOffset: options.shellOffset }),
+      ...(options.color === undefined ? {} : { color: 'fn(u,v)' }),
+      ...(options.mask === undefined ? {} : { mask: 'fn(u,v)' }),
+      ...(options.uv === undefined ? {} : { uv: 'fn(u,v)' }),
+      ...(options.trackDomain === undefined ? {} : { trackDomain: options.trackDomain }),
+      ...(options.label === undefined ? {} : { label: options.label }),
+      ...(options.tag === undefined ? {} : { tag: options.tag }),
+      ...(options.material === undefined ? {} : { material: options.material }),
+    };
+    return this.runRust('tessellate', args, options, (store, attribution) => {
+      const built = runTessellateOnRustStore(store, surface, options, attribution, this.tolerance);
+      return built.ok ? ok(built.value.roles) : built;
+    });
   }
 
   private recordSurface(
@@ -852,126 +1019,6 @@ export class Model {
     this.surfaces.push({ name: id, surface, ...facts });
     this.qualitySources.set(id, this.entries.length);
     return id;
-  }
-
-  /**
-   * Exact (B-rep) build ops: each stores a named, frozen `Shape` in the session and leaves the
-   * mesh unchanged; `fromShape` is the only crossing into the mesh. The journal records the name
-   * and plain parameters, never Shape bytes, so a replay rebuilds the Shape.
-   */
-  readonly brep = {
-    box: (name: string, options: exact.BoxOptions) =>
-      this.buildShape('brep.box', name, options, (stage, o) => stage.box(o)),
-    cylinder: (name: string, options: exact.CylinderOptions) =>
-      this.buildShape('brep.cylinder', name, options, (stage, o) => stage.cylinder(o)),
-    cone: (name: string, options: exact.ConeOptions) =>
-      this.buildShape('brep.cone', name, options, (stage, o) => stage.cone(o)),
-    sphere: (name: string, options: exact.SphereOptions) =>
-      this.buildShape('brep.sphere', name, options, (stage, o) => stage.sphere(o)),
-    torus: (name: string, options: exact.TorusOptions) =>
-      this.buildShape('brep.torus', name, options, (stage, o) => stage.torus(o)),
-    extrude: (name: string, options: exact.ExtrudeOptions) =>
-      this.buildShape('brep.extrude', name, options, (stage, o) => stage.extrude(o)),
-    revolve: (name: string, options: exact.RevolveOptions) =>
-      this.buildShape('brep.revolve', name, options, (stage, o) => stage.revolve(o)),
-  } as const;
-
-  /** The named exact shape of this session, if any. */
-  shape(name: string): exact.Shape | undefined {
-    return this.shapes.get(name);
-  }
-
-  private buildShape<O extends object>(
-    op: string,
-    name: string,
-    options: O,
-    make: (stage: ExactStage, options: O) => Result<exact.Shape, ModelingError>,
-  ): OpReport {
-    return this.runMeta(op, { ...options, name }, {}, () => {
-      const stage = this.exactStage;
-      if (stage === undefined) return noExactStage(op);
-      if (
-        typeof name !== 'string' ||
-        name.length === 0 ||
-        typeof options !== 'object' ||
-        options === null
-      )
-        return err(stage.brepError('brep-bad-argument', 'a shape name and an options object', {}));
-      if (this.shapes.has(name))
-        return err(stage.brepError('brep-bad-argument', 'shape names are unique', { name }));
-      const made = make(stage, options);
-      if (!made.ok) return made;
-      const size = shapeSize(made.value);
-      if (size.faces > stage.BREP_LIMITS.faces || size.edges > stage.BREP_LIMITS.edges)
-        return err(
-          modelingError(
-            'model-work-budget',
-            `a shape within ${stage.BREP_LIMITS.faces} faces and ${stage.BREP_LIMITS.edges} edges`,
-            { name, ...size },
-          ),
-        );
-      this.shapes.set(name, made.value);
-      return ok({});
-    });
-  }
-
-  /**
-   * Tessellate a named exact shape and append it to the mesh beside any authored geometry. Faces
-   * keep the shape's labels and roles, analytic creases are flagged sharp, and `uv0` is a metric
-   * packed chart per face (option `uv`). The one crossing from the exact stage into the editable mesh.
-   */
-  fromShape(name: string, options: exact.TessellateOptions = {}): OpReport {
-    let read: exact.TessellateOptions | undefined;
-    try {
-      read = { ...options };
-    } catch {
-      read = undefined;
-    }
-    return this.runRust('fromShape', { name, ...read }, {}, (s, attribution) => {
-      const stage = this.exactStage;
-      if (stage === undefined) return noExactStage('fromShape');
-      if (read === undefined)
-        return err(
-          stage.brepError('brep-bad-argument', 'options are readable (a property access threw)', {
-            name,
-          }),
-        );
-      const shape = typeof name === 'string' ? this.shapes.get(name) : undefined;
-      if (shape === undefined)
-        return err(stage.brepError('brep-bad-argument', 'the name of a built shape', { name }));
-      const toRustStore = (
-        stage.tessellate as typeof stage.tessellate & {
-          readonly toRustStore?: (
-            s: exact.Shape,
-            opts?: exact.TessellateOptions,
-          ) => Result<RustEditMeshStore, ModelingError>;
-        }
-      ).toRustStore;
-      if (toRustStore !== undefined) {
-        const meshed = toRustStore(shape, read);
-        if (!meshed.ok) return meshed;
-        try {
-          return rustAppend(
-            s,
-            attribution,
-            false,
-            { rustStore: meshed.value, poisoned: undefined },
-            undefined,
-          );
-        } finally {
-          meshed.value.dispose();
-        }
-      }
-      const meshed = stage.tessellate(shape, read);
-      if (!meshed.ok) return meshed;
-      return rustAppend(
-        s,
-        attribution,
-        false,
-        { rustStore: undefined, poisoned: undefined, mesh: meshed.value },
-        undefined,
-      );
-    });
   }
 
   /**
@@ -1009,136 +1056,6 @@ export class Model {
       if (!ranges.ok) return ranges;
       this.featureLines.push(line);
       this.qualitySources.set(line.name, this.entries.length);
-      return ok({});
-    });
-  }
-
-  /**
-   * Extrude a drawing's closed curve item (in an ortho view) along that view's axis between
-   * the two view depths: side `side` walls, `top` toward the viewer. The item's tolerance is
-   * the curve's sampling and fit tolerance.
-   */
-  extrudeContour(d: Drawing, id: string, options: ExtrudeContourOptions & Placement): OpReport {
-    return this.runRust(
-      'extrudeContour',
-      { drawing: d?.name, item: id, ...options },
-      options,
-      (store, attribution) => {
-        const contour = contourItem(d, id);
-        if (!contour.ok) return contour;
-        const [near, far] = options.depth ?? [];
-        if (
-          !Number.isFinite(near) ||
-          !Number.isFinite(far) ||
-          (far as number) <= (near as number)
-        ) {
-          return err(
-            modelingError('model-invalid-argument', 'depth is [near, far] with near < far', {
-              depth: options.depth,
-            }),
-          );
-        }
-        const grow = options.grow ?? 0;
-        if (!Number.isFinite(grow) || grow < 0) {
-          return err(
-            modelingError('model-invalid-argument', 'grow is a finite length >= 0', { grow }),
-          );
-        }
-        const points = grow === 0 ? contour.value.points : growOutline(contour.value.points, grow);
-        const appended = rustExtrudePolygon(
-          store,
-          attribution,
-          { points, depth: (far as number) - (near as number) },
-          (u, v, w) => fromView(contour.value.view, [u, v], (near as number) + w),
-        );
-        if (appended.ok) this.contours.push(contour.value);
-        return appended;
-      },
-    );
-  }
-
-  /**
-   * Three-view intersection: the solid whose silhouette in each view is that view's
-   * contour (two or three closed curve items of a drawing, on distinct view axes, e.g.
-   * side, top, front).
-   * Each contour is extruded through the extent of the others (tag `view-<view>`)
-   * and intersected with the result so far, so history and replay show every prism
-   * and cut. Faces keep the tag of the view that shaped them.
-   */
-  threeView(d: Drawing, ids: readonly string[], options: ThreeViewOptions = {}): OpReport {
-    const resolved: Contour[] = [];
-    const axes = new Set<number>();
-    for (const id of ids) {
-      const contour = contourItem(d, id);
-      if (!contour.ok)
-        return this.runMeta('threeView', { drawing: d?.name, items: ids }, options, () => contour);
-      axes.add(ORTHO_VIEWS[contour.value.view].toward.findIndex((c) => c !== 0));
-      resolved.push(contour.value);
-    }
-    if (resolved.length < 2 || resolved.length > 3 || axes.size !== resolved.length) {
-      return this.runMeta('threeView', { views: resolved.map((c) => c.view) }, options, () =>
-        err(
-          modelingError(
-            'model-invalid-argument',
-            'two or three contours on distinct view axes (front/back, right/left, top/bottom)',
-            { views: resolved.map((c) => c.view) },
-          ),
-        ),
-      );
-    }
-    // World extent per axis from the views that draw it.
-    const lo = [Infinity, Infinity, Infinity];
-    const hi = [-Infinity, -Infinity, -Infinity];
-    for (const contour of resolved) {
-      const frame = ORTHO_VIEWS[contour.view];
-      const [u0, v0, u1, v1] = contour.bounds;
-      for (const [direction, a, b] of [
-        [frame.right, u0, u1],
-        [frame.up, v0, v1],
-      ] as const) {
-        const k = direction.findIndex((c) => c !== 0);
-        const sign = direction[k] as number;
-        lo[k] = Math.min(lo[k] as number, Math.min(a * sign, b * sign));
-        hi[k] = Math.max(hi[k] as number, Math.max(a * sign, b * sign));
-      }
-    }
-    const margin =
-      options.margin ?? 0.02 * maxOf([0, 1, 2].map((k) => (hi[k] as number) - (lo[k] as number)));
-    const clearance = options.clearance ?? 0.0005;
-    let report: OpReport | undefined;
-    for (const [i, contour] of resolved.entries()) {
-      const toward = ORTHO_VIEWS[contour.view].toward;
-      const k = toward.findIndex((c) => c !== 0);
-      const sign = toward[k] as number;
-      const [a, b] = [(lo[k] as number) * sign, (hi[k] as number) * sign];
-      const tag = `view-${contour.view}`;
-      report = this.extrudeContour(d, contour.id, {
-        depth: [Math.min(a, b) - margin, Math.max(a, b) + margin],
-        grow: i * clearance,
-        tag,
-        ...(options.material === undefined ? {} : { material: options.material }),
-      });
-      // The first failure poisons the session; later operations would only report `skipped`.
-      if (report.status !== 'ok') return report;
-      if (i > 0) {
-        report = this.intersection(sel.tag(tag), {
-          ...(options.label === undefined ? {} : { label: options.label }),
-        });
-        if (report.status !== 'ok') return report;
-      }
-    }
-    return report as OpReport;
-  }
-
-  /**
-   * Attach a design drawing (views, hard points, lines, sections, breaks, dimensions, as
-   * data; no images). It leaves the mesh unchanged; ortho renders draw it under the subject.
-   */
-  drawing(d: Drawing): OpReport {
-    return this.runMeta('drawing', { name: d?.name }, {}, () => {
-      const resolved = resolveDrawing(d);
-      if (!resolved.ok) return resolved;
-      this.drawings.push(resolved.value);
       return ok({});
     });
   }
@@ -1306,21 +1223,38 @@ export class Model {
   /**
    * Copy another session or an FXEM snapshot into this one. The operand is read
    * only; tags, labels and material slots merge by name. With `label`, the copied
-   * faces get role `part` instead of their own origins. An operand whose patch domain
-   * sits on a different carrier channel than this session's is refused (`carrier-mismatch`).
+   * faces get role `part` instead of their own origins.
    */
-  /** @internal Append an already-resident `RustEditMeshStore` directly without FXEM round-trip. */
-  _appendRustStore(
-    part: RustEditMeshStore,
-    options: {
-      readonly translate?: Tuple3;
-      readonly label?: string;
-      readonly tag?: string;
-    } = {},
-  ): OpReport {
-    return this.runRust('append', options, options, (s, a) =>
-      rustAppend(s, a, false, { rustStore: part, poisoned: undefined }, options.translate),
-    );
+  private adoptPeerSurfaces(part: Model, transformPoint?: (p: Tuple3) => Tuple3): void {
+    if (part.surfaces.length === 0) return;
+    const renamed = new Map<string, string>();
+    const owners: [number, readonly SurfaceSeam[]][] = [];
+    for (const { name, surface, seams, ...facts } of part.surfaces) {
+      const nextSurface =
+        transformPoint === undefined
+          ? surface
+          : {
+              ...surface,
+              points: surface.points.map((row) => row.map(transformPoint)),
+            };
+      const id = this.recordSurface(name, nextSurface, facts);
+      renamed.set(name, id);
+      if (seams !== undefined) owners.push([this.surfaces.length - 1, seams]);
+    }
+    for (const [index, seams] of owners) {
+      const named = this.surfaces[index] as NamedSurface;
+      this.surfaces[index] = {
+        ...named,
+        seams: seams.map(({ weldAt, ...seam }) => ({
+          ...seam,
+          a: renamed.get(seam.a) ?? seam.a,
+          b: renamed.get(seam.b) ?? seam.b,
+          ...(weldAt === undefined
+            ? {}
+            : { weldAt: transformPoint === undefined ? weldAt : transformPoint(weldAt) }),
+        })),
+      };
+    }
   }
 
   append(
@@ -1333,8 +1267,6 @@ export class Model {
   ): OpReport {
     return this.runRust('append', options, options, (s, a) => {
       if (part instanceof Model) {
-        const joined = this.joinCarrier(part, undefined);
-        if (!joined.ok) return joined;
         const appended = rustAppend(
           s,
           a,
@@ -1342,23 +1274,25 @@ export class Model {
           this.peerRustOperand(part),
           options.translate,
         );
-        if (appended.ok) joined.value();
+        if (appended.ok) {
+          const t = options.translate;
+          this.adoptPeerSurfaces(
+            part,
+            t === undefined ? undefined : (p) => [p[0] + t[0], p[1] + t[1], p[2] + t[2]],
+          );
+        }
         return appended;
       }
       const decoded = decodeOperandToRustStore(part);
       if (!decoded.ok) return decoded;
       try {
-        const joined = this.joinCarrier(part, decoded.value);
-        if (!joined.ok) return joined;
-        const appended = rustAppend(
+        return rustAppend(
           s,
           a,
           false,
           { rustStore: decoded.value, poisoned: undefined },
           options.translate,
         );
-        if (appended.ok) joined.value();
-        return appended;
       } finally {
         decoded.value.dispose();
       }
@@ -1399,21 +1333,6 @@ export class Model {
    * Subdivision support loops: one or two edge loops at `offset` meters on both sides of
    * the selected edges (measured along the rungs that leave them), so `subdivide` keeps
    * those edges crisp; the thin strips get the tag `support`.
-   */
-  supportLoops(edges: EdgeSelector, options: SupportLoopOptions): OpReport {
-    return this.runRustSelected('supportLoops', edges, options, (store, ids) =>
-      rustSupportLoops(store, ids, options),
-    );
-  }
-
-  /**
-   * Replace interior edges by bevel strips (role `bevel`) `width` from the edge in
-   * each adjacent face, with `segments` faces across (1 = flat chamfer, more = round).
-   * Corners where three or more bevels meet get role `corner`. `width` may list
-   * `{ edges, width }` entries (first match wins; selected edges no entry matches stay
-   * unbevelled), so mixed widths meet in one corner. Widths that would invert a face are
-   * clamped and reported; boundary edges are `model-precondition`.
-   * Pass `material` when the faces around a bevel use several slots.
    */
   bevel(
     edges: EdgeSelector,
@@ -1469,72 +1388,43 @@ export class Model {
    * `groove`) between walls (role `lip`); `v` and `u` sink the strip interior and keep
    * its rim. Rim edges become sharp; `material` assigns the groove faces a slot.
    */
-  panelLine(
-    path:
-      | EdgeSelector
-      | { readonly faces: FaceSelector; readonly point: Tuple3; readonly normal: Tuple3 },
-    options: PanelLineOptions & {
-      readonly label?: string;
-      readonly tag?: string;
-      readonly material?: string;
-    },
-  ): OpReport {
-    const material = (attribution: Attribution) =>
-      options.material === undefined ? undefined : attribution.material;
-    return path instanceof Selector
-      ? this.runRustSelected('panelLine', path, options, (store, ids, diagnostics, attribution) =>
-          panelLineOnRustStore(
-            store,
-            { kind: 'edges', edges: ids },
-            options,
-            attribution,
-            material(attribution),
-            this.tolerance,
-            diagnostics,
-          ),
-        )
-      : this.runRustSelected(
-          'panelLine',
-          path.faces,
-          { point: path.point, normal: path.normal, ...options },
-          (store, ids, diagnostics, attribution) =>
-            panelLineOnRustStore(
-              store,
-              {
-                kind: 'plane',
-                faces: ids,
-                plane: { point: path.point, normal: path.normal },
-              },
-              options,
-              attribution,
-              material(attribution),
-              this.tolerance,
-              diagnostics,
-            ),
-        );
-  }
-
-  /** Split the faces a plane crosses, keeping both sides. */
-  bisect(options: CutPlane): OpReport {
-    return this.runRust('bisect', options, {}, (s, a, diagnostics) =>
-      rustPlaneCut(s, a, options, false, this.tolerance, diagnostics),
-    );
-  }
-
   /**
-   * Cut the mesh with a plane and keep one side (`positive` = the side `normal`
-   * points to). Openings stay open unless `fillHoles` is set; pass `material` when
-   * an opening's rim uses several slots.
+   * Cut the mesh with a plane:
+   * - `keep: 'both'` splits crossed faces along the plane without removing either side (capping options disallowed).
+   * - `keep: 'positive' | 'negative'` keeps one side (`positive` = side `normal` points to) and optionally closes openings (`fillHoles`); pass `material` when a mixed-material opening is capped.
    */
-  planeCut(
-    options: PlaneCutOptions & {
-      readonly label?: string;
-      readonly tag?: string;
-      readonly material?: string;
-    },
-  ): OpReport {
-    return this.runRust('planeCut', options, options, (s, a, diagnostics) =>
-      rustPlaneCut(s, a, options, true, this.tolerance, diagnostics),
+  cutPlane(options: CutPlaneOptions): OpReport {
+    const keep = (options as { readonly keep?: unknown })?.keep;
+    const raw = options as unknown as Record<string, unknown>;
+    if (keep === 'both') {
+      if (raw.fillHoles !== undefined || raw.material !== undefined || raw.tag !== undefined) {
+        return this.runRust('cutPlane', options, {}, () =>
+          err(
+            modelingError(
+              'model-invalid-argument',
+              "cutPlane with keep: 'both' only splits faces; capping options (fillHoles, material, tag) require keep: 'positive' or 'negative'",
+              { keep, fillHoles: raw.fillHoles, material: raw.material, tag: raw.tag },
+            ),
+          ),
+        );
+      }
+      return this.runRust('cutPlane', options, options, (st, attr, diagnostics) =>
+        rustPlaneCut(st, attr, options, false, this.tolerance, diagnostics),
+      );
+    }
+    if (keep === 'positive' || keep === 'negative') {
+      return this.runRust('cutPlane', options, options, (st, attr, diagnostics) =>
+        rustPlaneCut(st, attr, options, true, this.tolerance, diagnostics),
+      );
+    }
+    return this.runRust('cutPlane', options, {}, () =>
+      err(
+        modelingError(
+          'model-invalid-argument',
+          "cutPlane requires keep: 'both', 'positive', or 'negative'",
+          { keep },
+        ),
+      ),
     );
   }
 
@@ -1597,61 +1487,6 @@ export class Model {
    * new copies get role `copy`, otherwise they keep their sources' origins. Geometry
    * only: instancing belongs to Scene placement.
    */
-  array(
-    target: FaceSelector | Model | Uint8Array,
-    options: ArrayOptions & { readonly label?: string; readonly tag?: string },
-  ): OpReport {
-    const prefix = options.label ?? 'copy';
-    if (target instanceof Model || target instanceof Uint8Array) {
-      return this.runRust('array', options, options, (s, a) => {
-        if (target instanceof Model) {
-          const joined = this.joinCarrier(target, undefined);
-          if (!joined.ok) return joined;
-          const copies = rustArrayPeer(
-            s,
-            a,
-            target === this,
-            this.peerRustOperand(target),
-            options,
-            prefix,
-            this.tolerance,
-          );
-          if (copies.ok) joined.value();
-          return copies;
-        }
-        const decoded = decodeOperandToRustStore(target);
-        if (!decoded.ok) return decoded;
-        try {
-          const joined = this.joinCarrier(target, decoded.value);
-          if (!joined.ok) return joined;
-          const copies = rustArrayPeer(
-            s,
-            a,
-            false,
-            { rustStore: decoded.value, poisoned: undefined },
-            options,
-            prefix,
-            this.tolerance,
-          );
-          if (copies.ok) joined.value();
-          return copies;
-        } finally {
-          decoded.value.dispose();
-        }
-      });
-    }
-    return this.runRustSelected('array', target, options, (s, ids, _diagnostics, a) =>
-      rustArrayFaces(s, ids, a, options, prefix, this.tolerance),
-    );
-  }
-
-  /**
-   * Mirror the whole mesh across the axis plane through the origin and weld the seam. Each
-   * recorded patch gains its reflection, named `${name}.mirror` (`.k` appended if taken), so
-   * the mirrored faces keep exact surface normals and surface checks tell the halves apart.
-   * The reflection reverses the parameter orientation (su x sv points inward); exact normals
-   * take their side from the face, so they still point outward.
-   */
   mirror(options: { readonly axis: Axis; readonly weldDistance?: number }): OpReport {
     return this.runRust('mirror', options, {}, (store) => {
       const res = store.rustMesh.mirror(options.axis, options.weldDistance ?? this.tolerance);
@@ -1689,74 +1524,50 @@ export class Model {
   }
 
   /**
-   * Move the selected vertices. With `falloff` the edit is proportional (soft
-   * selection): nearby unselected vertices move by their weight. `symmetry: 'x'` mirrors
-   * the selection and the move across x = 0.
+   * Transform selected faces or vertices by an affine matrix (16-element column-major Mat4,
+   * 12-element row-major 3x4, or 3x4 row tuple), with optional pivot, proportional soft falloff,
+   * and x-symmetry. Preserves non-uniform-scale normals and flips face winding on negative
+   * determinant whole-component transforms; singular matrices fail with `model-invalid-argument`.
    */
-  translate(target: FaceSelector | VertSelector, offset: Tuple3, options?: SoftOptions): OpReport {
-    const transform: WeightedTransform = { kind: 'translate', offset };
-    if (options !== undefined) {
-      return this.soft('translate', target, transform, options);
-    }
-    return this.runRustVertices('translate', target, { offset }, (store, ids) =>
-      rustTransform(store, ids, transform),
-    );
-  }
-
-  /** Scale vertices about a pivot; factors must be positive. Soft options as for translate. */
-  scale(
-    target: FaceSelector | VertSelector,
-    factor: Tuple3,
-    pivot: Tuple3 = [0, 0, 0],
-    options?: SoftOptions,
+  transform(
+    target: FaceSelector | VertSelector | ModelBoundSelection<'face' | 'vert'>,
+    matrix: AffineMatrix,
+    options?: TransformOptions,
   ): OpReport {
-    const positive = () =>
-      factor.every((s) => Number.isFinite(s) && s > 0)
-        ? undefined
-        : modelingError(
-            'model-invalid-argument',
-            'scale factors are positive; use mirror() to reflect',
-            { factor },
-          );
-    const transform: WeightedTransform = { kind: 'scale', factor, pivot };
-    if (options !== undefined) {
-      return this.soft('scale', target, transform, options, positive);
+    const parsed = parseAffineMatrix(matrix, options?.pivot);
+    const hasSoft = options?.falloff !== undefined || options?.symmetry !== undefined;
+    const argsRecord = {
+      matrix: parsed.ok ? [...parsed.value.matrix12] : matrix,
+      ...(options === undefined ? {} : options),
+    };
+    const applyOnVerts = (
+      store: RustEditMeshStore,
+      verts: number[],
+      diagnostics: OpDiagnostic[],
+    ): Result<RoleCounts, ModelingError> => {
+      if (!parsed.ok) return parsed;
+      const weighted: WeightedTransform = {
+        kind: 'matrix',
+        matrix: parsed.value.matrix12,
+        ...(parsed.value.pivot === undefined ? {} : { pivot: parsed.value.pivot }),
+      };
+      if (hasSoft && options !== undefined) {
+        return rustSoftTransform(
+          store,
+          'transform',
+          verts,
+          weighted,
+          options,
+          this.tolerance,
+          diagnostics,
+        );
+      }
+      return rustTransform(store, verts, weighted);
+    };
+    if (!(target instanceof Selector)) {
+      return this.runRustBoundVertices('transform', target, argsRecord, applyOnVerts);
     }
-    return this.runRustVertices('scale', target, { factor, pivot }, (store, ids) => {
-      const invalid = positive();
-      if (invalid !== undefined) return err(invalid);
-      return rustTransform(store, ids, transform);
-    });
-  }
-
-  /**
-   * Rotate vertices about an axis through a pivot (degrees, right-handed). Soft options
-   * as for translate: falloff vertices turn by their weight times the angle.
-   */
-  rotate(
-    target: FaceSelector | VertSelector,
-    axis: Axis,
-    degrees: number,
-    pivot: Tuple3 = [0, 0, 0],
-    options?: SoftOptions,
-  ): OpReport {
-    const transform: WeightedTransform = { kind: 'rotate', axis, degrees, pivot };
-    if (options !== undefined) return this.soft('rotate', target, transform, options);
-    return this.runRustVertices('rotate', target, { axis, degrees, pivot }, (store, ids) =>
-      rustTransform(store, ids, transform),
-    );
-  }
-
-  /**
-   * Hair cards / strand array: `count` strands grow from the face region (a scalp) along
-   * one authored path placed in each root's frame (surface normal, `comb` direction), with
-   * seeded per-strand length and comb-turn variation. Roles `strand` and `tip`; tag
-   * `strand:<i>` per strand.
-   */
-  strands(faces: FaceSelector, options: StrandsOptions & { readonly label?: string }): OpReport {
-    return this.runRustSelected('strands', faces, options, (store, ids, diagnostics, attribution) =>
-      rustStrands(store, ids, options, attribution, this.tolerance, diagnostics),
-    );
+    return this.runRustVertices('transform', target, argsRecord, applyOnVerts);
   }
 
   /**
@@ -1815,33 +1626,6 @@ export class Model {
     );
   }
 
-  private soft(
-    op: string,
-    target: FaceSelector | VertSelector,
-    transform: WeightedTransform,
-    options: SoftOptions,
-    check: () => ModelingError | undefined = () => undefined,
-  ): OpReport {
-    const { kind: _kind, ...parameters } = transform;
-    return this.runRustVertices(
-      op,
-      target,
-      { ...parameters, ...options },
-      (store, ids, diagnostics) => {
-        const invalid = check();
-        if (invalid !== undefined) return err(invalid);
-        return rustSoftTransform(store, op, ids, transform, options, this.tolerance, diagnostics);
-      },
-    );
-  }
-
-  /**
-   * Cut a polyline into the faces (default all; `faces` limits and guides the cut):
-   * a knife project along `direction` (the visible layer, or every layer with
-   * `through`), or a path on the surface. Crossed faces split into valid n-gons,
-   * crossings near a vertex go through it (`snap`), `sharp`/`seam` mark the new edges,
-   * and a `closed` path gives the enclosed faces role `inside` and the placement tag.
-   */
   knife(
     options: KnifeOptions & {
       readonly faces?: FaceSelector;
@@ -1911,13 +1695,31 @@ export class Model {
             subdivideOnRustStore(store, ids, options, context, diagnostics),
           );
     }
-    return this.runEditMeshBridge(
-      'subdivide',
-      faces,
-      options,
-      {},
-      (mesh, ids, _attr, diagnostics) => subdivide(mesh, ids, options, context, diagnostics),
-    );
+    const recordedArgs =
+      faces === undefined ? options : { selector: faces.description, ...options };
+    return this.runRust('subdivide', recordedArgs, {}, (store, _attr, diagnostics) => {
+      const log: SelectorLog = { uses: [], truncated: false };
+      this.selectorLog = log;
+      return recordSelectors(log, () => {
+        const projected = projectMutableMeshFromStore(store);
+        if (!projected.ok) return projected;
+        const mesh = projected.value;
+        let ids: number[];
+        if (faces === undefined) {
+          ids = mesh.faces();
+        } else {
+          const resolved = faces.resolve(mesh);
+          if (!resolved.ok) return resolved;
+          ids = resolved.value;
+        }
+        const res = subdivide(mesh, ids, options, context, diagnostics);
+        if (!res.ok) return res;
+        const synced = syncTsToRust(mesh);
+        if (!synced.ok) return synced;
+        this.swapRustStore(synced.value);
+        return res;
+      });
+    });
   }
 
   /** Free-form deformation: move lattice control points; Bernstein weights move the vertices. */
@@ -2130,26 +1932,32 @@ export class Model {
    * selection of closed components of this session (then the rest is the target).
    * With `label`, operand faces get role `cutB`; target faces keep their label and role.
    */
-  union(operand: Model | Uint8Array | FaceSelector, options: BooleanOptions = {}): OpReport {
-    return this.boolean('union', operand, options);
-  }
-
-  /** Remove the operand's volume (role `cutB` as for union). */
-  difference(operand: Model | Uint8Array | FaceSelector, options: BooleanOptions = {}): OpReport {
-    return this.boolean('difference', operand, options);
-  }
-
-  /** Keep only the shared volume (role `cutB` as for union). */
-  intersection(operand: Model | Uint8Array | FaceSelector, options: BooleanOptions = {}): OpReport {
-    return this.boolean('intersection', operand, options);
-  }
-
   /**
-   * Split the target by the operand into two closed pieces: the difference, and the
-   * shared volume as a separate shell whose faces get role `piece` when labeled.
+   * Mesh boolean operation (`'union' | 'difference' | 'intersection' | 'split'`):
+   * - `'split'` retains both closed pieces (the difference and the shared volume, role `piece` when labeled) and cut-face provenance (`cutB`).
+   * - Through-cuts preserve target material slots and bevel border targets.
    */
-  splitBy(operand: Model | Uint8Array | FaceSelector, options: BooleanOptions = {}): OpReport {
-    return this.boolean('split', operand, options);
+  boolean(
+    kind: BooleanOperation,
+    operand: Model | Uint8Array | FaceSelector,
+    options: BooleanOptions = {},
+  ): OpReport {
+    return executeModelBoolean<Model>(
+      {
+        failed: this.failure !== undefined,
+        context: { tolerance: this.tolerance, ...this.computeOptions() },
+        isSelf: (peer) => peer === this,
+        isPeer: (x): x is Model => x instanceof Model,
+        liveRustStore: () => this._liveRustStore(),
+        swapRustStore: (next) => this.swapRustStore(next),
+        adoptPeerSurfaces: (part) => this.adoptPeerSurfaces(part),
+        runRust: (op, args, placement, body) =>
+          this.runRust(op, args, placement as Placement, body),
+      },
+      kind,
+      operand,
+      options,
+    );
   }
 
   // ---- voxels, simplification and remeshing (compute jobs voxel / remesh) -------------
@@ -2165,35 +1973,6 @@ export class Model {
     const ctx = this.processContext();
     return this.runRustSwap('simplify', faces, options, (store, ids, diagnostics) =>
       simplifyOnRustStore(store, ids, options, ctx, diagnostics),
-    );
-  }
-
-  /**
-   * One low-poly shell from faces (default all): their parts (vertex-connected
-   * components) unioned (exact boolean, the voxel hard union when it fails in mode
-   * 'auto'), edges above `hardAngle` marked sharp, simplified to `targetFaces` export
-   * triangles (a quad counts 2) keeping sharp edges and the silhouette views, triangle
-   * pairs merged by cleanup.quads, optionally unwrapped by uv.auto with sharp seams, and
-   * each output component tagged `tags.groupPrefix + k`. The info diagnostic carries the
-   * verdict (`pass`, `issues`) and the measured facts.
-   */
-  lowpoly(faces: FaceSelector | undefined, options: LowpolyOptions): OpReport {
-    if (faces === undefined) {
-      return this.runRust('lowpoly', options, {}, (store, _attribution, diagnostics) => {
-        const scope = resolveRustFaces(store, undefined);
-        if (!scope.ok) return scope;
-        return lowpolyOnRustStore(
-          store,
-          scope.value,
-          options,
-          this.tolerance,
-          this.workBudget,
-          diagnostics,
-        );
-      });
-    }
-    return this.runRustSelected('lowpoly', faces, options, (store, ids, diagnostics) =>
-      lowpolyOnRustStore(store, ids, options, this.tolerance, this.workBudget, diagnostics),
     );
   }
 
@@ -2347,152 +2126,54 @@ export class Model {
 
   // ---- intent and attributes ------------------------------------------------------
 
-  tag(faces: FaceSelector, name: string): OpReport {
-    return this.runRustSelected('tag', faces, { name }, (store, ids) => {
-      const res = store.rustMesh.tagFaces(ids, name);
-      if (!res.ok) return err(kernelErrorToModelingError(res.error));
-      store.internTag(name, true);
-      return ok({ tagged: ids.length });
-    });
-  }
-
-  /** Assign a material slot by name; slot order follows first use. */
-  assign(faces: FaceSelector, slot: string): OpReport {
-    return this.runRustSelected('assign', faces, { slot }, (store, ids) => {
-      const res = store.rustMesh.setMaterial(ids, slot);
-      if (!res.ok) return err(kernelErrorToModelingError(res.error));
-      store.internMaterial(slot);
-      return ok({ assigned: ids.length });
-    });
-  }
-
   /**
-   * Paint every corner of the faces with one color: linear RGB or RGBA components in [0, 1]
-   * (alpha defaults to 1) in the per-corner `color` channel, exported as the mesh `color`
-   * attribute. Faces that differ only in color can then share one material slot, and so one
-   * draw, with a material that reads vertex color. Each call also sets corners nobody painted
-   * to opaque white, so paint after the last operation that adds
-   * geometry; faces that operations derive keep or interpolate their source corners' colors.
+   * Set domain-scoped attributes on faces (`tag`, `material`, `color`, `role`, `float`, `bakeGroups`)
+   * or edges (`sharp`, `crease`, `seam`). Validates every field and domain compatibility up front
+   * before committing atomically.
    */
-  color(faces: FaceSelector, color: readonly number[]): OpReport {
-    return this.runRustSelected('color', faces, { color: [...color] }, (store, ids) => {
-      if (
-        (color.length !== 3 && color.length !== 4) ||
-        color.some((c) => !(Number.isFinite(c) && c >= 0 && c <= 1))
-      )
-        return err(
-          modelingError(
-            'model-invalid-argument',
-            'color is linear [r, g, b] or [r, g, b, a] with every component in [0, 1]',
-            { color: [...color] },
-            'convert an sRGB hex color to linear components first',
-          ),
-        );
-      const rgba = [color[0] as number, color[1] as number, color[2] as number, color[3] ?? 1];
-      // Collect ids first: allocating the channel may move the views' memory.
-      const { fHalf, hNext, hFace, halfHighWater } = store.views();
-      const painted: number[] = [];
-      for (const face of ids) {
-        const first = fHalf[face] as number;
-        let h = first;
-        do {
-          painted.push(h);
-          h = hNext[h] as number;
-        } while (h !== first);
-      }
-      const corners: number[] = [];
-      for (let h = 0; h < halfHighWater; h++) if ((hFace[h] as number) >= 0) corners.push(h);
-      const before = store.channelViews('color');
-      const blank = before === undefined ? corners : corners.filter((h) => before.set[h] === 0);
-      for (const h of blank) store.setCorner('color', h, [1, 1, 1, 1]);
-      for (const h of painted) store.setCorner('color', h, rgba);
-      return ok({ painted: ids.length });
-    });
-  }
-
-  markSharp(edges: EdgeSelector, sharp = true): OpReport {
-    return this.runIntent(
-      'markSharp',
-      edges,
-      { sharp },
-      { kind: 'crease', sharpness: sharp ? Infinity : 0 },
-    );
-  }
-
-  /**
-   * Set the crease strength of edges for Catmull-Clark `subdivide`, `limit` and `snapToLimit`:
-   * a finite value is a half-sharp crease (DeRose: full crease for sharpness - 1 levels, a
-   * blend on the last, steps of 1/4 below 10); `Infinity` equals `markSharp`; 0 clears it. The
-   * journal records an infinite sharpness as the string `'Infinity'` (JSON has no infinity).
-   */
-  markCrease(edges: EdgeSelector, sharpness: number): OpReport {
-    const recorded = sharpness === Infinity ? 'Infinity' : sharpness;
-    return this.runIntent(
-      'markCrease',
-      edges,
-      { sharpness: recorded },
-      { kind: 'crease', sharpness },
-    );
-  }
-
-  /**
-   * Mark what the faces' part is for (BK46): `detail` faces are what booleans' `details`
-   * option, `lowpoly({ roles: 'form' })` and the bake read; `tool` faces shape a form.
-   */
-  markRole(faces: FaceSelector, role: PartRole): OpReport {
-    return this.runIntent('markRole', faces, { role }, { kind: 'role', role });
-  }
-
-  /**
-   * Tag faces with their bake group from the part tags (BK48): `parts` is the ordered
-   * part -> group map (first match wins; see `BakeGroupsOptions`), applied to the selected faces
-   * (default all). Run it on the low and on the high with the same map, then bake with
-   * `tags: { groupPrefix }`; `idMap(m.editMesh)` paints the result in UV space.
-   */
-  bakeGroups(options: BakeGroupsOptions, faces: FaceSelector = sel.all()): OpReport {
+  attributes(
+    selection: FaceSelector | ModelBoundSelection<'face'>,
+    changes: FaceAttributeChanges,
+  ): OpReport;
+  attributes(
+    selection: EdgeSelector | ModelBoundSelection<'edge'>,
+    changes: EdgeAttributeChanges,
+  ): OpReport;
+  attributes(
+    selection: FaceSelector | EdgeSelector | ModelBoundSelection<'face' | 'edge'>,
+    changes: AttributeChanges,
+  ): OpReport {
+    const recordedChanges =
+      changes !== null &&
+      typeof changes === 'object' &&
+      'crease' in changes &&
+      (changes as EdgeAttributeChanges).crease === Infinity
+        ? { ...changes, crease: 'Infinity' }
+        : changes;
+    if (!(selection instanceof Selector)) {
+      return this.runRustBoundSelected(
+        'attributes',
+        selection,
+        { changes: recordedChanges },
+        (store, ids, diagnostics) =>
+          applyModelAttributes(store, selection.domain, ids, changes, diagnostics),
+      );
+    }
     return this.runRustSelected(
-      'bakeGroups',
-      faces,
-      { parts: options.parts.length },
-      (store, ids, diagnostics) => assignBakeGroupsOnRustStore(store, ids, options, diagnostics),
+      'attributes',
+      selection,
+      { changes: recordedChanges },
+      (store, ids, diagnostics) =>
+        applyModelAttributes(store, selection.domain, ids, changes, diagnostics),
     );
-  }
-
-  /**
-   * Set or clear the floating flag (`details: 'float'` sets it): floating detail shells ride
-   * later booleans untouched and are bake floaters. `markRole` never touches it, so
-   * `m.markFloat(sel.all(), false)` is how a floated shell becomes an ordinary part again.
-   */
-  markFloat(faces: FaceSelector, float = true): OpReport {
-    return this.runIntent('markFloat', faces, { float }, { kind: 'float', enabled: float });
-  }
-
-  markSeam(edges: EdgeSelector, seam = true): OpReport {
-    return this.runIntent('markSeam', edges, { seam }, { kind: 'seam', enabled: seam });
   }
 
   readonly uv = createModelUvOps({
     getTolerance: () => this.tolerance,
     liveRustStore: () => this._liveRustStore(),
-    hasSurfaces: () => this.surfaces.length > 0 || this.adoptedCarrier,
-    domainChannel: () => this.domainChannel,
-    setDomainChannel: (channel) => {
-      this.domainChannel = channel;
-    },
-    carrier: () => this.carrier(),
     uvContext: () => this.uvContext(),
     runRust: (op, args, placement, body) => this.runRust(op, args, placement as Placement, body),
   });
-
-  private carrier(): Carrier {
-    return {
-      channel: this.domainChannel,
-      surfaces:
-        this.adoptedPatches.length === 0
-          ? this.surfaces
-          : [...this.surfaces, ...this.adoptedPatches.map((name) => ({ name }))],
-    };
-  }
 
   private uvContext(): UvContext {
     return {
@@ -2507,10 +2188,9 @@ export class Model {
   // ---- queries ---------------------------------------------------------------------
 
   private readMirrorFromStore(store: RustEditMeshStore): EditMesh {
-    if (this.meshMirror !== undefined) return this.syncMirrorFromStore(store);
-    const temp = new EditMesh();
-    syncRustToTs(store, temp);
-    return temp;
+    const projected = projectMutableMeshFromStore(store);
+    if (!projected.ok) throw projected.error;
+    return projected.value;
   }
 
   /** Number of elements the selector matches now; 0 once the session is poisoned. */
@@ -2644,26 +2324,9 @@ export class Model {
     };
   }
 
-  private isCurrentMirrorCorrupt(): boolean {
-    if (this.meshMirror === undefined) return false;
-    const matchesCurrent =
-      this.meshMirrorDirty ||
-      (this.rustStore !== undefined &&
-        this.meshMirrorEpoch === this.rustMutationEpoch &&
-        this.meshMirrorTopologyStamp === this.rustStore.topologyStamp &&
-        this.meshMirrorShapeStamp === this.rustStore.shapeStamp);
-    return matchesCurrent && hasCorruptHalfEdgeTopology(this.meshMirror);
-  }
-
   private validateChecks(options: ValidateOptions): ValidationReport {
-    if (this.isCurrentMirrorCorrupt() && this.meshMirror !== undefined) {
-      return runValidationChecks(this.validationInputs(this.meshMirror), options);
-    }
     const ensured = this.ensureRustStore();
     if (!ensured.ok) {
-      if (this.meshMirror !== undefined) {
-        return runValidationChecks(this.validationInputs(this.meshMirror), options);
-      }
       throw ensured.error;
     }
     const store = ensured.value;
@@ -2724,13 +2387,6 @@ export class Model {
    * Measure shut lines against a DTS table (gap on the theoretical line, visual gap,
    * flush, parallelism, symmetry; see `measureShutLines`). Does not change the session.
    */
-  shutLines(options: ShutLineOptions): Result<ShutLineReport, ModelingError> {
-    if (this.failure !== undefined) return err(this.failure);
-    const ensured = this.ensureRustStore();
-    if (!ensured.ok) return ensured;
-    return rustStoreShutLines(ensured.value, options, this.drawings);
-  }
-
   private inspectTail() {
     return {
       ...(this.output === undefined ? {} : { output: this.output }),
@@ -2741,10 +2397,7 @@ export class Model {
   }
 
   inspect(): ModelInspection {
-    const store =
-      this.meshMirrorDirty || this.rustStore !== undefined
-        ? this.ensureRustStore().unwrap()
-        : undefined;
+    const store = this.rustStore;
     if (store === undefined) {
       return {
         faces: 0,
@@ -2837,6 +2490,7 @@ export class Model {
       rust,
       generations: this.generations,
       storeReplaceEpoch: this.storeReplaceEpoch,
+      rustMutationEpoch: this.rustMutationEpoch,
       failure: this.failure,
       entries: this.entries.length,
       checkpoints: this.checkpoints.length,
@@ -2845,11 +2499,7 @@ export class Model {
       drawings: [...this.drawings],
       contours: [...this.contours],
       surfaces: [...this.surfaces],
-      domainChannel: this.domainChannel,
-      adoptedCarrier: this.adoptedCarrier,
-      adoptedPatches: [...this.adoptedPatches],
       featureLines: [...this.featureLines],
-      shapes: new Map(this.shapes),
       qualitySources: new Map(this.qualitySources),
       layouts: this.layouts.map((layout) => ({ layout, fields: { ...layout } })),
       provenance: this.provenance,
@@ -2878,14 +2528,10 @@ export class Model {
     } else {
       this.rustStore = store;
     }
-    this.rustMutationEpoch++;
+    this.rustMutationEpoch = state.rustMutationEpoch;
     this.generations = state.generations;
     this.storeReplaceEpoch = state.storeReplaceEpoch;
-    this.meshMirrorDirty = false;
     this.releaseRustSnapshot(state.rust);
-    if (this.meshMirror !== undefined && this.rustStore !== undefined) {
-      this.syncMirrorFromStore(this.rustStore);
-    }
     this.failure = state.failure;
     this.entries.splice(state.entries);
     this.checkpoints.splice(state.checkpoints);
@@ -2894,12 +2540,7 @@ export class Model {
     replaceAll(this.drawings, state.drawings);
     replaceAll(this.contours, state.contours);
     replaceAll(this.surfaces, state.surfaces);
-    this.domainChannel = state.domainChannel;
-    this.adoptedCarrier = state.adoptedCarrier;
-    this.adoptedPatches = [...state.adoptedPatches];
     replaceAll(this.featureLines, state.featureLines);
-    this.shapes.clear();
-    for (const [key, value] of state.shapes) this.shapes.set(key, value);
     this.qualitySources.clear();
     for (const [key, value] of state.qualitySources) this.qualitySources.set(key, value);
     this.layouts.length = 0;
@@ -2934,7 +2575,7 @@ export class Model {
     if (!ensured.ok) return ensured;
     const effectiveOptions =
       options.normals?.mode === 'surface'
-        ? { ...options, surfaces: this.surfaces, domain: this.domainChannel }
+        ? { ...options, surfaces: this.surfaces, domain: options.domain ?? 'domain' }
         : options;
     const exported = rustStoreExportMesh(ensured.value, effectiveOptions, true);
     if (!exported.ok) return exported;
@@ -3002,69 +2643,6 @@ export class Model {
     return ok(outputs);
   }
 
-  /**
-   * Whether joining `part` keeps one patch-domain carrier. Only an operand that holds
-   * patch-domain data on a different channel than this session's own patch data is refused.
-   * A session holds patch data when it records patches (its carrier is `domainChannel`) or
-   * adopted a carrier from a patched operand; as an operand it counts the same way, and keeps
-   * counting after all its patch faces were deleted (the record outlives the faces, so the
-   * refusal errs on the safe side). A snapshot records no patches, so its carrier is only a
-   * heuristic derived from its channels: uv2 present reads as a patch domain moved to uv2 (a
-   * user-made uv2 is indistinguishable and treated the same), else uv1. A session without
-   * patch data adopts the carrier of a patched operand once the join succeeds (the returned
-   * thunk, run only for a join that went through) and from then on holds patch data itself,
-   * so a later join is compared, not adopted. A uv1-only snapshot never marks a free host:
-   * uv1 is the default channel of every lightmapped or projected bare mesh. Joins of sessions
-   * that never moved a domain, and of bare meshes, are unaffected; a bare snapshot with uv1
-   * is still compared against a host that holds patch data on uv2.
-   */
-  private joinCarrier(
-    part: Model | Uint8Array,
-    mesh: EditMesh | RustEditMeshStore | undefined,
-  ): Result<() => void, ModelingError> {
-    let theirs: CornerChannelName | undefined;
-    if (part instanceof Model)
-      theirs = part.surfaces.length > 0 || part.adoptedCarrier ? part.domainChannel : undefined;
-    else if (mesh instanceof EditMesh) {
-      if (mesh.channels.has('uv2')) theirs = 'uv2';
-      else if (mesh.channels.has('uv1')) theirs = 'uv1';
-    } else if (mesh !== undefined) {
-      if (mesh.channelViews('uv2') !== undefined) theirs = 'uv2';
-      else if (mesh.channelViews('uv1') !== undefined) theirs = 'uv1';
-    }
-    if (theirs === undefined) return ok(() => {});
-    const adoptPatches = () => {
-      if (!(part instanceof Model)) return;
-      for (const name of [...part.surfaces.map((x) => x.name), ...part.adoptedPatches])
-        if (!this.adoptedPatches.includes(name)) this.adoptedPatches.push(name);
-    };
-    if (this.surfaces.length === 0 && !this.adoptedCarrier) {
-      if (part instanceof Uint8Array && theirs === 'uv1') return ok(() => {});
-      return ok(() => {
-        this.domainChannel = theirs;
-        this.adoptedCarrier = true;
-        adoptPatches();
-      });
-    }
-    if (theirs === this.domainChannel) return ok(adoptPatches);
-    const snapshot = part instanceof Uint8Array;
-    return err(
-      modelingError(
-        'model-precondition',
-        'a join keeps one patch-domain carrier: the operand holds its patch domain on the same channel as this session',
-        {
-          code: 'carrier-mismatch',
-          host: this.domainChannel,
-          operand: theirs,
-          ...(snapshot ? { derived: true } : {}),
-        },
-        snapshot
-          ? 'a snapshot records no carrier (derived from its uv channels): join the Model session itself, or move the patch domain of this session and the snapshot alike'
-          : 'run uv.lightmap with domain copyTo-uv2 on the session that has not moved its patch domain, or move neither',
-      ),
-    );
-  }
-
   private describeOperand(operand: Model | Uint8Array | FaceSelector | undefined): unknown {
     return operand instanceof Selector
       ? { selector: operand.description }
@@ -3073,31 +2651,6 @@ export class Model {
         : operand instanceof Uint8Array
           ? `fxem(${operand.length} bytes)`
           : operand;
-  }
-
-  private boolean(
-    operation: BooleanOperation,
-    operand: Model | Uint8Array | FaceSelector,
-    options: BooleanOptions,
-  ): OpReport {
-    return executeModelBoolean<Model>(
-      {
-        failed: this.failure !== undefined,
-        context: { tolerance: this.tolerance, ...this.computeOptions() },
-        isSelf: (peer) => peer === this,
-        isPeer: (x): x is Model => x instanceof Model,
-        liveRustStore: () => this._liveRustStore(),
-        swapRustStore: (next) => this.swapRustStore(next),
-        joinCarrier: (part, mesh) => this.joinCarrier(part, mesh),
-        runRust: (op, args, placement, body) =>
-          this.runRust(op, args, placement as Placement, body),
-        runBridge: (op, faces, args, placement, body) =>
-          this.runEditMeshBridge(op, faces, args, placement as Placement, body),
-      },
-      operation,
-      operand,
-      options,
-    );
   }
 
   /** @internal Policy, native backend, signal and budget of this session's compute jobs. */
@@ -3114,87 +2667,176 @@ export class Model {
     };
   }
 
-  private runEditMeshBridge(
-    op: string,
-    faces: FaceSelector | undefined,
-    args: object,
-    placement: Placement,
-    body: (
-      mesh: EditMesh,
-      ids: number[],
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-      repair: RepairSink,
-    ) => Result<RoleCounts, ModelingError>,
-    readOnly = false,
+  /** Only package recipes import the symbol that grants access to the kernel host. */
+  [INTERNAL_MODEL_KERNEL](
+    exec: (host: InternalModelKernelHost, unwrappedPeer?: Model) => OpReport,
+    selectorOrPeer?: Selector<Domain> | Model,
   ): OpReport {
-    const recordedArgs = faces === undefined ? args : { selector: faces.description, ...args };
-    return this.runRust(op, recordedArgs, placement, (store, _rustAttr, diagnostics, repair) => {
-      const log: SelectorLog = { uses: [], truncated: false };
-      this.selectorLog = log;
-      return recordSelectors(log, () => {
-        const hadMirror = this.meshMirror !== undefined;
-        const mesh = this.syncMirrorFromStore(store);
-        try {
-          let ids: number[];
-          if (faces === undefined) {
-            ids = mesh.faces();
-          } else {
-            const resolved = faces.resolve(mesh);
-            if (!resolved.ok) return resolved;
-            ids = resolved.value;
-          }
-          const attr: Attribution = {
-            label:
-              placement.label === undefined ? 0 : mesh.nameIndex(mesh.labelNames, placement.label),
-            material:
-              placement.material === undefined
-                ? 0
-                : mesh.nameIndex(mesh.materialNames, placement.material),
-            tag: placement.tag === undefined ? -1 : mesh.tagIndex(placement.tag, true),
-          };
-          const res = body(mesh, ids, attr, diagnostics, repair);
-          this.meshMirrorDirty = false;
-          if (!res.ok) {
-            this.meshMirrorEpoch = -1;
-            return res;
-          }
-          if (!readOnly) {
-            const synced = syncTsToRust(mesh);
-            if (!synced.ok) {
-              this.meshMirrorEpoch = -1;
-              return synced;
-            }
-            this.swapRustStore(synced.value);
-          }
-          return res;
-        } finally {
-          if (!hadMirror) {
-            this.meshMirror = undefined;
-            this.meshMirrorEpoch = -1;
-            this.meshMirrorTopologyStamp = -1;
-            this.meshMirrorShapeStamp = -1;
-            this.meshMirrorDirty = false;
-          }
-        }
-      });
-    });
+    const host: InternalModelKernelHost = {
+      tolerance: this.tolerance,
+      faceBudget: this.faceBudget,
+      workBudget: this.workBudget,
+      contours: this.contours,
+      drawings: this.drawings,
+      peerRustOperand: (other) => this.peerRustOperand(other),
+      adoptPeerSurfaces: (part, transformPoint) => this.adoptPeerSurfaces(part, transformPoint),
+      runRust: (op, args, placement, body) => this.runRust(op, args, placement, body),
+      runRustSelected: (op, selector, args, body) => this.runRustSelected(op, selector, args, body),
+      runMeta: (op, args, placement, body) => this.runMeta(op, args, placement, body),
+    };
+    return exec(host, selectorOrPeer instanceof Model ? selectorOrPeer : undefined);
   }
 
-  private runIntent(
+  private boundSelectionIds<D extends Domain>(
+    store: RustEditMeshStore,
+    bound: ModelBoundSelection<D>,
+    expectedEpoch: number,
+  ): Result<readonly number[], ModelingError> {
+    if (
+      bound === null ||
+      typeof bound !== 'object' ||
+      typeof bound.modelId !== 'number' ||
+      typeof bound.version !== 'number' ||
+      !Array.isArray(bound.ids)
+    ) {
+      return err(
+        modelingError(
+          'model-invalid-argument',
+          'selection is a Selector or ModelBoundSelection',
+          {},
+        ),
+      );
+    }
+    const activeLabels = store.labelNames.filter((lbl) => lbl.length > 0);
+    if (bound.modelId !== this.modelId) {
+      return err(
+        modelingError(
+          'model-precondition',
+          'bound selection belongs to this modeling session',
+          {
+            reason: 'cross-model-selection',
+            expectedModelId: this.modelId,
+            selectionModelId: bound.modelId,
+            domain: bound.domain,
+            ids: bound.ids,
+            reselectParts: [...store.tagNames],
+            reselectLabels: activeLabels,
+          },
+          'resolve the selector on the target Model session instead of reusing another model selection',
+        ),
+      );
+    }
+    if (bound.version !== expectedEpoch) {
+      return err(
+        modelingError(
+          'model-precondition',
+          'bound selection version matches current session version; reselect affected parts',
+          {
+            reason: 'stale-selection',
+            expectedVersion: expectedEpoch,
+            selectionVersion: bound.version,
+            domain: bound.domain,
+            reselectParts: [...store.tagNames],
+            reselectLabels: activeLabels,
+          },
+          're-evaluate the selector at the current session version',
+        ),
+      );
+    }
+    if (bound.ids.length === 0) {
+      return err(
+        modelingError(
+          'model-selection-empty',
+          `localized modification requires at least one selected ${bound.domain} (${bound.description})`,
+          {
+            selector: bound.description,
+            domain: bound.domain,
+            matched: 0,
+            reason: 'empty-local-selection',
+            candidates: [],
+          },
+        ),
+      );
+    }
+    return ok(bound.ids);
+  }
+
+  private runRustBoundSelected(
     op: string,
-    selector: Selector<'face' | 'edge'>,
+    bound: ModelBoundSelection<'face' | 'edge'>,
     args: object,
-    edit: ModelingIntent,
+    body: (
+      store: RustEditMeshStore,
+      ids: number[],
+      diagnostics: OpDiagnostic[],
+    ) => Result<RoleCounts, ModelingError>,
   ): OpReport {
-    return this.runRustSelected(op, selector, args, (store, ids, diagnostics) =>
-      applyModelIntent(() => store.views(), selector.domain, ids, edit, diagnostics),
+    const expectedEpoch = this.rustMutationEpoch;
+    let ids: number[] = [];
+    return this.runRust(
+      op,
+      { selector: bound?.description ?? 'bound', ...args },
+      {},
+      (store, _attr, diagnostics) => body(store, ids, diagnostics),
+      () => {
+        const ensured = this.ensureRustStore();
+        if (!ensured.ok) return ensured;
+        const checked = this.boundSelectionIds(ensured.value, bound, expectedEpoch);
+        if (!checked.ok) return checked;
+        ids = [...checked.value];
+        return ensured;
+      },
+    );
+  }
+
+  private runRustBoundVertices(
+    op: string,
+    bound: ModelBoundSelection<'face' | 'vert'>,
+    args: object,
+    body: (
+      store: RustEditMeshStore,
+      verts: number[],
+      diagnostics: OpDiagnostic[],
+    ) => Result<RoleCounts, ModelingError>,
+  ): OpReport {
+    const expectedEpoch = this.rustMutationEpoch;
+    let verts: number[] = [];
+    return this.runRust(
+      op,
+      { selector: bound?.description ?? 'bound', ...args },
+      {},
+      (store, _attr, diagnostics) => body(store, verts, diagnostics),
+      () => {
+        const ensured = this.ensureRustStore();
+        if (!ensured.ok) return ensured;
+        const store = ensured.value;
+        const checked = this.boundSelectionIds(store, bound, expectedEpoch);
+        if (!checked.ok) return checked;
+        if (bound.domain === 'vert') {
+          verts = [...checked.value];
+          return ensured;
+        }
+        const v = store.views();
+        const seen = new Set<number>();
+        for (const f of checked.value) {
+          const start = v.fHalf[f] ?? -1;
+          let h = start;
+          if (h < 0) continue;
+          do {
+            seen.add(v.hVert[h] ?? 0);
+            h = v.hNext[h] ?? -1;
+          } while (h >= 0 && h !== start);
+        }
+        verts = [...seen].sort((a, b) => a - b);
+        return ensured;
+      },
     );
   }
 
   private prepareRustSelection(
     selector: Selector<Domain>,
     accept: (store: RustEditMeshStore, ids: number[]) => void,
+    allowEmpty = false,
   ): Result<RustEditMeshStore, ModelingError> {
     const log: SelectorLog = { uses: [], truncated: false };
     this.selectorLog = log;
@@ -3204,6 +2846,25 @@ export class Model {
       const store = ensured.value;
       const selected = resolveOnRustStore(store, selector, log);
       if (!selected.ok) return selected;
+      if (!allowEmpty && selected.value.length === 0) {
+        const target = extractSelectorTargets(selector.ast);
+        return err(
+          modelingError(
+            'model-selection-empty',
+            `localized modification requires at least one selected ${selector.domain} (${selector.description})`,
+            {
+              selector: selector.description,
+              domain: selector.domain,
+              expectedCardinality: selector.cardinality,
+              matched: 0,
+              reason: 'empty-local-selection',
+              ...(target === undefined ? {} : { target }),
+              candidates: [],
+              ...rustEmptySelectionHints(store, selector.description),
+            },
+          ),
+        );
+      }
       accept(store, selected.value);
       return ensured;
     });
@@ -3266,9 +2927,13 @@ export class Model {
       args as Placement,
       (store, attr, diagnostics, repair) => body(store, ids, diagnostics, attr, repair),
       () =>
-        this.prepareRustSelection(selector, (_store, selected) => {
-          ids = selected;
-        }),
+        this.prepareRustSelection(
+          selector,
+          (_store, selected) => {
+            ids = selected;
+          },
+          op === 'delete',
+        ),
     );
   }
 
@@ -3283,10 +2948,43 @@ export class Model {
   ): OpReport {
     if (!outcome.ok) {
       const cause = outcome.error;
+      const safeArgs = sanitizeFailureArgs(args);
+      const causeTarget = cause.detail?.target as
+        | { readonly tags?: readonly string[]; readonly labels?: readonly string[] }
+        | undefined;
+      const argRec =
+        args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : undefined;
+      const inferredPart =
+        base.label ??
+        causeTarget?.tags?.[0] ??
+        causeTarget?.labels?.[0] ??
+        (typeof argRec?.tag === 'string' ? argRec.tag : undefined) ??
+        (typeof argRec?.label === 'string' ? argRec.label : undefined);
       const failure = modelingError(
         cause.code,
         cause.expected,
-        { ...cause.detail, site: base },
+        {
+          ...(inferredPart === undefined ? {} : { part: inferredPart }),
+          ...(safeArgs === undefined ? {} : { args: safeArgs }),
+          expectedRange: {
+            cardinality: cause.detail?.expectedCardinality ?? null,
+            ...(causeTarget === undefined ? {} : { target: causeTarget }),
+          },
+          candidates: Array.isArray(cause.detail?.candidates) ? cause.detail.candidates : [],
+          outputRange: {
+            faces: [0, this.activeFaceCount()],
+            vertices: [0, this.activeVertexCount()],
+          },
+          outputSegments: summarizeFailureOutputSegments(this.rustStore),
+          reproSlice: this.entries.slice(Math.max(0, base.opIndex - 4)).map((entry) => ({
+            opIndex: entry.opIndex,
+            op: entry.op,
+            ...(entry.label === undefined ? {} : { label: entry.label }),
+            status: entry.status,
+          })),
+          ...cause.detail,
+          site: base,
+        },
         cause.hint,
       );
       this.failure = failure;
@@ -3387,12 +3085,15 @@ export class Model {
       if (saved !== undefined && !restored) this.releaseState(saved);
     }
     if (outcome.ok) {
-      this.rustMutationEpoch++;
-      if (this.meshMirror !== undefined && this.rustStore !== undefined) {
-        this.syncMirrorFromStore(this.rustStore);
-      }
+      this.advanceVersion();
     }
     return this.finalizeOpOutcome(base, args, before, started, outcome, diagnostics, repairReport);
+  }
+
+  private advanceVersion(): number {
+    this.nextVersionId = Math.max(this.nextVersionId, this.rustMutationEpoch) + 1;
+    this.rustMutationEpoch = this.nextVersionId;
+    return this.rustMutationEpoch;
   }
 
   private runMeta(
@@ -3495,10 +3196,10 @@ export class Model {
 
 const ALIVE = 0x80000000;
 const FULL_REBUILD_INVARIANT_OPS = new Set([
-  'union',
-  'difference',
-  'intersection',
-  'splitBy',
+  'boolean',
+  'cutPlane',
+  'transform',
+  'array',
   'remesh',
   'simplify',
   'lowpoly',
@@ -3510,7 +3211,6 @@ const FULL_REBUILD_INVARIANT_OPS = new Set([
   'weld',
   'skin',
   'surface',
-  'fromShape',
   'voxel.union',
   'voxel.offset',
   'voxel.fill',
@@ -3756,12 +3456,18 @@ function resolveOnRustStore<D extends Domain>(
   }
   if (res.error.code === 'model-selection-empty') {
     recordRustSelectorUse(log, store, selector, []);
+    const target = extractSelectorTargets(selector.ast);
     return err(
       modelingError(
         res.error.code,
         res.error.expected,
         {
           ...res.error.detail,
+          domain: selector.domain,
+          expectedCardinality: selector.cardinality,
+          matched: 0,
+          ...(target === undefined ? {} : { target }),
+          candidates: [],
           ...rustEmptySelectionHints(store, selector.description),
         },
         res.error.hint,
@@ -3773,6 +3479,7 @@ function resolveOnRustStore<D extends Domain>(
     const ids = evaluated.ok ? evaluated.value : [];
     recordRustSelectorUse(log, store, selector, ids);
     const c = selector.cardinality;
+    const target = extractSelectorTargets(selector.ast);
     const expected =
       c.kind === 'nonEmpty'
         ? res.error.expected
@@ -3780,7 +3487,12 @@ function resolveOnRustStore<D extends Domain>(
     return err(
       modelingError('model-selection-cardinality', expected, {
         selector: selector.description,
+        domain: selector.domain,
+        expectedCardinality: c,
         matched: ids.length,
+        ...(target === undefined ? {} : { target }),
+        provenance: rustProvenanceCounts(store, selector.domain, ids),
+        candidates: rustMeasureCandidates(store, selector.domain, ids),
       }),
     );
   }
@@ -3870,6 +3582,7 @@ interface SessionState {
   readonly rust: RustSessionSnapshot;
   readonly generations: Generations | undefined;
   readonly storeReplaceEpoch: number;
+  readonly rustMutationEpoch: number;
   readonly failure: ModelingError | undefined;
   readonly entries: number;
   readonly checkpoints: number;
@@ -3878,11 +3591,7 @@ interface SessionState {
   readonly drawings: ResolvedDrawing[];
   readonly contours: Contour[];
   readonly surfaces: NamedSurface[];
-  readonly domainChannel: CornerChannelName;
-  readonly adoptedCarrier: boolean;
-  readonly adoptedPatches: string[];
   readonly featureLines: FeatureLine[];
-  readonly shapes: Map<string, exact.Shape>;
   readonly qualitySources: Map<string, number>;
   readonly layouts: { readonly layout: DeclaredLayout; readonly fields: DeclaredLayout }[];
   readonly provenance: ModelDiagnostics['provenance'];
@@ -3892,4 +3601,130 @@ interface SessionState {
 
 export function model(options: ModelOptions = {}): Model {
   return new Model(options);
+}
+
+function sanitizeFailureArgs(args: unknown, depth = 0): unknown {
+  if (args === undefined || args === null) return args;
+  if (typeof args === 'number' || typeof args === 'string' || typeof args === 'boolean') {
+    return args;
+  }
+  if (typeof args === 'function') return '[Function]';
+  if (args instanceof Uint8Array) return `Uint8Array(${args.byteLength})`;
+  if (depth >= 3) return '[Object]';
+  if (Array.isArray(args)) {
+    return args.slice(0, 16).map((item) => sanitizeFailureArgs(item, depth + 1));
+  }
+  if (typeof args === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(args as Record<string, unknown>)) {
+      if (val !== undefined) out[k] = sanitizeFailureArgs(val, depth + 1);
+    }
+    return out;
+  }
+  return String(args);
+}
+
+function collectRustCandidatePoints(
+  v: ReturnType<RustEditMeshStore['views']>,
+  domain: Domain,
+  id: number,
+): { readonly pts: Tuple3[]; readonly faceRef?: number } {
+  const readVert = (vid: number): Tuple3 => [
+    v.pos[vid * 3] ?? 0,
+    v.pos[vid * 3 + 1] ?? 0,
+    v.pos[vid * 3 + 2] ?? 0,
+  ];
+  if (domain === 'face') {
+    const pts: Tuple3[] = [];
+    const start = v.fHalf[id] ?? NONE;
+    let h = start;
+    while (h !== NONE) {
+      pts.push(readVert(v.hVert[h] ?? 0));
+      h = v.hNext[h] ?? NONE;
+      if (h === start) break;
+    }
+    return { pts, faceRef: id };
+  }
+  if (domain === 'edge') {
+    const pts = [readVert(v.hVert[id * 2] ?? 0), readVert(v.hVert[id * 2 + 1] ?? 0)];
+    const f0 = v.hFace[id * 2] ?? NONE;
+    return f0 === NONE ? { pts } : { pts, faceRef: f0 };
+  }
+  return { pts: [readVert(id)] };
+}
+
+function pointsBoundsAndCenter(pts: readonly Tuple3[]): {
+  readonly bounds: readonly [number, number, number, number, number, number];
+  readonly center: Tuple3;
+} {
+  if (pts.length === 0) {
+    return { bounds: [0, 0, 0, 0, 0, 0], center: [0, 0, 0] };
+  }
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity;
+  let maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+  for (const p of pts) {
+    minX = Math.min(minX, p[0]);
+    minY = Math.min(minY, p[1]);
+    minZ = Math.min(minZ, p[2]);
+    maxX = Math.max(maxX, p[0]);
+    maxY = Math.max(maxY, p[1]);
+    maxZ = Math.max(maxZ, p[2]);
+  }
+  return {
+    bounds: [minX, minY, minZ, maxX, maxY, maxZ],
+    center: [0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.5 * (minZ + maxZ)],
+  };
+}
+
+function readRustFaceTags(
+  store: RustEditMeshStore,
+  v: ReturnType<RustEditMeshStore['views']>,
+  faceRef: number,
+): string[] {
+  const faceTags: string[] = [];
+  for (let t = 0; t < store.tagNames.length; t++) {
+    const word = t >>> 5;
+    const mask = v.fTags[faceRef * v.tagWords + word] ?? 0;
+    if (word < v.tagWords && ((mask >>> (t & 31)) & 1) !== 0) {
+      faceTags.push(store.tagNames[t] as string);
+    }
+  }
+  return faceTags;
+}
+
+function rustMeasureCandidates(
+  store: RustEditMeshStore,
+  domain: Domain,
+  ids: readonly number[],
+): SelectionCandidateDiagnostic[] {
+  const v = store.views();
+  const out: SelectionCandidateDiagnostic[] = [];
+  const cap = Math.min(ids.length, 16);
+  for (let idx = 0; idx < cap; idx++) {
+    const id = ids[idx] as number;
+    const { pts, faceRef } = collectRustCandidatePoints(v, domain, id);
+    const { bounds, center } = pointsBoundsAndCenter(pts);
+    if (faceRef === undefined) {
+      out.push({ id, bounds, center });
+      continue;
+    }
+    const label = store.labelNames[v.fLabel[faceRef] ?? 0] ?? '';
+    const role = store.roleNames[v.fRole[faceRef] ?? 0] ?? '';
+    const material = store.materialNames[v.fMaterial[faceRef] ?? 0] ?? '';
+    const faceTags = readRustFaceTags(store, v, faceRef);
+    out.push({
+      id,
+      ...(label.length > 0 ? { label } : {}),
+      ...(role.length > 0 ? { role } : {}),
+      ...(material.length > 0 ? { material } : {}),
+      ...(faceTags.length > 0 ? { tags: faceTags } : {}),
+      bounds,
+      center,
+    });
+  }
+  return out;
 }

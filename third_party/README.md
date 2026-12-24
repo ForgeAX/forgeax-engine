@@ -52,11 +52,9 @@ not a per-PR escape for an unmerged feature branch.
 
 ## Contributor checkout
 
-Windows DX12 Ray Query qualification, scene images, raw readbacks and the
-original failures live in the
-Harness report.
-Its manifest preserves the measured source HEAD/diff and SHA-256; historical
-receipts do not qualify a later commit. The current `77828ea7` pin validates the
+Windows DX12 Ray Query qualification keeps raw captures, scene images and
+readbacks outside the source checkout; historical receipts bound to an earlier
+source HEAD/diff do not qualify a later commit. The current `77828ea7` pin validates the
 DX12 backend's actual legacy ResourceBarrier path under GBV. A deliberately
 missing barrier still fails; enhanced-barrier support would require revisiting
 this validation policy. It also initializes each overwritten MSAA resolve destination

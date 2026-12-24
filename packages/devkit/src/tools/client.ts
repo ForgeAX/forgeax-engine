@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import { HostAssemblyError } from '@forgeax/engine-devkit/host';
-import { describeResourcePreviewFailure } from '@forgeax/engine-devkit/preview';
 import { Context, createToolApiPlugin } from '@forgeax/engine-plugin';
 import {
   createToolCommandRegistry,
@@ -50,6 +49,8 @@ export interface ToolClientOptions extends ProjectToolDiscoveryOptions {
   /** Injectable builtins for physical host tests and alternate Engine adapters. */
   readonly baseContributions?: readonly ToolContribution[];
   readonly projectDiscovery?: (projectRoot: string) => Promise<readonly ProjectToolBinding[]>;
+  /** Load `model.*` command contributions (default true; CLI skips them for non-model commands). */
+  readonly includeModeling?: boolean;
   /** Use the Tool API owned by an existing Host when one is available. */
   readonly toolApi?: ToolApi;
 }
@@ -97,13 +98,14 @@ function projectDescriptor(descriptor: ToolDescriptor): ToolCatalogEntry {
   };
 }
 
-function decorateResourcePreviewTerminal<TResult>(
+async function decorateResourcePreviewTerminal<TResult>(
   terminal: ToolTerminal<TResult>,
-): ToolTerminal<TResult> {
+): Promise<ToolTerminal<TResult>> {
   if (terminal.outcome === 'succeeded') return terminal;
+  if (terminal.failure.code !== 'tool-domain-failed') return terminal;
+  const { describeResourcePreviewFailure } = await import('@forgeax/engine-devkit/preview');
   const recovery = describeResourcePreviewFailure(terminal.failure);
   if (recovery === undefined) return terminal;
-  if (terminal.failure.code !== 'tool-domain-failed') return terminal;
   return {
     ...terminal,
     failure: {
@@ -275,7 +277,7 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
   let initialSources = options.inventory;
   const { nativePreviewOwner, nativePreviewTools } = await import('./preview-catalog.js');
   const builtins = options.baseContributions ?? [
-    ...(await import('./unified-contributions.js')).createUnifiedCommandContributions(
+    ...(await import('./core-unified-contributions.js')).createCoreUnifiedCommandContributions(
       options.projectRoot,
       () => {
         const taken = initialSources;
@@ -283,6 +285,14 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
         return taken;
       },
     ),
+    ...(options.includeModeling === false
+      ? []
+      : [
+          ...(await import('../workspace-modeling-tools.js')).modelingContributions(
+            options.projectRoot,
+          ),
+          (await import('./model-image-commands.js')).createModelReplayTool(options.projectRoot),
+        ]),
     ...(await import('./pack-contributions.js')).createPackAuthoringContributions(
       options.projectRoot,
     ),
@@ -432,7 +442,7 @@ export async function createToolClient(options: ToolClientOptions): Promise<Tool
       }
       return missingTool(id) as ToolTerminal<TResult>;
     }
-    let terminal = decorateResourcePreviewTerminal(
+    let terminal = await decorateResourcePreviewTerminal(
       (await api.run<TResult>(id, args, mount.prefer(id, { ...runOptions }))
         .terminal) as ToolTerminal<TResult>,
     );

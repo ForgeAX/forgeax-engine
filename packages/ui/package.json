@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./decoder": {
+      "types": "./dist/decoder.d.ts",
+      "import": "./dist/decoder.mjs"
+    },
     "./importer": {
       "types": "./dist/importer/index.d.ts",
       "import": "./dist/importer/index.mjs"
@@ -36,8 +40,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],
@@ -49,7 +52,7 @@
     "@forgeax/engine-types": "workspace:*",
     "css-tree": "^3.2.1",
     "i18next": "26.3.4",
-    "parse5": "^7.3.0"
+    "parse5": "^8.1.1"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

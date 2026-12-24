@@ -52,7 +52,7 @@ export type TextureSink = (key: string, texture: TextureAsset) => TextureReferen
 export interface TexturePlacement {
   /** Pack a prefiltered mip chain with the texture (default true). */
   readonly mips?: boolean;
-  /** uv0 (default, meters for modeled surfaces) or uv1 (normalized patch domain). */
+  /** uv0 (default, meters for modeled surfaces) or an explicitly populated uv1. */
   readonly set?: 0 | 1;
   /** Size of one tile in the set's units (default per recipe). */
   readonly tile?: number;
@@ -462,7 +462,7 @@ function emissive(o: EmissiveOptions): Result<StandardMaterialOptions, ModelingE
 /**
  * Decals and text over a base material: the sheet (background usually the paint
  * color, layers from `textRegion` and `region2d`) becomes the base color texture on
- * uv1, the normalized patch domain of `m.surface` output.
+ * uv1. Use `m.uv.fromPatch({ mode: 'intrinsic', channel: 'uv1' })` for patch coordinates.
  */
 function decal(
   base: StandardMaterialOptions,

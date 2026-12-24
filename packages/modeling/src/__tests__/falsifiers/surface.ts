@@ -1,14 +1,23 @@
 import * as api from '../..';
-import * as brep from '../../brep';
+import * as bake from '../../bake/index';
+import { Model } from '../../model';
+import * as quad from '../../quad/index';
+import * as recipes from '../../recipes/index';
+import { Rig } from '../../rig';
+import * as surface from '../../surface/index';
 
 // The judging surface, derived from the built export namespaces rather than a hand-kept list.
 // A name is a judge when it reads as a check, measurement, report, gauge or quality verdict.
 const JUDGE =
-  /^(check|measure|validate|audit)([A-Z].*)?$|^(debugValidate|lodTopologyReport|meshQuality|trimReport|sweepOverlap|uvOverlapPairs|curveFairness|shutLines|seamVisibility|phaseClaims|poseReport|stopReport|motionReport)$|(Check|Checks|Report|Quality|Overlaps?|Fairness|Continuity|Gauge|Claims)$/;
+  /^(check|measure|validate|audit)([A-Z].*)?$|^(debugValidate|lodTopologyReport|meshQuality|sweepOverlap|uvOverlapPairs|curveFairness|seamVisibility|phaseClaims|poseReport|stopReport|motionReport)$|(Check|Checks|Report|Quality|Overlaps?|Fairness|Continuity|Gauge|Claims)$/;
 
 const NAMESPACES: readonly (readonly [string, Readonly<Record<string, unknown>>])[] = [
   ['', api],
-  ['brep.', brep],
+  ['', bake],
+  ['', surface],
+  ['', quad],
+  ['', recipes],
+  ['', { Model, Rig }],
 ];
 
 /** Every exported function or exported-class method whose name reads as a judging check. */

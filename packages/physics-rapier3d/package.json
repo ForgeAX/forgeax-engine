@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "sideEffects": false,
-  "description": "Rapier 3D WASM backend for forgeax-engine \u2014 compat WASM loader, three-phase tick pipeline (syncBackend / stepSimulation / writeback), transform sync, collision event translation, raycast, teleport, despawn cleanup.",
+  "description": "Rapier 3D WASM backend for forgeax-engine — compat WASM loader, three-phase tick pipeline (syncBackend / stepSimulation / writeback), transform sync, collision event translation, raycast, teleport, despawn cleanup.",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -26,9 +26,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
-    "src/__tests__/contact-point-velocity.native.rs",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE",
     "pkg",
@@ -64,7 +62,7 @@
     "metrics": {
       "bundle-size": {
         "enabled": false,
-        "reason": "WASM binary loaded via dynamic import() \u2014 not counted in first-frame bundle; bundle-size reflects thin TS shell only"
+        "reason": "WASM binary loaded via dynamic import() — not counted in first-frame bundle; bundle-size reflects thin TS shell only"
       },
       "fps": {
         "enabled": false,

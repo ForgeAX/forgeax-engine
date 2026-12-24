@@ -1,6 +1,7 @@
 import { AnimationPlayer, AnimationTargetId } from '@forgeax/engine/animation';
 import { Skin } from '@forgeax/engine/geometry/skinning';
 import { model, rig, sel } from '@forgeax/engine/modeling';
+import { scaleMatrix } from '@forgeax/engine/modeling/recipes';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import { ChildOf, Name, Transform } from '@forgeax/engine/scene';
@@ -34,7 +35,7 @@ function deer(packageId: ReturnType<typeof definePackageId>) {
       tag: name,
       material,
     });
-    mesh.scale(sel.tag(name), size, at);
+    mesh.transform(sel.tag(name), scaleMatrix(size, at), { pivot: at });
   };
   ellipsoid('body', [0, 1.27, -0.01], [0.38, 0.44, 0.95], 'fur');
   ellipsoid('chest', [0, 1.25, 0.47], [0.35, 0.4, 0.42], 'throat');

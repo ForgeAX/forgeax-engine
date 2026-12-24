@@ -1,5 +1,5 @@
 // Dawn WebGPU E2E verification for `createKernelCompatRenderer` (`Renderer`-compatible adapter
-// over `KernelRenderHost`): exercises attach/draw, frozen `barrelDistortion` camera mapping,
+// over `KernelRenderHost`): exercises attach/draw, frozen `displayMapping` camera mapping,
 // `requestObservation(['final-display'])` + `observe()`, `requestViewportHit`, `inspect()`,
 // and `debugDrawHost` / `featureHost` lifecycle cleanly on real GPU.
 
@@ -20,7 +20,7 @@ import { describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 describe('createKernelCompatRenderer (Wave 2 View/App compat adapter on Dawn WebGPU)', () => {
-  it('submits frames with frozen barrelDistortion camera mapping, final-display observation readback, viewport hit picking, and kernel inspection', async () => {
+  it('submits frames with frozen displayMapping camera mapping, final-display observation readback, viewport hit picking, and kernel inspection', async () => {
     const compatRes = await createKernelCompatRenderer(null, {
       width: 128,
       height: 128,
@@ -95,12 +95,12 @@ describe('createKernelCompatRenderer (Wave 2 View/App compat adapter on Dawn Web
       expect((await receipt.completed).ok).toBe(true);
       expect(submittedEvents.length).toBe(1);
       expect(receipt.presentation).toBe('ready');
-      expect(receipt.barrelDistortion).toBeDefined();
-      if (receipt.barrelDistortion !== undefined) {
-        expect(Object.isFrozen(receipt.barrelDistortion)).toBe(true);
-        expect(receipt.barrelDistortion.camera?.projection).toBe('perspective');
-        expect(receipt.barrelDistortion.camera?.viewMatrix.length).toBe(16);
-        expect(receipt.barrelDistortion.camera?.projectionMatrix.length).toBe(16);
+      expect(receipt.displayMapping).toBeDefined();
+      if (receipt.displayMapping !== undefined) {
+        expect(Object.isFrozen(receipt.displayMapping)).toBe(true);
+        expect(receipt.displayMapping.camera?.projection).toBe('perspective');
+        expect(receipt.displayMapping.camera?.viewMatrix.length).toBe(16);
+        expect(receipt.displayMapping.camera?.projectionMatrix.length).toBe(16);
       }
 
       const obsRes = await renderer.observe(receipt, { include: ['final-display'] });
@@ -139,6 +139,23 @@ describe('createKernelCompatRenderer (Wave 2 View/App compat adapter on Dawn Web
 
       expect(renderer.getViewportOutput?.().effectiveMode).toBe('lit');
       expect(renderer.setViewportOutput?.('lit').ok).toBe(true);
+
+      // An explicit second camera must supply both the pose and the projection.
+      const otherCamera = world
+        .spawn(
+          { component: Transform, data: { pos: [2, 0, 6] } },
+          { component: Camera, data: perspective({ fov: Math.PI / 2, aspect: 1, far: 320 }) },
+        )
+        .unwrap();
+      const next = renderer
+        .draw({ source: lease, camera: { entityKey: otherCamera }, sampleTimeSeconds: 0.032 })
+        .unwrap();
+      expect((await next.completed).ok).toBe(true);
+      expect(next.displayMapping?.camera?.far).toBe(320);
+      expect(next.displayMapping?.camera?.viewMatrix[12]).toBeCloseTo(-2);
+      expect(next.displayMapping?.camera?.projectionMatrix[0]).toBeCloseTo(1);
+      expect(receipt.displayMapping?.camera?.viewMatrix[12]).toBeCloseTo(0);
+      expect(receipt.displayMapping?.camera?.projectionMatrix[0]).toBeCloseTo(Math.sqrt(3));
 
       unsub();
       lease.dispose();

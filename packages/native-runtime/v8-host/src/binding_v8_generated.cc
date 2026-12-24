@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x4d4a8effa05d276a
+// ABI_HASH: 0xdf21935e1a283569
 
 #include "binding_v8_generated.h"
 #include "forgeax_native.h"
@@ -388,6 +388,19 @@ void V8_kernel_create_mesh(const v8::FunctionCallbackInfo<v8::Value>& args) {
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
 
+void V8_kernel_set_mesh_external_vertex_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_kernel = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  uint32_t a_buffer_id = FastToU32(ctx, args[2]);
+  int32_t rc = forgeax_kernel_set_mesh_external_vertex_buffer(a_kernel, a_id, a_buffer_id);
+  if (rc != 0) { ThrowLastNativeError(isolate, "kernel_set_mesh_external_vertex_buffer"); return; }
+}
+
 void V8_kernel_update_mesh_vertices(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::HandleScope scope(isolate);
@@ -766,6 +779,46 @@ void V8_kernel_submit_frame_sync_json(const v8::FunctionCallbackInfo<v8::Value>&
   args.GetReturnValue().Set(js_str);
 }
 
+void V8_kernel_enqueue_frame(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_kernel = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
+  uint64_t a_frame_id = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_frame_id)) return;
+  uint32_t a_width = FastToU32(ctx, args[2]);
+  uint32_t a_height = FastToU32(ctx, args[3]);
+  ByteSliceArg b_culls_bytes;
+  if (!b_culls_bytes.Extract(isolate, args[4])) return;
+  ByteSliceArg b_cmd_bytes;
+  if (!b_cmd_bytes.Extract(isolate, args[5])) return;
+  ByteSliceArg b_uniform_bytes;
+  if (!b_uniform_bytes.Extract(isolate, args[6])) return;
+  int32_t rc = forgeax_kernel_enqueue_frame(a_kernel, a_frame_id, a_width, a_height, b_culls_bytes.slice, b_cmd_bytes.slice, b_uniform_bytes.slice);
+  if (rc != 0) { ThrowLastNativeError(isolate, "kernel_enqueue_frame"); return; }
+}
+
+void V8_kernel_finish_frame_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_kernel = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
+  uint8_t a_wait = args[1]->BooleanValue(isolate) ? 1u : 0u;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_kernel_finish_frame_json(a_kernel, a_wait, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "kernel_finish_frame_json"); return; }
+  v8::Local<v8::String> js_str = v8::String::Empty(isolate);
+  if (out_val.ptr && out_val.len > 0) {
+    js_str = v8::String::NewFromUtf8(isolate, reinterpret_cast<const char*>(out_val.ptr), v8::NewStringType::kNormal, static_cast<int>(out_val.len)).ToLocalChecked();
+  }
+  if (out_val.release_ctx) forgeax_native_bytes_release(out_val.release_ctx);
+  args.GetReturnValue().Set(js_str);
+}
+
 void V8_kernel_submit_pipelined_frame_async(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::HandleScope scope(isolate);
@@ -818,6 +871,35 @@ void V8_kernel_readback_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) 
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_kernel_readback_buffer(a_kernel, a_buf_id, a_offset, a_size, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_readback_buffer"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
+}
+
+void V8_kernel_begin_read_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_kernel = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
+  uint32_t a_buf_id = FastToU32(ctx, args[1]);
+  uint32_t a_size = FastToU32(ctx, args[2]);
+  uint32_t out_val = 0;
+  int32_t rc = forgeax_kernel_begin_read_buffer(a_kernel, a_buf_id, a_size, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "kernel_begin_read_buffer"); return; }
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_kernel_poll_read_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_kernel = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
+  uint32_t a_ticket_id = FastToU32(ctx, args[1]);
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_kernel_poll_read_buffer(a_kernel, a_ticket_id, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "kernel_poll_read_buffer"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
 
@@ -2135,6 +2217,24 @@ void V8_physics_capabilities_json(const v8::FunctionCallbackInfo<v8::Value>& arg
   args.GetReturnValue().Set(js_str);
 }
 
+void V8_naga_call_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  Utf8SliceArg s_request_json;
+  if (!s_request_json.Extract(isolate, ctx, args[0])) return;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_naga_call_json(s_request_json.slice, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "naga_call_json"); return; }
+  v8::Local<v8::String> js_str = v8::String::Empty(isolate);
+  if (out_val.ptr && out_val.len > 0) {
+    js_str = v8::String::NewFromUtf8(isolate, reinterpret_cast<const char*>(out_val.ptr), v8::NewStringType::kNormal, static_cast<int>(out_val.len)).ToLocalChecked();
+  }
+  if (out_val.release_ctx) forgeax_native_bytes_release(out_val.release_ctx);
+  args.GetReturnValue().Set(js_str);
+}
+
 }  // namespace
 
 bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> context, v8::Local<v8::Object> target, bool is_worker) {
@@ -2165,6 +2265,7 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   if (!is_worker && !bind("kernelSetPointerLock", V8_kernel_set_pointer_lock)) return false;
   if (!is_worker && !bind("kernelSetImeArea", V8_kernel_set_ime_area)) return false;
   if (!is_worker && !bind("kernelCreateMesh", V8_kernel_create_mesh)) return false;
+  if (!is_worker && !bind("kernelSetMeshExternalVertexBuffer", V8_kernel_set_mesh_external_vertex_buffer)) return false;
   if (!is_worker && !bind("kernelUpdateMeshVertices", V8_kernel_update_mesh_vertices)) return false;
   if (!is_worker && !bind("kernelUpdateMeshIndices", V8_kernel_update_mesh_indices)) return false;
   if (!is_worker && !bind("kernelUpdateMeshSubmeshes", V8_kernel_update_mesh_submeshes)) return false;
@@ -2190,9 +2291,13 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   if (!is_worker && !bind("kernelBeginFrame", V8_kernel_begin_frame)) return false;
   if (!is_worker && !bind("kernelCullJson", V8_kernel_cull_json)) return false;
   if (!is_worker && !bind("kernelSubmitFrameSyncJson", V8_kernel_submit_frame_sync_json)) return false;
+  if (!is_worker && !bind("kernelEnqueueFrame", V8_kernel_enqueue_frame)) return false;
+  if (!is_worker && !bind("kernelFinishFrameJson", V8_kernel_finish_frame_json)) return false;
   if (!is_worker && !bind("kernelSubmitPipelinedFrameAsync", V8_kernel_submit_pipelined_frame_async)) return false;
   if (!is_worker && !bind("kernelReadbackPoolTexture", V8_kernel_readback_pool_texture)) return false;
   if (!is_worker && !bind("kernelReadbackBuffer", V8_kernel_readback_buffer)) return false;
+  if (!is_worker && !bind("kernelBeginReadBuffer", V8_kernel_begin_read_buffer)) return false;
+  if (!is_worker && !bind("kernelPollReadBuffer", V8_kernel_poll_read_buffer)) return false;
   if (!is_worker && !bind("kernelReadbackTicket", V8_kernel_readback_ticket)) return false;
   if (!is_worker && !bind("kernelFlush", V8_kernel_flush)) return false;
   if (!is_worker && !bind("kernelTrimPoolTextures", V8_kernel_trim_pool_textures)) return false;
@@ -2283,6 +2388,7 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   if (!bind("physicsSnapshot", V8_physics_snapshot)) return false;
   if (!bind("physicsRestore", V8_physics_restore)) return false;
   if (!bind("physicsCapabilitiesJson", V8_physics_capabilities_json)) return false;
+  if (!bind("nagaCallJson", V8_naga_call_json)) return false;
   return true;
 }
 

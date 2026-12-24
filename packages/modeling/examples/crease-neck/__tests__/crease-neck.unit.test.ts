@@ -1,4 +1,5 @@
 import { model, sel } from '@forgeax/engine-modeling';
+import { scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { recordingSessions } from '../../case/record';
 import { buildCreaseNeck, CREASE_NECK } from '../body';
@@ -34,8 +35,8 @@ describe('C-126 crease neck', () => {
       const m = model();
       m.box({ size: [...CREASE_NECK.size] });
       m.subdivide(undefined, { levels: 1, scheme: 'simple' });
-      m.scale(sel.facing('+y'), [CREASE_NECK.taper, 1, CREASE_NECK.taper]);
-      if (sharpness !== 'smooth') m.markCrease(sel.facing('+y').boundary(), sharpness);
+      m.transform(sel.facing('+y'), scaleMatrix([CREASE_NECK.taper, 1, CREASE_NECK.taper]));
+      if (sharpness !== 'smooth') m.attributes(sel.facing('+y').boundary(), { crease: sharpness });
       m.subdivide(undefined, { levels: 1 });
       m.snapToLimit(sel.all());
       const mesh = m.editMesh;

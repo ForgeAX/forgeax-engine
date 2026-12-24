@@ -40,7 +40,7 @@ fn applyLightFunctionFade(
     return color;
   }
   let dist = length(cameraPos - worldPos);
-  let alpha = clamp((fadeDist - dist) / max(0.2 * fadeDist, 1e-4), 0.0, 1.0);
+  let alpha = saturate((fadeDist - dist) / max(0.2 * fadeDist, 1e-4));
   return mix(vec3<f32>(disabledBrightness), color, alpha);
 }
 
@@ -128,7 +128,7 @@ fn evaluateLightFunctionInfo(
   }
 
   // Half-texel safe zone sampling prevents cross-slot bilinear bleeding.
-  let atlasUv = minUv + clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * uvSpan;
+  let atlasUv = minUv + saturate(uv) * uvSpan;
   let raw = textureSampleLevel(atlasTexture, atlasSampler, atlasUv, 0.0);
   let color = decodeLightFunctionSample(raw, formatFlags);
   return applyLightFunctionFade(cameraPos, worldPos, color, fadeDist, disabledBrightness);

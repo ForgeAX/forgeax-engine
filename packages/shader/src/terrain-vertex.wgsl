@@ -106,7 +106,7 @@ fn terrainVertex(position: vec3<f32>, heightMap: texture_2d<f32>, section: vec4<
   let vertexLod = terrainEdgeLod(position, vertices, u32(lod.x), lod.y, neighbors);
   let maxMip = terrainLowestBit(vertices) - 1u;
   let mip = min(u32(floor(vertexLod)), maxMip);
-  let alpha = clamp(vertexLod - f32(mip), 0.0, 1.0);
+  let alpha = saturate(vertexLod - f32(mip));
   let n = vertices >> mip;
   let nextN = max(2u, n >> 1u);
   let currentGrid = vec2<u32>(position.xz) >> vec2<u32>(mip);
@@ -130,5 +130,5 @@ fn terrainNormal(position: vec3<f32>, heightMap: texture_2d<f32>, section: vec4<
   let nextCoord = select(coord >> vec2<u32>(1u), coord, mip == nextMip);
   let a = terrainNormalAt(heightMap, section, coord, mip, lod.zw);
   let b = terrainNormalAt(heightMap, section, nextCoord, nextMip, lod.zw);
-  return normalize(mix(a, b, clamp(vertexLod - f32(mip), 0.0, 1.0)));
+  return normalize(mix(a, b, saturate(vertexLod - f32(mip))));
 }

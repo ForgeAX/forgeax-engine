@@ -24,10 +24,10 @@ export const FACET_EDGE: Readonly<Record<string, number>> = {
 const facetArea = (e: number) => (Math.sqrt(3) / 4) * e * e;
 
 /** Surface area of the selected faces (Newell area of each n-gon). */
-export function surfaceArea(m: Model, faces: FaceSelector): number {
+export function surfaceArea(m: Model, faces: FaceSelector, mesh = m.readSnapshot()): number {
   let area = 0;
-  for (const f of faces.evaluate(m.editMesh)) {
-    const p = m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v));
+  for (const f of faces.evaluate(mesh)) {
+    const p = mesh.faceVertices(f).map((v) => mesh.position(v));
     let nx = 0;
     let ny = 0;
     let nz = 0;
@@ -51,11 +51,12 @@ export function facetTarget(m: Model, tag: string): number {
 export function buildLowpoly(): Model {
   const m = buildBlockout(withDetails(), { 'back-bow': 'assembled' });
   for (const tag of Object.keys(FACET_EDGE)) {
-    const target = facetTarget(m, tag);
+    const mesh = m.readSnapshot();
+    const target = Math.max(24, Math.round(surfaceArea(m, sel.tag(tag), mesh) / facetArea(FACET_EDGE[tag] as number)));
     const triangles = sel
       .tag(tag)
-      .evaluate(m.editMesh)
-      .reduce((n, f) => n + m.editMesh.faceVertices(f).length - 2, 0);
+      .evaluate(mesh)
+      .reduce((n, f) => n + mesh.faceVertices(f).length - 2, 0);
     // Parts already at or below the measured density (the head) keep their facets.
     if (triangles <= target) continue;
     // QEM alone flattens rounded crowns at this density: reduce to three times the

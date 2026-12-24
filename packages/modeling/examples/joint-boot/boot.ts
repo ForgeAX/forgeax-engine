@@ -1,4 +1,5 @@
-import { type MeshJob, type Model, model, sel } from '@forgeax/engine-modeling';
+import type { MeshJob } from '@forgeax/engine-modeling/tools';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
 import type { SessionFactory } from '../case/record.ts';
 import { MECH } from '../mech-gt/proportions.ts';
 
@@ -70,24 +71,24 @@ export function buildBoot(p: BootParameters = BOOT_DEFAULTS, session: SessionFac
   // One organic sleeve: smooth union of the rings on a 6 mm grid, Surface Nets with two relaxation sweeps.
   boot.voxel.union(sel.all(), { voxelSize: BOOT_GRID.voxelSize, radius: p.blend, smooth: 2, label: 'boot' });
   // Clean clamp borders: planar cuts at both edges of each band, marked sharp so the remesh keeps them as curves.
-  boot.bisect({ point: [0, CLAMPS.thigh[0], 0], normal: [0, 1, 0] });
-  boot.bisect({ point: [0, CLAMPS.thigh[1], 0], normal: [0, 1, 0] });
-  boot.bisect({ point: [0, CLAMPS.shin[0], 0], normal: [0, 1, 0] });
-  boot.bisect({ point: [0, CLAMPS.shin[1], 0], normal: [0, 1, 0] });
-  boot.markSharp(clamps.and(bands).boundary());
+  boot.cutPlane({ point: [0, CLAMPS.thigh[0], 0], normal: [0, 1, 0], keep: 'both' });
+  boot.cutPlane({ point: [0, CLAMPS.thigh[1], 0], normal: [0, 1, 0], keep: 'both' });
+  boot.cutPlane({ point: [0, CLAMPS.shin[0], 0], normal: [0, 1, 0], keep: 'both' });
+  boot.cutPlane({ point: [0, CLAMPS.shin[1], 0], normal: [0, 1, 0], keep: 'both' });
+  boot.attributes(clamps.and(bands).boundary(), { sharp: true });
   // Even triangles of about 12 mm, reprojected onto the voxel surface; the band borders slide along themselves.
   boot.remesh(undefined, { targetEdgeLength: BOOT_GRID.edge, iterations: 6, preserve: { sharp: true } });
 
   // The outer band faces rise 4 mm as labeled steel clamps; their walls inherit the sharp borders.
   boot.offset(clamps.and(bands), { distance: 0.004, region: 'perIsland', label: 'clamp' });
-  boot.assign(sel.createdBy('clamp'), 'steel');
-  boot.markSharp(sel.createdBy('clamp').toEdges('touching').and(sel.edges.dihedral('>', 40)));
+  boot.attributes(sel.createdBy('clamp'), { material: 'steel' });
+  boot.attributes(sel.createdBy('clamp').toEdges('touching').and(sel.edges.dihedral('>', 40)), { sharp: true });
 
   // To the triangle budget: QEM keeps the clamp label borders and hard edges as constrained curves.
   boot.simplify(undefined, { targetFaces: p.budget, preserve: { labels: true, sharp: true, materials: true } });
   // The voxel surface carries no UVs: unroll it around the leg axis (before moving it off the axis).
   boot.uv.project({ mode: 'cylinder', axis: 'y', scale: 0.4 });
-  boot.translate(sel.all(), [KNEE[0], KNEE[1], KNEE[2]]);
+  boot.transform(sel.all(), [1, 0, 0, KNEE[0], 0, 1, 0, KNEE[1], 0, 0, 1, KNEE[2]]);
   return boot;
 }
 

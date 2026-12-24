@@ -1,6 +1,6 @@
 import type { FrameReceipt, FrameReceiptObservation, Renderer } from '@forgeax/engine-render';
 import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
-import type { FrameModel, V7Tape } from '@forgeax/engine-rhi-debug';
+import type { FrameModel, Tape } from '@forgeax/engine-rhi-debug';
 import type { Buffer, RhiQueue } from '../test-rhi-types.fixture';
 
 interface ClusterWorkFrameIdentity {
@@ -585,7 +585,7 @@ export function recordedStandardMainFragmentSource(model: FrameModel): string {
 
 /** Resolve the real Cluster resource consumed by Standard `fs_main`, then count its tape writes. */
 export function recordedClusterOwnerWrite(
-  tape: V7Tape,
+  tape: Tape,
   model: FrameModel,
   transport: 'storage-buffer' | 'cpu-texture',
 ): ForwardGtaoRecordedOwnerWrite {

@@ -116,6 +116,18 @@ impl<T> Arena<T> {
     pub fn live_count(&self) -> usize {
         self.live
     }
+
+    /// Drop every live entry and advance its slot generation so previously issued handles
+    /// can never alias future allocations after a reset.
+    pub fn clear(&mut self) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.value.take().is_some() {
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+                self.free.push(index as u32);
+            }
+        }
+        self.live = 0;
+    }
 }
 
 #[cfg(test)]
@@ -156,5 +168,31 @@ mod tests {
         assert_ne!(h2.generation(), h1.generation());
         assert_eq!(arena.get(h1), None);
         assert_eq!(arena.get(h2), Some(&20));
+    }
+
+    #[test]
+    fn clear_advances_generations_and_prevents_handle_aliasing() {
+        let mut arena = Arena::new();
+        let first = arena.insert(100u32);
+        let second = arena.insert(200u32);
+        assert_eq!(arena.remove(second), Some(200));
+        assert_eq!(arena.live_count(), 1);
+
+        arena.clear();
+        assert_eq!(arena.live_count(), 0);
+        assert!(arena.get(first).is_none());
+        assert!(arena.remove(first).is_none());
+
+        let next_a = arena.insert(300u32);
+        let next_b = arena.insert(400u32);
+        assert_ne!(next_a, first);
+        assert_ne!(next_a, second);
+        assert_ne!(next_b, first);
+        assert_ne!(next_b, second);
+        assert!(arena.get(first).is_none());
+        assert!(arena.remove(first).is_none());
+        assert_eq!(arena.get(next_a), Some(&300));
+        assert_eq!(arena.get(next_b), Some(&400));
+        assert_eq!(arena.live_count(), 2);
     }
 }

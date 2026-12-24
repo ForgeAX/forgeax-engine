@@ -39,7 +39,7 @@ describe('C-002 desk lamp', () => {
     const recording = recordingSessions();
     buildLamp(LAMP_DEFAULTS, recording.session);
     const ops = new Set(recording.steps.map((s) => s.entry.op));
-    for (const op of ['revolve', 'extrudePolygon', 'cone', 'bisect', 'split', 'triangulate', 'fillHoles', 'duplicate', 'disconnect']) {
+    for (const op of ['revolve', 'extrudePolygon', 'cone', 'cutPlane', 'split', 'triangulate', 'fillHoles', 'duplicate', 'disconnect']) {
       expect(ops).toContain(op);
     }
     const text = readFileSync(SOURCE, 'utf8');

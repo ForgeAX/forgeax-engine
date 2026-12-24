@@ -2,10 +2,23 @@
  * Unity-SRP-style pluggable RenderPipeline & RenderFeature contract.
  *
  * O(Pass) orchestration stays thin and stateless in TS (measured ~0.06 ms/frame):
- * - No RenderGraph caching layer.
+ * - No speculative RenderGraph caching layer inside SRP recording.
  * - Unregistered or disabled features incur zero imports, zero state-machine branches,
- *   and zero per-frame overhead.
+ *   and zero per-frame overhead (`isEnabled === false` -> 0 Passes, 0 Resources, 0 Branches).
  */
+
+import type {
+  KernelStandardGraphTopology,
+  KernelStandardPipelineFrame,
+  StandardGraphTargets,
+} from '@forgeax/engine-shader/kernel-srp';
+import { err, type KernelError, ok, type Result } from '../errors.js';
+import type {
+  KernelPipelineTargets,
+  KernelRenderFeature,
+  KernelRenderFeatureStage,
+  KernelRenderGraphBuilderLike,
+} from '../graph/types.js';
 
 export type SrpPipelineKind = 'mobile-1pass-forward' | 'desktop-forward' | 'deferred';
 
@@ -44,37 +57,86 @@ export interface SrpFrameContext<TGraph extends SrpGraphSink = SrpGraphSink> {
   readonly graph: TGraph;
 }
 
+/** Real GPU KernelRenderGraph sink backed by `KernelRenderGraphBuilderLike`. */
+export interface SrpKernelGraphSink extends SrpGraphSink {
+  readonly builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+  readonly topology: KernelStandardGraphTopology;
+  readonly allocated: StandardGraphTargets;
+  readonly pipelineTargets: KernelPipelineTargets;
+  readonly requestedFeatures: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
+  readonly recordedPasses: SrpPassRecord[];
+  fail(error: KernelError): void;
+  readonly firstError: KernelError | undefined;
+}
+
+export type SrpKernelFrameContext = SrpFrameContext<SrpKernelGraphSink>;
+
 /**
- * Pluggable SRP feature contract (Sky, GTAO, SSR, Fog, TSR, Bloom, Water, Cloud, NativeUI,
- * or Three.js PostProcessing).
+ * Pluggable SRP feature contract (Sky, Shadow, GTAO, SSR, Fog, TSR, TAA, Lumen, Bloom,
+ * Tonemap/Output, Water, Cloud, VFX, Decals, CapsuleShadow, NativeUI, or Three.js PostProcessing).
  */
 export interface SrpRenderFeature<TGraph extends SrpGraphSink = SrpGraphSink> {
   readonly id: string;
   /** Deterministic execution order (e.g. 100=shadow, 200=gbuffer/opaque, 400=transparent, 600=post, 900=ui). */
   readonly order: number;
-  /** Optional cheap O(1) predicate; returning false skips `setup` completely. */
+  /** True when feature consumes unblitted scene color on-chip (e.g. Vello TBDR fused Native UI). */
+  readonly consumesUnblittedSceneColor?: boolean | undefined;
+  /** Optional cheap O(1) predicate; returning false skips `setup` completely (0 passes, 0 resources). */
   readonly isEnabled?: ((ctx: Readonly<SrpFrameContext<TGraph>>) => boolean) | undefined;
   setup(ctx: SrpFrameContext<TGraph>): void;
   readonly dispose?: (() => void) | undefined;
 }
 
 export const SRP_ORDER = {
+  BEFORE_SHADOW: 80,
   SHADOW: 100,
+  AFTER_SHADOW: 120,
   PREPASS: 150,
+  BEFORE_OPAQUE: 180,
   OPAQUE: 200,
+  AFTER_DEPTH: 220,
   SKY: 250,
   LIGHTING: 300,
+  AFTER_OPAQUE: 330,
+  BEFORE_MEDIUM: 360,
+  BEFORE_TRANSPARENT: 380,
   TRANSPARENT: 400,
   VOLUMETRIC: 450,
+  AFTER_TRANSPARENT: 480,
+  BEFORE_POST: 550,
+  AFTER_MOTION_BLUR: 580,
   POST: 600,
   TONEMAP: 700,
+  AFTER_TONEMAP: 740,
+  AFTER_POST: 800,
   UI_COMPOSITE: 900,
 } as const;
 
+export const SRP_STAGE_ORDER: Readonly<Record<KernelRenderFeatureStage, number>> = {
+  'before-shadow': SRP_ORDER.BEFORE_SHADOW,
+  'after-shadow': SRP_ORDER.AFTER_SHADOW,
+  environment: SRP_ORDER.AFTER_SHADOW + 5,
+  'before-scene': SRP_ORDER.BEFORE_OPAQUE - 5,
+  'before-opaque': SRP_ORDER.BEFORE_OPAQUE,
+  'after-depth': SRP_ORDER.AFTER_DEPTH,
+  'after-opaque-visible': SRP_ORDER.AFTER_OPAQUE - 5,
+  'after-opaque': SRP_ORDER.AFTER_OPAQUE,
+  'before-medium': SRP_ORDER.BEFORE_MEDIUM,
+  'before-transparent': SRP_ORDER.BEFORE_TRANSPARENT,
+  'after-transparent': SRP_ORDER.AFTER_TRANSPARENT,
+  scene: SRP_ORDER.AFTER_TRANSPARENT + 10,
+  'before-post': SRP_ORDER.BEFORE_POST,
+  'after-motion-blur': SRP_ORDER.AFTER_MOTION_BLUR,
+  post: SRP_ORDER.POST,
+  'after-tonemap': SRP_ORDER.AFTER_TONEMAP,
+  'after-post': SRP_ORDER.AFTER_POST,
+  'before-present': SRP_ORDER.UI_COMPOSITE,
+};
+
 /**
- * Composes an ordered, immutable SRP pipeline from independent features.
- * Each pipeline path (`Mobile1PassForward`, `DesktopForward`, `Deferred`) simply
- * registers its base passes plus opt-in features without a monolithic state machine.
+ * Composes an ordered SRP pipeline from independent features.
+ * Each pipeline path (`Mobile1PassForward`, `DesktopForward`, `Deferred`) registers
+ * its base passes plus opt-in features without a monolithic conditional state machine.
  */
 export class SrpPipelineComposer<TGraph extends SrpGraphSink = SrpGraphSink> {
   readonly kind: SrpPipelineKind;
@@ -123,7 +185,9 @@ export class SrpPipelineComposer<TGraph extends SrpGraphSink = SrpGraphSink> {
   recordFrame(ctx: SrpFrameContext<TGraph>): number {
     const ordered = this.listFeatures();
     let active = 0;
-    for (const f of ordered) {
+    for (let i = 0; i < ordered.length; i += 1) {
+      const f = ordered[i];
+      if (f === undefined) continue;
       if (f.isEnabled && !f.isEnabled(ctx)) continue;
       f.setup(ctx);
       active += 1;
@@ -140,14 +204,94 @@ export class SrpPipelineComposer<TGraph extends SrpGraphSink = SrpGraphSink> {
   }
 }
 
-export { createDeferredPipeline, type DeferredPipelineOptions } from './deferred.js';
-export { createDesktopForwardPipeline, type DesktopForwardOptions } from './desktop-forward.js';
+export function createSrpKernelGraphContext(
+  pipelineKind: SrpPipelineKind,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  requestedFeatures: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): { readonly ctx: SrpKernelFrameContext; readonly toResult: () => Result<void, KernelError> } {
+  let firstError: KernelError | undefined;
+  const recordedPasses: SrpPassRecord[] = [];
+  const sink: SrpKernelGraphSink = {
+    builder,
+    topology,
+    allocated,
+    pipelineTargets: allocated.targets,
+    requestedFeatures,
+    recordedPasses,
+    get firstError() {
+      return firstError;
+    },
+    addPass(pass) {
+      recordedPasses.push(pass);
+    },
+    fail(error) {
+      if (firstError === undefined) firstError = error;
+    },
+  };
+  const width = Math.max(1, topology.surfaceWidth ?? 1);
+  const height = Math.max(1, topology.surfaceHeight ?? 1);
+  const ctx: SrpKernelFrameContext = {
+    pipelineKind,
+    width,
+    height,
+    frameIndex: 0,
+    elapsedSeconds: 0,
+    resources: {
+      sceneColor: allocated.hdrColor.id,
+      sceneDepth: allocated.mainDepth.id,
+      uiTarget: allocated.outputTarget.id,
+      ...(allocated.shadowDepth !== undefined ? { shadowAtlas: allocated.shadowDepth.id } : {}),
+      ...(allocated.deferredGbuffer !== undefined
+        ? {
+            gbufferAlbedo: allocated.deferredGbuffer.albedo.id,
+            gbufferNormal: allocated.deferredGbuffer.normalPacked.id,
+            gbufferMaterial: allocated.deferredGbuffer.specular.id,
+          }
+        : {}),
+    },
+    graph: sink,
+  };
+  return {
+    ctx,
+    toResult: () => (firstError !== undefined ? err(firstError) : ok(undefined)),
+  };
+}
+
 export {
+  createDeferredKernelPipeline,
+  createDeferredPipeline,
+  type DeferredPipelineOptions,
+} from './deferred.js';
+export {
+  createDesktopForwardKernelPipeline,
+  createDesktopForwardPipeline,
+  type DesktopForwardOptions,
+} from './desktop-forward.js';
+export {
+  compileOrReuseSrpKernelGraph,
+  createSrpKernelPipeline,
+  type ExecuteSrpKernelFrameInput,
+  executeSrpKernelFrame,
+  selectSrpPipelineKind,
+  srpPipelineNameForKind,
+} from './executor.js';
+export {
+  adaptKernelFeatureToSrp,
+  adaptSrpFeatureToKernel,
+  type CustomFullscreenKernelFeatureOptions,
   type CustomFullscreenPassOptions,
   createCustomFullscreenFeature,
+  createCustomFullscreenKernelFeature,
+  createFusedNativeUiKernelFeature,
   createOptInFeature,
+  type FusedNativeUiKernelFeatureOptions,
+  runSrpStageFeatures,
 } from './features.js';
 export {
+  createMobile1PassForwardKernelPipeline,
   createMobile1PassForwardPipeline,
   type Mobile1PassForwardOptions,
 } from './mobile-1pass-forward.js';
+export type { KernelStandardPipelineRuntimeDeps } from './stages/targets.js';

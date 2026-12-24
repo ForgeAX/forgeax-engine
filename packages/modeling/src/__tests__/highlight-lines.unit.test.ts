@@ -22,12 +22,17 @@ function grid(nu: number, nv: number, f: (s: number, t: number) => Tuple3): Nurb
   return fit.value;
 }
 
+const EXPLICIT_FAIRNESS = { maxInflections: 0, spike: 0.5, maxRateRatio: 15 } as const;
+
 function highlights(
   surfaces: readonly NamedSurface[],
   options: HighlightOptions,
   curves: readonly FeatureLine[] = [],
 ) {
-  const report = checkSurfaceQuality({ surfaces, curves }, { highlights: options, isoparms: 0 });
+  const report = checkSurfaceQuality(
+    { surfaces, curves },
+    { highlights: options, isoparms: 0, fairness: EXPLICIT_FAIRNESS },
+  );
   if (!report.ok) throw report.error;
   return report.value.issues.filter((i) => i.code === 'highlight' || i.code === 'nothing-checked');
 }
@@ -68,7 +73,9 @@ describe('highlight lines', () => {
   it('C-114: the right body has no highlight finding, the dense traced body has many', {
     timeout: 60_000,
   }, () => {
-    const options = { surfaceQuality: { highlights: caseView } } as const;
+    const options = {
+      surfaceQuality: { highlights: caseView, fairness: EXPLICIT_FAIRNESS },
+    } as const;
     const right = buildRight();
     const rightIssues = right.validate(options).issues.filter((i) => i.code === 'surface-quality');
     expect(rightIssues).toEqual([]);

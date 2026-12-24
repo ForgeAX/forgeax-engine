@@ -150,7 +150,7 @@ describe('analytic bake: a wrong patch never reaches the output (mutation set)',
     const offset = 3 * tolerance;
     // The domain channel feeds the stale-descriptor guard, which would refuse this patch first (audit 7); without it
     // the verifier is the only defence, which is what this test exercises.
-    s.detail.store.channelViews('uv1')?.set.fill(0);
+    s.detail.store.channelViews('domain')?.set.fill(0);
     const wrong = patchOf(sphereZone(0.5 + offset, 0, 1.0));
     const caught = bake(options(s, { analytic: { verify: 'sample', patches: [wrong] } }));
     const a = analyticOf(caught);
@@ -162,7 +162,7 @@ describe('analytic bake: a wrong patch never reaches the output (mutation set)',
     const issue = caught.issues.find((i) => i.code === 'analytic-mismatch');
     expect(issue?.severity).toBe('warn');
     expect(issue?.detail).toEqual(expect.objectContaining({ subject: 'p' }));
-    expect(caught.pass).toBe(false);
+    expect('pass' in caught).toBe(false);
     const rays = bake(options(s));
     expect(textureBytes(caught)).toEqual(textureBytes(rays));
     // Falsifier: unverified, the wrong patch is written out and the bytes differ.
@@ -191,7 +191,7 @@ describe('analytic bake: coverage and fail-closed fallbacks (gate)', () => {
     base.surface({ patches: [{ surface: sphere, name: 'sph' }], chord: 0.03, angle: 30 });
     const flat = model();
     flat.plane({ width: 0.4, height: 0.4 });
-    flat.translate(sel.all(), [2, 0, 0]);
+    flat.transform(sel.all(), [1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 0]);
     fillUv1(flat);
     base.append(flat);
     base.uv.auto({ resolution: RES, padding: 2 });

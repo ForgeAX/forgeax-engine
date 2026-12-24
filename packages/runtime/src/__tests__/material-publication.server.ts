@@ -68,13 +68,19 @@ ${dependency ? '#import game::color::{shade}' : ''}
           ]
         : []),
     ];
+    const mainMaterial = {
+      kind: 'material',
+      passes,
+      parameters: [{ name: 'factor', type: 'f32', default: 1 }],
+      values: { factor: 1 },
+    };
     await writeFile(
       join(assets, `${name}.pack.ts`),
       `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { ok } from '@forgeax/engine-types';
 export default definePack({ schemaVersion: '2.0.0', packageId: definePackageId('${packageId}'),
-build() { return ok({ 'material/main': ${JSON.stringify({ kind: 'material', passes, parameters: [{ name: 'factor', type: 'f32', default: 1 }], values: { factor: 1 } })}
-${index === 0 ? `, 'material/child': { kind: 'material', parent: new Uint8Array(${JSON.stringify([...AssetGuid.derive(parsed.value, 'material/main')])}), values: {} }` : ''}
+build() { return ok({ 'material/main': ${JSON.stringify(mainMaterial)}
+${index === 0 ? `, 'material/child': ${JSON.stringify(mainMaterial)}` : ''}
 }); } });\n`,
     );
   }
@@ -248,13 +254,13 @@ fn evaluate_surface(input : SingleLayerMediumSurfaceInput) -> SingleLayerMediumS
     let event = read_waterEvents(input.eventRangeStart + eventOffset);
     let age = input.frameTime - event.time;
     let lifetime = select(0.0, 1.0 - age / 4.0, age >= 0.0 && age <= 4.0);
-    eventFoam += lifetime * clamp(1.0 - distance(input.positionWS, event.position), 0.0, 1.0)${strength};
+    eventFoam += lifetime * saturate(1.0 - distance(input.positionWS, event.position))${strength};
   }
   return SingleLayerMediumSurfaceData(
     input.geometricNormalWS,
     material.roughness,
     material.coverage,
-    material.foamBase + clamp(eventFoam, 0.0, 1.0) * material.foamScale,
+    material.foamBase + saturate(eventFoam) * material.foamScale,
     material.absorption,
     material.scattering,
     material.ior,

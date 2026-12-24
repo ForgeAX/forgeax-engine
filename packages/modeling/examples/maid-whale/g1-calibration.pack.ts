@@ -1,4 +1,5 @@
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
+import { attachDrawing } from '@forgeax/engine-modeling/recipes';
 import { type Model, model, sel } from '@forgeax/engine-modeling';
 import { BOARD, LANDMARK, part, REF } from './reference.ts';
 
@@ -28,7 +29,7 @@ const BODY_LANDMARKS = [
  */
 export function buildCalibration(): Model {
   const m = model();
-  m.drawing(BOARD);
+  attachDrawing(m, BOARD);
   m.box({ size: [PLATE.width, PLATE.thickness, PLATE.depth], center: [0, -PLATE.thickness / 2, 0], tag: 'ground', material: 'ground' });
   m.checkpoint('ground');
   for (const name of BODY_LANDMARKS) {
@@ -52,7 +53,7 @@ export function buildCalibration(): Model {
   // Tail reach marker on the ground behind the figure (side view depth).
   const reach = part('right', 'tail').bounds[2];
   m.box({ size: [0.02, 0.006, reach], center: [0.3, 0.0045, -reach / 2], tag: 'tail-reach', material: 'gauge' });
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
 }

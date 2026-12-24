@@ -18,7 +18,7 @@ const falsifyNoWebGpuStatus = process.env.FORGEAX_FALSIFY_NO_WEBGPU_STATUS === '
 
 function makeTape() {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 5, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 5, blobCount: 0 },
     bootstrap: [
       { handleId: 'encoder:1', kind: 'encoder', create: { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1' }, initialData: [] },
       { handleId: 'texture:color', kind: 'texture', create: { kind: 'createTexture', handleId: 'texture:color', desc: { size: [2, 2, 1], format: 'rgba8unorm', usage: 17, dimension: '2d', mipLevelCount: 1, sampleCount: 1 } }, initialData: [] },
@@ -127,7 +127,7 @@ try {
   const coordinate = structure.workCoordinates[0] ?? { workIndex: 0, eventIndex: null, passIndex: null };
   const coldStart = [
     { step: 'capture', input: { frame: 0 }, output: { status: 'ok', artifactRef } },
-    { step: 'summary', input: { artifactRef }, output: { status: 'ok', formatVersion: 7, workCount: structure.workCount, resourceCount: structure.resourceIds.length } },
+    { step: 'summary', input: { artifactRef }, output: { status: 'ok', workCount: structure.workCount, resourceCount: structure.resourceIds.length } },
     { step: 'inspect', input: { artifactRef, coordinate }, output: { status: 'ok', stableCoordinate: coordinate, panels: structure.panels } },
     { step: 'readback', input: { artifactRef, resourceId: 'texture:color' }, output: { status: 'recovery', provenance: null, code: 'readback-unsupported', action: 'open the tape in a WebGPU-capable host' } },
     { step: 'preview', input: { artifactRef, coordinate, shaderFacts: structure.shaderFacts }, output: { status: 'recovery', provenance: null, code: 'preview-not-applicable', action: 'select a complete raster stage in a WebGPU-capable host' } },

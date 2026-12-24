@@ -3463,6 +3463,77 @@ index 0000000..86d18d0
 +        assert!(!bodies[first].is_enabled());
 +    }
 +}
+diff --git a/crates/rapier3d/tests/soft_bodies.rs b/crates/rapier3d/tests/soft_bodies.rs
+index 1776484..9f7ee1b 100644
+--- a/crates/rapier3d/tests/soft_bodies.rs
++++ b/crates/rapier3d/tests/soft_bodies.rs
+@@ -4470,6 +4470,66 @@ fn small_ball_slides_over_cloth_without_ghost_bumps() {
+     );
+ }
+ 
++/// A slanted cloth hem whipping fast into a convex capsule has vertices that fail
++/// `vertex_exposed` because neighboring vertices lie further from the capsule. Predictive
++/// soft-rigid vertex contacts must still stop those vertices before they enter the bare capsule.
++#[test]
++fn slanted_cloth_hem_whipping_into_capsule_does_not_penetrate() {
++    let mut world = world_with_ground();
++    let radius: Real = 0.3;
++    let half_height: Real = 0.5;
++    let center = Vector::new(0.0, 0.8, 0.0);
++    world.insert(
++        RigidBodyBuilder::fixed().translation(center),
++        ColliderBuilder::capsule_y(half_height, radius),
++    );
++    let nu = 9;
++    let nv = 13;
++    let width: Real = 0.5;
++    let length: Real = 0.9;
++    let skin: Real = 0.015;
++    // Slanted cloth beside the capsule: upper row sits near the capsule, lower hem is slightly
++    // further out (+X) and whips rapidly toward the capsule (-X).
++    let cloth = SoftBodyBuilder::cloth(
++        Vector::new(radius + 0.04, center.y + 0.45, -width * 0.5),
++        Vector::new(0.008, -length / (nv - 1) as Real, 0.0),
++        Vector::new(0.0, 0.0, width / (nu - 1) as Real),
++        nv,
++        nu,
++    )
++    .softness(SpringCoefficients::new(80.0, 2.0))
++    .particle_mass(0.01)
++    .particle_radius(skin)
++    .surface_collider(ColliderBuilder::ball(skin).friction(0.4))
++    .pinned_particles(0..nu as u32);
++    let handle = world.insert_soft_body(cloth);
++    let sb = &mut world.soft_bodies[handle];
++    for idx in 0..(nu * nv) {
++        let row = idx / nu;
++        if row > 0 {
++            let frac = row as Real / (nv - 1) as Real;
++            sb.set_particle_velocity(idx, Vector::new(-6.5 * frac, 0.0, 0.0));
++        }
++    }
++    let mut min_dist = Real::MAX;
++    for _ in 0..60 {
++        world.step();
++        for p in world.soft_bodies[handle].particles() {
++            let pos = p.position();
++            let cy = pos.y.clamp(center.y - half_height, center.y + half_height);
++            let dist = ((pos.x - center.x).powi(2)
++                + (pos.y - cy).powi(2)
++                + (pos.z - center.z).powi(2))
++            .sqrt();
++            min_dist = min_dist.min(dist);
++        }
++    }
++    assert!(
++        min_dist >= radius - 0.01,
++        "slanted cloth hem penetrated capsule: min_dist = {min_dist} (radius = {radius})"
++    );
++}
++
+ /// A tear or a cut never deletes material: the mass and the rest measure (cell volumes, surface
+ /// triangle areas without cells, or structural edge lengths) are conserved, every particle keeps
+ /// a measure element and the tables stay consistent. One test per body kind and tear source.
 diff --git a/src/control/character_controller.rs b/src/control/character_controller.rs
 index 8887249..7265c91 100644
 --- a/src/control/character_controller.rs
@@ -7998,11 +8069,38 @@ index cfcc59b..1b64c65 100644
          let chunks: Vec<Vec<SoftEdgeCandidate>> = (0..n_e.div_ceil(PARALLEL_CHUNK))
              .into_par_iter()
 diff --git a/src/geometry/narrow_phase/soft_contacts/soft_contacts_pairs.rs b/src/geometry/narrow_phase/soft_contacts/soft_contacts_pairs.rs
-index dbd6ae3..46a89b2 100644
+index dbd6ae3..347d084 100644
 --- a/src/geometry/narrow_phase/soft_contacts/soft_contacts_pairs.rs
 +++ b/src/geometry/narrow_phase/soft_contacts/soft_contacts_pairs.rs
-@@ -103,7 +103,9 @@ fn detect_rigid_vertices(
+@@ -2,9 +2,9 @@
+ 
+ use crate::alloc_prelude::*;
+ 
+-use crate::dynamics::{RigidBodySet, SoftBody, SoftCollisionMesh, SoftMeshRef};
++use crate::dynamics::{RigidBodySet, RigidBodyType, SoftBody, SoftCollisionMesh, SoftMeshRef};
+ use crate::geometry::{
+-    Collider, ColliderHandle, ContactManifold, ContactPair, PairContacts, RigidPairContacts,
++    Collider, ColliderHandle, ContactManifold, ContactPair, PairContacts, Ray, RigidPairContacts,
+ };
+ use crate::math::{Real, Vector};
+ #[cfg(not(feature = "std"))]
+@@ -84,7 +84,9 @@ pub(crate) fn update_pair_soft_rigid(
+         soft_first,
+         (sb, mesh, soft_co),
+         other_co,
++        bodies,
+         reach,
++        ctx.dt,
+     );
+     if soft.patch.is_some() || !soft.vertices.is_empty() {
+         rigid.soft = Some(soft);
+@@ -100,10 +102,14 @@ fn detect_rigid_vertices(
+     soft_first: bool,
+     (sb, mesh, soft_co): (&SoftBody, &SoftCollisionMesh, &Collider),
+     other_co: &Collider,
++    bodies: &RigidBodySet,
      reach: Real,
++    dt: Real,
  ) {
      let previous = core::mem::take(out);
 -    let shape = other_co.shape();
@@ -8012,6 +8110,114 @@ index dbd6ae3..46a89b2 100644
      // A composite rigid collider meets the elements with manifolds of several points already.
      if !shape.is_convex() {
          return;
+@@ -124,6 +130,20 @@ fn detect_rigid_vertices(
+     }
+     candidates.sort_unstable_by_key(|c| c.0);
+     let pose = other_co.position();
++    let other_pose_next = match other_co.parent.and_then(|parent| {
++        bodies
++            .get(parent.handle)
++            .map(|rb| (rb, parent.pos_wrt_parent))
++    }) {
++        Some((rb, pos_wrt_parent)) => match rb.body_type() {
++            RigidBodyType::KinematicPositionBased => rb.pos.next_position * pos_wrt_parent,
++            RigidBodyType::Dynamic | RigidBodyType::KinematicVelocityBased => {
++                rb.predict_position_using_velocity(dt) * pos_wrt_parent
++            }
++            RigidBodyType::Fixed | RigidBodyType::SoftFrame => *pose,
++        },
++        None => *pose,
++    };
+     let skins = soft_co.contact_skin() + other_co.contact_skin();
+     // A manifold's force direction on the surface (the mesh's elements and a convex shape
+     // have no part pose, so the normal is in the first collider's frame).
+@@ -147,19 +167,67 @@ fn detect_rigid_vertices(
+         let delta = local - proj.point;
+         let len = delta.length();
+         // On the boundary itself the direction is undefined: the element's manifold holds it.
+-        if len <= 1.0e-6 {
+-            continue;
+-        }
+-        let (local_dir, separation) = if proj.is_inside {
+-            (-delta / len, -len)
++        let mut contact = if len > 1.0e-6 {
++            let (local_dir, separation) = if proj.is_inside {
++                (-delta / len, -len)
++            } else {
++                (delta / len, len)
++            };
++            let dist = separation - skins;
++            let dir = pose.rotation * local_dir;
++            if dist < reach && (proj.is_inside || mesh.vertex_exposed(sb, vertex, dir)) {
++                Some((proj.point, local_dir, dist))
++            } else {
++                None
++            }
+         } else {
+-            (delta / len, len)
++            None
+         };
+-        let dist = separation - skins;
+-        let dir = pose.rotation * local_dir;
+-        if dist >= reach || !mesh.vertex_exposed(sb, vertex, dir) {
+-            continue;
++        // Unexposed vertices (e.g. a slanted cloth hem whipping inward) can still penetrate a
++        // convex rigid collider within a single step because element manifolds only weight the
++        // closest vertex. Admit a supporting tangent plane when the predicted end-of-step path
++        // enters the inner half of the contact skin or hits the rigid shape.
++        if contact.is_none() && dt > 0.0 {
++            let point_next = point + mesh.vertex_velocity(sb, vertex as usize) * dt;
++            let local_next = other_pose_next.inverse_transform_point(point_next);
++            let proj_next = shape.project_local_point(local_next, false);
++            let delta_next = local_next - proj_next.point;
++            let len_next = delta_next.length();
++            if len_next > 1.0e-6 {
++                let (local_dir_next, separation_next) = if proj_next.is_inside {
++                    (-delta_next / len_next, -len_next)
++                } else {
++                    (delta_next / len_next, len_next)
++                };
++                if separation_next <= 0.5 * skins {
++                    let dist = (local - proj_next.point).dot(local_dir_next) - skins;
++                    if dist < reach {
++                        contact = Some((proj_next.point, local_dir_next, dist));
++                    }
++                }
++            }
++            if contact.is_none() {
++                let step = local_next - local;
++                if step.length_squared() > 1.0e-12 {
++                    let ray = Ray::new(local, step);
++                    if let Some(hit) = shape.cast_local_ray_and_get_normal(&ray, 1.0, false) {
++                        let n_len = hit.normal.length();
++                        if n_len > 1.0e-6 && hit.normal.is_finite() {
++                            let local_dir_hit = hit.normal / n_len;
++                            let local_point_hit = local + step * hit.time_of_impact;
++                            let dist = (local - local_point_hit).dot(local_dir_hit) - skins;
++                            if dist < reach {
++                                contact = Some((local_point_hit, local_dir_hit, dist));
++                            }
++                        }
++                    }
++                }
++            }
+         }
++        let Some((local_point, local_dir, dist)) = contact else {
++            continue;
++        };
++        let dir = pose.rotation * local_dir;
+         // An incident element's contact must agree with the direction: inside a polyhedral
+         // shape, the feature closest to the vertex can be another face than the one it met.
+         let Some((manifold, alignment)) = group
+@@ -182,7 +250,7 @@ fn detect_rigid_vertices(
+         out.push(SoftRigidVertexContact {
+             vertex,
+             manifold,
+-            local_point: proj.point,
++            local_point,
+             local_dir,
+             dist,
+             impulse,
 diff --git a/src/geometry/narrow_phase/soft_contacts/soft_contacts_vertex_pass.rs b/src/geometry/narrow_phase/soft_contacts/soft_contacts_vertex_pass.rs
 index b96059b..3c3f2c8 100644
 --- a/src/geometry/narrow_phase/soft_contacts/soft_contacts_vertex_pass.rs

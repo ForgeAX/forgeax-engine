@@ -12,15 +12,12 @@ import {
   type RenderTarget,
   type RenderTargetTextureSource,
 } from '@forgeax/engine-render';
-import {
-  encodeRenderPublication,
-  RENDER_WORLD_COMPONENTS,
-  type RenderPublication,
-} from '@forgeax/engine-render/internal';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { KernelCompatPublicationReceiver } from '../kernel-compat-publication';
+import { encodeRenderPublication, RENDER_WORLD_COMPONENTS } from '../publication/index';
+import type { RenderPublication } from '../publication/record';
 
 function basePacket(overrides: Partial<RenderPublication>): RenderPublication {
   return {

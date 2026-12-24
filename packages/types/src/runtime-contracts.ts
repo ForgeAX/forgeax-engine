@@ -173,7 +173,8 @@ const IMAGE_FACT_KEYS = [
   'multisampled',
   'storageFormat',
 ] as const;
-const RESOURCE_FACT_KEYS = ['resourceAccess', ...IMAGE_FACT_KEYS, 'samplerType'] as const;
+const RESOURCE_FACT_KEYS = /* @__PURE__ */ (() =>
+  ['resourceAccess', ...IMAGE_FACT_KEYS, 'samplerType'] as const)();
 
 function isReflectionResourceMetadataValid(global: Record<string, unknown>): boolean {
   for (const [key, allowed] of Object.entries(REFLECTION_RESOURCE_ENUMS)) {
@@ -902,8 +903,6 @@ export const SHADER_BUILTIN_ROLES = [
   'tonemap',
   'motionBlur',
   'taaResolve',
-  'spriteLit',
-  'sprite',
   'iblEquirect',
   'iblIrradiance',
   'iblPrefilter',

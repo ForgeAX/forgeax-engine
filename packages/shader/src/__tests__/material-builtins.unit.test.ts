@@ -17,11 +17,10 @@ const builtinSources = [
   'material/standard-surface-maps.wgsl',
   'standard-displacement.wgsl',
   'unlit.wgsl',
-  'sprite.wgsl',
   'msdf-text.wgsl',
 ] as const;
 
-const kinds: readonly BuiltinMaterialKind[] = ['standard', 'unlit', 'sprite'];
+const kinds: readonly BuiltinMaterialKind[] = ['standard', 'unlit'];
 
 function source(file: string): string {
   return readFileSync(fileURLToPath(new URL(`../${file}`, import.meta.url)), 'utf8');

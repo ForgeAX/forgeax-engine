@@ -1,5 +1,4 @@
 import * as THREE from '@forgeax/engine/three';
-import type { Renderer } from '@forgeax/engine-render';
 import { decodeImage, toRgba8 } from '@forgeax/engine-rhi-debug';
 import { expect } from 'vitest';
 
@@ -70,17 +69,24 @@ export async function verifyHookedMaterial(renderer: THREE.WebGPURenderer) {
     throw new Error('scene did not present');
   };
   const pixels = async () => {
-    const native = (Reflect.get(renderer, 'runtime') as { readonly native: Renderer }).native;
-    const requested = native.requestObservation?.(['final-display']);
-    if (requested === undefined) throw new Error('missing native output observation');
-    value(requested);
     await draw();
-    const frame = THREE.readThreeFrame(renderer);
-    if (frame === undefined) throw new Error('missing frame');
-    const capture = value(await frame.observe({ include: ['final-display'] }));
-    const image = capture.observations?.find((entry) => entry.domain === 'final-display');
-    if (image === undefined) throw new Error('missing display pixels');
-    const rgba = toRgba8(decodeImage(image.bytes, image.metadata).unwrap());
+    const directHost = Reflect.get(renderer, 'directHost') as
+      | {
+          readbackLastDisplay(): Promise<
+            { pixels: Uint8Array; width: number; height: number; format: string } | undefined
+          >;
+        }
+      | undefined;
+    const rb = await directHost?.readbackLastDisplay();
+    if (rb === undefined) throw new Error('missing display pixels');
+    const rgba = toRgba8(
+      decodeImage(rb.pixels, {
+        width: rb.width,
+        height: rb.height,
+        format: rb.format as 'rgba8unorm' | 'bgra8unorm',
+        bytesPerRow: rb.width * 4,
+      }).unwrap(),
+    );
     return (column: number, row: number) =>
       Array.from(rgba.subarray((row * SIZE + column) * 4, (row * SIZE + column) * 4 + 3));
   };

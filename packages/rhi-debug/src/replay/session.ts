@@ -160,12 +160,6 @@ export async function openReplay(
   tape: Tape,
   backendOrDevice: ReplayBackend | GPUDevice,
 ): Promise<Result<ReplaySession, RhiDebugError>> {
-  if (tape.header.formatVersion !== 7) {
-    return debugFailure('tape-version-unsupported', {
-      foundVersion: tape.header.formatVersion,
-      expectedVersion: 7,
-    });
-  }
   const backend = resolveReplayBackend(backendOrDevice);
   const capabilityFailure = await checkCapabilities(tape, backend.device);
   if (capabilityFailure !== undefined) return err(capabilityFailure);

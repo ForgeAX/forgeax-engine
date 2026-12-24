@@ -1,3 +1,9 @@
+import type { KernelStandardFrameInput } from '@forgeax/engine-shader/kernel-srp';
+import {
+  BACKGROUND_CUBE_UBO_FLOATS,
+  encodeStandardViewRenderFlags,
+  packBackgroundCubeUniform,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   cameraPropagatesSceneAlpha,
@@ -14,12 +20,6 @@ import {
   WGSL_KERNEL_TONEMAP_LINEAR_LDR,
   WGSL_KERNEL_TONEMAP_OUTPUT,
 } from '../pipeline/shaders.js';
-import {
-  BACKGROUND_CUBE_UBO_FLOATS,
-  encodeStandardViewRenderFlags,
-  packBackgroundCubeUniform,
-} from '../pipeline/standard-renderer-helpers.js';
-import type { KernelStandardFrameInput } from '../pipeline/types.js';
 
 function makeMinimalFrameInput(
   overrides: Partial<Omit<KernelStandardFrameInput, 'objects'>> = {},
@@ -107,7 +107,12 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
 
     const combined = encodeStandardViewRenderFlags(
       makeMinimalFrameInput({
-        camera: { position: [0, 0, 5], viewProj: new Float32Array(16), fogStartsAtMirror: true },
+        camera: {
+          position: [0, 0, 5],
+          projection: 'perspective',
+          viewProj: new Float32Array(16),
+          fogStartsAtMirror: true,
+        },
       }),
       {
         type: 'directional',
@@ -187,9 +192,7 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
       expect(wgsl).toContain('struct StandardOutputV2Params');
       expect(wgsl).toContain('if (output.bloom.w == 0.0) { return gradeScene(scene.rgb, bloom); }');
       expect(wgsl).toContain('if (output.bloom.w != 0.0) {');
-      expect(wgsl).toContain(
-        'return vec4<f32>(clamp(encoded.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);',
-      );
+      expect(wgsl).toContain('return vec4<f32>(saturate(encoded.rgb) * alpha, alpha);');
       expect(wgsl).toContain('if (output.policy.y != 0u) { return vec4<f32>(linear, alpha); }');
       expect(wgsl).not.toContain('u_out.grain_meta.w');
       expect(wgsl).not.toContain('u_out.barrel_meta.w');

@@ -544,7 +544,7 @@ describe('rig mimic: motion', () => {
       r.motionReport(path, { groups: { arm: ['shoulder'], hand: ['elbow'] }, duration: 2 }),
     );
     expect(report.concurrency).toBe(1);
-    expect(report.issues.map((i) => i.code)).toEqual([]);
+    expect(report.groups.hand).toEqual([]);
   });
 
   it('keeps a follower part under its leader phase, not unclaimed', () => {

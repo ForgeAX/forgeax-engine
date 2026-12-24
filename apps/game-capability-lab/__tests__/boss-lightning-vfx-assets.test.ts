@@ -57,7 +57,7 @@ describe('game-default Boss Lightning suite', () => {
 
   it('keeps the closed renderer-kind set without fallback', () => {
     const kinds = new Set(effect('boss-lightning-suite.pack.json').value.emitters.flatMap((entry) => entry.renderers.map((renderer) => renderer.kind)));
-    expect([...kinds].sort()).toEqual(['beam', 'billboard', 'mesh', 'ribbon', 'trail']);
+    expect([...kinds].sort()).toEqual(['billboard', 'mesh', 'ribbon', 'trail']);
   });
 
   it('closes every Boss Lightning renderer material through Pack identity', () => {

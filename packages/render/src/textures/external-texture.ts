@@ -1,35 +1,84 @@
-import type { RenderTextureSourceToken } from '@forgeax/engine-types';
-import type { RenderError } from '../errors/render';
+import {
+  type CanvasTextureSource,
+  type ExternalTextureInput,
+  type ExternalTextureKind,
+  type ExternalTextureSource,
+  isCanvasTextureSource,
+  isExternalTextureSource,
+  isRenderTextureSourceToken,
+  type KernelCanvasTextureState,
+  type RenderError,
+  registerCanvasTextureSlot,
+  renderTextureSourceKey,
+  unregisterCanvasTextureSlot,
+} from '@forgeax/engine-render-kernel';
+import { uuidv7 } from 'uuidv7';
 import type { RenderResult } from '../render-contract';
-import { isRenderTextureSourceToken } from './source-token';
 
-/**
- * One external-source concept; the kind is the only difference. A
- * `gpu-texture` is a caller-owned GPUTexture created on
- * `renderer.nativeDevice()`; a `video` source is re-imported by the renderer
- * every frame.
- */
-export type ExternalTextureInput =
-  | { readonly kind: 'gpu-texture'; readonly texture: GPUTexture }
-  | { readonly kind: 'video'; readonly source: HTMLVideoElement | VideoFrame };
+export {
+  type CanvasTextureSource,
+  type ExternalTextureInput,
+  type ExternalTextureKind,
+  type ExternalTextureSource,
+  isCanvasTextureSource,
+  isExternalTextureSource,
+  isRenderTextureSourceToken,
+  renderTextureSourceKey,
+};
 
-export type ExternalTextureKind = ExternalTextureInput['kind'];
-
-/** Copyable runtime reference; only its importing Renderer may resolve it. */
-export interface ExternalTextureSource extends RenderTextureSourceToken {
-  readonly source: 'external';
-}
-
-/** Renderer-local handle returned by `renderer.importTexture`. */
 export interface ExternalTexture {
   readonly source: ExternalTextureSource;
   readonly kind: ExternalTextureKind;
-  /** Swap the input in place; every material referencing `source` rebinds next frame. */
   replace(input: ExternalTextureInput): Promise<RenderResult<void, RenderError>>;
-  /** Drops renderer state. The caller's GPUTexture, video element, or VideoFrame is never destroyed. */
   release(): RenderResult<void, RenderError>;
 }
-
-export function isExternalTextureSource(source: unknown): source is ExternalTextureSource {
-  return isRenderTextureSourceToken(source) && source.source === 'external';
+const CANVAS_SLOT = 1;
+export class CanvasTexture {
+  readonly source: CanvasTextureSource;
+  private readonly slot: { state: KernelCanvasTextureState | undefined };
+  constructor(
+    canvas: HTMLCanvasElement | OffscreenCanvas,
+    options: { readonly flipY?: boolean; readonly snapshot?: boolean } = {},
+  ) {
+    const state: KernelCanvasTextureState = {
+      canvas,
+      flipY: options.flipY ?? true,
+      version: 1,
+      lifetime: new AbortController(),
+    };
+    if (options.snapshot) state.snapshot = snapshotCanvas(state);
+    this.slot = { state };
+    this.source = Object.freeze({
+      kind: 'render-texture-source',
+      source: 'canvas',
+      owner: uuidv7(),
+      id: CANVAS_SLOT,
+    });
+    registerCanvasTextureSlot(this.source.owner, this.slot);
+  }
+  update(): void {
+    const state = this.slot.state;
+    if (state === undefined) return;
+    if (state.snapshot !== undefined) {
+      const next = snapshotCanvas(state);
+      state.snapshot.frame.close();
+      state.snapshot = next;
+    }
+    state.version++;
+  }
+  dispose(): void {
+    const state = this.slot.state;
+    if (state === undefined) return;
+    this.slot.state = undefined;
+    unregisterCanvasTextureSlot(this.source.owner);
+    state.lifetime.abort();
+    state.snapshot?.frame.close();
+    state.snapshot = undefined;
+  }
+}
+function snapshotCanvas(
+  state: KernelCanvasTextureState,
+): NonNullable<KernelCanvasTextureState['snapshot']> {
+  const frame = new VideoFrame(state.canvas, { timestamp: state.version, alpha: 'keep' });
+  return { frame, width: frame.displayWidth, height: frame.displayHeight };
 }

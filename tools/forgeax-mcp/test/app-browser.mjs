@@ -56,6 +56,7 @@ const stopStartupProfile = async () => {
 let hostAdmissions = 0;
 let documentRequests = 0;
 let replacingBackend = false;
+let retiringSessionTransport = false;
 const backendStarts = [];
 const backendTimingLines = new Map();
 let replacementStartedAt;
@@ -248,7 +249,7 @@ try {
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('framedetached', frame => records.push({ frameDetached: frame.url().split('?')[0], at: Date.now() }));
   page.on('console', (message) => {
-    if (message.type() === 'error' && !(replacingBackend && message.text().includes('Host connection failed:')))
+    if (message.type() === 'error' && !((replacingBackend || retiringSessionTransport) && message.text().includes('Host connection failed:')))
       consoleErrors.push(message.text());
     if (message.type() === 'error' || message.text().includes('stage:') || message.text().includes('[forgeax.play]'))
       records.push({ console: message.text().slice(0, 16000) });
@@ -479,16 +480,22 @@ try {
   assert.equal(await preparingPlay.getAttribute('srcdoc'), null, 'The adopted Stop probe holds document delivery');
   // The published target is adopted: its owner retains presentation through
   // initial readiness before native cleanup, within the existing workspace bound.
+  await assertNoRuntimeFailure(view.frameLocator('iframe[data-forgeax-project-document]'), 'Preview before adopted Play cancellation', errors, consoleErrors);
   const preparingStopStarted = performance.now();
-  await view.locator('button[data-action="scene.stop"]').click();
-  await view.locator('button[data-action="scene.game"]').waitFor();
-  assert.equal(await view.locator('iframe[data-forgeax-project-document]').isVisible(), false,
-    'Preview rendering must stay paused while adopted Play startup is draining');
-  await preparingPlay.waitFor({ state: 'detached', ...playSessionTimeout });
-  records.push({ adoptedStopMs: Math.round(performance.now() - preparingStopStarted) });
-  await view.locator('button[data-action="scene.play"]').waitFor(playSessionTimeout);
-  await page.getByRole('button', { name: 'Reopen View', exact: true }).click();
-  await page.locator('#opened').filter({ hasText: 'http' }).waitFor();
+  retiringSessionTransport = true;
+  try {
+    await view.locator('button[data-action="scene.stop"]').click();
+    await view.locator('button[data-action="scene.game"]').waitFor();
+    assert.equal(await view.locator('iframe[data-forgeax-project-document]').isVisible(), false,
+      'Preview rendering must stay paused while adopted Play startup is draining');
+    await preparingPlay.waitFor({ state: 'detached', ...playSessionTimeout });
+    records.push({ adoptedStopMs: Math.round(performance.now() - preparingStopStarted) });
+    await view.locator('button[data-action="scene.play"]').waitFor(playSessionTimeout);
+    await page.getByRole('button', { name: 'Reopen View', exact: true }).click();
+    await page.locator('#opened').filter({ hasText: 'http' }).waitFor();
+  } finally {
+    retiringSessionTransport = false;
+  }
   assert.equal(await view.locator('iframe[data-forgeax-project-document]').getAttribute('data-forgeax-project-document'), targetId,
     'reopening the same View must retain the existing document and Engine target');
   const previousTargetId = targetId;

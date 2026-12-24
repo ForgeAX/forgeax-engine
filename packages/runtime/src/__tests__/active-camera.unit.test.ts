@@ -28,17 +28,22 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { Camera } from '@forgeax/engine-render';
+import { extractWorldViewToKernel } from '@forgeax/engine-render/kernel';
 import { Transform } from '@forgeax/engine-scene';
 import { ShaderRegistry, type ShaderRegistryDevice } from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
-import { prepareExtractContext } from '../../../render/src/render-system-extract';
-import { extractFrame } from '../../../render/src/render-system-extract-tail';
 import {
   ACTIVE_CAMERA_KEY,
   getActiveCamera,
   selectActiveCameraIndex,
   setActiveCamera,
 } from '../../../render/src/systems/active-camera';
+import {
+  applyReceivedScene,
+  createReceivedReplica,
+  decodeRenderPublication,
+} from '../publication/index';
+import { createRenderPublisher } from '../publication/record';
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
@@ -155,9 +160,10 @@ describe('w7 — extractFrame ActiveCamera selection', () => {
     const assets = makeAssets();
     spawnCamera(world, 1.0);
     spawnCamera(world, 2.0);
-    const frame = extractFrame(world, prepareExtractContext(world, { assets }));
+    void assets;
+    const view = extractWorldViewToKernel(world, { width: 100, height: 100 });
     // No selection -> the first display camera remains the display authority.
-    expect(frame.cameras.length).toBe(1);
+    expect(view.camera.fov).toBeCloseTo(1.0, 5);
   });
 
   it('(1) ActiveCamera pointing at 2nd camera -> only that camera surfaces', () => {
@@ -166,10 +172,10 @@ describe('w7 — extractFrame ActiveCamera selection', () => {
     spawnCamera(world, 1.0);
     const cam2 = spawnCamera(world, 2.0);
     setActiveCamera(world, cam2);
-    const frame = extractFrame(world, prepareExtractContext(world, { assets }));
+    void assets;
+    const view = extractWorldViewToKernel(world, { width: 100, height: 100 });
     // Active camera resolved -> sole snapshot (no multi-camera diagnostic).
-    expect(frame.cameras.length).toBe(1);
-    expect(frame.cameras[0]?.fov).toBeCloseTo(2.0, 5);
+    expect(view.camera.fov).toBeCloseTo(2.0, 5);
   });
 
   it('(3) ActiveCamera pointing at non-existent entity -> fallback to first display camera', () => {
@@ -178,9 +184,10 @@ describe('w7 — extractFrame ActiveCamera selection', () => {
     spawnCamera(world, 1.0);
     spawnCamera(world, 2.0);
     setActiveCamera(world, 999999);
-    const frame = extractFrame(world, prepareExtractContext(world, { assets }));
+    void assets;
+    const view = extractWorldViewToKernel(world, { width: 100, height: 100 });
     // Unresolvable -> behave as if no ActiveCamera.
-    expect(frame.cameras.length).toBe(1);
+    expect(view.camera.fov).toBeCloseTo(1.0, 5);
   });
 
   it('(4) single camera + ActiveCamera pointing at it -> behavior unchanged (one camera)', () => {
@@ -188,17 +195,64 @@ describe('w7 — extractFrame ActiveCamera selection', () => {
     const assets = makeAssets();
     const cam = spawnCamera(world, 1.5);
     setActiveCamera(world, cam);
-    const frame = extractFrame(world, prepareExtractContext(world, { assets }));
-    expect(frame.cameras.length).toBe(1);
-    expect(frame.cameras[0]?.fov).toBeCloseTo(1.5, 5);
+    void assets;
+    const view = extractWorldViewToKernel(world, { width: 100, height: 100 });
+    expect(view.camera.fov).toBeCloseTo(1.5, 5);
   });
 
   it('(4-regression) single camera + NO ActiveCamera -> one camera (backward compat)', () => {
     const world = new World();
     const assets = makeAssets();
     spawnCamera(world, 0.9);
-    const frame = extractFrame(world, prepareExtractContext(world, { assets }));
-    expect(frame.cameras.length).toBe(1);
-    expect(frame.cameras[0]?.fov).toBeCloseTo(0.9, 5);
+    void assets;
+    const view = extractWorldViewToKernel(world, { width: 100, height: 100 });
+    expect(view.camera.fov).toBeCloseTo(0.9, 5);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Layer C — worker publication round-trip preserves ActiveCamera.viewEntity
+// ═══════════════════════════════════════════════════════════════════════════════
+
+describe('w7 — ActiveCamera.viewEntity publication round-trip', () => {
+  it('publishes, decodes, and remaps both entity and viewEntity onto the received World', () => {
+    const sourceWorld = new World();
+    const assets = makeAssets();
+    const gameCamera = spawnCamera(sourceWorld, 0.8);
+    const observerCamera = spawnCamera(sourceWorld, 1.1);
+    setActiveCamera(sourceWorld, observerCamera, gameCamera);
+
+    const publisher = createRenderPublisher(sourceWorld, assets, {
+      worldId: 'test-world',
+      generation: 1,
+    });
+    try {
+      const candidate = publisher.prepare(0).unwrap();
+      expect(candidate.packet.metadata.activeCamera).toEqual({
+        entity: Number(observerCamera),
+        viewEntity: Number(gameCamera),
+      });
+      const decoded = decodeRenderPublication(candidate.message).unwrap();
+      expect(decoded.metadata.activeCamera).toEqual({
+        entity: Number(observerCamera),
+        viewEntity: Number(gameCamera),
+      });
+
+      const receivedWorld = new World();
+      const replica = createReceivedReplica(receivedWorld);
+      applyReceivedScene(receivedWorld, replica, decoded, () => false).unwrap();
+
+      const localObserver = replica.entity(Number(observerCamera));
+      const localGame = replica.entity(Number(gameCamera));
+      expect(localObserver).toBeDefined();
+      expect(localGame).toBeDefined();
+      expect(getActiveCamera(receivedWorld)).toEqual({
+        entity: localObserver,
+        viewEntity: localGame,
+      });
+      candidate.accept();
+    } finally {
+      publisher.dispose();
+    }
   });
 });

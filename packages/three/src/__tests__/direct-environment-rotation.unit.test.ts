@@ -4,10 +4,6 @@ import {
 } from '@forgeax/engine-render-kernel/native';
 import { describe, expect, it } from 'vitest';
 import {
-  extractDirectBackgroundInfo,
-  extractDirectEnvironmentTexture,
-} from '../direct/direct-camera-env';
-import {
   CubeTexture,
   DataTexture,
   EquirectangularReflectionMapping,
@@ -27,6 +23,10 @@ import {
   Vector3,
   WebGPURenderer,
 } from '../index';
+import {
+  extractDirectBackgroundInfo,
+  extractDirectEnvironmentTexture,
+} from '../scene/thin-scene-sync';
 
 function makeAzimuthEquirect(): DataTexture {
   const w = 64;

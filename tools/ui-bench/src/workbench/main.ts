@@ -1,4 +1,5 @@
 import './styles.css';
+import { ATLAS_SECTIONS, toSpecimenBenchCase } from '../catalog/atlas.ts';
 import {
   ATLAS_PAGES,
   type AtlasDimension,
@@ -61,11 +62,18 @@ import {
   renderHotspotsList,
   renderMetricsGrid,
 } from './panels.ts';
+import {
+  hidePixelLoupe,
+  isPixelLoupeEnabled,
+  onPixelLoupeChange,
+  setPixelLoupeEnabled,
+  showPixelLoupe,
+} from './pixel-loupe.ts';
 import { SandboxController } from './sandbox-view.ts';
 import { getThemePreference, setThemePreference, type ThemePreference } from './theme.ts';
 
 type WorkspaceId = 'atlas' | 'matrix' | 'devices' | 'sandbox' | 'stress' | 'radar';
-type StressViewMode = 'split' | 'curtain' | 'onion' | 'pixel' | 'geometry' | 'hit';
+type StressViewMode = 'split' | 'curtain' | 'onion' | 'pixel' | 'noise' | 'geometry' | 'hit';
 
 interface StudioState {
   workspace: WorkspaceId;
@@ -90,7 +98,7 @@ interface StudioState {
 
 function stripPixelDiffHeatmap(stats: CaseRunReport['pixelDiff']): CaseRunReport['pixelDiff'] {
   if (stats === null) return null;
-  const { heatmapRgba: _discarded, ...rest } = stats;
+  const { heatmapRgba: _discardedHeat, noiseRgba: _discardedNoise, ...rest } = stats;
   return rest;
 }
 
@@ -98,6 +106,7 @@ function stripReportPixelBuffers(report: CaseRunReport): CaseRunReport {
   return {
     ...report,
     blitzPixels: null,
+    browserPixels: null,
     pixelDiff: stripPixelDiffHeatmap(report.pixelDiff),
     blitzParityDiff: stripPixelDiffHeatmap(report.blitzParityDiff),
   };
@@ -117,17 +126,66 @@ let stressRunToken = 0;
 const firstStressId =
   ALL_BENCH_CASES.find((c) => c.category === 'scenario')?.id ?? ALL_BENCH_CASES[0]?.id ?? '';
 
+function getFirstSidebarAtlasPageId(): string {
+  for (const sec of ATLAS_SECTIONS) {
+    const first = ATLAS_PAGES.find((p) => p.section === sec.id);
+    if (first !== undefined) return first.id;
+  }
+  return ATLAS_PAGES[0]?.id ?? '';
+}
+
+const VALID_WORKSPACES = new Set<string>(['atlas', 'matrix', 'devices', 'sandbox', 'stress', 'radar']);
+const VALID_ATLAS_MODES = new Set<string>(['split', 'curtain', 'heatmap', 'noise']);
+const VALID_ATLAS_DIMS = new Set<string>(['all', 'html', 'css']);
+const VALID_STRESS_VIEWS = new Set<string>([
+  'split',
+  'curtain',
+  'onion',
+  'pixel',
+  'noise',
+  'geometry',
+  'hit',
+]);
+
+function readInitialUrlHash(): {
+  readonly workspace: WorkspaceId;
+  readonly atlasPageId: string;
+  readonly atlasMode: AtlasCompareMode;
+  readonly atlasDim: 'all' | AtlasDimension;
+  readonly selectedCaseId: string;
+  readonly stressView: StressViewMode;
+} {
+  const raw = window.location.hash.replace(/^#/, '');
+  const params = new URLSearchParams(raw);
+  const ws = params.get('ws') ?? '';
+  const page = params.get('page') ?? '';
+  const amode = params.get('amode') ?? '';
+  const adim = params.get('adim') ?? '';
+  const scase = params.get('case') ?? '';
+  const sview = params.get('view') ?? '';
+  return {
+    workspace: VALID_WORKSPACES.has(ws) ? (ws as WorkspaceId) : 'atlas',
+    atlasPageId: ATLAS_PAGES.some((p) => p.id === page) ? page : getFirstSidebarAtlasPageId(),
+    atlasMode: VALID_ATLAS_MODES.has(amode) ? (amode as AtlasCompareMode) : 'split',
+    atlasDim: VALID_ATLAS_DIMS.has(adim) ? (adim as 'all' | AtlasDimension) : 'all',
+    selectedCaseId: ALL_BENCH_CASES.some((c) => c.id === scase) ? scase : firstStressId,
+    stressView: VALID_STRESS_VIEWS.has(sview) ? (sview as StressViewMode) : 'split',
+  };
+}
+
+const initialUrlState = readInitialUrlHash();
+
 const state: StudioState = {
-  workspace: 'atlas',
-  atlasPageId: ATLAS_PAGES.find((p) => p.id === 'tag-img')?.id ?? ATLAS_PAGES[0]?.id ?? 'tag-img',
-  atlasDim: 'all',
+  workspace: initialUrlState.workspace,
+  atlasPageId: initialUrlState.atlasPageId,
+  atlasDim: initialUrlState.atlasDim,
   atlasSearch: '',
-  atlasMode: 'split',
+  atlasMode: initialUrlState.atlasMode,
   mutation: DEFAULT_STYLE_MUTATION,
   stressFilter: 'all',
   stressSearch: '',
-  selectedCaseId: firstStressId,
-  stressView: 'split',
+  selectedCaseId: initialUrlState.selectedCaseId,
+  stressView: initialUrlState.stressView,
   comparePct: 50,
   radarSeverity: 'all',
   activeToggles: new Set(),
@@ -159,6 +217,7 @@ const els = {
   pipelineTabs: requireEl<HTMLDivElement>('wb-pipeline-tabs'),
   themeTabs: requireEl<HTMLDivElement>('wb-theme-tabs'),
   langTabs: requireEl<HTMLDivElement>('wb-lang-tabs'),
+  loupeBtn: requireEl<HTMLButtonElement>('wb-loupe-btn'),
   dprLbl: requireEl<HTMLElement>('wb-dpr-lbl'),
   wsAtlas: requireEl<HTMLDivElement>('ws-atlas'),
   wsMatrix: requireEl<HTMLDivElement>('ws-matrix'),
@@ -281,6 +340,7 @@ function syncStressStaticLabels(): void {
     curtain: uiText('stressViewCurtain'),
     onion: uiText('stressViewOnion'),
     pixel: uiText('stressViewPixel'),
+    noise: uiText('stressViewNoise'),
     geometry: uiText('stressViewGeom'),
     hit: uiText('stressViewHit'),
   };
@@ -334,6 +394,21 @@ function syncPipelineStatusBadge(): void {
   }
 }
 
+function syncLoupeButton(): void {
+  const enabled = isPixelLoupeEnabled();
+  els.loupeBtn.textContent = tx('Loupe', '放大镜');
+  els.loupeBtn.classList.toggle('active', enabled);
+  els.loupeBtn.setAttribute('aria-pressed', String(enabled));
+  els.loupeBtn.title = tx(
+    enabled
+      ? 'Pixel Loupe ON · Click to disable (hold Alt for momentary peek)'
+      : 'Pixel Loupe OFF · Click to enable hover magnifier (or hold Alt to peek)',
+    enabled
+      ? '像素放大镜已开启 · 点击关闭（关闭时按住 Alt 可临时预览）'
+      : '像素放大镜已关闭 · 点击开启悬停放大镜（或按住 Alt 临时预览）',
+  );
+}
+
 function syncChromeLabels(): void {
   const htmlCount = ATLAS_PAGES.filter((p) => p.dimension === 'html').length;
   const cssCount = ATLAS_PAGES.filter((p) => p.dimension === 'css').length;
@@ -371,6 +446,7 @@ function syncChromeLabels(): void {
   if (modeBtns[0]) modeBtns[0].textContent = uiText('sideBySide');
   if (modeBtns[1]) modeBtns[1].textContent = uiText('curtain');
   if (modeBtns[2]) modeBtns[2].textContent = uiText('heatmap');
+  if (modeBtns[3]) modeBtns[3].textContent = uiText('noiseDiff');
 
   const themePref = getThemePreference();
   for (const b of els.themeTabs.querySelectorAll('button')) {
@@ -386,6 +462,7 @@ function syncChromeLabels(): void {
     b.classList.toggle('active', b.getAttribute('data-lang') === loc);
   }
 
+  syncLoupeButton();
   syncStressStaticLabels();
   sandboxController.refreshLabels(els.sandboxHost);
 }
@@ -435,9 +512,27 @@ function disposeInactiveWorkspaces(activeWs: WorkspaceId): void {
   }
 }
 
+function syncUrlHash(): void {
+  const params = new URLSearchParams();
+  params.set('ws', state.workspace);
+  if (state.workspace === 'atlas') {
+    params.set('page', state.atlasPageId);
+    if (state.atlasMode !== 'split') params.set('amode', state.atlasMode);
+    if (state.atlasDim !== 'all') params.set('adim', state.atlasDim);
+  } else if (state.workspace === 'stress') {
+    params.set('case', state.selectedCaseId);
+    if (state.stressView !== 'split') params.set('view', state.stressView);
+  }
+  const nextHash = `#${params.toString()}`;
+  if (window.location.hash !== nextHash) {
+    history.replaceState(null, '', nextHash);
+  }
+}
+
 function switchWorkspace(ws: WorkspaceId): void {
   disposeInactiveWorkspaces(ws);
   state.workspace = ws;
+  syncUrlHash();
   els.wsAtlas.hidden = ws !== 'atlas';
   els.wsMatrix.hidden = ws !== 'matrix';
   els.wsDevices.hidden = ws !== 'devices';
@@ -470,6 +565,7 @@ function switchWorkspace(ws: WorkspaceId): void {
 function openSpecimenInSandbox(specimen: AtlasSpecimen): void {
   disposeInactiveWorkspaces('sandbox');
   state.workspace = 'sandbox';
+  syncUrlHash();
   els.wsAtlas.hidden = true;
   els.wsMatrix.hidden = true;
   els.wsDevices.hidden = true;
@@ -492,11 +588,17 @@ function openSpecimenInSandbox(specimen: AtlasSpecimen): void {
 
 function selectAtlasPage(pageId: string): void {
   state.atlasPageId = pageId;
+  syncUrlHash();
   els.atlasScrollHost.scrollTop = 0;
   void refreshAtlasPage();
 }
 
-async function refreshAtlasPage(): Promise<void> {
+function recordAtlasReport(report: CaseRunReport): void {
+  state.reports.set(report.caseId, stripReportPixelBuffers(report));
+  refreshRadarAndKpis();
+}
+
+async function refreshAtlasPage(focusSpecimenId?: string): Promise<void> {
   renderAtlasRail(
     els.atlasNavList,
     ATLAS_PAGES,
@@ -527,7 +629,8 @@ async function refreshAtlasPage(): Promise<void> {
     currentDpr(),
     state.atlasMode,
     state.mutation,
-    { onOpenInSandbox: openSpecimenInSandbox },
+    { onOpenInSandbox: openSpecimenInSandbox, onReport: recordAtlasReport },
+    focusSpecimenId,
   );
 }
 
@@ -555,6 +658,7 @@ function renderStressSidebar(): void {
     (caseId) => {
       state.selectedCaseId = caseId;
       state.activeToggles.clear();
+      syncUrlHash();
       void executeStressCase(false);
     },
   );
@@ -583,25 +687,22 @@ function renderStressToggles(benchCase: BenchCase): void {
 function syncStressStageLayout(): void {
   const v = state.stressView;
   const isCompare = v === 'curtain' || v === 'onion';
-  const isOverlay = v === 'pixel' || v === 'geometry' || v === 'hit';
+  const isOverlay = v === 'pixel' || v === 'noise' || v === 'geometry' || v === 'hit';
 
   els.stageGrid.className = `st-stage-grid${isCompare ? ' single' : ''}`;
   els.paneBrowser.hidden = isCompare || isOverlay;
   els.paneBlitz.hidden = isCompare;
   els.paneDiff.hidden = !isOverlay;
   els.paneCompare.hidden = !isCompare;
-  els.compareControls.hidden = !isCompare;
+  els.compareControls.hidden = v !== 'onion';
 
   if (isCompare) {
-    els.sliderLabel.textContent =
-      v === 'curtain'
-        ? tx('Curtain Split', '卷帘分割比例')
-        : tx('ForgeAX UI Opacity', '引擎 UI 叠层不透明度');
+    els.sliderLabel.textContent = tx('ForgeAX UI Opacity', '引擎 UI 叠层不透明度');
     els.compareTitle.textContent =
       v === 'curtain'
         ? tx(
-            'Interactive Curtain Comparator (Grab Handle to Drag!)',
-            '交互式双端卷帘对比器 (左: 浏览器原生 · 右: ForgeAX 引擎 UI)',
+            'Interactive Curtain Wipe (Drag Handle Left/Right · Up/Down)',
+            '画布内直拖卷帘对比（左右拖动分割 · 上下拖动滑块避让）',
           )
         : tx(
             'Onion Skin Blend (ForgeAX UI Layered Over Browser HTML)',
@@ -616,17 +717,23 @@ function syncStressStageLayout(): void {
 }
 
 function applyCompareSlider(): void {
-  els.compareSlider.value = String(Math.round(state.comparePct));
-  els.sliderValue.textContent = `${Math.round(state.comparePct)}%`;
+  const pct = Math.round(state.comparePct);
+  els.compareSlider.value = String(pct);
+  els.sliderValue.textContent = `${pct}%`;
   if (state.stressView === 'curtain') {
     els.compareBlitzSlot.style.opacity = '1';
     els.compareBlitzSlot.style.clipPath = `inset(0 0 0 ${state.comparePct}%)`;
     els.curtainLine.hidden = false;
     els.curtainLine.style.left = `${state.comparePct}%`;
+    els.compareMeta.textContent = tx(
+      `HTML ${pct}% | ${100 - pct}% ForgeAX UI`,
+      `浏览器 ${pct}% | ${100 - pct}% ForgeAX UI`,
+    );
   } else if (state.stressView === 'onion') {
     els.compareBlitzSlot.style.clipPath = '';
     els.compareBlitzSlot.style.opacity = String(state.comparePct / 100);
     els.curtainLine.hidden = true;
+    els.compareMeta.textContent = uiText('grabHandleHint');
   }
 }
 
@@ -645,13 +752,21 @@ function renderStressReport(report: CaseRunReport): void {
   paintBlitzCanvas(els.compareCanvas, report);
 
   const overlayMode: OverlayMode =
-    state.stressView === 'geometry' || state.stressView === 'hit' ? state.stressView : 'pixel';
+    state.stressView === 'geometry' || state.stressView === 'hit' || state.stressView === 'noise'
+      ? state.stressView
+      : 'pixel';
   els.overlayTitle.textContent =
     overlayMode === 'geometry'
       ? tx('Geometry Wireframe Diff (>2px)', 'DOM 几何包围盒线框偏差图 (>2px)')
       : overlayMode === 'hit'
         ? tx('Hit-Test Probe Matrix', '网格点击命中探测偏差图')
-        : uiText('pixelDiffPane');
+        : overlayMode === 'noise'
+          ? uiText('noiseDiffPane')
+          : uiText('pixelDiffPane');
+  els.diffMeta.textContent =
+    overlayMode === 'noise'
+      ? tx('0-Tolerance Noise · Hover to probe dual RGBA', '零容差逐像素噪点 · 悬停查看双端色差')
+      : uiText('hotspotMeta');
   paintDiffOverlay(els.diffCanvas, report, overlayMode);
 
   const backendZh = report.blitzBackend.includes('webgpu')
@@ -775,6 +890,25 @@ async function executeStressCase(runStress: boolean): Promise<void> {
 }
 
 function jumpToDefect(defect: RadarDefect): void {
+  if (defect.atlasTarget !== undefined) {
+    const { pageId, specimenId } = defect.atlasTarget;
+    state.atlasPageId = pageId;
+    state.mutation = DEFAULT_STYLE_MUTATION;
+    disposeInactiveWorkspaces('atlas');
+    state.workspace = 'atlas';
+    syncUrlHash();
+    els.wsAtlas.hidden = false;
+    els.wsMatrix.hidden = true;
+    els.wsDevices.hidden = true;
+    els.wsSandbox.hidden = true;
+    els.wsStress.hidden = true;
+    els.wsRadar.hidden = true;
+    for (const btn of els.workspaceTabs.querySelectorAll('button')) {
+      btn.classList.toggle('active', btn.getAttribute('data-ws') === 'atlas');
+    }
+    void refreshAtlasPage(specimenId);
+    return;
+  }
   state.selectedCaseId = defect.caseId;
   state.activeToggles.clear();
   if (defect.category === 'geometry') state.stressView = 'geometry';
@@ -825,6 +959,40 @@ function refreshRadarAndKpis(): void {
   );
 }
 
+interface SweepEntry {
+  readonly benchCase: BenchCase;
+  readonly runStress: boolean;
+  readonly decorate?: (report: CaseRunReport) => CaseRunReport;
+}
+
+function buildFullSweepEntries(): SweepEntry[] {
+  const entries: SweepEntry[] = ALL_BENCH_CASES.map((benchCase) => ({
+    benchCase,
+    runStress: benchCase.category === 'scenario',
+  }));
+  for (const page of ATLAS_PAGES) {
+    for (const specimen of page.specimens) {
+      const benchCase = toSpecimenBenchCase(page, specimen);
+      const atlasTarget = {
+        pageId: page.id,
+        specimenId: specimen.id,
+        ...(specimen.expectedStatus === 'unsupported' ? { expectedUnsupported: true } : {}),
+      };
+      entries.push({
+        benchCase,
+        runStress: false,
+        decorate: (report) => ({
+          ...report,
+          caseId: `atlas:${page.id}:${specimen.id}`,
+          title: tx(specimen.title, specimen.titleZh),
+          atlasTarget,
+        }),
+      });
+    }
+  }
+  return entries;
+}
+
 async function runFullSweep(): Promise<void> {
   els.sweepBtn.disabled = true;
   els.sweepTrack.hidden = false;
@@ -836,32 +1004,41 @@ async function runFullSweep(): Promise<void> {
 
   try {
     const assets = await loadBrowserBenchAssets();
-    const total = ALL_BENCH_CASES.length;
+    const entries = buildFullSweepEntries();
+    const total = entries.length;
     for (let i = 0; i < total; i += 1) {
-      const benchCase = ALL_BENCH_CASES[i] as BenchCase;
+      const entry = entries[i] as SweepEntry;
       els.sweepBtn.textContent = tx(
         `Sweeping ${i + 1}/${total}...`,
         `正在扫描 ${i + 1}/${total}...`,
       );
       els.sweepFill.style.width = `${Math.round(((i + 1) / total) * 100)}%`;
-      const mirror = await mountBrowserMirror(tempHost, benchCase, undefined, assets.fontFaceCss);
-      const report = await runBlitzCase(
-        benchCase,
+      const mirror = await mountBrowserMirror(
+        tempHost,
+        entry.benchCase,
+        undefined,
+        assets.fontFaceCss,
+      );
+      const rawReport = await runBlitzCase(
+        entry.benchCase,
         {
           wasm: assets.wasm,
           font: assets.font,
           fontFamily: assets.fontFamily,
           extraFonts: assets.extraFonts,
-          pixelRatio: 1,
-          runStress: benchCase.category === 'scenario',
+          pixelRatio: currentDpr(),
+          runStress: entry.runStress,
           includeGpu: true,
           includeSelfParity: false,
         },
         mirror.document,
       );
       mirror.dispose();
-      state.reports.set(benchCase.id, stripReportPixelBuffers(report));
-      refreshRadarAndKpis();
+      const report = entry.decorate ? entry.decorate(rawReport) : rawReport;
+      state.reports.set(report.caseId, stripReportPixelBuffers(report));
+      if ((i + 1) % 8 === 0 || i + 1 === total) {
+        refreshRadarAndKpis();
+      }
     }
     switchWorkspace('radar');
   } finally {
@@ -903,6 +1080,10 @@ function rerenderActiveWorkspace(): void {
 
 function bindEvents(): void {
   onGpuRasterStatusChange(() => syncPipelineStatusBadge());
+  onPixelLoupeChange(() => syncLoupeButton());
+  els.loupeBtn.addEventListener('click', () => {
+    setPixelLoupeEnabled(!isPixelLoupeEnabled());
+  });
 
   els.workspaceTabs.addEventListener('click', (ev) => {
     const btn = (ev.target as HTMLElement | null)?.closest('button');
@@ -973,6 +1154,7 @@ function bindEvents(): void {
     const d = (ev.target as HTMLElement | null)?.getAttribute('data-adim');
     if (d !== 'all' && d !== 'html' && d !== 'css') return;
     state.atlasDim = d;
+    syncUrlHash();
     for (const b of els.atlasDimTabs.querySelectorAll('button')) {
       b.classList.toggle('active', b.getAttribute('data-adim') === d);
     }
@@ -988,8 +1170,9 @@ function bindEvents(): void {
 
   els.atlasGlobalMode.addEventListener('click', (ev) => {
     const mode = (ev.target as HTMLElement | null)?.getAttribute('data-amode');
-    if (mode !== 'split' && mode !== 'curtain' && mode !== 'heatmap') return;
+    if (mode !== 'split' && mode !== 'curtain' && mode !== 'heatmap' && mode !== 'noise') return;
     state.atlasMode = mode;
+    syncUrlHash();
     for (const btn of els.atlasGlobalMode.querySelectorAll('button')) {
       btn.classList.toggle('active', btn.getAttribute('data-amode') === mode);
     }
@@ -1022,12 +1205,14 @@ function bindEvents(): void {
       v !== 'curtain' &&
       v !== 'onion' &&
       v !== 'pixel' &&
+      v !== 'noise' &&
       v !== 'geometry' &&
       v !== 'hit'
     ) {
       return;
     }
     state.stressView = v;
+    syncUrlHash();
     syncStressStageLayout();
     if (state.activeStressReport?.caseId === state.selectedCaseId) {
       renderStressReport(state.activeStressReport);
@@ -1039,10 +1224,23 @@ function bindEvents(): void {
     applyCompareSlider();
   });
 
-  wireCurtainDrag(els.compareStack, (pct) => {
-    state.comparePct = pct;
-    applyCompareSlider();
-  });
+  const stressCurtainHandle = els.curtainLine.querySelector<HTMLElement>('.st-curtain-handle');
+  if (stressCurtainHandle !== null) {
+    stressCurtainHandle.textContent = '✥';
+  }
+  wireCurtainDrag(
+    els.compareStack,
+    (pct) => {
+      state.comparePct = pct;
+      applyCompareSlider();
+    },
+    {
+      ...(stressCurtainHandle !== null ? { handleEl: stressCurtainHandle } : {}),
+      onHandleYChange: (yPct) => {
+        if (stressCurtainHandle !== null) stressCurtainHandle.style.top = `${yPct}%`;
+      },
+    },
+  );
 
   els.runBtn.addEventListener('click', () => void executeStressCase(false));
   els.stressBtn.addEventListener('click', () => void executeStressCase(true));
@@ -1069,22 +1267,41 @@ function bindEvents(): void {
   const onHover = (ev: MouseEvent): void => {
     const report = state.activeStressReport;
     if (report === null || report.caseId !== state.selectedCaseId) return;
-    els.loupeReadout.textContent = inspectPixelAt(
-      ev.currentTarget as HTMLCanvasElement,
-      report,
-      ev.clientX,
-      ev.clientY,
-    );
+    const canvasEl = ev.currentTarget as HTMLCanvasElement;
+    els.loupeReadout.textContent = inspectPixelAt(canvasEl, report, ev.clientX, ev.clientY);
+    const kind =
+      canvasEl === els.diffCanvas
+        ? state.stressView === 'noise'
+          ? 'noise'
+          : 'heatmap'
+        : 'blitz';
+    showPixelLoupe(canvasEl, report, ev.clientX, ev.clientY, kind, { force: ev.altKey });
+  };
+  const onHoverLeave = (): void => {
+    hidePixelLoupe();
+    els.loupeReadout.textContent = uiText('stressLoupeDefault');
   };
   els.blitzCanvas.addEventListener('mousemove', onHover);
   els.diffCanvas.addEventListener('mousemove', onHover);
+  els.blitzCanvas.addEventListener('mouseleave', onHoverLeave);
+  els.diffCanvas.addEventListener('mouseleave', onHoverLeave);
   window.addEventListener('resize', () => {
     const r = state.activeStressReport ?? state.reports.get(state.selectedCaseId);
     if (r !== undefined) fitStressViewports(r.width);
   });
 }
 
+function syncInitialControlsFromState(): void {
+  for (const btn of els.atlasGlobalMode.querySelectorAll('button')) {
+    btn.classList.toggle('active', btn.getAttribute('data-amode') === state.atlasMode);
+  }
+  for (const btn of els.atlasDimTabs.querySelectorAll('button')) {
+    btn.classList.toggle('active', btn.getAttribute('data-adim') === state.atlasDim);
+  }
+}
+
 syncChromeLabels();
+syncInitialControlsFromState();
 bindEvents();
 refreshRadarAndKpis();
-void refreshAtlasPage();
+switchWorkspace(state.workspace);

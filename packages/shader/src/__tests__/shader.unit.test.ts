@@ -864,8 +864,6 @@ import {
         '#pragma variant_axis LEAN_LIGHTING',
         '#pragma variant_axis LOD_DITHER',
         '#pragma variant_axis CLIPPING_PLANES',
-        '#pragma variant_axis WATER_WAVES_AVAILABLE',
-        '#pragma variant_axis WATER_INFO_RGBA16',
         '#pragma variant_axis STANDARD_LEAN_INPUTS',
       ]);
     });
@@ -901,7 +899,6 @@ import {
         'common.wgsl',
         'default-standard-pbr.wgsl',
         'unlit.wgsl',
-        'sprite.wgsl',
         'shadow_caster.wgsl',
       ];
       for (const file of shaderFilesWgsl) {
@@ -950,13 +947,8 @@ import {
         .join('\n');
     }
 
-    it('(a) all 4 vertex shaders import instances from common.wgsl', () => {
-      const vertexShaderFiles = [
-        'default-standard-pbr.wgsl',
-        'unlit.wgsl',
-        'sprite.wgsl',
-        'shadow_caster.wgsl',
-      ];
+    it('(a) all vertex shaders import instances from common.wgsl', () => {
+      const vertexShaderFiles = ['default-standard-pbr.wgsl', 'unlit.wgsl', 'shadow_caster.wgsl'];
       for (const file of vertexShaderFiles) {
         const src = readWgslW7(file);
         expect(
@@ -967,12 +959,7 @@ import {
     });
 
     it('(b) no vertex shader re-declares @group(3) directly (SSOT in common.wgsl only)', () => {
-      const vertexShaderFiles = [
-        'default-standard-pbr.wgsl',
-        'unlit.wgsl',
-        'sprite.wgsl',
-        'shadow_caster.wgsl',
-      ];
+      const vertexShaderFiles = ['default-standard-pbr.wgsl', 'unlit.wgsl', 'shadow_caster.wgsl'];
       for (const file of vertexShaderFiles) {
         const src = stripCommentsW7(readWgslW7(file));
         expect(src, `${file} must NOT redeclare @group(3) @binding(0) directly`).not.toMatch(

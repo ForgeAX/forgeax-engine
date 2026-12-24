@@ -3,6 +3,7 @@ import {
   TSR_ANALYZE_WGSL,
   TSR_CLAMP_FRAGMENT_WGSL,
   TSR_CLAMP_WGSL,
+  TSR_CLEAR_PREV_WGSL,
   TSR_DILATE_FRAGMENT_VELOCITY_WGSL,
   TSR_DILATE_FRAGMENT_WGSL,
   TSR_DILATE_VELOCITY_WGSL,
@@ -65,8 +66,8 @@ export const TSR_ANALYSIS_FORMATS = Object.freeze({
   spatial: 'rgba8unorm',
 } as const);
 
-/** TsrParams uniform byte size (320 B). */
-export const TSR_PARAMS_BYTES = 320;
+/** TsrParams uniform byte size (336 B). */
+export const TSR_PARAMS_BYTES = 336;
 
 const TAA_FLICKER_PERIOD = 2;
 const TAA_FLICKER_FRAME_RATE_CAP = 60;
@@ -101,6 +102,10 @@ interface RasterState {
   readonly label: string;
   readonly layout: BindGroupLayout;
   readonly pipeline: RenderPipeline;
+  readonly vertexEntryPoint: string;
+  readonly fragmentEntryPoint: string;
+  readonly layoutEntries: readonly BindGroupLayoutEntry[];
+  readonly colorFormats: readonly TextureFormat[];
 }
 
 function createRasterState(
@@ -132,7 +137,15 @@ function createRasterState(
       primitive: { topology: 'triangle-list' },
     })
     .unwrap();
-  return { label, layout, pipeline };
+  return {
+    label,
+    layout,
+    pipeline,
+    vertexEntryPoint: vertex,
+    fragmentEntryPoint: fragment,
+    layoutEntries: entries,
+    colorFormats: formats,
+  };
 }
 
 /** Input-lattice stages (UE DilateVelocity, analysis, fused/multi-pass moire and shading rejection) and output-lattice reconstruction and history resolve. */
@@ -152,6 +165,7 @@ interface StageDescriptor {
   readonly filtered?: readonly number[];
   /** Compute workgroup tile width/height (default 8; fused LDS passes use 16). */
   readonly workgroupSize?: 8 | 16;
+  readonly storageBuffers?: readonly { readonly binding: 19 | 20; readonly readOnly: boolean }[];
   readonly compute: string;
   readonly raster: string;
 }
@@ -170,6 +184,10 @@ const STAGES = {
     entry: 'tsr_dilate',
     sampled: 1,
     formats: [TSR_ANALYSIS_FORMATS.dilated, TSR_ANALYSIS_FORMATS.dilateEdge],
+    storageBuffers: [
+      { binding: 19, readOnly: false },
+      { binding: 20, readOnly: false },
+    ],
     compute: TSR_DILATE_WGSL,
     raster: TSR_DILATE_FRAGMENT_WGSL,
     velocity: {
@@ -183,6 +201,10 @@ const STAGES = {
     sampled: 7,
     formats: [HDR, HDR, TSR_ANALYSIS_FORMATS.moire, TSR_ANALYSIS_FORMATS.decimate],
     filtered: [2],
+    storageBuffers: [
+      { binding: 19, readOnly: true },
+      { binding: 20, readOnly: false },
+    ],
     compute: TSR_ANALYZE_WGSL,
     raster: TSR_ANALYZE_FRAGMENT_WGSL,
   },
@@ -275,6 +297,7 @@ const STAGES = {
     sampled: 8,
     formats: [TSR_ANALYSIS_FORMATS.guide, TSR_ANALYSIS_FORMATS.decision],
     workgroupSize: 16,
+    storageBuffers: [{ binding: 20, readOnly: false }],
     compute: TSR_REJECT_WGSL,
     raster: TSR_REJECT_FRAGMENT_WGSL,
   },
@@ -284,6 +307,7 @@ const STAGES = {
     sampled: 5,
     formats: [TSR_ANALYSIS_FORMATS.guide, TSR_ANALYSIS_FORMATS.decision],
     workgroupSize: 16,
+    storageBuffers: [{ binding: 20, readOnly: false }],
     compute: TSR_REJECT_FUSED_WGSL,
     raster: TSR_REJECT_FRAGMENT_WGSL,
   },
@@ -306,6 +330,7 @@ const STAGES = {
     sampled: 12,
     formats: [HDR, HDR, 'rgba8unorm'],
     filtered: [0, 2, 4, 9, 10],
+    storageBuffers: [{ binding: 20, readOnly: true }],
     compute: TSR_RECONSTRUCT_WGSL,
     raster: TSR_RECONSTRUCT_FRAGMENT_WGSL,
   },
@@ -331,6 +356,8 @@ interface TsrProgram {
   readonly layout: BindGroupLayout;
   readonly pipeline: ComputePipeline;
   readonly sampler: Sampler;
+  readonly entryPoint: string;
+  readonly layoutEntries: readonly BindGroupLayoutEntry[];
 }
 
 /** Both lanes sample the same resources. Only compute binds the output storage textures. */
@@ -379,45 +406,93 @@ function stageSampler(frame: RenderPipelineFrame, label: string) {
     .unwrap();
 }
 
+function resolveTsrStageComputeCode(
+  descriptor: StageDescriptor,
+  stage: TsrStage,
+  scene: StageSceneInputs | undefined,
+  emitHalf: boolean,
+  leanReconstruct: boolean,
+  entryPointOverride?: string,
+): string {
+  let rawCode = scene?.compute ?? descriptor.compute;
+  if (stage === 'reconstruct') {
+    if (leanReconstruct) {
+      rawCode = emitHalf ? TSR_RECONSTRUCT_LEAN_HALF_WGSL : TSR_RECONSTRUCT_LEAN_WGSL;
+    } else {
+      rawCode = emitHalf ? TSR_RECONSTRUCT_HALF_WGSL : descriptor.compute;
+    }
+  }
+  if (entryPointOverride !== undefined && entryPointOverride !== descriptor.entry) {
+    return rawCode.replace(`fn ${descriptor.entry}(`, `fn ${entryPointOverride}(`);
+  }
+  return rawCode;
+}
+
+function buildTsrComputeLayoutEntries(
+  descriptor: StageDescriptor,
+  stage: TsrStage,
+  scene: StageSceneInputs | undefined,
+  emitHalf: boolean,
+  leanReconstruct: boolean,
+): BindGroupLayoutEntry[] {
+  const storageStart = descriptor.sampled + 2;
+  const baseFormats: readonly TextureFormat[] =
+    stage === 'reconstruct' && leanReconstruct ? [HDR, 'rgba8unorm'] : descriptor.formats;
+  const formats: readonly TextureFormat[] = emitHalf ? [...baseFormats, HDR] : baseFormats;
+  return [
+    ...inputLayout(descriptor, 4, scene),
+    ...formats.map((format, i) => ({
+      binding: storageStart + i,
+      visibility: 4,
+      storageTexture: { access: 'write-only' as const, format, viewDimension: '2d' as const },
+    })),
+    ...(descriptor.storageBuffers ?? []).map((sb) => ({
+      binding: sb.binding,
+      visibility: 4,
+      buffer: {
+        type: (sb.readOnly ? 'read-only-storage' : 'storage') as 'storage' | 'read-only-storage',
+      },
+    })),
+  ];
+}
+
 export function createTsrProgram(
   frame: RenderPipelineFrame,
   stage: TsrStage,
   velocity = false,
   writeHalf = false,
   leanReconstruct = false,
+  entryPointOverride?: string,
 ): TsrProgram {
   const factory = frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
   if (factory === undefined) throw new Error('TSR requires the renderer shader module factory');
   const descriptor: StageDescriptor = STAGES[stage];
-  const entry = descriptor.entry;
+  const entry = entryPointOverride ?? descriptor.entry;
   const scene = velocity ? descriptor.velocity : undefined;
   const emitHalf = stage === 'reconstruct' && writeHalf;
-  const reconstructCode = leanReconstruct
-    ? emitHalf
-      ? TSR_RECONSTRUCT_LEAN_HALF_WGSL
-      : TSR_RECONSTRUCT_LEAN_WGSL
-    : emitHalf
-      ? TSR_RECONSTRUCT_HALF_WGSL
-      : descriptor.compute;
+  const shaderCode = resolveTsrStageComputeCode(
+    descriptor,
+    stage,
+    scene,
+    emitHalf,
+    leanReconstruct,
+    entryPointOverride,
+  );
   const shader = factory.createShaderModule({
     label: entry,
-    code: stage === 'reconstruct' ? reconstructCode : (scene?.compute ?? descriptor.compute),
+    code: shaderCode,
   });
   if (!shader.ok) throw shader.error;
-  const storageStart = descriptor.sampled + 2;
-  const baseFormats: readonly TextureFormat[] =
-    stage === 'reconstruct' && leanReconstruct ? [HDR, 'rgba8unorm'] : descriptor.formats;
-  const formats: readonly TextureFormat[] = emitHalf ? [...baseFormats, HDR] : baseFormats;
+  const layoutEntries = buildTsrComputeLayoutEntries(
+    descriptor,
+    stage,
+    scene,
+    emitHalf,
+    leanReconstruct,
+  );
   const layout = frame.runtime.device.createBindGroupLayout({
     label: `${entry}.bindings`,
-    entries: [
-      ...inputLayout(descriptor, 4, scene),
-      ...formats.map((format, i) => ({
-        binding: storageStart + i,
-        visibility: 4,
-        storageTexture: { access: 'write-only' as const, format, viewDimension: '2d' as const },
-      })),
-    ],
+    entries: layoutEntries,
   });
   if (!layout.ok) throw layout.error;
   const pipelineLayout = frame.runtime.device.createPipelineLayout({
@@ -431,7 +506,13 @@ export function createTsrProgram(
     compute: { module: shader.value, entryPoint: entry },
   });
   if (!pipeline.ok) throw pipeline.error;
-  return { layout: layout.value, pipeline: pipeline.value, sampler: stageSampler(frame, entry) };
+  return {
+    layout: layout.value,
+    pipeline: pipeline.value,
+    sampler: stageSampler(frame, entry),
+    entryPoint: entry,
+    layoutEntries,
+  };
 }
 
 /** The raster lane retains the exact sampled bindings and attachment cohort of each stage. */
@@ -452,4 +533,51 @@ export function createTsrRasterProgram(
     descriptor.formats,
   );
   return { ...state, sampler: stageSampler(frame, state.label) };
+}
+
+export function createTsrClearPrevProgram(frame: RenderPipelineFrame) {
+  const factory = frame.runtime.immediateShaderModuleFactory ?? frame.runtime.shaderModuleFactory;
+  if (factory === undefined) throw new Error('TSR clearPrev requires shader module factory');
+  const shader = factory
+    .createShaderModule({ label: 'tsr_clear_prev', code: TSR_CLEAR_PREV_WGSL })
+    .unwrap();
+  const layoutEntries: BindGroupLayoutEntry[] = [
+    { binding: 0, visibility: 4, buffer: { type: 'uniform' } },
+    { binding: 1, visibility: 4, buffer: { type: 'storage' } },
+  ];
+  const layout = frame.runtime.device
+    .createBindGroupLayout({
+      label: 'tsr_clear_prev.bindings',
+      entries: layoutEntries,
+    })
+    .unwrap();
+  const pipelineLayout = frame.runtime.device
+    .createPipelineLayout({ label: 'tsr_clear_prev.layout', bindGroupLayouts: [layout] })
+    .unwrap();
+  const pipeline = frame.runtime.device
+    .createComputePipeline({
+      label: 'tsr_clear_prev',
+      layout: pipelineLayout,
+      compute: { module: shader, entryPoint: 'tsr_clear_prev' },
+    })
+    .unwrap();
+  return { layout, pipeline, entryPoint: 'tsr_clear_prev' as const, layoutEntries };
+}
+
+export function tsrStageStorageBindings<B>(
+  stage: TsrStage,
+  prevAtomicsBuf: B,
+  reprojectionFieldBuf: B,
+): readonly {
+  readonly binding: 19 | 20;
+  readonly resource: { readonly kind: 'buffer'; readonly value: { readonly buffer: B } };
+}[] {
+  const specs = (STAGES[stage] as StageDescriptor).storageBuffers ?? [];
+  return specs.map((sb) => ({
+    binding: sb.binding,
+    resource: {
+      kind: 'buffer' as const,
+      value: { buffer: sb.binding === 19 ? prevAtomicsBuf : reprojectionFieldBuf },
+    },
+  }));
 }

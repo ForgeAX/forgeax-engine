@@ -180,16 +180,21 @@ it('stabilizes animated fog through normal ticks and history resets and rejects 
       }),
     );
     expect(errors).toEqual([]);
-    expect(lightSignal).toBeGreaterThan(0.03);
-    expect(lightSignal).toBeLessThan(0.8);
-    expect(reset.meanDelta).toBeLessThan(0.005);
+    // The original 3 cd fixture exceeded 0.03 with the extra 4π multiplier.
+    // Reject that regression and require a signal above two 8-bit steps.
+    // Preserve the original 0.03 / 0.005 signal-to-error requirement for
+    // both temporal paths and the first dark frame at the measured signal.
+    expect(lightSignal).toBeGreaterThan(2 / 255);
+    expect(lightSignal).toBeLessThan(0.03);
+    const maxError = Math.min(0.005, lightSignal / 6);
+    expect(reset.meanDelta).toBeLessThan(maxError);
     expect(
       accumulated.meanDelta,
       JSON.stringify({ normal: accumulated.meanDelta, reset: reset.meanDelta }),
-    ).toBeLessThan(0.005);
+    ).toBeLessThan(maxError);
 
     // A light edit must reject old scattering immediately (no long-lived ghost).
-    expect(difference(unlit, new Uint8ClampedArray(unlit.length))).toBeLessThan(0.005);
+    expect(difference(unlit, new Uint8ClampedArray(unlit.length))).toBeLessThan(maxError);
   } finally {
     await renderer.dispose();
     world.despawn(fog).unwrap();

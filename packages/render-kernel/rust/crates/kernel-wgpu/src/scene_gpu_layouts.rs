@@ -18,6 +18,8 @@ pub const SCENE_LIGHT_STRIDE_BYTES: usize = LIGHT_GPU_BYTES;
 /// - `MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS`: minimal layout (`0..=7, 14, 16, 22..=27`) when both
 ///   `extended_lighting` and `forward_extras` are disabled (`max_sampled_textures < 20`).
 pub const MESH_SCENE_GROUP_INDEX: u32 = 2;
+// Appending this sampler keeps all previous Vulkan descriptor indices stable.
+pub const MESH_SCENE_RAW_SHADOW_BINDING: u32 = 28;
 pub const MESH_SCENE_LIGHT_TREE_BINDING: u32 = 14;
 pub const MESH_SCENE_CLUSTER_DATA_BINDING: u32 = 16;
 pub const MESH_SCENE_HZB_BINDING: u32 = 17;
@@ -107,8 +109,9 @@ pub fn mesh_scene_group2_bindings(
     extended_lighting: bool,
     forward_extras: bool,
     point_shadow: bool,
+    raw_shadow: bool,
 ) -> Vec<u32> {
-    let mut out = Vec::with_capacity(28);
+    let mut out = Vec::with_capacity(29);
     out.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
     if extended_lighting {
         out.extend_from_slice(&[8, 9, 10, 11, 12, 13]);
@@ -137,6 +140,9 @@ pub fn mesh_scene_group2_bindings(
         MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
         MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
     ]);
+    if raw_shadow {
+        out.push(MESH_SCENE_RAW_SHADOW_BINDING);
+    }
     out
 }
 
@@ -201,6 +207,7 @@ pub(crate) fn mesh_scene_layout_entries(
     forward_extras: bool,
     point_shadow: bool,
     filterable_f16: bool,
+    raw_shadow: bool,
 ) -> Vec<wgpu::BindGroupLayoutEntry> {
     let mut entries = vec![
         wgpu::BindGroupLayoutEntry {
@@ -426,7 +433,23 @@ pub(crate) fn mesh_scene_layout_entries(
             count: None,
         },
     ]);
+    if raw_shadow {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: MESH_SCENE_RAW_SHADOW_BINDING,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+            count: None,
+        });
+    }
     entries
+}
+
+pub(super) fn create_raw_shadow_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    // Nearest + clamp-to-edge. Comparison sampling would discard the receiver depths.
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("kernel.shadow.raw-depth"),
+        ..Default::default()
+    })
 }
 
 impl Scene4BglState {
@@ -733,18 +756,11 @@ impl Scene4BglState {
             return Some(idx);
         }
         self.ensure_forward_shadow_project_layout(device);
-        if self.non_filtering_sampler.is_none() {
-            self.non_filtering_sampler = Some(device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("kernel.forward-shadow-proj.nonfilter-sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                min_filter: wgpu::FilterMode::Nearest,
-                mag_filter: wgpu::FilterMode::Nearest,
-                ..Default::default()
-            }));
+        if self.raw_shadow_sampler.is_none() && self.non_filtering_sampler.is_none() {
+            self.non_filtering_sampler = Some(create_raw_shadow_sampler(device));
         }
         let (bgl_view, _, _) = self.forward_shadow_project_layout.as_ref()?;
-        let nf_sampler = self.non_filtering_sampler.as_ref()?;
+        let nf_sampler = self.raw_shadow_sampler.as_ref().or(self.non_filtering_sampler.as_ref())?;
         let csm = csm_view
             .or(self.shadow_csm_view.as_ref())
             .unwrap_or(&self.default_shadow_view);
@@ -922,6 +938,16 @@ impl Scene4BglState {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -1173,6 +1199,10 @@ impl Scene4BglState {
                         resource: self.scene_lights_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.skin_joints_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::Sampler(&self.env_cube_sampler),
                     },
@@ -1376,7 +1406,8 @@ impl Scene4BglState {
         visible_surface_rows: &[u32],
         prev_objects_bytes: &[u8],
         temporal_view_bytes: &[u8],
-    ) {
+    ) -> bool {
+        let prev_ver = self.visible_surface_prev_obj_ver;
         let min_row_bytes = (visible_surface_rows.len() * 4).max(16);
         if self.visible_surface_rows_buf.is_none() || min_row_bytes > self.visible_surface_rows_cap
         {
@@ -1421,8 +1452,6 @@ impl Scene4BglState {
                     mapped_at_creation: false,
                 }));
             self.visible_surface_prev_obj_cap = next_cap;
-            self.visible_surface_prev_obj_ver =
-                self.visible_surface_prev_obj_ver.wrapping_add(1).max(1);
             self.invalidate_visible_surface_bgs();
         }
         if let Some(ref buf) = self.visible_surface_prev_obj_buf {
@@ -1447,9 +1476,12 @@ impl Scene4BglState {
                 queue.write_buffer(buf, 0, &temporal_view_bytes[..144]);
             }
         }
+        self.visible_surface_prev_obj_ver != prev_ver
     }
 
     pub(super) fn invalidate_visible_surface_bgs(&mut self) {
+        self.visible_surface_prev_obj_ver =
+            self.visible_surface_prev_obj_ver.wrapping_add(1).max(1);
         self.visible_surface_instances_bg = None;
         if let Some(ref mut draws) = self.occlusion_draws {
             draws.visible_surface_visible_bg = None;
@@ -1581,6 +1613,53 @@ impl Scene4BglState {
         self.visible_surface_instances_bg.as_ref()
     }
 
+    pub fn visible_surface_prev_obj_version(&self) -> u64 {
+        self.visible_surface_prev_obj_ver
+    }
+
+    pub fn create_visible_surface_custom_g3_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        row_buf: &wgpu::Buffer,
+        row_offset: u64,
+    ) -> Option<(wgpu::BindGroup, u64)> {
+        if row_offset >= row_buf.size() {
+            return None;
+        }
+        self.ensure_visible_surface_instances_bg(device);
+        let bgl_inst = self.visible_surface_bgl_instances.as_ref()?;
+        let prev_buf = self.visible_surface_prev_obj_buf.as_ref()?;
+        let temporal_buf = self.visible_surface_temporal_view_buf.as_ref()?;
+        let rows_buf = self.visible_surface_rows_buf.as_ref()?;
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kernel.visible-surface.custom-g3.bg"),
+            layout: bgl_inst,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: row_buf,
+                        offset: row_offset,
+                        size: None,
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: prev_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: temporal_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: rows_buf.as_entire_binding(),
+                },
+            ],
+        });
+        Some((bg, self.visible_surface_prev_obj_ver))
+    }
+
     pub fn scene_objects_buffer(&self) -> (&wgpu::Buffer, u64) {
         (&self.scene_objects_buf, self.scene_objects_buf_ver)
     }
@@ -1611,27 +1690,43 @@ mod tests {
     }
 
     #[test]
+    fn vulkan_raw_shadow_slot_follows_every_mesh_scene_layout() {
+        for extended in [false, true] {
+            for extras in [false, true] {
+                for point in [false, true] {
+                    let entries = mesh_scene_layout_entries(extended, extras, point, true, true);
+                    let ids: Vec<_> = entries.iter().map(|entry| entry.binding).collect();
+                    assert_eq!(ids, mesh_scene_group2_bindings(extended, extras, point, true));
+                    assert_eq!(&ids[..ids.len()-1], mesh_scene_group2_bindings(extended, extras, point, false));
+                    assert_eq!(ids.last(), Some(&MESH_SCENE_RAW_SHADOW_BINDING));
+                    assert_eq!(entries.last().unwrap().ty, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mesh_scene_s_lights_is_fragment_only_and_bindings_match_ssot_tables() {
-        let full = mesh_scene_layout_entries(true, true, true, true);
+        let full = mesh_scene_layout_entries(true, true, true, true, false);
         let full_ids: Vec<u32> = full.iter().map(|e| e.binding).collect();
         assert_eq!(full_ids.as_slice(), MESH_SCENE_BGL_BINDINGS);
-        assert_eq!(full_ids, mesh_scene_group2_bindings(true, true, true));
+        assert_eq!(full_ids, mesh_scene_group2_bindings(true, true, true, false));
 
-        let no_ext = mesh_scene_layout_entries(false, true, true, true);
+        let no_ext = mesh_scene_layout_entries(false, true, true, true, false);
         let no_ext_ids: Vec<u32> = no_ext.iter().map(|e| e.binding).collect();
         assert_eq!(no_ext_ids.as_slice(), MESH_SCENE_GROUP2_WGSL_BINDINGS);
-        assert_eq!(no_ext_ids, mesh_scene_group2_bindings(false, true, true));
+        assert_eq!(no_ext_ids, mesh_scene_group2_bindings(false, true, true, false));
 
-        let base = mesh_scene_layout_entries(false, false, true, true);
+        let base = mesh_scene_layout_entries(false, false, true, true, false);
         let base_ids: Vec<u32> = base.iter().map(|e| e.binding).collect();
         assert_eq!(base_ids.as_slice(), MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS);
-        assert_eq!(base_ids, mesh_scene_group2_bindings(false, false, true));
+        assert_eq!(base_ids, mesh_scene_group2_bindings(false, false, true, false));
 
-        let base_no_point = mesh_scene_layout_entries(false, false, false, false);
+        let base_no_point = mesh_scene_layout_entries(false, false, false, false, false);
         let base_no_point_ids: Vec<u32> = base_no_point.iter().map(|e| e.binding).collect();
         assert_eq!(
             base_no_point_ids,
-            mesh_scene_group2_bindings(false, false, false)
+            mesh_scene_group2_bindings(false, false, false, false)
         );
         assert!(!base_no_point_ids.contains(&MESH_SCENE_SHADOW_POINT_BINDING));
         // Non-f16-filterable LTC bindings must request filterable=false so 64x64 rgba16float LUTs

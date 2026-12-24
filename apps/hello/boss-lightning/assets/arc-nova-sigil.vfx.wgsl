@@ -19,7 +19,7 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   var parameters: VfxParameters;
   _ = parameters.intensity;
   vfx_integrate(ctx, particle);
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   let pulse = sin(life * 3.14159265);
   let size = mix(0.03, 0.14, pulse);
   (*particle).sprite_size = vec2<f32>(size, size);

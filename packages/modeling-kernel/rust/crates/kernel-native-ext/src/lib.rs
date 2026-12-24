@@ -9,13 +9,13 @@
 //! - Input payloads are borrowed zero-copy slices from the host TypedArray / ArrayBuffer.
 //! - Output payloads transfer ownership zero-copy via `out_free` (`free_boxed_bytes`) directly
 //!   into the host V8 `ArrayBuffer` backing store.
-//! - Parallel `fxm1.exec_parallel` executes without holding the session mutex so multi-asset
-//!   runtime procedural builds scale across OS cores without blocking retained sessions.
+//! - Stateless `fxm1.exec` and `fxm1.exec_parallel` execute without holding the runtime mutex so
+//!   multi-asset runtime procedural builds scale across OS cores without blocking retained handles.
 
 use std::ffi::{c_char, c_void};
 use std::sync::{Mutex, OnceLock};
 
-use forgeax_modeling_kernel_protocol::exec::exec_fxm1_parallel;
+use forgeax_modeling_kernel_protocol::exec::{exec_fxm1, exec_fxm1_parallel};
 use forgeax_modeling_kernel_protocol::{dispatch, ProtocolRuntime};
 
 /// Must match `FORGEAX_EXT_ABI_VERSION` in `packages/native-runtime/include/forgeax_ext_abi.h`.
@@ -103,7 +103,10 @@ unsafe extern "C" fn modeling_ext_invoke(
             std::slice::from_raw_parts(input_ptr, input_len)
         };
 
-        // Stateless parallel batch executes lock-free across OS threads.
+        // Stateless FXM1 batches execute lock-free across OS threads.
+        if method == "fxm1.exec" {
+            return exec_fxm1(input).map_err(|e| format!("{}: {}", e.field, e.reason));
+        }
         if method == "fxm1.exec_parallel" {
             return exec_fxm1_parallel(input).map_err(|e| format!("{}: {}", e.field, e.reason));
         }

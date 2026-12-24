@@ -673,7 +673,8 @@ it('retires an isolated cooker that sends an invalid build packet', async () => 
 
 it('initializes the Rust WASM modeling kernel for compiled build plugins', async () => {
   const facts = await fixture(`
-    import { bakeMaps, model } from '@forgeax/engine/modeling';
+    import { model } from '@forgeax/engine/modeling';
+    import { bakeMaps } from '@forgeax/engine/modeling/bake';
     export default {
       inject: ['nativeCookers'],
       apply(ctx) {
@@ -696,7 +697,12 @@ it('initializes the Rust WASM modeling kernel for compiled build plugins', async
             }).unwrap();
             return {
               guid: input.guid,
-              payload: { backendIdentity: baked.report.backendIdentity, pass: baked.pass },
+              payload: {
+                backendIdentity: baked.report.backendIdentity,
+                covered: baked.provenance.covered,
+                rayHits: baked.provenance.rayHits,
+                normalBytes: baked.textures.normal.data.byteLength,
+              },
               refs: [],
               artifacts: {},
               inputFingerprint: 'rust-bake-probe',
@@ -713,6 +719,8 @@ it('initializes the Rust WASM modeling kernel for compiled build plugins', async
   const cooked = await cooker.cook({ guid });
   expect(cooked.payload).toMatchObject({
     backendIdentity: expect.stringContaining('/rust-wasm/'),
-    pass: true,
+    covered: 216,
+    rayHits: 216,
+    normalBytes: 32 * 32 * 4,
   });
 }, 30_000);

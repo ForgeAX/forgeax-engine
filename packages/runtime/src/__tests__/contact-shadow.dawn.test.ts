@@ -10,7 +10,6 @@ import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-s
 import { expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
-import { deviceOptionsForAdapter } from '../../../render/src/assembly/device-feature-admission';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
   assertContactShadowEvidence,
@@ -20,6 +19,7 @@ import {
   verifyContactShadow,
 } from './contact-shadow.fixture';
 import { deltaPng, luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
+import { deviceOptionsForAdapter } from './helpers/device-feature-admission';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
 const manifestUrl = shaderManifestUrl(

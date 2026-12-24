@@ -1,10 +1,13 @@
+import {
+  addDebugAndUiOverlayPasses,
+  type KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import { ok } from '../errors.js';
 import {
   compileKernelRenderPipeline,
-  createDebugDrawKernelFeature,
   type KernelAssetApi,
   type KernelRenderFeature,
   KernelRenderGraphBuilder,
@@ -14,6 +17,7 @@ import {
   type SamplerId,
   type ShaderProgramId,
 } from '../index.js';
+import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-feature.js';
 import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
@@ -107,9 +111,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let c = textureSample(hdr_mip1, smp, in.uv);
   let m = textureSample(meta_tex, smp, in.uv);
   return vec4<f32>(
-    clamp(c.r * u_feat.tint.r + m.r * 0.2, 0.0, 1.0),
-    clamp(c.g * u_feat.tint.g + m.g * 0.2, 0.0, 1.0),
-    clamp(c.b * u_feat.tint.b, 0.0, 1.0),
+    saturate(c.r * u_feat.tint.r + m.r * 0.2),
+    saturate(c.g * u_feat.tint.g + m.g * 0.2),
+    saturate(c.b * u_feat.tint.b),
     1.0,
   );
 }
@@ -545,6 +549,41 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
     expect(begin6Run).toHaveBeenCalledTimes(3);
   });
 
+  it.each([
+    'compositor',
+    'texture',
+    undefined,
+  ] as const)('presents a native HUD exactly once for route %s', (nativeUi) => {
+    const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+    const surface = builder.importSurface('surface', { format: 'rgba8unorm' }).unwrap();
+    const depth = builder.createTexture('depth', { format: 'depth32float' }).unwrap();
+    addDebugAndUiOverlayPasses(
+      builder,
+      { hasDebugLines: false, hasUiOverlay: true, nativeUi },
+      surface,
+      depth,
+      surface,
+    ).unwrap();
+    const graph = builder
+      .compile({ surfaceSize: { width: 64, height: 64 } })
+      .unwrap()
+      .inspect();
+    const expected =
+      nativeUi === 'compositor'
+        ? ['screen-native-ui']
+        : nativeUi === 'texture'
+          ? ['screen-native-ui', 'screen-ui-composite']
+          : ['screen-ui-composite'];
+    expect(graph.passes.map((pass) => pass.name)).toEqual(expected);
+    if (nativeUi === 'texture')
+      expect(graph.dependencies).toContainEqual({
+        kind: 'RAW',
+        resource: 'native-ui-output',
+        fromPass: 'screen-native-ui',
+        toPass: 'screen-ui-composite',
+      });
+  });
+
   it('tracks both native UI accesses and rejects a backdrop that aliases its output', () => {
     const builder = new KernelRenderGraphBuilder<undefined>();
     const format = { format: 'rgba8unorm' } as const;
@@ -764,13 +803,15 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       },
     }).unwrap();
 
+    let capturedPassName: string | undefined;
     let capturedWhen: ((frame: unknown) => boolean) | undefined;
     let capturedPrepare: ((frame: unknown, res: unknown) => void) | undefined;
     const fakeBuilder = {
       addRasterPass(
-        _name: string,
+        name: string,
         desc: { when?: (f: unknown) => boolean; prepare?: (f: unknown, r: unknown) => void },
       ) {
+        capturedPassName = name;
         capturedWhen = desc.when;
         capturedPrepare = desc.prepare;
         return ok(undefined);
@@ -784,6 +825,8 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       } as never,
     );
     expect(installed.ok).toBe(true);
+    expect(dbg.feature.name).toBe('kernel.debug-draw');
+    expect(capturedPassName).toBe('debug-overlay');
     expect(capturedWhen).toBeDefined();
     expect(capturedPrepare).toBeDefined();
 

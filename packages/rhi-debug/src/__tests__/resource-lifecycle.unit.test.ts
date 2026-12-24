@@ -26,7 +26,7 @@ const events: readonly RhiCallEvent[] = [
 
 function makeTape(tapeEvents: readonly RhiCallEvent[] = events): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: tapeEvents.length, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: tapeEvents.length, blobCount: 0 },
     bootstrap: [],
     events: tapeEvents,
     blobs: [],

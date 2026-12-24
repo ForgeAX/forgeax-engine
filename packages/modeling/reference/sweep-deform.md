@@ -38,7 +38,7 @@ springs and threads.
   in meters; caps get planar section coordinates. Non-planar side quads (twist,
   morphs) are split along their shorter diagonal and reported as `info`.
 
-`pipeNetwork` builds a tube network from a skeleton graph (T, cross, 5-way and Y nodes, one
+`buildPipeNetwork` builds a tube network from a skeleton graph (T, cross, 5-way and Y nodes, one
 radius). Every node of degree two or more is the convex hull of one cage ring per branch
 (a sphere-like polyhedron whose ring faces are the branch openings), every strut a quad band
 (`bridge`, `strutSegments` rows) between two rings of equal edge count, every leaf a flat cap;
@@ -83,27 +83,10 @@ the radius to `detail.maxRadius`), `weld-union`, `weld-loop` (closed chain of mi
 `weld-none`, plus the soft joint's `branch-angle`, `edge-short` and `strut-collision`.
 Case C-128 is `examples/pipe-weld` (soft vs welded tee, manifold and a mitered frame).
 
-Rolling-ball strip: a joint with one straight through pair and thinner branches (tee, lateral,
-unequal cross, cope tee) takes `src/weld-strip.ts` `ballStrip`: both tubes are cut along the analytic contact
-curves with the face-splitting cutter (`weld-cut.ts`), the cut loops are snapped onto the exact contact
-polylines, the faces between them are removed and `segments` rows of circular arcs of radius rho bridge the loops.
-The weld-clamp detail reports `path: 'ball'` with `deviation` and `shift` (in rho), or `path: 'bevel'` with
-`fallback`, the explicit reason the strip was not used (`hub`, `bend`, `tapered`, `no-through-pair`, `branch-thick`,
-`no-junction`, or a `weld-ball` cut failure). Measured over the whole curve against the analytic spine,
-on and off the symmetry plane, the strip deviates at most 0.7 % of rho (ring 16 and 32, rho 0.01 to 0.05; tee,
-lateral45 at 45 degrees, unequal cross), against 23 % (tee spine) and 98 % (equal tee) before; the tee at rho 0.01
-and ring 16, where a ring facet is larger than rho, is inside the same gate. The Kasa section fit of
-`weld-measure.ts` overstates partial arcs (up to 0.85 on lateral45) and is not used as the gate for the strip.
-
-Known limits of `weld`: every joint with a hub still takes the bevel path, so `weld-clamp` rejects equal-radius
-tees and crosses, Y and 5/6-way nodes, thick branches, copes of equal tubes and bends at the tested radii
-(tracked in the KNOWN_FAIL table of `pipe-weld-joints.unit.test.ts`; they need the cylinder/sphere pairs and
-triple points of the next PR). On the bevel path the radius stays inexact off the symmetry plane (up to about
-20 %, equal tee 0.979 spine and 11.9 section at rho 0.01 and ring 16).
-`src/weld-ball.ts` is the internal analytic rolling-ball kernel of the weld rewrite (not exported): for a
-cylinder/cylinder or cylinder/sphere pair, `cylinderPairStation` and `cylinderSphereStation` return the ball
-centre at distance `radius + rho` from both surfaces for an angle around the thinner tube, with the two contact
-points, and `stationCount` fixes the station count from the radii alone.
+A straight run with thinner branches can use a rolling-ball strip. Inspect
+`weld-clamp` for the chosen path, radius and fallback reason. A thick branch
+or hub can leave too little room for the requested fillet. Vary the radius and
+ring count separately in the [pipe joint example](../examples/pipe-weld/).
 
 `bend: { radius, segments?, nodes? }` turns degree-two nodes into circular elbows
 : the corner is replaced by a centreline arc of `radius` meters tangent to both
@@ -136,7 +119,12 @@ arc-length positions, so a square can loft into an octagon with all corners kept
 rows on a Catmull-Rom curve through the sections. Non-planar sections are
 `model-precondition`.
 
-`array` merges rigid copies of the selected faces, or of another session or FXEM
+For branches, use `buildPipeNetwork(m, { nodes, edges, radius })` from
+`@forgeax/engine/modeling/recipes`. Each edge is a pair of node indices.
+Override the radius per node for taper or per edge for a specific branch.
+See the [hair fork](../examples/hair-fork/body.ts).
+
+`arrayGeometry(m, target, options)` from the same entry merges rigid copies of the selected faces, or of another session or FXEM
 snapshot: `linear: { count, offset }`, `radial: { count, axis, angle?, center? }`
 (360 degrees spaces copies evenly; less puts the last copy at `angle`) or
 `onCurve: { count, path, closed?, align?, up? }` (equal arc-length spacing, local +Z
@@ -168,10 +156,10 @@ no closed form) is `model-precondition`; unknown ids or boundary rule is `model-
 Crease strength is read through one `edgeSharpness` function. `snapToLimit` moves the selected vertices onto their limit points
 after evaluating all of them.
 
-**Half-sharp creases.** `m.markCrease(edges, sharpness)` stores a DeRose crease
+**Half-sharp creases.** `m.attributes(edges, { crease: sharpness })` stores a DeRose crease
 sharpness in the edge flags (steps of 1/4 below 10, stored in bits 2..7 next to the sharp and seam
 bits; a value that is not representable warns, `Infinity` or >= 10 is infinitely sharp and equals
-`markSharp`, 0 clears, negative or NaN is `model-invalid-argument`). `subdivide` applies the
+`m.attributes(edges, { sharp: true })`, 0 clears, negative or NaN is `model-invalid-argument`). `subdivide` applies the
 semi-sharp rules: a level treats an edge of sharpness s >= 1 as a full crease and the children carry
 s - 1; for 0 < s < 1 the edge and vertex rules blend between smooth and crease, and a vertex with
 two sharp edges blends by their sharpness (corner rule from three). `creaseSharpness` is the
@@ -181,17 +169,15 @@ closed form: they refine the vertex one-ring locally until only sharpness 0 and 
 crease/corner mask. A dart whose crease is finite is no longer a precondition (it relaxes after
 the refinement); an infinitely sharp dart still is. A cage with only infinite creases keeps its
 bytes through every operation. Smooth export normals break only across infinitely sharp edges
-(`smoothAcross`); a half-sharp edge keeps the shared normal. Every flag merge (`markSharp`, boolean,
+(`smoothAcross`); a half-sharp edge keeps the shared normal. Every flag merge (`m.attributes(edges, { sharp: true })`, boolean,
 remesh, knife, sweep, shell, connect, panel, lift, primitives, drawing) goes through `mergeFlags` /
 `setFlag`, so the larger sharpness wins, infinity never turns finite and a cleared level never
 returns; remesh carries the level through its work flags. The journal records an infinite sharpness
 as the string `'Infinity'`. A finite sharpness on an open-boundary edge (always infinitely sharp)
 reports a `warn` diagnostic with the boundary edge count. Case C-126 (`examples/crease-neck`) shows a half-sharp rim.
 
-`subdivide` is a compute job (design 4.1) like the booleans: the canonical FXEM goes in,
-the refined FXEM and per-face provenance (`SourceFaceProvenance`: the input face of every
-output face) come out, with the backend, quality, cache key and metrics in an `info`
-diagnostic. The TS baseline is `quality: 'baseline'`; `compute: 'native'` (deferred) is `model-capability-unavailable`.
+`subdivide` reports the source face for each refined face. Inspect its
+diagnostic for the backend identity, cache key and work.
 
 - **Schemes**: `catmullClark` (default) or `simple` (split only). Every refined n-gon
   becomes n quads per level; children keep the material, label, role, tags and flags of
@@ -199,7 +185,7 @@ diagnostic. The TS baseline is `quality: 'baseline'`; `compute: 'native'` (defer
   linearly (face-varying, per face).
 - **Creases**: sharp edges are infinitely sharp creases (crease rule, corner at three or
   more creases, a single crease is a dart), and both halves of a split sharp edge keep the
-  intent. Half-sharp creases (`markCrease`) follow the DeRose rules described above.
+  intent. Half-sharp creases (`crease`) follow the DeRose rules described above.
 - **Boundaries**: `edgeAndCorner` (default) keeps open-boundary vertices with one face in
   place; `edgeOnly` rounds them along the boundary curve. With a selection, vertices next
   to unselected faces stay put and the unselected neighbours only gain edge points, so no

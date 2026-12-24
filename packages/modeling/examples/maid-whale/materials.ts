@@ -26,13 +26,9 @@ export type PaletteName =
 export type G7PaletteName = 'leg-skin' | 'hand-skin' | 'gem-part' | 'shoe-part' | 'tail-part';
 
 /**
- * G7 palette supplement, measured on the sheet by g7-measure.ts `sheetPartColour` (the
- * criterion-6 part windows of `COLOUR_PARTS`: the part's colour-class pixels whose 4 neighbours
- * share a class): the mean CIE L*a*b* (D65) of those pixels, stored as L*a*b* and converted
- * exactly to linear RGB. reference.json `palette` holds one class median per colour; these
- * parts differ from it: the legs sit in the skirt's shade (L* 65.5 against the face's 87), the
- * hands are a shade darker than the face, and the gem, shoe and tail entries are the part
- * means rather than the shared class medians.
+ * Each entry gives the source windows, accepted colour classes and sample count.
+ * Average CIE L*a*b* (D65) over pixels whose four neighbours also belong to
+ * those classes. Convert that mean to linear RGB when building the material.
  */
 export const G7_PALETTE: Readonly<Record<G7PaletteName, { readonly lab: Rgb; readonly window: string }>> = {
   'leg-skin': { lab: [65.54, 11.79, 20.73], window: 'front, sheet px [150,522,226,575] + [232,522,312,575], class skin, n 2731' },
@@ -139,7 +135,7 @@ export function hairOmbre(m: Model, steps = 6): number[] {
   return bands.map(([lo, hi], i) => {
     const s = hairFaces().and(sel.inBox([-big, Math.max(lo, -big), -big], [big, Math.min(hi, big) - 1e-9, big], { by: 'centroid' }));
     const n = m.count(s);
-    if (n > 0) m.assign(s, `hair-${i}`);
+    if (n > 0) m.attributes(s, { material: `hair-${i}` });
     return n;
   });
 }
@@ -152,8 +148,8 @@ export function tailSlots(m: Model, degrees = 50): { tail: number; underside: nu
   const tail = sel.tag('tail').or(sel.tag('fluke'));
   const under = tail.and(sel.facing('-y', degrees));
   const counts = { tail: m.count(tail), underside: m.count(under) };
-  if (counts.tail > 0) m.assign(tail, 'tail');
-  if (counts.underside > 0) m.assign(under, 'tail-underside');
+  if (counts.tail > 0) m.attributes(tail, { material: 'tail' });
+  if (counts.underside > 0) m.attributes(under, { material: 'tail-underside' });
   return counts;
 }
 
@@ -166,8 +162,8 @@ export function skinSlots(m: Model): { leg: number; hand: number } {
   const leg = skin.and(sel.tag('leg-l').or(sel.tag('leg-r')));
   const hand = skin.and(sel.tag('hand-l').or(sel.tag('hand-r')));
   const counts = { leg: m.count(leg), hand: m.count(hand) };
-  if (counts.leg > 0) m.assign(leg, 'leg-skin');
-  if (counts.hand > 0) m.assign(hand, 'hand-skin');
+  if (counts.leg > 0) m.attributes(leg, { material: 'leg-skin' });
+  if (counts.hand > 0) m.attributes(hand, { material: 'hand-skin' });
   return counts;
 }
 

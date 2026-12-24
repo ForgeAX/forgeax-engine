@@ -65,7 +65,7 @@ fn vfx_sdf_sample(world_position: vec3f, velocity: vec3f, remaining: f32, surfac
       abs(velocity)>vec3f(0));
     let span = min(remaining,min(axis_time.x,min(axis_time.y,axis_time.z)));
     if (span > 0.0) {
-      let end_fraction = clamp(f+velocity*span/spacing,vec3f(0),vec3f(1));
+      let end_fraction = saturate(f+velocity*span/spacing);
       let end_distance = vfx_sdf_cell_value(corners,end_fraction);
       let end_gradient = vfx_sdf_cell_gradient(corners,end_fraction)/spacing;
       let first_rate = dot(velocity,gradient);

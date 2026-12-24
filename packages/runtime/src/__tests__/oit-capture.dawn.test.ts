@@ -3,8 +3,8 @@ import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-s
 import { expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
-import { deviceOptionsForAdapter } from '../../../render/src/assembly/device-feature-admission';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+import { deviceOptionsForAdapter } from './helpers/device-feature-admission';
 import { OIT_SIZE, verifyOit } from './oit.fixture';
 import { inspectOitTape } from './oit-capture.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';

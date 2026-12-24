@@ -384,16 +384,12 @@ fn evaluateStandardSurfaceWithNormalMode(
   // at the pick_channel call site; values stay in {0,1,2,3}.
   let mrUv = transformedMaterialUv(material.metallicRoughnessTextureCoordinatesTransform, material.metallicRoughnessTextureCoordinatesMetadata, material.metallicRoughnessTextureCoordinatesRotation, in);
   let mrSample = sampleMaterialTexture(metallicRoughnessTexture, metallicRoughnessTexture_sampler, mrUv, material.metallicRoughnessTextureCoordinatesMetadata.zw);
-  let metallic = clamp(
+  let metallic = saturate(
     finiteScalar(factors.metallic, 0.0) *
       finiteScalar(pick_channel(mrSample, u32(material.metallicChannel)), 1.0),
-    0.0,
-    1.0,
   );
-  let roughnessTex = clamp(
+  let roughnessTex = saturate(
     finiteScalar(pick_channel(mrSample, u32(material.roughnessChannel)), 1.0),
-    0.0,
-    1.0,
   );
 
   // Layer-2 fail-fast: shader internal clamp keeps D_GGX finite for
@@ -436,10 +432,8 @@ fn evaluateStandardSurfaceWithNormalMode(
     thicknessUv,
     material.thicknessTextureCoordinatesMetadata.zw,
   ).g;
-  let transmissionFactor = clamp(
+  let transmissionFactor = saturate(
     finiteScalar(material.transmission, 0.0) * finiteScalar(transmissionSample, 1.0),
-    0.0,
-    1.0,
   );
   let ray = standardRefraction(n, v, finiteScalar(dot(n, v), 0.0), safeIor, dielectricF0, iblRoughness, transmissionFactor, metallic,
 #ifdef ENV_BRDF_LUT
@@ -545,10 +539,8 @@ fn evaluateStandardSurfaceWithNormalMode(
 #endif
   let transmittedBackdrop = sampleStandardTransmissionBackdrop(transmissionBackdropTexture, transmissionBackdropSampler,
     screenUv, in.worldPos, view.worldViewProj, ray, worldThickness, iblRoughness, backdropMaxLod);
-  let safeAttenuationColor = clamp(
+  let safeAttenuationColor = saturate(
     finiteColor(material.attenuationColor, vec3<f32>(1.0)),
-    vec3<f32>(0.0),
-    vec3<f32>(1.0),
   );
   let safeAttenuationDistance = max(finiteScalar(material.attenuationDistance, 0.0), 0.0);
   let beerAttenuation = standardBeerAttenuation(safeAttenuationColor, safeAttenuationDistance, worldThickness);

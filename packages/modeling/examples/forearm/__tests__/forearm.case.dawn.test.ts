@@ -1,4 +1,5 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
@@ -48,19 +49,19 @@ function arm(): Model {
   const a = model();
   const p = FOREARM_DEFAULTS;
   a.cylinder({ radiusTop: 0.075, radiusBottom: 0.075, height: 0.55, radialSegments: 16, center: [0, 0.275, 0], tag: 'upper', material: 'bone' });
-  a.rotate(sel.tag('upper'), 'x', p.elbow, [0, 0, 0]);
+  a.transform(sel.tag('upper'), rotateMatrix('x', p.elbow, [0, 0, 0]), { pivot: [0, 0, 0] });
   a.cylinder({ radiusTop: 0.06, radiusBottom: 0.05, height: -WRIST_Y, radialSegments: 16, center: [0, WRIST_Y / 2, 0], tag: 'bone', material: 'bone' });
   a.sphere({ radius: 0.085, widthSegments: 16, heightSegments: 10, center: [0, 0, 0], tag: 'joint', material: 'bone' });
   a.box({ size: [0.09, 0.2, 0.13], center: [0, WRIST_Y - 0.12, 0], tag: 'hand', material: 'bone' });
-  a.rotate(sel.tag('hand'), 'x', -p.wrist, [0, WRIST_Y, 0]);
-  a.translate(sel.all(), [...ELBOW]);
+  a.transform(sel.tag('hand'), rotateMatrix('x', -p.wrist, [0, WRIST_Y, 0]), { pivot: [0, WRIST_Y, 0] });
+  a.transform(sel.all(), translateMatrix([...ELBOW]));
   return a;
 }
 
 function slotted(snapshot: Uint8Array, slots: readonly [FaceSelector, string][], withArm: boolean): MeshAsset {
   const view = model();
   view.append(snapshot);
-  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.assign(selector, slot);
+  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.attributes(selector, { material: slot });
   if (withArm) view.append(arm());
   view.uv.project({ mode: 'box', scale: 0.25 });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });
@@ -72,7 +73,7 @@ function slotted(snapshot: Uint8Array, slots: readonly [FaceSelector, string][],
 function placed(snapshot: Uint8Array): Uint8Array {
   const m = model();
   m.append(snapshot);
-  m.translate(sel.all(), [...ELBOW]);
+  m.transform(sel.all(), translateMatrix([...ELBOW]));
   return m.snapshot();
 }
 
@@ -93,7 +94,12 @@ describe('C-016 case evidence on the real renderer (Dawn)', () => {
     expect(bent.poisoned).toBeUndefined();
     const steps = attachSourceLines(recording.steps, SOURCE);
     const stepOf = (session: string, op: string) => steps.find((s) => s.session === session && s.entry.op === op) as RecordedStep & { line: number };
-    const blank = placed(stepOf('forearm', 'markSharp').snapshot);
+    const sharp = steps.find(({ session, entry }) =>
+      session === 'forearm' && entry.op === 'attributes' &&
+      (entry.args as { changes: { sharp?: boolean } }).changes.sharp === true,
+    );
+    if (sharp === undefined) throw new Error('missing sharp plate outline');
+    const blank = placed(sharp.snapshot);
     const fitted = stepOf('forearm', 'arap');
     const faired = stepOf('forearm', 'smooth.implicit');
     const main = frameSnapshot(guard.snapshot(), DIRECTION);
@@ -182,7 +188,7 @@ describe('C-016 case evidence on the real renderer (Dawn)', () => {
       if (!exported.ok) throw exported.error;
       const inspection = guard.inspect();
       const infoOf = (step: RecordedStep) => step.entry.diagnostics?.find((d) => d.severity === 'info')?.detail ?? {};
-      const fits = compareFits(stepOf('forearm', 'markSharp').snapshot);
+      const fits = compareFits(sharp.snapshot);
       const history = {
         case: 'C-016',
         title: 'ARAP: fitting a mech forearm guard to a posed arm',
@@ -212,7 +218,7 @@ describe('C-016 case evidence on the real renderer (Dawn)', () => {
         },
         fairing: { step: faired.line, ...infoOf(faired) },
         comparison: {
-          rule: 'both fits applied to copies of the blank (step markSharp) and measured on the same vertex ids; cuff error = largest distance of a cuff vertex from its rigid rotation about the joint pivot',
+          rule: 'both fits applied to copies of the blank (sharp plate outline) and measured on the same vertex ids; cuff error = largest distance of a cuff vertex from its rigid rotation about the joint pivot',
           arap: fits.arap,
           bend: fits.bend,
         },

@@ -21,7 +21,7 @@ import {
   renderGraphCompileCount,
   renderOrderedViewBindCount,
 } from '@forgeax/engine-render/internal';
-import { buildFrameModel, decodeTape, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { buildFrameModel, decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { expect, it } from 'vitest';
@@ -94,7 +94,7 @@ function pixels(observation: {
 }
 
 /** Physical textures used by the Forward material and the post-transparency history writer. */
-function historyTextures(tape: V7Tape, model = buildFrameModel(tape)) {
+function historyTextures(tape: Tape, model = buildFrameModel(tape)) {
   const input = model.works
     .filter((work) => work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_opaque'))
     .flatMap((work) => work.bindings)
@@ -114,7 +114,7 @@ function historyTextures(tape: V7Tape, model = buildFrameModel(tape)) {
   return { read: texture(input), write: texture(snapshot.colorAttachmentViewHandleIds[0]) };
 }
 
-function expectPrepassState(tape: V7Tape, inspected: RenderInspection, forwardPrepass: boolean) {
+function expectPrepassState(tape: Tape, inspected: RenderInspection, forwardPrepass: boolean) {
   const passNames = tape.events.flatMap((event) =>
     event.kind === 'beginRenderPass' || event.kind === 'beginComputePass'
       ? [event.desc.label ?? '']
@@ -598,16 +598,26 @@ it.each([
               .addComponent(camera, { component: AmbientOcclusion, data: { enabled: true } })
               .unwrap();
             enableEffects(world, camera, 'ssr');
-            const checkPrepass = async (forwardPrepass: boolean) => {
+            const checkPrepass = async (forwardPrepass: boolean | 'auto') => {
               renderValue(renderer.setProfile({ ...DEFAULT_STANDARD_PROFILE, forwardPrepass }));
               await draw();
               const pending = recorder.captureFrame();
               (await recorder.frameBoundary()).unwrap();
-              const pixels = await sample(forwardPrepass ? 'prepass-on' : 'prepass-off');
+              const pixels = await sample(
+                forwardPrepass === 'auto'
+                  ? 'prepass-auto'
+                  : forwardPrepass
+                    ? 'prepass-on'
+                    : 'prepass-off',
+              );
               (await recorder.frameBoundary()).unwrap();
               const bytes = compactTape((await pending).unwrap()).bytes;
               await save(`${effectCase}-prepass-${forwardPrepass}.rhitape`, bytes);
-              expectPrepassState(decodeTape(bytes).unwrap(), renderer.inspect(), forwardPrepass);
+              expectPrepassState(
+                decodeTape(bytes).unwrap(),
+                renderer.inspect(),
+                forwardPrepass !== false,
+              );
               if (!forwardPrepass) {
                 world.removeComponent(camera, ScreenSpaceReflection).unwrap();
                 world.set(camera, AmbientOcclusion, { enabled: false }).unwrap();
@@ -619,6 +629,7 @@ it.each([
               expect(pixels.some((v, i) => i % 4 !== 3 && v > 10)).toBe(true);
             };
             await checkPrepass(false);
+            await checkPrepass('auto');
             await checkPrepass(true);
           }
         };

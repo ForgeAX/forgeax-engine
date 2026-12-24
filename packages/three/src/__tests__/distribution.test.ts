@@ -36,13 +36,18 @@ it('preserves every pinned upstream CPU export', () => {
 
 it('keeps upstream GPU renderers out of all emitted JavaScript chunks', async () => {
   const directory = new URL('../../dist/', import.meta.url);
-  const maps = (await readdir(directory, { recursive: true })).filter((name) =>
-    name.endsWith('.mjs.map'),
+  const chunks = (await readdir(directory, { recursive: true })).filter((name) =>
+    name.endsWith('.mjs'),
   );
-  expect(maps.length).toBeGreaterThan(1);
+  expect(chunks.length).toBeGreaterThan(1);
   const sources: string[] = [];
-  for (const name of maps)
-    sources.push(...JSON.parse(await readFile(new URL(name, directory), 'utf8')).sources);
+  for (const name of chunks) {
+    const content = await readFile(new URL(name, directory), 'utf8');
+    for (const match of content.matchAll(/^\/\/\s+(.+)$/gm)) {
+      if (match[1] !== undefined) sources.push(match[1]);
+    }
+  }
+  expect(sources.some((source) => /three\/src\//.test(source))).toBe(true);
   for (const source of sources)
     expect(source).not.toMatch(/three\/.*(?:WebGLRenderer|WebGPURenderer)\./);
 });

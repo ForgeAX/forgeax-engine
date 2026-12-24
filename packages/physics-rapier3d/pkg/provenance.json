@@ -1,9 +1,9 @@
 {
-  "contentKey": "bb6e20f3f3c1d2f399dda7cb25e27e320d71253aec72dd35fee3e006294acf47",
+  "contentKey": "f93431f5bd966f8aa0081f20c1f0a793685188628aedeb35ba6413b1c3275f89",
   "inputHashes": {
-    "package.json": "0679c83cfa573475e56f85a3bd07b71b7cbadc3247d5f05894a39e2c997605c6",
+    "package.json": "b2dcd0132b9526da4bb0549106da34e183c705cf9f914f8eab7986700c87373b",
     "scripts/source.json": "128ccf7fd6c51b59cf8337955ea86fc4cb2d8d2a556a8ffc004966c08b35efff",
-    "scripts/build-wasm.mjs": "0026e3a40a1cdf095c5929e0e2d819b383537e6a569852f398917c8303fc326d",
+    "scripts/build-wasm.mjs": "2628df1671b4b56f1b30821744d740edc534e062d250a2d600c841a51b64801f",
     "scripts/prepare-rapier-source.mjs": "bc21032163405647ec5432048856bfb89a7f1f18cb799023323a3eda81ed74c7",
     "scripts/native-init.js": "4b48c2123433d6fe079607b7527a12b5b3791be653fd76779ab4c5c814d6c732",
     "scripts/build-declarations.mjs": "12d720d5b612558e670259f51a9c62d0f722b9d28f5040da87779323050fd10c",
@@ -16,7 +16,7 @@
     "../../scripts/lib/rust-build-paths.mjs": "59fc4ccebbfb37947a44a6617073eebd411f3cd80e2aaf736f57d9552de3eb3a",
     "../../scripts/lib/git-http-environment.mjs": "4d0ab9df35c176c16a8aa669c027026f17414ca27f1ff503994eeb5166cea768",
     "patches/parry.patch": "1a11cc85840b6e1b74edb0bd01935cad01362e1fcc870c951d1c0b4917dbebff",
-    "patches/rapier.patch": "483a84185258eb31225698bfe2799c9ff6428df0d445b61d4bdfcc550a3e8238"
+    "patches/rapier.patch": "b087e3b3c64c583d797636cf7b50ca73d94645fea4557bf6484f91adde285f91"
   },
   "source": {
     "rapier": {
@@ -39,11 +39,11 @@
   "artifacts": {
     "LICENSE": "4c05555705e3efde601fb1252ae48f1d63992af8a8fb8947745b7fa834e8f519",
     "rapier-native.d.mts": "24af2f779a154d792bb1f0a7fb90d4f495b3e63b046d9a476f068e398806c3de",
-    "rapier-native.mjs": "5917517031db8f6d2b708e22e33501828eefbe65bf6d5bb75d8cfc193e43c67b",
+    "rapier-native.mjs": "098726c198db4defa4ca7971d4d8c990b022c10229001dba35e888bb0b05ea4e",
     "rapier-simd.d.mts": "39c971b29a1204ea466e1d0f27de2ef26f2e12f25ffc4e09db8ab2428d817348",
-    "rapier-simd.mjs": "f334f3673181ba32a20f4bccadec8a344874f60b4d72e56d8ccebfceaf00d052",
+    "rapier-simd.mjs": "ce0ea3a52faf6e48f8e058ea818bf772aaad669f98183953856eabc9a99bb818",
     "rapier.d.mts": "0d7a9a475395a957b059163f0cdeb0d704d427465670fa19f9b85c66da2d78c9",
     "rapier.mjs": "01044687fb7236fdf22d5318530f4b8bb87bb717d3d9d3a430faf2bdd0e9e3bc",
-    "rapier.wasm": "69d6beca0b276be87f6912b31332b992ab50ba815e5a65ed2a67dc834798de22"
+    "rapier.wasm": "1d3c79453261fd7f02c03fb35bad73bebc9e7039278bf6b7e4df9a222a931d2e"
   }
 }

@@ -24,8 +24,8 @@ export const ENGINE_CAPABILITY_AUDIT: EngineCapabilityAuditSummary = {
   "paintFiles": 18,
   "taffyFiles": 4,
   "domFiles": 58,
-  "profileCssCount": 231,
-  "profileHtmlCount": 78,
+  "profileCssCount": 234,
+  "profileHtmlCount": 79,
   "profileDrifts": [
     {
       "name": "backdrop-filter",
@@ -39,33 +39,6 @@ export const ENGINE_CAPABILITY_AUDIT: EngineCapabilityAuditSummary = {
       "noteEn": "Implemented in blitz-paint layers/render.rs, but missing from UI_AUTHORING_PROFILE."
     },
     {
-      "name": "will-change",
-      "kind": "css",
-      "evidence": [
-        "blitz-paint/src/render.rs"
-      ],
-      "noteZh": "blitz-paint / stylo_taffy 已消费 will-change 合成层提示，但 profile.ts 未收录。",
-      "noteEn": "Consumed by blitz-paint/stylo_taffy for compositor hints, missing from profile.ts."
-    },
-    {
-      "name": "color-scheme",
-      "kind": "css",
-      "evidence": [
-        "blitz-paint/src/render.rs"
-      ],
-      "noteZh": "blitz-paint 表单控件与文档已读取 color-scheme，但 profile.ts 未收录。",
-      "noteEn": "Read by blitz-paint form_controls/render.rs for dark controls, missing from profile.ts."
-    },
-    {
-      "name": "scroll-behavior",
-      "kind": "css",
-      "evidence": [
-        "blitz-dom/src/scrolling.rs"
-      ],
-      "noteZh": "blitz-dom/scrolling.rs 已读取 scroll-behavior，但 profile.ts 未收录。",
-      "noteEn": "Read by blitz-dom/scrolling.rs, missing from UI_AUTHORING_PROFILE."
-    },
-    {
       "name": "<svg>",
       "kind": "tag",
       "evidence": [
@@ -76,16 +49,6 @@ export const ENGINE_CAPABILITY_AUDIT: EngineCapabilityAuditSummary = {
       ],
       "noteZh": "blitz-dom 与 blitz-paint 已原生支持内联 SVG 光栅化，但未列入 profile.ts nativeElements。",
       "noteEn": "Inline <svg> rasterization is implemented in blitz-dom/paint, omitted from nativeElements."
-    },
-    {
-      "name": "<legend>",
-      "kind": "tag",
-      "evidence": [
-        "blitz-dom/src/accessibility.rs",
-        "blitz-dom/src/mutator.rs"
-      ],
-      "noteZh": "profile.ts 已收录 <fieldset> 但漏录配套标题标签 <legend>。",
-      "noteEn": "<fieldset> is admitted in profile.ts, while its companion <legend> was omitted."
     }
   ]
 };

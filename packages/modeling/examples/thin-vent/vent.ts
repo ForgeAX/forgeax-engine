@@ -1,4 +1,5 @@
-import { type Model, model, type ThinHolePlan, thinHole } from '@forgeax/engine-modeling';
+import { type Model, model } from '@forgeax/engine-modeling';
+import { type ThinHolePlan, thinHole } from '@forgeax/engine-modeling/recipes';
 
 /**
  * A 120 mm vent grille in a 1.5 mm plate, shipped as two flat quads and one baked cutout:

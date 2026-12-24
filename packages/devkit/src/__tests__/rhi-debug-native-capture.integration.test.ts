@@ -19,8 +19,8 @@ import {
   decodeTape,
   decodeToRgba8,
   summarizePasses,
+  type Tape,
   usesAccelerationStructures,
-  type V7Tape,
 } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
 import { runCliRhiDebugOperation } from '../rhi-debug/cli-context';
@@ -130,7 +130,7 @@ function translationMatrix(tx: number, ty: number, tz: number): Float32Array {
   return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1]);
 }
 
-function findFinalColorWorkIndex(tape: V7Tape, width: number, height: number): number {
+function findFinalColorWorkIndex(tape: Tape, width: number, height: number): number {
   const passes = summarizePasses(buildFrameModel(tape));
   for (let pIdx = passes.length - 1; pIdx >= 0; pIdx--) {
     const p = passes[pIdx];
@@ -168,7 +168,7 @@ function comparePixels(
 
 async function verifyNativeReplayPixelsAndTiming(
   diskBytes: Uint8Array,
-  tape: V7Tape,
+  tape: Tape,
   finalWorkIndex: number,
   livePixels: Uint8Array,
 ): Promise<void> {
@@ -237,7 +237,6 @@ describe('NativeRenderKernel.captureRhiFrame -> pure-Rust rhi-tape-replayer CLI 
             historyPool,
             giEnabled: true,
             mode: 'screen-probe',
-            hardwareRayQuery: true,
             reflectionsEnabled: false,
             raysPerProbe: 4,
             giIntensity: 1.5,

@@ -180,7 +180,6 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_material::oit': 'oit.wgsl',
   'forgeax_material::surface_v1': 'surface_v1.wgsl',
   'forgeax_material::water_waves': 'water-waves.wgsl',
-  'forgeax_material::water_transition_continuity': 'water-transition-continuity.wgsl',
   'forgeax_material::water_deformation_default': 'water-deformation-default.wgsl',
   'forgeax_material::water_deformation_input': 'water-deformation-input.wgsl',
   'forgeax_material::single_layer_water_surface_v1': 'single-layer-water-surface_v1.wgsl',
@@ -282,7 +281,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     };
   };
   const readStandardPbr = readFamily('default-standard-pbr.wgsl');
-  const readSprite = readFamily('sprite.wgsl');
   const readWaterInfo = readFamily('water-info-raster.wgsl');
   const readDepthOfField = readFamily('depth-of-field.wgsl');
   const waterInfoRaster = async (
@@ -434,8 +432,6 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     shadowCaster: readEntry('shadow_caster.wgsl', 'forgeax::default-shadow-caster', {
       STANDARD_STOCK_SURFACE_AVAILABLE: true,
     }),
-    sprite: readSprite('sprite.wgsl', 'forgeax::sprite'),
-    spriteLit: readSprite('sprite-lit.wgsl', 'forgeax::sprite-lit'),
     msdfText: readEntry('msdf-text.wgsl', 'forgeax::msdf-text'),
     iblEquirectToCube: readEntry('ibl-equirect-to-cube.wgsl'),
     iblPrefilter: readEntry('ibl-prefilter.wgsl'),

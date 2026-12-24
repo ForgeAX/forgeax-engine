@@ -33,9 +33,10 @@ describe('M-B5 triangle aspect has one owner', () => {
 
   it('meshQuality of a needle agrees with the cross-product definition', () => {
     const m = model();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const h = 1e-7;
     mesh.addFace([mesh.addVertex(0, 0, 0), mesh.addVertex(2, 0, 0), mesh.addVertex(1, h, 0)]);
+    m.importMesh(mesh).unwrap();
     const r = m.meshQuality();
     if (!r.ok) throw new Error(r.error.code);
     const cross = (2 * 2) / (2 * (0.5 * 2 * h));

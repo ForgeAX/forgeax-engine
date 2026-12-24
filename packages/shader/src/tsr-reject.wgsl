@@ -13,6 +13,41 @@
 @group(0) @binding(10) var guideOutput: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var decisionOutput: texture_storage_2d<rgba8unorm, write>;
 
+@group(0) @binding(20) var<storage, read_write> reprojectionField: array<vec4<u32>>;
+
+fn tsrOverwriteReprojectionFieldWithResurrection(pixel: vec2<i32>, resurrectActive: bool) {
+  if (!resurrectActive) { return; }
+  let viewportMax = max(vec2<u32>(params.inputSize), vec2<u32>(1u));
+  let idx = u32(pixel.y) * viewportMax.x + u32(pixel.x);
+  if (idx >= arrayLength(&reprojectionField)) { return; }
+  let rf = reprojectionField[idx];
+  if ((rf.z & 0x03fffff0u) == 0u) { return; }
+  let currDeviceZ = tsrUnpackRfCurrDeviceZ(rf.w, params.depthModel.z > 0.0);
+  let uv = (vec2<f32>(pixel) + 0.5) / params.inputSize - params.jitter;
+  let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  let resClip = params.clipToResurrectionClip * vec4<f32>(ndc, currDeviceZ, 1.0);
+  if (resClip.w <= 1e-6) { return; }
+  let invW = 1.0 / resClip.w;
+  let resMotionUv = uv - tsrScreenToUv(resClip.xy * invW);
+  let inW = max(params.inputSize.x, 1.0);
+  let inH = max(params.inputSize.y, 1.0);
+  let j0 = vec2<f32>(
+    1.0 - params.clipToResurrectionClip[0].x * invW,
+    params.clipToResurrectionClip[0].y * (inH / inW) * invW,
+  );
+  let j1 = vec2<f32>(
+    params.clipToResurrectionClip[1].x * (inW / inH) * invW,
+    1.0 - params.clipToResurrectionClip[1].y * invW,
+  );
+  reprojectionField[idx] = vec4<u32>(
+    encodeSceneVelocity(resMotionUv),
+    tsrEncodeReprojectionJacobian(j0, j1),
+    rf.z | TSR_RF_FLAG_RESURRECTED,
+    rf.w,
+  );
+}
+
+
 var<workgroup> rjTileA: array<vec2<u32>, 400>;
 var<workgroup> rjTileB: array<vec2<u32>, 400>;
 var<workgroup> rjAux: array<u32, 400>;
@@ -177,22 +212,23 @@ fn tsr_reject(
   var resurrection = vec4<f32>(0.0, 0.0, 0.0, -1.0);
   var resurrect = false;
   if (params.resurrection.x != 0u) {
-    var candidatePixel = false;
-    if (inside && blend.rejection < 0.5) {
-      resurrection = tsrLoadIn(tsrResurrected, pixel);
-      if (resurrection.a >= 0.0) {
-        candidatePixel = true;
-        atomicOr(&rjAnyRes, 1u);
-      }
+    let prevQ = tsrHalf(blend.rejection);
+    if (inside && prevQ < tsrHalf(0.5)) {
+      atomicOr(&rjAnyRes, 1u);
     }
     workgroupBarrier();
     if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyRes); }
     workgroupBarrier();
     if (workgroupUniformLoad(&rjDoRes) != 0u) {
-      let closer = rjCooperativeCloser(groupOrigin, vec2<i32>(local.xy), lane, candidatePixel);
+      if (inside) {
+        resurrection = tsrLoadIn(tsrResurrected, pixel);
+      }
+      let resOnScreen = inside && resurrection.a >= 0.0;
+      let closer = rjCooperativeCloser(groupOrigin, vec2<i32>(local.xy), lane, resOnScreen);
       if (lane == 0u) { atomicStore(&rjAnyRes, 0u); }
       workgroupBarrier();
-      if (closer) { atomicOr(&rjAnyRes, 1u); }
+      // Tile-level trigger: any valid pixel in the 16x16 tile has closer && prevRejection < 0.5.
+      if (closer && prevQ < tsrHalf(0.5)) { atomicOr(&rjAnyRes, 1u); }
       workgroupBarrier();
       if (lane == 0u) { rjDoRes = atomicLoad(&rjAnyRes); }
       workgroupBarrier();
@@ -209,9 +245,10 @@ fn tsr_reject(
           rjTileB[u32(r.y * 20 + r.x)] = rjMedian3x3(r.x, r.y, minL, maxL);
         }
         workgroupBarrier();
+        // Per-pixel acceptance inside a triggered tile: valid, closer, and gain strictly > quantized 0.1.
         if (closer) {
           let candidate = rjMaxMin3x3(cx, cy, minL, maxL, tsrLoadIn(tsrResurrectedDelta, pixel).rgb);
-          if (candidate.rejection - blend.rejection > 0.1) {
+          if (tsrHalf(candidate.rejection) - prevQ > tsrHalf(0.1)) {
             resurrect = true;
             blend = candidate;
           }
@@ -293,8 +330,8 @@ fn tsr_reject(
   let historyRgb = select(rawHistory.rgb, resurrection.rgb, resurrect);
   let rejection = blend.rejection;
   let spatialAntiAlias = aliasingVisible && (rejection < 0.25 || freshHistory);
-  let ratio = params.inputSize.x / params.outputSize.x;
-  let theoric = 1.0 / (1.0 + TSR_HISTORY_SAMPLE_COUNT / (ratio * ratio));
+  let inputRatioS = tsrInputResolutionFraction(params);
+  let theoric = 1.0 / (1.0 + tsrDecodeMaxHistorySamples(params) / max(inputRatioS * inputRatioS, 1e-6));
   let total = select(saturate(1.0 - rejection * 4.0), 1.0, disoccluded);
   let blendFinal = max(max(theoric, 1.0 - rejection), total);
   let exposedInput = tsrAddPerceptionAdd(tsrGcsToLinear(input));
@@ -307,4 +344,5 @@ fn tsr_reject(
   let mask = (select(0.0, 1.0, spatialAntiAlias) + select(0.0, 2.0, resurrect)) * (1.0 / 255.0);
   textureStore(guideOutput, pixel, vec4<f32>(guide, inputUncertainty));
   textureStore(decisionOutput, pixel, vec4<f32>(rejection, disableClamp, 1.0 - increaseValidity, mask));
+  tsrOverwriteReprojectionFieldWithResurrection(pixel, resurrect);
 }

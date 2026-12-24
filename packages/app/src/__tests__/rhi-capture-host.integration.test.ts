@@ -21,7 +21,7 @@ import { testPlatform } from './platform-fixture';
 const encoded: EncodedTape = {
   ...tapeArtifact([new Uint8Array([82, 72, 73, 84, 65, 80, 69])]),
   tape: {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
     bootstrap: [],
     events: [],
     blobs: [],

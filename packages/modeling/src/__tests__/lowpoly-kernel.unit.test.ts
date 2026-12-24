@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { type Model, model, type OpReport, type PerspectiveView, silhouetteIoU } from '..';
+import { type Model, model, type OpReport } from '../index';
+import { type PerspectiveView, silhouetteIoU } from '../recipes/index';
 import { sel } from '../selectors';
 
 type Metrics = Record<string, number>;
@@ -98,8 +99,8 @@ describe('cleanup.quads', () => {
       radialSegments: 16,
       label: 'hub',
     });
-    m.translate(sel.createdBy('hub'), [0, 0.4, 0]);
-    m.markSharp(sel.edges.dihedral('>', 45));
+    m.transform(sel.createdBy('hub'), [1, 0, 0, 0, 0, 1, 0, 0.4, 0, 0, 1, 0]);
+    m.attributes(sel.edges.dihedral('>', 45), { sharp: true });
     m.simplify(undefined, { targetFaces: 200, maxAspect: 4 });
     const sharpBefore = m.count(sel.edges.sharp());
     const r = m.cleanup.quads();

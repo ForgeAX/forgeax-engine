@@ -16,5 +16,5 @@ include emissionStrength=0, pigmentStrength=0, surfaceMetallic=0 and sideShade=0
 A successful cook is only the compiler checkpoint: the runtime regression must
 also submit real WebGPU draws, inspect validation errors and prove shadow pixels.
 
-Source feedback: Engine Harness `2026-09-09-engine-025-material-contract-composition`,
-especially cases D (child scalar decoding) and E (shadow material bind group).
+Regression coverage targets child scalar decoding and shadow material bind-group
+composition (`2026-09-09-engine-025-material-contract-composition`, cases D and E).

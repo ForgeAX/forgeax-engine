@@ -21,13 +21,13 @@ describe('browser edge latch (real Chromium)', () => {
       // Exercise the actual DOM listener; this is not an OS alt-tab claim.
       window.dispatchEvent(new Event('blur'));
       const raw = boundary.game.sample();
-      const reset = snapshotFromSample(raw, undefined, held);
+      const reset = snapshotFromSample(raw, held);
       expect(reset.focused).toBe(raw.focused);
       expect(reset.focusReset).toBe(true);
       expect(reset.keyboard.upCode('KeyE')).toBe(false);
       expect(snapshotFromSample(boundary.game.sample()).focusReset).toBe(false);
       boundary.revokeGame();
-      const revoked = snapshotFromSample(boundary.game.sample(), undefined, held);
+      const revoked = snapshotFromSample(boundary.game.sample(), held);
       expect(revoked.focused).toBe(false);
       expect(revoked.focusReset).toBe(true);
       expect(revoked.keyboard.upCode('KeyE')).toBe(false);

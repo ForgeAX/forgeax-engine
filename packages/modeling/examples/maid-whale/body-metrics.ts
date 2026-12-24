@@ -6,8 +6,11 @@ import { type Model, sel } from '@forgeax/engine-modeling';
  * front depth, toe reach.
  */
 export function bodyMetrics(m: Model) {
+  const mesh = m.editMesh;
   const verts = (tag: string) =>
-    [...new Set(sel.tag(tag).evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f)))].map((v) => m.editMesh.position(v));
+    [...new Set(sel.tag(tag).evaluate(mesh).flatMap((f) => mesh.faceVertices(f)))].map((v) =>
+      mesh.position(v),
+    );
   const span = (pts: readonly (readonly number[])[], k: number) => {
     const xs = pts.map((p) => p[k] as number);
     return [Math.min(...xs), Math.max(...xs)] as const;

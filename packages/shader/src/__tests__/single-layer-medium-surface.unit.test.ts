@@ -97,7 +97,7 @@ describe('single-layer medium shader model', () => {
     expect(template).not.toMatch(/words\[11\]/);
     expect(template).toContain('if (surface.coverage <= 0.0 || frame.backgroundAvailable == 0u)');
     expect(template).toContain(
-      'return vec4<f32>(clipDepth(input), 0.0, 0.0, clamp(surface.coverage, 0.0, 1.0));',
+      'return vec4<f32>(clipDepth(input), 0.0, 0.0, saturate(surface.coverage));',
     );
     expect(template).toContain('let skyMissDistance = surfaceSkyMissDistance(surface);');
     expect(template).toContain(
@@ -150,5 +150,12 @@ describe('single-layer medium sun, sky and fog', () => {
     expect(template).toContain(
       'let result = (shaded - carried) * fog.transmittance + carried + waterOpacity * fog.inscatter;',
     );
+  });
+
+  it('routes single-layer-water aerial transport through combined view_fog (height fog + atmosphere)', () => {
+    const slw = source('single-layer-water.wgsl');
+    expect(slw).toContain('#import forgeax_view::fog::{view_fog}');
+    expect(slw).toContain('let fog = view_fog(view, input.positionWS);');
+    expect(slw).toContain('let air = AtmosphereTransport(fog.inscatter, fog.transmittance);');
   });
 });

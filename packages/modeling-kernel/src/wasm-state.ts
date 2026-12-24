@@ -51,11 +51,90 @@ export function registerModelingKernelWasmEnsurer(
   }
 }
 
-/** Detect whether an instantiated WASM exports object carries the full CAD/bake ABI or runtime-poly ABI. */
+const INFO_METHOD_BYTES = new Uint8Array([0x69, 0x6e, 0x66, 0x6f]); // "info"
+const INFO_UTF8_DEC = new TextDecoder();
+
+interface ParsedProtocolInfoProbe {
+  readonly protocol?: unknown;
+  readonly features?: unknown;
+  readonly compiledFeatures?: unknown;
+  readonly liveHandles?: unknown;
+  readonly rpcRoutes?: unknown;
+}
+
+/** Query `"info"` from a WASM exports object when it exposes the FXM1 protocol ABI. */
+export function probeModelingKernelProtocolInfo(
+  exports: Partial<ModelingKernelWasmExports>,
+): ParsedProtocolInfoProbe | undefined {
+  if (
+    !(exports.memory instanceof WebAssembly.Memory) ||
+    typeof exports.mk_scratch_ensure !== 'function' ||
+    typeof exports.mk_protocol_invoke !== 'function' ||
+    typeof exports.mk_last_blob_ptr !== 'function' ||
+    typeof exports.mk_last_blob_len !== 'function'
+  ) {
+    return undefined;
+  }
+  const base = exports.mk_scratch_ensure(INFO_METHOD_BYTES.byteLength) >>> 0;
+  new Uint8Array(exports.memory.buffer, base, INFO_METHOD_BYTES.byteLength).set(INFO_METHOD_BYTES);
+  const rc = exports.mk_protocol_invoke(base, INFO_METHOD_BYTES.byteLength, 0, 0);
+  if (rc !== 0) {
+    return undefined;
+  }
+  const outPtr = exports.mk_last_blob_ptr() >>> 0;
+  const outLen = exports.mk_last_blob_len() >>> 0;
+  if (outLen === 0) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(
+      INFO_UTF8_DEC.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen)),
+    );
+    return parsed && typeof parsed === 'object' ? (parsed as ParsedProtocolInfoProbe) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Detect whether an instantiated WASM exports object carries the bundled `full` feature set,
+ * the lightweight `runtime-poly` set, or a custom `partial` feature combination.
+ */
 export function detectModelingKernelWasmTier(
   exports: Partial<ModelingKernelWasmExports>,
 ): ModelingKernelWasmTier {
-  return typeof exports.mk_mesh_bake_maps === 'function' ? 'full' : 'poly';
+  const hasBakeAbi = typeof exports.mk_mesh_bake_maps === 'function';
+  const info = probeModelingKernelProtocolInfo(exports);
+  if (info !== undefined && info.protocol === 'FXM1') {
+    const features = typeof info.features === 'number' ? info.features : 0;
+    const hasFullBit = (features & (1 << 2)) !== 0;
+    if (hasFullBit && hasBakeAbi) {
+      return 'full';
+    }
+    if (Array.isArray(info.compiledFeatures)) {
+      const onlyPoly =
+        info.compiledFeatures.length === 1 && info.compiledFeatures[0] === 'runtime-poly';
+      return onlyPoly && !hasBakeAbi ? 'poly' : 'partial';
+    }
+    return hasBakeAbi ? 'partial' : 'poly';
+  }
+  return hasBakeAbi ? 'full' : 'poly';
+}
+
+/**
+ * Query authoritative total live handle count owned by `ProtocolRuntime`
+ * (`meshes`, `nurbs_locators`, `tri_bvhs`, `part_sets`, `bake_sessions`).
+ * Falls back to `mk_live_meshes()` only for minimal mock exports lacking `mk_protocol_invoke`.
+ */
+function liveProtocolArenaHandles(exports: ModelingKernelPolyWasmExports): number {
+  const parsed = probeModelingKernelProtocolInfo(exports);
+  if (parsed === undefined) {
+    return exports.mk_live_meshes();
+  }
+  if (typeof parsed.liveHandles === 'number' && Number.isFinite(parsed.liveHandles)) {
+    return parsed.liveHandles;
+  }
+  return exports.mk_live_meshes();
 }
 
 /** Count live handle allocations currently residing in the loaded WASM instance's linear memory arenas. */
@@ -64,7 +143,7 @@ export function liveModelingKernelArenaHandles(exports: ModelingKernelPolyWasmEx
   const correspondences =
     typeof full.mk_live_correspondences === 'function' ? full.mk_live_correspondences() : 0;
   return (
-    exports.mk_live_meshes() +
+    liveProtocolArenaHandles(exports) +
     exports.mk_live_builders() +
     exports.mk_live_images() +
     exports.mk_live_surfaces() +
@@ -123,10 +202,11 @@ export function requireFullBakeWasm(fnName: string): ModelingKernelWasmExports |
   const wasm = requireWasm(fnName);
   if (wasm instanceof KernelError) return wasm;
   if (typeof (wasm as Partial<ModelingKernelWasmExports>).mk_mesh_bake_maps !== 'function') {
+    const tier = getLoadedModelingKernelTier() ?? 'unloaded';
     return new KernelError(
       'kernel-capability-unavailable',
       fnName,
-      `Bake capability '${fnName}' requires the full modeling-kernel WASM tier; currently loaded tier is 'poly'.`,
+      `Bake capability '${fnName}' requires the full modeling-kernel WASM tier; currently loaded tier is '${tier}'.`,
     );
   }
   return wasm;

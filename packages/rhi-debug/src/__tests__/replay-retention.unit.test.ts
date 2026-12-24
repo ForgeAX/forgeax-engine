@@ -15,7 +15,7 @@ function resource(
 
 function tape(events: readonly Record<string, unknown>[]): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: events.length, blobCount: 0 },
     bootstrap: [
       resource('buffer:vertex', 'buffer', {
         kind: 'createBuffer',

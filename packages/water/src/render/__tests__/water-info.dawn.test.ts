@@ -15,7 +15,7 @@ import {
   type WaterInfoCapture,
   type WaterInfoCaptureContext,
 } from '../water-info-kernel-feature';
-import { waterInfoRasterProjection } from '../water-info-publication-work';
+import { waterInfoRasterProjection } from '../water-info-sync';
 import { createWaterKernelHost } from './water-host.fixture';
 
 const SIZE = 64;
@@ -382,6 +382,49 @@ describe('water info captures [dawn]', () => {
       expect(scene.info.inspect()).toMatchObject({ captures: 0, bytes: 0 });
     } finally {
       scene.dispose();
+    }
+  }, 120_000);
+
+  it('runs 2-MRT raster fallback merge cleanly when supportsCompute is false', async () => {
+    const kernel = await createOwnedHeadlessKernel();
+    const host = createWaterKernelHost(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const world = new World({ assets: new AssetRegistry() });
+    const eye: [number, number, number] = [0, 2, 5];
+    world
+      .spawn(
+        {
+          component: Transform,
+          data: {
+            pos: new Float32Array(eye),
+            quat: quat.fromLookAt(quat.create(), eye, [0, 0, 0], [0, 1, 0]),
+          },
+        },
+        {
+          component: Camera,
+          data: { ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }) },
+        },
+      )
+      .unwrap();
+    const info = host.waterSystems.enableInfo({ supportsCompute: false }).unwrap();
+    host.setFeatureEnabled(WATER_INFO_KERNEL_FEATURE, true);
+    try {
+      expect(info.mode).toBe('raster');
+      const items = [capture('zone:raster', { format: 'rgba16f' })];
+      expect(info.set(items).refused).toEqual([]);
+      host.renderWorld(world, { width: 32, height: 32 }).unwrap();
+      expect(info.published('zone:raster')).toBeDefined();
+      expect(info.inspect()).toMatchObject({
+        mode: 'raster',
+        captures: 1,
+        pending: 0,
+        rasterised: 1,
+      });
+    } finally {
+      host.dispose();
+      kernel.dispose();
     }
   }, 120_000);
 });

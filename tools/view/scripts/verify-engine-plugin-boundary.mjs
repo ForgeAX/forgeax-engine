@@ -259,6 +259,25 @@ try {
   assert.equal(opened.preview?.asset?.guid, scene.guid, 'UI activation must open the exact Engine asset');
   assert.equal(await contentBrowser.locator('[role="alert"]').count(), 0);
   console.error('live catalog navigation, search, selection, inspection, refresh and scene activation passed');
+  const waitForFittedSceneViewport = async () => {
+    // Page activation restores the panel before ResizeObserver fits its surface.
+    // Wait for the observable layout condition, not a fixed rendering delay.
+    const fittedViewport = await page.waitForFunction(() => {
+      const canvas = document.querySelector('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas');
+      const host = document.querySelector('[data-forgeax-view-mount-host="viewport"]');
+      if (!canvas || !host) return false;
+      const frame = host.getBoundingClientRect();
+      const content = canvas.getBoundingClientRect();
+      return content.width > 0 && content.height > 0 &&
+        content.left >= frame.left - 1 && content.top >= frame.top - 1 &&
+        content.right <= frame.right + 1 && content.bottom <= frame.bottom + 1 &&
+        { frame: frame.toJSON(), content: content.toJSON() };
+    }, undefined, { timeout: 5000 });
+    const value = await fittedViewport.jsonValue();
+    await fittedViewport.dispose();
+    return value;
+  };
+  await waitForFittedSceneViewport();
   const targetId = opened.preview.target.targetId;
   const targetGeneration = opened.preview.target.generation;
   assert.equal(await page.locator('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas').count(), 1);
@@ -384,21 +403,7 @@ try {
   await page.getByTestId('panel-material-preview').getByText('Material preview unavailable', { exact: true }).waitFor();
   assert.equal(await page.getByTestId('panel-material-preview').locator('canvas').count(), 0);
   await page.locator('[data-page-id="page-scene"]').click();
-  // Page activation restores the panel before ResizeObserver fits its surface.
-  // Wait for the observable layout condition, not a fixed rendering delay.
-  const fittedViewport = await page.waitForFunction(() => {
-    const canvas = document.querySelector('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas');
-    const host = document.querySelector('[data-forgeax-view-mount-host="viewport"]');
-    if (!canvas || !host) return false;
-    const frame = host.getBoundingClientRect();
-    const content = canvas.getBoundingClientRect();
-    return content.width > 0 && content.height > 0 &&
-      content.left >= frame.left - 1 && content.top >= frame.top - 1 &&
-      content.right <= frame.right + 1 && content.bottom <= frame.bottom + 1 &&
-      { frame: frame.toJSON(), content: content.toJSON() };
-  }, undefined, { timeout: 5000 });
-  console.error('whole target fits the product viewport', JSON.stringify(await fittedViewport.jsonValue()));
-  await fittedViewport.dispose();
+  console.error('whole target fits the product viewport', JSON.stringify(await waitForFittedSceneViewport()));
   assert.equal(await page.locator('canvas[data-forgeax-view-surface="engine-canvas"], [data-forgeax-view-surface="engine-canvas"] canvas').count(), 1);
   assert.equal(await page.locator('canvas:visible').count(), 1, 'only the Scene canvas may be visible');
   assert.equal(await page.locator('.fx-view-app[data-forgeax-view="shell"]').count(), 1);

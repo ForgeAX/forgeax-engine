@@ -1,17 +1,8 @@
-import '@forgeax/modeling-kernel/wasm';
+import '@forgeax/modeling-kernel/wasm/auto';
 
 export {
-  type AlignmentStats,
-  type ConstrainedField,
-  type ConstrainedFieldOptions,
-  type ConstrainedFieldReport,
-  constrainedFaceField,
   type FeatureConstraint,
   type FeatureDeviation,
-  type FieldQuadsOptions,
-  type FieldQuadsReport,
-  type FieldQuadsResult,
-  fieldQuads,
   type IntegerEdgeOffset,
   type IntegerFlowOptions,
   type IntegerFlowReport,

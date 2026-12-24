@@ -1,7 +1,8 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, model, sel, type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling/bake';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
@@ -149,7 +150,7 @@ describe('C-100 S6a case evidence on the real renderer (Dawn)', () => {
     // Renders: the case renderer publishes every cooked material as JSON, so the exterior's
     // own slots fold onto the shared gt-* scheme (as in the S6c case).
     for (const [from, to] of Object.entries(S6_TO_GT)) {
-      if (car.count(sel.material(from)) > 0) car.assign(sel.material(from), to);
+      if (car.count(sel.material(from)) > 0) car.attributes(sel.material(from), { material: to });
     }
     const views: Record<string, PNG> = {};
     const carMesh = exportOf(car);

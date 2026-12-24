@@ -4,7 +4,7 @@ import { createVfxRenderInspectSnapshot } from '../feature/gpu-particle-feature.
 describe('VFX render inspect projection', () => {
   it('reports topology counters, stage readiness, provider state, and timing', () => {
     const snapshot = createVfxRenderInspectSnapshot({
-      topology: 'beam',
+      topology: 'ribbon',
       capacity: 12,
       produced: 6,
       dropped: 1,
@@ -15,7 +15,7 @@ describe('VFX render inspect projection', () => {
 
     expect(snapshot).toEqual(
       expect.objectContaining({
-        topology: 'beam',
+        topology: 'ribbon',
         counters: { capacity: 12, produced: 6, dropped: 1 },
         stageReadiness: expect.arrayContaining([expect.objectContaining({ id: 'turbulence' })]),
         providerReadiness: { ok: true, value: { generation: 3, resources: [] } },

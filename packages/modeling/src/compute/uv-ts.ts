@@ -164,6 +164,7 @@ const CHANNEL_IDS: Readonly<Record<CornerChannelName, number>> = {
   uv6: 6,
   uv7: 7,
   color: 8,
+  domain: 9,
 };
 
 const MAX_TILES = 64;

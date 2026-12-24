@@ -16,20 +16,20 @@ import {
 } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import {
-  createBarrelRendererFixture,
-  maxRgbDelta,
-  pixelOffset,
-  readBarrelPixels,
-} from './barrel-distortion-gpu-fixture';
 import { createDepthOfFieldScene } from './depth-of-field-scene.fixture';
 import { drawPublished } from './draw-published';
 import { testAssets } from './helpers/runtime-assets';
+import {
+  createGpuRendererFixture,
+  maxRgbDelta,
+  pixelOffset,
+  readGpuPixels,
+} from './post-process-gpu-fixture';
 
 it('preserves color through DoF attachment topology changes and component removal', async () => {
   const width = 129;
   const height = 73;
-  const fixture = await createBarrelRendererFixture({ width, height });
+  const fixture = await createGpuRendererFixture({ width, height });
   const profile = { ...fixture.renderer.inspect().profile, renderPath: 'forward' as const };
   const profileResult = fixture.renderer.setProfile(profile);
   if (!profileResult.ok) throw profileResult.error;
@@ -71,7 +71,7 @@ it('preserves color through DoF attachment topology changes and component remova
     const read = async () => {
       (await drawPublished(fixture.renderer, world)).unwrap();
       await fixture.device.queue.onSubmittedWorkDone();
-      return readBarrelPixels(fixture.device, fixture.renderTarget, width, height);
+      return readGpuPixels(fixture.device, fixture.renderTarget, width, height);
     };
     const baseline = await read();
     const center = pixelOffset(64, 36, width);
@@ -113,7 +113,7 @@ it('preserves color through DoF attachment topology changes and component remova
 it('gathers a foreground circle across a tile boundary into a focal surface', async () => {
   const width = 129;
   const height = 73;
-  const fixture = await createBarrelRendererFixture({ width, height });
+  const fixture = await createGpuRendererFixture({ width, height });
   const { world, camera } = createDepthOfFieldScene(width, height, ANTIALIAS_NONE, 1);
   const releaseTransforms = registerPropagateTransforms(world);
   try {
@@ -144,7 +144,7 @@ it('gathers a foreground circle across a tile boundary into a focal surface', as
     }
     const read = async () => {
       (await drawPublished(fixture.renderer, world)).unwrap();
-      return readBarrelPixels(fixture.device, fixture.renderTarget, width, height);
+      return readGpuPixels(fixture.device, fixture.renderTarget, width, height);
     };
     const sharp = await read();
     // The near strip ends before x=64. The tile on the other side sees only
@@ -193,7 +193,7 @@ it.each([
 }) => {
   const width = 129;
   const height = 73;
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width,
     height,
     standardProfile: {
@@ -208,7 +208,7 @@ it.each([
     const read = async () => {
       (await drawPublished(fixture.renderer, world)).unwrap();
       await fixture.device.queue.onSubmittedWorkDone();
-      return readBarrelPixels(fixture.device, fixture.renderTarget, width, height);
+      return readGpuPixels(fixture.device, fixture.renderTarget, width, height);
     };
     // The cube spans roughly x 51..77 on the center row; x 80 is background.
     const outside = pixelOffset(80, 36, width);
@@ -268,7 +268,7 @@ it.each([
 it('blurs before the TSR resolve and keeps the blur through it', async () => {
   const width = 129;
   const height = 73;
-  const fixture = await createBarrelRendererFixture({ width, height });
+  const fixture = await createGpuRendererFixture({ width, height });
   const world = new World();
   const releaseTransforms = registerPropagateTransforms(world);
   try {
@@ -318,7 +318,7 @@ it('blurs before the TSR resolve and keeps the blur through it', async () => {
     for (let i = 0; i < 6; i++) {
       (await drawPublished(fixture.renderer, world)).unwrap();
       await fixture.device.queue.onSubmittedWorkDone();
-      pixels = await readBarrelPixels(fixture.device, fixture.renderTarget, width, height);
+      pixels = await readGpuPixels(fixture.device, fixture.renderTarget, width, height);
     }
     const names = fixture.renderer.inspect().perFramePassNames;
     const focus = names.indexOf('dof-composite');

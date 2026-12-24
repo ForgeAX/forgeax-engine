@@ -4,12 +4,36 @@
 use super::executor_types::{align4_bytes, stream_requests_scene_accel, NativeMesh};
 use super::WgpuKernelExecutor;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::scene_accel::{compute_mesh_face_normals, decode_index_u32};
+use crate::scene_accel::{
+    compute_mesh_rt_triangles, decode_index_u32, SCENE_RT_TEX_TABLE_SIZE,
+};
 use crate::scene_accel::{RayQueryCaps, SceneAccelStats, SceneRtCullConfig};
 use crate::types::{NativeKernelError, NativeMeshDesc};
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
 
 impl WgpuKernelExecutor {
+    // A packed visibility word needs both scalar u64 operations and image atomics.
+    // Request the complete set or leave the existing hardware path unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn texture_atomic64_features() -> wgpu::Features {
+        wgpu::Features::SHADER_INT64
+            | wgpu::Features::TEXTURE_ATOMIC
+            | wgpu::Features::TEXTURE_INT64_ATOMIC
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn supports_texture_atomic64(&self) -> bool {
+        let Some(adapter) = &self.adapter else {
+            return false;
+        };
+        let flags = adapter.get_downlevel_capabilities().flags;
+        let limits = self.device.limits();
+        self.device.features().contains(Self::texture_atomic64_features())
+            && Self::supports_compute_for_caps(Some(flags), &limits)
+            && flags.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
+            && limits.max_storage_textures_per_shader_stage > 0
+    }
+
     /// Configures DX12 backend options on Windows, probing adjacent, Windows SDK, and `PATH`
     /// `dxcompiler.dll` so DXC / Ray Query (SM 6.5+) activate automatically while honoring env
     /// overrides and warning loudly if legacy FXC fallback is forced.
@@ -102,15 +126,27 @@ impl WgpuKernelExecutor {
         if supported.contains(wgpu::Features::PRIMITIVE_INDEX) {
             required_features |= wgpu::Features::PRIMITIVE_INDEX;
         }
+        let atomic64 = Self::texture_atomic64_features();
+        if supported.contains(atomic64) {
+            required_features |= atomic64;
+        }
         if backend == wgpu::Backend::Vulkan
             && supported.contains(wgpu::Features::PASSTHROUGH_SHADERS)
         {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
         let rt_mask = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+        let bindless_mask = wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
         // Mobile GPUs (iOS/Android) do not run desktop HWRT passes; disabling ray query avoids
         // eagerly retaining per-mesh CPU triangle/normal tables (~50-150 MiB) and BLAS_INPUT flags.
         let allow_ray_query = !cfg!(any(target_os = "ios", target_os = "android"));
+        if allow_ray_query && supported.contains(bindless_mask) {
+            required_features |= bindless_mask;
+            if supported.contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY) {
+                required_features |= wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
+            }
+        }
         let experimental_features = if allow_ray_query && supported.contains(rt_mask) {
             required_features |= rt_mask;
             // SAFETY: Adapter explicitly reported EXPERIMENTAL_RAY_QUERY.
@@ -128,6 +164,21 @@ impl WgpuKernelExecutor {
         Self::select_device_features_from(adapter.features(), adapter.get_info().backend)
     }
 
+    #[inline]
+    fn mesh_extra_buffer_usage(&self) -> wgpu::BufferUsages {
+        let mut usage = if self.supports_compute() {
+            wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::empty()
+        };
+        if self.ray_query_supported() {
+            usage |= wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC;
+        } else if cfg!(all(feature = "rhi-debug", not(target_arch = "wasm32"))) {
+            usage |= wgpu::BufferUsages::COPY_SRC;
+        }
+        usage
+    }
+
     pub fn create_mesh(
         &mut self,
         mesh_id: u32,
@@ -135,13 +186,19 @@ impl WgpuKernelExecutor {
         vertex_bytes: &[u8],
         index_bytes: Option<&[u8]>,
     ) {
-        let rt_usage = if self.ray_query_supported() {
-            wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC
-        } else if cfg!(all(feature = "rhi-debug", not(target_arch = "wasm32"))) {
-            wgpu::BufferUsages::COPY_SRC
-        } else {
-            wgpu::BufferUsages::empty()
-        };
+        let rt_usage = self.mesh_extra_buffer_usage();
+        let mut replaced_mesh_bytes = 0u64;
+        if let Some(old_mesh) = self.meshes.remove(&mesh_id) {
+            replaced_mesh_bytes =
+                old_mesh.vb.size() + old_mesh.ib.as_ref().map_or(0, |b| b.size());
+            self.frame_batch.defer_or_destroy_buffer(old_mesh.vb);
+            if let Some(old_ib) = old_mesh.ib {
+                self.frame_batch.defer_or_destroy_buffer(old_ib);
+            }
+            self.scene_accel
+                .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
+            self.invalidate_frame_bg_cache();
+        }
         let vb_size = ((vertex_bytes.len() + 3) & !3).max(4) as u64;
         let vb_label = desc
             .label
@@ -193,22 +250,25 @@ impl WgpuKernelExecutor {
         // scenes) until the scene actually requests hardware ray queries; pre-existing meshes are
         // lazily hydrated from GPU VB/IB (`COPY_SRC`) on the first RT frame.
         #[cfg(not(target_arch = "wasm32"))]
-        let (rt_indices, rt_face_normals) = if self.ray_query_supported() && self.scene_accel_ever_used {
+        let (rt_indices, rt_triangles) = if self.ray_query_supported() && self.scene_accel_ever_used {
             let idx = index_bytes.and_then(|ib_bytes| {
                 decode_index_u32(ib_bytes, desc.index_count, desc.is_uint32_index)
             });
-            let normals = compute_mesh_face_normals(
+            let tris = compute_mesh_rt_triangles(
                 vertex_bytes,
                 desc.vertex_count,
+                0,
                 vertex_stride,
+                None,
                 idx.as_deref(),
                 desc.topology,
             );
-            (idx, normals)
+            (idx, tris)
         } else {
             (None, None)
         };
-        self.scene_accel.remove_mesh(mesh_id);
+        self.scene_accel
+            .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
         self.meshes.insert(
             mesh_id,
             NativeMesh {
@@ -225,9 +285,18 @@ impl WgpuKernelExecutor {
                 #[cfg(not(target_arch = "wasm32"))]
                 rt_indices,
                 #[cfg(not(target_arch = "wasm32"))]
-                rt_face_normals,
+                rt_triangles,
+                #[cfg(not(target_arch = "wasm32"))]
+                submesh_local_bounds: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                submesh_card_templates: None,
             },
         );
+        if replaced_mesh_bytes > 0 {
+            let new_bytes = vb_size + ib_staged_bytes;
+            self.record_mesh_retiring_bytes(replaced_mesh_bytes.saturating_add(new_bytes));
+            self.note_destroyed_gpu_bytes(replaced_mesh_bytes);
+        }
         self.pso_prewarm_resource_gen = self.pso_prewarm_resource_gen.wrapping_add(1);
     }
 
@@ -237,7 +306,8 @@ impl WgpuKernelExecutor {
         vb: wgpu::Buffer,
         ib: Option<wgpu::Buffer>,
     ) {
-        self.scene_accel.remove_mesh(mesh_id);
+        self.scene_accel
+            .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
         self.meshes.insert(
             mesh_id,
             NativeMesh {
@@ -254,9 +324,14 @@ impl WgpuKernelExecutor {
                 #[cfg(not(target_arch = "wasm32"))]
                 rt_indices: None,
                 #[cfg(not(target_arch = "wasm32"))]
-                rt_face_normals: None,
+                rt_triangles: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                submesh_local_bounds: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                submesh_card_templates: None,
             },
         );
+
     }
 
     pub fn update_mesh_vertices(
@@ -265,12 +340,9 @@ impl WgpuKernelExecutor {
         vertex_bytes: &[u8],
     ) -> Result<(), NativeKernelError> {
         let rq_enabled = self.ray_query_supported();
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
         let rt_active = rq_enabled && self.scene_accel_ever_used;
-        let rt_usage = if rq_enabled {
-            wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC
-        } else {
-            wgpu::BufferUsages::empty()
-        };
+        let rt_usage = self.mesh_extra_buffer_usage();
         let Some(mesh) = self.meshes.get_mut(&mesh_id) else {
             return Err(NativeKernelError::ResourceNotFound(format!(
                 "mesh {mesh_id}"
@@ -308,17 +380,35 @@ impl WgpuKernelExecutor {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if rt_active {
-            mesh.rt_face_normals = crate::scene_accel::compute_mesh_face_normals_at(
-                vertex_bytes,
-                mesh.vertex_count,
-                mesh.vertex_pos_offset,
-                mesh.vertex_stride,
-                mesh.rt_indices.as_deref(),
-                mesh.topology,
-            );
+            let streams = self.meshes.vertex_streams.get(&mesh_id).cloned();
+            if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
+                let raw_stride = if mesh.raw_vertex_stride > 0 {
+                    mesh.raw_vertex_stride
+                } else {
+                    mesh.vertex_stride
+                };
+                mesh.rt_triangles = compute_mesh_rt_triangles(
+                    vertex_bytes,
+                    mesh.vertex_count,
+                    mesh.vertex_pos_offset,
+                    raw_stride,
+                    streams.as_deref(),
+                    mesh.rt_indices.as_deref(),
+                    mesh.topology,
+                );
+            }
         }
-        mesh.version = mesh.version.wrapping_add(1);
+        if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                mesh.submesh_local_bounds = None;
+                mesh.submesh_card_templates = None;
+            }
+            mesh.version = mesh.version.wrapping_add(1);
+        }
         if replaced_vb_bytes > 0 {
+            self.record_mesh_retiring_bytes(replaced_vb_bytes.saturating_add(needed));
+            self.invalidate_frame_bg_cache();
             self.note_destroyed_gpu_bytes(replaced_vb_bytes);
         }
         self.note_staging_write(needed);
@@ -331,13 +421,7 @@ impl WgpuKernelExecutor {
         index_bytes: &[u8],
         byte_offset: u64,
     ) -> Result<(), NativeKernelError> {
-        let rt_usage = if self.ray_query_supported() {
-            wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC
-        } else if cfg!(all(feature = "rhi-debug", not(target_arch = "wasm32"))) {
-            wgpu::BufferUsages::COPY_SRC
-        } else {
-            wgpu::BufferUsages::empty()
-        };
+        let rt_usage = self.mesh_extra_buffer_usage();
         let Some(mesh) = self.meshes.get_mut(&mesh_id) else {
             return Err(NativeKernelError::ResourceNotFound(format!(
                 "mesh {mesh_id}"
@@ -357,6 +441,13 @@ impl WgpuKernelExecutor {
         if let Some(ref ib) = mesh.ib {
             if end <= ib.size() {
                 self.queue.write_buffer(ib, byte_offset, &aligned);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    mesh.rt_indices = None;
+                    mesh.rt_triangles = None;
+                    mesh.submesh_local_bounds = None;
+                    mesh.submesh_card_templates = None;
+                }
                 mesh.version = mesh.version.wrapping_add(1);
                 self.note_staging_write(write_len);
                 return Ok(());
@@ -383,8 +474,17 @@ impl WgpuKernelExecutor {
         };
         let idx_bytes: u64 = if mesh.is_uint32_index { 4 } else { 2 };
         mesh.index_count = (index_bytes.len() as u64 / idx_bytes) as u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            mesh.rt_indices = None;
+            mesh.rt_triangles = None;
+            mesh.submesh_local_bounds = None;
+            mesh.submesh_card_templates = None;
+        }
         mesh.version = mesh.version.wrapping_add(1);
         if replaced_ib_bytes > 0 {
+            self.record_mesh_retiring_bytes(replaced_ib_bytes.saturating_add(end.max(4)));
+            self.invalidate_frame_bg_cache();
             self.note_destroyed_gpu_bytes(replaced_ib_bytes);
         }
         self.note_staging_write(write_len);
@@ -398,10 +498,13 @@ impl WgpuKernelExecutor {
             if let Some(ib) = mesh.ib {
                 self.frame_batch.defer_or_destroy_buffer(ib);
             }
-            self.scene_accel.remove_mesh(mesh_id);
+            self.scene_accel
+                .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
+            self.invalidate_frame_bg_cache();
             self.note_destroyed_gpu_bytes(bytes);
         } else {
-            self.scene_accel.remove_mesh(mesh_id);
+            self.scene_accel
+                .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
         }
     }
 
@@ -411,6 +514,21 @@ impl WgpuKernelExecutor {
             self.device
                 .features()
                 .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    pub fn bindless_textures_supported(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let required = wgpu::Features::TEXTURE_BINDING_ARRAY
+                | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+            self.device.features().contains(required)
+                && (self.device.limits().max_binding_array_elements_per_shader_stage as usize)
+                    >= SCENE_RT_TEX_TABLE_SIZE
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -436,14 +554,110 @@ impl WgpuKernelExecutor {
         self.scene_accel.stats()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn scene_accel_skinned_stats(&self) -> crate::rt_skinning::SkinnedRtStats {
+        self.scene_accel.skinned_stats()
+    }
+
     pub fn set_rt_cull_config(&mut self, config: SceneRtCullConfig) {
         self.scene_accel.set_cull_config(config);
     }
 
-    /// Lazily hydrates `rt_indices` and `rt_face_normals` from GPU vertex/index buffers for meshes
-    /// created before hardware ray queries were first requested.
+    /// Computes tight local-space AABBs for each submesh of a multi-submesh mesh so Surface Cache
+    /// cards bound each submesh tightly instead of using the merged whole-mesh bounds.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn ensure_rt_mesh_tables(&mut self, mesh_ids: &[u32]) {
+    fn compute_submesh_local_bounds(
+        vb_slice: &[u8],
+        vertex_count: u32,
+        pos_offset: u64,
+        pos_stride: u64,
+        indices: Option<&[u32]>,
+        submeshes: &[forgeax_render_kernel_core::scene::SubmeshRange],
+    ) -> Option<Vec<([f32; 3], [f32; 3])>> {
+        if submeshes.len() <= 1 || vertex_count == 0 || pos_stride < 12 {
+            return None;
+        }
+        let p_off = pos_offset as usize;
+        let p_stride = pos_stride as usize;
+        let vb_len = vb_slice.len();
+        let read_pos = |vi: usize| -> Option<[f32; 3]> {
+            let base = p_off.checked_add(vi.checked_mul(p_stride)?)?;
+            if base + 12 > vb_len {
+                return None;
+            }
+            let x = f32::from_le_bytes(vb_slice[base..base + 4].try_into().ok()?);
+            let y = f32::from_le_bytes(vb_slice[base + 4..base + 8].try_into().ok()?);
+            let z = f32::from_le_bytes(vb_slice[base + 8..base + 12].try_into().ok()?);
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                Some([x, y, z])
+            } else {
+                None
+            }
+        };
+        let mut out = Vec::with_capacity(submeshes.len());
+        for sm in submeshes {
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+            let mut any = false;
+            if let (Some(idx), true) = (indices, sm.index_count > 0) {
+                let start = (sm.first_index as usize).min(idx.len());
+                let end = start
+                    .saturating_add(sm.index_count as usize)
+                    .min(idx.len());
+                for &raw_i in &idx[start..end] {
+                    let vi = i64::from(raw_i) + i64::from(sm.base_vertex);
+                    if vi < 0 || vi >= i64::from(vertex_count) {
+                        continue;
+                    }
+                    if let Some(p) = read_pos(vi as usize) {
+                        for a in 0..3 {
+                            if p[a] < bmin[a] {
+                                bmin[a] = p[a];
+                            }
+                            if p[a] > bmax[a] {
+                                bmax[a] = p[a];
+                            }
+                        }
+                        any = true;
+                    }
+                }
+            } else if sm.vertex_count > 0 {
+                let start = (sm.first_vertex as usize).min(vertex_count as usize);
+                let end = start
+                    .saturating_add(sm.vertex_count as usize)
+                    .min(vertex_count as usize);
+                for vi in start..end {
+                    if let Some(p) = read_pos(vi) {
+                        for a in 0..3 {
+                            if p[a] < bmin[a] {
+                                bmin[a] = p[a];
+                            }
+                            if p[a] > bmax[a] {
+                                bmax[a] = p[a];
+                            }
+                        }
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                out.push((bmin, bmax));
+            } else {
+                out.push(([0.0; 3], [0.0; 3]));
+            }
+        }
+        Some(out)
+    }
+
+    /// Lazily hydrates `rt_indices`, packed 48-byte `rt_triangles`, per-submesh tight AABBs,
+    /// and adaptive Surface Cache card templates from GPU vertex/index buffers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn ensure_rt_mesh_tables(
+        &mut self,
+        scene: &RetainedRenderScene,
+        mesh_ids: &[u32],
+        need_card_templates: bool,
+    ) {
         struct PendingHydration {
             mesh_id: u32,
             vb_offset: u64,
@@ -461,16 +675,23 @@ impl WgpuKernelExecutor {
             let Some(mesh) = self.meshes.get(&mesh_id) else {
                 continue;
             };
-            if mesh.rt_face_normals.is_some()
+            let needs_submesh_bounds = mesh.submesh_local_bounds.is_none()
+                && scene
+                    .meshes
+                    .get(mesh_id)
+                    .is_ok_and(|m| m.submeshes.len() > 1);
+            let needs_card_templates =
+                need_card_templates && mesh.submesh_card_templates.is_none();
+            if (mesh.rt_triangles.is_some() && !needs_submesh_bounds && !needs_card_templates)
                 || mesh.vertex_count == 0
                 || mesh.vertex_stride < 12
                 || !mesh.vb.usage().contains(wgpu::BufferUsages::COPY_SRC)
             {
                 continue;
             }
-            let vb_size = mesh.vertex_pos_offset.saturating_add(u64::from(mesh.vertex_count) * mesh.vertex_stride).min(mesh.vb.size());
-            let vb_copy = (vb_size + 3) & !3;
-            if vb_copy == 0 || vb_copy > mesh.vb.size() {
+            // Copy full VB so split-stream normal/UV/tangent streams beyond stream-0 positions are preserved.
+            let vb_copy = mesh.vb.size() & !3;
+            if vb_copy == 0 {
                 continue;
             }
             let vb_offset = total_bytes;
@@ -530,7 +751,10 @@ impl WgpuKernelExecutor {
         self.poll_device_sync();
         if matches!(rx.recv(), Ok(Ok(()))) {
             if let Ok(data) = slice.get_mapped_range() {
+                let mut card_scratch = need_card_templates
+                    .then(crate::surface_cache_card_build::CardBuildScratch::new);
                 for item in &pending {
+                    let streams_owned = self.meshes.vertex_streams.get(&item.mesh_id).cloned();
                     if let Some(mesh) = self.meshes.get_mut(&item.mesh_id) {
                         let vb_slice =
                             &data[item.vb_offset as usize..(item.vb_offset + item.vb_size) as usize];
@@ -541,14 +765,54 @@ impl WgpuKernelExecutor {
                         } else {
                             None
                         };
-                        mesh.rt_face_normals = crate::scene_accel::compute_mesh_face_normals_at(
-                            vb_slice,
-                            mesh.vertex_count,
-                            mesh.vertex_pos_offset,
-                            mesh.vertex_stride,
-                            idx.as_deref(),
-                            mesh.topology,
-                        );
+                        let raw_stride = if mesh.raw_vertex_stride > 0 {
+                            mesh.raw_vertex_stride
+                        } else {
+                            mesh.vertex_stride
+                        };
+                        if mesh.rt_triangles.is_none() {
+                            mesh.rt_triangles = compute_mesh_rt_triangles(
+                                vb_slice,
+                                mesh.vertex_count,
+                                mesh.vertex_pos_offset,
+                                raw_stride,
+                                streams_owned.as_deref(),
+                                idx.as_deref(),
+                                mesh.topology,
+                            );
+                        }
+                        if mesh.submesh_local_bounds.is_none() {
+                            if let Ok(meta) = scene.meshes.get(item.mesh_id) {
+                                mesh.submesh_local_bounds = Self::compute_submesh_local_bounds(
+                                    vb_slice,
+                                    mesh.vertex_count,
+                                    mesh.vertex_pos_offset,
+                                    mesh.vertex_stride,
+                                    idx.as_deref(),
+                                    &meta.submeshes,
+                                );
+                            }
+                        }
+                        if mesh.submesh_card_templates.is_none() {
+                            if let Some(scratch) = card_scratch.as_mut() {
+                                let submeshes = scene
+                                    .meshes
+                                    .get(item.mesh_id)
+                                    .map(|m| m.submeshes.as_slice())
+                                    .unwrap_or(&[]);
+                                mesh.submesh_card_templates = Some(
+                                    crate::surface_cache_card_build::build_mesh_card_templates(
+                                        scratch,
+                                        vb_slice,
+                                        mesh.vertex_count,
+                                        mesh.vertex_pos_offset,
+                                        mesh.vertex_stride,
+                                        idx.as_deref(),
+                                        submeshes,
+                                    ),
+                                );
+                            }
+                        }
                         mesh.rt_indices = idx;
                     }
                 }
@@ -559,12 +823,47 @@ impl WgpuKernelExecutor {
         staging.destroy();
     }
 
-    /// Lazily stages BLAS/TLAS updates from `RetainedRenderScene` if (and only if) the frame's
-    /// physical command stream binds scene RT acceleration resources.
-    pub fn prepare_scene_acceleration(&mut self, scene: &RetainedRenderScene, phys_cmds: &[u32]) {
-        if !stream_requests_scene_accel(phys_cmds) {
+    /// Lazily stages Surface Cache MeshCards/pages (when `PHYS_PREPARE_SURFACE_CACHE` is present)
+    /// and BLAS/TLAS updates from `RetainedRenderScene` if the frame binds scene RT resources.
+    pub fn prepare_scene_acceleration(
+        &mut self,
+        scene: &RetainedRenderScene,
+        phys_cmds: &[u32],
+        cull_mask: u32,
+    ) -> Result<(), NativeKernelError> {
+        let requests_accel = stream_requests_scene_accel(phys_cmds);
+        #[cfg(not(target_arch = "wasm32"))]
+        let sc_req = crate::surface_cache::parse_prepare_surface_cache_request(phys_cmds);
+        #[cfg(not(target_arch = "wasm32"))]
+        if (sc_req.is_some() || requests_accel) && self.ray_query_supported() {
+            let obj_count = scene.object_count();
+            if obj_count > 0 {
+                self.ensure_rt_mesh_tables(scene, &scene.mesh_ids[..obj_count], sc_req.is_some());
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref sc_req) = sc_req {
+            let rg11b10_renderable = self
+                .device
+                .features()
+                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+            let sc_reallocated = self.surface_cache.stage_from_scene(
+                &self.device,
+                &self.queue,
+                &self.meshes,
+                scene,
+                sc_req,
+                cull_mask,
+                rg11b10_renderable,
+                &mut self.frame_batch,
+            );
+            if sc_reallocated {
+                self.invalidate_frame_bg_cache();
+            }
+        }
+        if !requests_accel {
             self.scene_accel_requested_this_frame = false;
-            return;
+            return Ok(());
         }
         self.scene_accel_requested_this_frame = true;
         self.scene_accel_ever_used = true;
@@ -572,12 +871,28 @@ impl WgpuKernelExecutor {
         {
             let caps = self.ray_query_caps();
             if !caps.supported {
-                return;
+                return Ok(());
             }
-            let obj_count = scene.object_count();
-            if obj_count > 0 {
-                self.ensure_rt_mesh_tables(&scene.mesh_ids[..obj_count]);
-            }
+            let bindless_enabled = self.bindless_textures_supported();
+            // `wgpu_core::device::trace` does not emit an action for `queue.compact_blas`, so
+            // while an RHI capture is actively armed/recording (`!is_idle()`), keep static BLASes
+            // on traced uncompacted handles so TLAS builds remain 100% replayable in `.rhitape` v7.
+            #[cfg(feature = "rhi-debug")]
+            let allow_blas_compaction = self
+                .rhi_tape_recorder
+                .as_ref()
+                .is_none_or(|rec| rec.is_idle());
+            #[cfg(not(feature = "rhi-debug"))]
+            let allow_blas_compaction = true;
+            let (skin_available, skin_joints_gen, last_dirty_skin_ranges) = match self.scene_4bgl.as_ref() {
+                Some(s4) => (
+                    true,
+                    s4.skin_joints_generation(),
+                    s4.last_dirty_skin_ranges(),
+                ),
+                None => (false, 0, &[][..]),
+            };
+            let custom_card_queues = sc_req.as_ref().map(|r| &r.custom_shader_by_queue);
             let reallocated = self.scene_accel.stage_from_scene(
                 &self.device,
                 &self.queue,
@@ -586,19 +901,59 @@ impl WgpuKernelExecutor {
                 &self.textures,
                 scene,
                 caps,
+                bindless_enabled,
+                allow_blas_compaction,
+                skin_joints_gen,
+                last_dirty_skin_ranges,
+                skin_available,
+                sc_req.as_ref().map_or(&[][..], |_| self.surface_cache.row_to_mesh_cards()),
+                self.surface_cache.mapping_generation(),
+                cull_mask,
+                custom_card_queues,
+                self.frame_batch.deferred_buffers_mut(),
             );
+            let reallocated = match reallocated {
+                Ok(changed) => changed,
+                Err(err) => {
+                    // Preserve dirty uploads already consumed by scene sync, just as on
+                    // unsupported ray queries. Never execute a frame with the previous table.
+                    self.scene_accel_requested_this_frame = false;
+                    self.frame_uploads.flush_via_queue(&self.queue);
+                    return Err(err);
+                }
+            };
             if reallocated {
                 self.invalidate_frame_bg_cache();
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = scene;
+        let _ = (scene, cull_mask);
+        Ok(())
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::WgpuKernelExecutor;
+
+    #[test]
+    fn atomic_visibility_requires_all_device_features() {
+        let features = [
+            wgpu::Features::SHADER_INT64,
+            wgpu::Features::TEXTURE_ATOMIC,
+            wgpu::Features::TEXTURE_INT64_ATOMIC,
+        ];
+        let required = features[0] | features[1] | features[2];
+        for backend in [wgpu::Backend::Metal, wgpu::Backend::Dx12, wgpu::Backend::Vulkan] {
+            for missing in features {
+                let (selected, _) =
+                    WgpuKernelExecutor::select_device_features_from(required - missing, backend);
+                assert!(!selected.intersects(required));
+            }
+            let (selected, _) = WgpuKernelExecutor::select_device_features_from(required, backend);
+            assert!(selected.contains(required));
+        }
+    }
 
     #[test]
     fn select_device_features_requests_optional_runtime_features() {

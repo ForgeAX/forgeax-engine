@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { type Model, model } from '../model';
+import { buildLowpoly } from '../recipes/index';
 import { sel } from '../selectors';
 
 /** Three overlapping bodies: a block with a plate through its top and a post through its side. */
@@ -32,7 +33,7 @@ describe('union-then-triangulate-once guard (validate shells)', () => {
 
   it('the exact union resolves the intersection curves: one closed component, no crossing', () => {
     const m = bodies();
-    expect(m.lowpoly(sel.all(), { targetFaces: 1_000_000, quads: false }).status).toBe('ok');
+    expect(buildLowpoly(m, sel.all(), { targetFaces: 1_000_000, quads: false }).status).toBe('ok');
     expect(shellIssues(m, 1)).toEqual([]);
     const report = m.validate({ shells: { expected: 1 } });
     expect(report.closed).toBe(true);
@@ -43,7 +44,8 @@ describe('union-then-triangulate-once guard (validate shells)', () => {
     const m = bodies();
     m.box({ size: [0.1, 0.1, 0.1], center: [3, 0, 0], tag: 'rod' });
     expect(
-      m.lowpoly(sel.all().minus(sel.tag('rod')), { targetFaces: 1_000_000, quads: false }).status,
+      buildLowpoly(m, sel.all().minus(sel.tag('rod')), { targetFaces: 1_000_000, quads: false })
+        .status,
     ).toBe('ok');
     expect(shellIssues(m, 2)).toEqual([]);
     expect(shellIssues(m, 1)).toMatchObject([

@@ -3,7 +3,30 @@ import {
   SUBSURFACE_DIFFUSION_COMPACT_WGSL,
   SUBSURFACE_DIFFUSION_WGSL,
 } from '@forgeax/engine-shader';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import {
+  ANALYTIC_FOG_1X_WGSL,
+  ANALYTIC_FOG_BLEND_STATE,
+  ANALYTIC_FOG_MSAA_WGSL,
+  ANALYTIC_FOG_PASS_NAME,
+  ATMOSPHERE_EXTINCTION_BLEND_STATE,
+  ATMOSPHERE_FAST_AERIAL_BLEND_STATE,
+  ATMOSPHERE_INSCATTER_BLEND_STATE,
+  ATMOSPHERE_OPAQUE_COMPOSITION_PASS_NAME,
+  addOpaqueFogPasses,
+  createOpaqueFogKernelFeature,
+  createOpaqueFogShaderCache,
+  forwardOpaqueFogSplit,
+  ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL as KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
+  linearizeAnalyticFogReverseZDepth as linearizeReverseZDepth,
+  packAnalyticFogViewUniform,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
+import {
+  type EcsAmbientOcclusionInput,
+  type EcsAutowireHostAdapter,
+  EcsAutowireSync,
+} from '../../../render/src/bridge/feature-syncers.js';
 import {
   buildCloudComposeInPlaceWgsl,
   buildCloudDepthMinMaxHalfWgsl,
@@ -17,17 +40,13 @@ import {
   standardCloudCompositesInPlace,
 } from '../../../render/src/cloud/kernel-feature.js';
 import { CLOUD_FRAME } from '../../../render/src/cloud/kernel-wgsl.js';
-import { AmbientOcclusion } from '../../../render/src/components/ambient-occlusion.js';
-import { VolumetricCloudLayer } from '../../../render/src/components/volumetric-cloud-layer.js';
-import {
-  type EcsAmbientOcclusionInput,
-  type EcsAutowireHostAdapter,
-  EcsAutowireSync,
-} from '../../../render/src/kernel/ecs-autowire-sync.js';
 import {
   type CloudSyncHostAdapter,
   EcsCloudSync,
-} from '../../../render/src/kernel/ecs-cloud-sync.js';
+} from '../../../render/src/cloud/syncer/cloud-sync.js';
+import { AmbientOcclusion } from '../../../render/src/components/ambient-occlusion.js';
+import { DirectionalLight, SpotLight } from '../../../render/src/components/index.js';
+import { VolumetricCloudLayer } from '../../../render/src/components/volumetric-cloud-layer.js';
 import { VolumetricFog } from '../../../render/src/volume/component.js';
 import type {
   KernelAssetApi,
@@ -56,23 +75,6 @@ import type {
   TextureId,
 } from '../handles.js';
 import {
-  ANALYTIC_FOG_1X_WGSL,
-  ANALYTIC_FOG_BLEND_STATE,
-  ANALYTIC_FOG_MSAA_WGSL,
-  ANALYTIC_FOG_PASS_NAME,
-  ATMOSPHERE_EXTINCTION_BLEND_STATE,
-  ATMOSPHERE_FAST_AERIAL_BLEND_STATE,
-  ATMOSPHERE_INSCATTER_BLEND_STATE,
-  ATMOSPHERE_OPAQUE_COMPOSITION_PASS_NAME,
-  addOpaqueFogPasses,
-  createOpaqueFogKernelFeature,
-  createOpaqueFogShaderCache,
-  forwardOpaqueFogSplit,
-  KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
-  linearizeReverseZDepth,
-  packAnalyticFogViewUniform,
-} from '../pipeline/analytic-fog-pass.js';
-import {
   ATMOSPHERE_BACKGROUND_PASS_NAME,
   ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY,
   ATMOSPHERE_CLOUD_SOURCES_EXTRAS_KEY,
@@ -97,7 +99,6 @@ import {
   SUBSURFACE_GBUFFER_V2_PIPELINE_CONSTANTS,
   SUBSURFACE_SCATTER_FEATURE_NAME,
 } from '../pipeline/features/subsurface-scatter-feature.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 const GPU_BUF_STORAGE = 0x80;
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -195,6 +196,7 @@ function createCapturingBuilder() {
   const computePasses: Array<{
     readonly name: string;
     readonly desc?: {
+      readonly when?: (frame: KernelStandardPipelineFrame) => boolean;
       readonly prepare?: (
         frame: KernelStandardPipelineFrame,
         resources: KernelGraphFrameResources,
@@ -282,6 +284,7 @@ function runPassPrepareAndEncode(pass: CapturedRasterPass, frame: KernelStandard
   const uniforms: Uint8Array[] = [];
   const boundGraphTextures = new Map<number, KernelGraphTextureRef>();
   const boundRawTextures = new Map<number, TextureId>();
+  const scissors: number[][] = [];
   const draws: Array<{ readonly shader: ShaderProgramId; readonly bg: BindingSetId }> = [];
 
   const resources: KernelGraphFrameResources = {
@@ -323,12 +326,14 @@ function runPassPrepareAndEncode(pass: CapturedRasterPass, frame: KernelStandard
       setShaderPipeline() {},
       setBindGroup() {},
       draw() {},
-      setScissor() {},
+      setScissor(...rect: number[]) {
+        scissors.push(rect);
+      },
     } as never,
     frame,
     resources,
   );
-  return { uniforms, boundGraphTextures, boundRawTextures, draws };
+  return { uniforms, boundGraphTextures, boundRawTextures, draws, scissors };
 }
 
 describe('Stream B3: Subsurface Scattering (E-P0-8)', () => {
@@ -478,6 +483,121 @@ describe('Stream B3: Subsurface Scattering (E-P0-8)', () => {
 });
 
 describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
+  it('pairs submitted endpoint and scattering histories across cuts, discard, trim and release', () => {
+    const { assets } = createMockAssets();
+    const pool = new TemporalHistoryPool(assets);
+    const fog = createFroxelVolumetricFogFeature(assets, {
+      historyPool: pool,
+      initialMedia: [
+        {
+          lightKind: 'directional',
+          lightDirection: [0, -1, 0],
+          extinction: [0.02, 0.02, 0.02],
+          anisotropy: 0,
+          maxDistance: 40,
+          albedo: [1, 1, 1],
+        },
+      ],
+    }).unwrap();
+    fog.configureExtent(1024, 576);
+    const cap = createCapturingBuilder();
+    fog.feature
+      .install(
+        cap.builder,
+        createPipelineTargets({
+          sceneColor: cap.makeHandle('hdr', 'rgba16float'),
+          sceneDepth: cap.makeHandle('depth', 'depth32float'),
+          outputTarget: cap.makeHandle('out', 'rgba8unorm'),
+        }),
+      )
+      .unwrap();
+    const key = `${fog.featureName}.endpoint-history`;
+    const frame = makeDummyFrame();
+    const prepare = (historyVersion: number) => {
+      expect(
+        cap.computePasses[0]?.desc?.when?.({
+          ...frame,
+          camera: { ...frame.camera, historyVersion },
+        }),
+      ).toBe(true);
+      return fog.inspect(undefined).historyValid;
+    };
+    expect(pool.peekEntryLifecycle(key).committedBytes).toBe(0);
+    expect(prepare(0)).toBe(false);
+    pool.advanceFrame();
+    expect(pool.peekEntryLifecycle(key).committedBytes).toBe(256 * 144 * 4 * 2);
+    expect(prepare(0)).toBe(true);
+    pool.discardPendingFrame();
+    expect(prepare(0)).toBe(false);
+    pool.advanceFrame();
+    expect(prepare(1)).toBe(false);
+    pool.advanceFrame();
+    expect(prepare(1)).toBe(true);
+    pool.advanceFrame();
+    fog.trimHistory();
+    expect(pool.peekEntryLifecycle(key).committedBytes).toBe(0);
+    expect(prepare(1)).toBe(false);
+    fog.dispose();
+    expect(pool.peekEntryLifecycle(key).committedBytes).toBe(0);
+    pool.dispose();
+  });
+
+  it('projects and restores volume-composite scissors in the HDR attachment coordinates', () => {
+    const fog = createFroxelVolumetricFogFeature(createMockAssets().assets, {
+      supportsCompute: true,
+      froxelTileSize: 4,
+      initialMedia: [
+        {
+          boundsMin: [-2, -2, 0.1],
+          boundsMax: [0.844, 2, 0.5],
+          extinction: [0.1, 0.1, 0.1],
+          albedo: [1, 1, 1],
+          anisotropy: 0,
+          maxDistance: 20,
+          lightKind: 'directional',
+          lightDirection: [0, -1, 0],
+          lightColor: [1, 1, 1],
+        },
+      ],
+    }).unwrap();
+    try {
+      for (const [width, height, outputWidth, outputHeight, right] of [
+        [1920, 1080, 3840, 2160, 1785],
+        [1368, 768, 2739, 1539, 1276],
+        [1920, 1080, 1920, 1080, 1785],
+        [3840, 2160, 3840, 2160, 3555],
+      ] as const) {
+        const scaled = outputWidth !== width;
+        const scene = { width, height };
+        fog.configureExtent(width, height);
+        const cap = createCapturingBuilder();
+        const targets = createPipelineTargets({
+          sceneColor: cap.makeHandle('hdr', 'rgba16float'),
+          sceneDepth: cap.makeHandle('depth', 'depth32float'),
+          outputTarget: cap.makeHandle('out', 'rgba8unorm'),
+          ...(scaled ? { sceneExtent: scene } : {}),
+        });
+        fog.feature.install(cap.builder, targets).unwrap();
+        const frame = makeDummyFrame(
+          scaled ? { width: outputWidth, height: outputHeight, renderScale: 0.5 } : scene,
+        );
+        expect(cap.computePasses[0]?.desc?.when?.(frame)).toBe(true);
+        const composite = cap.rasterPasses[0];
+        if (!composite || composite.name !== 'volume-composite')
+          throw new Error('Missing fog composite');
+        const { scissors, draws } = runPassPrepareAndEncode(composite, frame);
+        expect(draws).toHaveLength(1);
+        // NDC right edge 0.844, padded by three resolved texels and two scene pixels.
+        expect(scissors).toEqual([
+          [0, 0, right, height],
+          [0, 0, width, height],
+        ]);
+      }
+    } finally {
+      fog.dispose();
+    }
+  });
+
   it('runs after-transparent with exact ordering, canonical passes, and zero storage buffers on WebGL2 (!supportsCompute)', () => {
     const { assets, buffers } = createMockAssets();
     const noComputeFog = createFroxelVolumetricFogFeature(assets, {
@@ -525,6 +645,11 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
       'volume-temporal',
     ]);
     expect(cap.rasterPasses.map((p) => p.name)).toEqual(['volume-composite']);
+    expect(cap.importedTextures.filter((tex) => tex.name.startsWith('volume-endpoint'))).toEqual([
+      { name: 'volume-endpoint-history', format: 'r32float' },
+      { name: 'volume-endpoint-current', format: 'r32float' },
+    ]);
+    expect(noComputeCap.importedTextures).toHaveLength(0);
 
     // R1-P0-9: infinite Reverse-Z (`far: Infinity`) never writes Infinity/NaN into froxel volumetric fog UBOs.
     const writtenUniforms: Uint8Array[] = [];
@@ -631,6 +756,111 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
       power: expect.closeTo(1.8, 4),
     });
     expect(sync.getAmbientOcclusionInput()).toEqual(preOpaqueAo);
+  });
+
+  it('admits only explicitly linked spots with both dynamic and volumetric shadows', () => {
+    const world = new World();
+    const shadows: unknown[] = [];
+    const host: EcsAutowireHostAdapter = {
+      outputFormat: 'rgba8unorm',
+      enableAtmosphereSky: () => ok({} as never),
+      enableGtao: () => ok({} as never),
+      enableSsr: () => ok({} as never),
+      enableTaa: () => ok({} as never),
+      enableSmaa: () => ok({} as never),
+      enableLumenHwrt: () => ok({} as never),
+      setFeatureEnabled: () => true,
+      enableVolumetricFog(opts) {
+        return ok({
+          featureName: opts?.name ?? 'kernel.volumetric-fog',
+          setMedia: (media: readonly { spotLight?: { shadowEntity?: number } }[]) => {
+            for (const m of media) shadows.push(m.spotLight?.shadowEntity);
+            return false;
+          },
+        } as never);
+      },
+    };
+    const sync = new EcsAutowireSync();
+    sync.sync(world, host);
+    expect(sync.getVolumetricFogHandle()).toBeUndefined();
+    const ids = [
+      { castShadow: true },
+      { castVolumetricShadow: true },
+      { castShadow: true, castVolumetricShadow: true },
+    ].map((data) => {
+      const light = world.spawn({ component: SpotLight, data }).unwrap();
+      world
+        .spawn({
+          component: VolumetricFog,
+          data: { light, extinction: new Float32Array([0.05, 0.05, 0.05]) },
+        })
+        .unwrap();
+      return Number(light);
+    });
+    sync.sync(world, host);
+    expect(shadows).toEqual([undefined, undefined, ids[2]]);
+  });
+
+  it('EcsAutowireSync applies Planckian Kelvin temperature to VolumetricFog directional light scattering', () => {
+    const world = new World();
+    world
+      .spawn({
+        component: DirectionalLight,
+        data: {
+          direction: new Float32Array([0.3, -0.8, 0.5]),
+          color: new Float32Array([1, 1, 1]),
+          useTemperature: true,
+          temperature: 4000,
+          intensity: 6,
+          castShadow: true,
+        },
+      })
+      .unwrap();
+    world
+      .spawn({
+        component: VolumetricFog,
+        data: {
+          extinction: new Float32Array([0.02, 0.02, 0.02]),
+          albedo: new Float32Array([0.9, 0.9, 0.9]),
+        },
+      })
+      .unwrap();
+
+    let capturedMedia: readonly { readonly lightColor?: readonly [number, number, number] }[] = [];
+    const host: EcsAutowireHostAdapter = {
+      outputFormat: 'rgba8unorm',
+      enableAtmosphereSky: () => ok({} as never),
+      enableGtao: () => ok({} as never),
+      enableSsr: () => ok({} as never),
+      enableTaa: () => ok({} as never),
+      enableSmaa: () => ok({} as never),
+      enableVolumetricFog(opts) {
+        return ok({
+          featureName: opts?.name ?? 'kernel.volumetric-fog',
+          setMedia: (
+            media: readonly { readonly lightColor?: readonly [number, number, number] }[],
+          ) => {
+            capturedMedia = media;
+            return false;
+          },
+          configureExtent: () => false,
+          setLightFunctionAtlas: () => {},
+        } as never);
+      },
+      enableLumenHwrt: () => ok({} as never),
+      setFeatureEnabled: () => true,
+    };
+
+    const sync = new EcsAutowireSync();
+    sync.sync(world, host);
+    expect(capturedMedia.length).toBe(1);
+    expect(capturedMedia[0]).toMatchObject({ primaryLightUnits: 'photometric' });
+    const lc = capturedMedia[0]?.lightColor;
+    expect(lc).toBeDefined();
+    if (lc !== undefined) {
+      expect(lc[0]).toBeGreaterThan(lc[1]);
+      expect(lc[1]).toBeGreaterThan(lc[2]);
+    }
   });
 });
 
@@ -886,6 +1116,41 @@ describe('Stream B3: Volumetric Cloud (E-P0-10)', () => {
 });
 
 describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P0-11, DTL-P0-6)', () => {
+  it.each([
+    true,
+    false,
+  ])('shares the mobile AP layer count with the producer and consumer (compute %s)', (supportsCompute) => {
+    const mock = createMockAssets();
+    const atmo = createAtmosphereSkyKernelFeature(mock.assets, {
+      supportsCompute,
+      aerialPerspectiveQuality: 'fast',
+      fastAerialDepth: 4,
+      sampleCountMaxPerSlice: 1,
+    }).unwrap();
+    const cap = createCapturingBuilder();
+    const targets = createPipelineTargets({
+      sceneColor: cap.makeHandle('scene', 'rgba16float'),
+      sceneDepth: cap.makeHandle('depth', 'depth32float'),
+      outputTarget: cap.makeHandle('out', 'rgba8unorm'),
+    });
+    atmo.feature.install(cap.builder, targets).unwrap();
+    const bundle = readGraphAtmosphereBundle(targets);
+    const ubo = new Float32Array(352);
+    bundle?.packViewUniform(ubo, makeDummyFrame({}));
+    expect(ubo[316]).toBe(-1);
+    expect((ubo[319] ?? 0) >>> 8).toBe(4);
+    expect(bundle?.isFastAerialPerspective()).toBe(true);
+    atmo.setParams({ aerialPerspectiveQuality: 'rgb', skyAtmosphereAffectsHeightFog: false });
+    bundle?.packViewUniform(ubo, makeDummyFrame({}));
+    expect(ubo[319]).toBeLessThan(16);
+    expect((ubo[319] ?? 0) & 8).toBe(8);
+    atmo.setParams({ aerialPerspectiveQuality: 'fast', sampleCountMaxPerSlice: 3 });
+    bundle?.packViewUniform(ubo, makeDummyFrame({}));
+    expect(ubo[316]).toBe(-3);
+    expect((ubo[319] ?? 0) >>> 8).toBe(4);
+    atmo.dispose();
+  });
+
   it('runs LUTs pre-opaque and sky background post-opaque by default (UE 5.8.1), preserves opt-in pre-opaque background, publishes atmosphereCloudSources, and uses rgba16float on WebGL2', () => {
     // 1. Default compute path (UE 5.8.1): compute LUTs pre-opaque; sky background + aerial composition post-opaque.
     const computeMock = createMockAssets();
@@ -959,6 +1224,32 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
     ]);
     const bgPass = requireDefined(compCap.rasterPasses[0], 'atmosphere-background pass');
     expect(bgPass.desc.colorAttachments[0]?.loadOp).toBe('load');
+    const air = requireDefined(compCap.rasterPasses[1], 'atmosphere composition').desc;
+    expect(air.allowEarlyWhen).toBe(true);
+    expect(air.colorAttachments[0]).toMatchObject({
+      target: sceneColor,
+      loadOp: 'load',
+      storeOp: 'store',
+    });
+    const active = requireDefined(air.when, 'aerial predicate');
+    expect(active(makeDummyFrame())).toBe(true);
+    atmoCompute.setParams({ aerialPerspectiveDistanceScale: 0 });
+    expect(active(makeDummyFrame())).toBe(false);
+    expect(
+      active(
+        makeDummyFrame({
+          fog: {
+            mode: 'height',
+            color: [0.5, 0.6, 0.7],
+            density: 0.02,
+            heightFalloff: 0.1,
+            maxOpacity: 0.9,
+          },
+        }),
+      ),
+    ).toBe(true);
+    atmoCompute.setParams({ aerialPerspectiveDistanceScale: 1 });
+    expect(active(makeDummyFrame())).toBe(true);
     expect(compTargets.extras[ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY]).toBe(sceneColor);
 
     // R1-P1-3: when frame.sampleCount === 4 but no targets.extras.msaaColor exists (target is 1x sceneColor),
@@ -1231,6 +1522,10 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
       fogFrame,
     );
     expect(fastExec.draws).toHaveLength(1);
+    expect(fastExec.boundGraphTextures.get(2)).toBe(fakeBundle.transmittance);
+    expect(fastExec.boundGraphTextures.get(6)).toBe(fakeBundle.distantSkyLight);
+    expect(fastExec.boundGraphTextures.get(4)).toBe(fakeBundle.aerialFast);
+    expect(fastExec.boundGraphTextures.has(3)).toBe(false);
     expect(
       fogMock.shaders.find((s) => s.id === fastExec.draws[0]?.shader)?.colorTargets?.[0]
         ?.blendState,

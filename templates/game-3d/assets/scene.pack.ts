@@ -10,9 +10,14 @@ import {
 import type { AssetGuid, SceneAsset, SceneEntity } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
 import { assetGuid, guidText, PACKAGE_IDS, SUN_OUTGOING_DIRECTION } from './shared/asset-refs.ts';
+import { ironSphereCenter, ironSphereRadius } from './shared/iron-sphere.ts';
 import { PLAYER_COLLIDER, PLAYER_RIG } from './shared/player-rig.ts';
-import { orbitPosition } from '@forgeax/engine/scene';
-import { CAMERA_DISTANCE, CAMERA_TARGET_HEIGHT, INITIAL_CAMERA_PITCH } from './shared/third-person.ts';
+import {
+  CAMERA_DISTANCE,
+  CAMERA_TARGET_HEIGHT,
+  INITIAL_CAMERA_PITCH,
+  orbitPosition,
+} from './shared/third-person.ts';
 
 function meshEntity(
   key: string,
@@ -91,12 +96,12 @@ function showcaseScene(): SceneAsset {
         'iron-sphere',
         'Rusted Iron Sphere',
         assetGuid(PACKAGE_IDS.geometry, 'mesh/iron-sphere'),
-        [0, 1, 2.4],
+        ironSphereCenter,
         [1, 1, 1],
         [0, 0, 0, 1],
         {
           RigidBody: { type: RigidBodyTypeValue.static },
-          Collider: { shape: ColliderShapeValue.sphere, radius: 1, friction: 0.86, restitution: 0 },
+          Collider: { shape: ColliderShapeValue.sphere, radius: ironSphereRadius, friction: 0.86, restitution: 0 },
         },
       ),
       keyed('sun', {
@@ -133,7 +138,7 @@ function showcaseScene(): SceneAsset {
       keyed('sphere-reflection', {
         components: {
           Name: { value: 'Iron Sphere Reflection' },
-          Transform: { pos: [0, 1, 2.4] },
+          Transform: { pos: ironSphereCenter },
           ReflectionProbe: {
             halfExtents: [3, 3, 3],
             resolution: 128,
@@ -185,7 +190,6 @@ function showcaseScene(): SceneAsset {
             autoStepMinWidth: 0.15,
             snapToGroundDist: 0.24,
           },
-          CharacterMotor: { gravity: 17, jumpSpeed: 6.25 },
         },
       }),
       meshEntity('player-body', 'Player Body', assetGuid(PACKAGE_IDS.character, 'mesh/player'), [0, 0, 0], [1, 1, 1], [0, 0, 0, 1], {

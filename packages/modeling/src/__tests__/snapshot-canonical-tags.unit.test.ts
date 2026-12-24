@@ -7,7 +7,7 @@ import { faceSel } from '../selectors';
 const box = (order: readonly string[]) => {
   const m = model();
   m.box({ size: [1, 1, 1] });
-  for (const t of order) m.tag(faceSel.all(), t);
+  for (const t of order) m.attributes(faceSel.all(), { tag: t });
   return m;
 };
 
@@ -23,9 +23,11 @@ describe('canonical snapshot tag order', () => {
   it('a partial tag stays on the same faces after reordering', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.tag(faceSel.all(), 'zeta');
+    m.attributes(faceSel.all(), { tag: 'zeta' });
     const first = m.editMesh.faces()[0] as number;
-    m.editMesh.addTag(first, m.editMesh.tagIndex('alpha', true));
+    m.editSnapshot(m.readSnapshot(), (__draft) => {
+      __draft.addTag(first, __draft.tagIndex('alpha', true));
+    }).unwrap();
     const out = m.editMesh.compact().mesh;
     const alpha = out.tagNames.indexOf('alpha');
     const zeta = out.tagNames.indexOf('zeta');

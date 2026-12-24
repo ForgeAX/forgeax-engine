@@ -9,9 +9,11 @@
 import { World } from '@forgeax/engine-ecs';
 import { componentDefinition, componentSchema } from '@forgeax/engine-ecs/internal';
 import { DirectionalLight } from '@forgeax/engine-render';
+import {
+  ShadowInvalidConfigError,
+  validateDirectionalLightData,
+} from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import { validateDirectionalLightData } from '../../../render/src/components/light-helpers';
-import { ShadowInvalidConfigError } from '../../../render/src/errors/render';
 
 type DirectionalSpawnResult = ReturnType<World['spawn']>;
 

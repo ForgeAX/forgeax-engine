@@ -34,7 +34,27 @@ export {
   type FbxRawClip,
   parseAnimationClips,
 } from './parse-animation-clip.js';
-export { type FbxRawMaterial, parseMaterial } from './parse-material.js';
+export {
+  extractFbxMaterialFacts,
+  FBX_MATERIAL_FACTS_ARTIFACT,
+  FBX_NEUTRAL_BASE_COLOR,
+  FBX_NEUTRAL_METALLIC,
+  FBX_NEUTRAL_ROUGHNESS,
+  type FbxMaterialDiagnostic,
+  type FbxMaterialFacts,
+  type FbxMaterialLossCode,
+  type FbxMaterialReplacement,
+  type FbxMaterialReplacementResolver,
+  type FbxMaterialReplacements,
+  type FbxMaterialSourceProperties,
+  type FbxMaterialTextureRef,
+  type FbxParsedMaterial,
+  type FbxRawMaterial,
+  type FbxRawMaterialTextureRef,
+  isFbxParsedMaterial,
+  type ParseFbxMaterialOptions,
+  parseMaterial,
+} from './parse-material.js';
 export { type FbxRawDocument, type FbxRawMesh, parseMesh } from './parse-mesh.js';
 export {
   type FbxRawNode,

@@ -1,0 +1,549 @@
+<script>
+(() => {
+  const search = typeof location === 'object' && location !== null ? location.search : '';
+  if (!search || !search.includes('mobileLabRun=')) return;
+  const params = new URLSearchParams(search);
+  const runId = params.get('mobileLabRun');
+  if (!runId) return;
+  const ingestUrl = params.get('mobileLabIngest') || '/__mobile-lab/ingest';
+
+  const navStartEpochMs = Date.now();
+  const nowMs = () => (typeof performance === 'object' && typeof performance.now === 'function' ? performance.now() : Date.now() - navStartEpochMs);
+
+  const workers = [];
+  const NativeWorker = globalThis.Worker;
+  if (typeof NativeWorker === 'function') {
+    globalThis.Worker = class MobileLabTrackedWorker extends NativeWorker {
+      constructor(scriptURL, options) {
+        super(scriptURL, options);
+        workers.push({
+          index: workers.length,
+          name: options?.name ?? null,
+          type: options?.type ?? 'classic',
+          script: String(scriptURL).slice(0, 240),
+          createdAtMs: Number(nowMs().toFixed(2)),
+        });
+      }
+    };
+  }
+
+  const audioContexts = [];
+  const NativeAudioContext = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (typeof NativeAudioContext === 'function') {
+    const WrappedAudio = class MobileLabTrackedAudioContext extends NativeAudioContext {
+      constructor(options) {
+        super(options);
+        audioContexts.push(this);
+      }
+    };
+    globalThis.AudioContext = WrappedAudio;
+  }
+
+  let offscreenTransferred = false;
+  if (typeof HTMLCanvasElement !== 'undefined' && typeof HTMLCanvasElement.prototype.transferControlToOffscreen === 'function') {
+    const origTransfer = HTMLCanvasElement.prototype.transferControlToOffscreen;
+    HTMLCanvasElement.prototype.transferControlToOffscreen = function (...args) {
+      offscreenTransferred = true;
+      return origTransfer.apply(this, args);
+    };
+  }
+
+  const canvasContexts = [];
+  if (typeof HTMLCanvasElement !== 'undefined' && typeof HTMLCanvasElement.prototype.getContext === 'function') {
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+      const ctx = origGetContext.call(this, type, attrs);
+      if (ctx && (type === 'webgpu' || type === 'webgl2' || type === 'webgl')) {
+        canvasContexts.push({ id: this.id || null, type: String(type), atMs: Number(nowMs().toFixed(2)) });
+      }
+      return ctx;
+    };
+  }
+
+  const errors = [];
+  const pushError = (kind, message, detail = null) => {
+    if (errors.length >= 64) return;
+    errors.push({ kind, message: String(message).slice(0, 800), detail, atMs: Number(nowMs().toFixed(2)) });
+  };
+  const origConsoleError = console.error;
+  console.error = function (...args) {
+    try {
+      pushError('console.error', args.map((a) => (typeof a === 'string' ? a : a instanceof Error ? a.message : JSON.stringify(a))).join(' '));
+    } catch {}
+    return origConsoleError.apply(this, args);
+  };
+  window.addEventListener('error', (e) => {
+    pushError('window.error', e?.message || 'Resource/script error', e?.filename ? `${e.filename}:${e.lineno ?? 0}` : null);
+  }, true);
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e?.reason;
+    pushError('unhandledrejection', r instanceof Error ? r.message : String(r));
+  });
+
+  const milestones = {
+    runId,
+    navigationStartEpochMs: navStartEpochMs,
+    timeOriginEpochMs: typeof performance === 'object' && Number.isFinite(performance.timeOrigin) ? performance.timeOrigin : navStartEpochMs,
+    domContentLoadedMs: null,
+    firstSubmittedFrameMs: null,
+    firstSceneFrameMs: null,
+    interactiveMs: null,
+    frame60Ms: null,
+  };
+
+  let completedReadyFrames = 0;
+  let totalCompletedEvents = 0;
+  let totalSubmittedEvents = 0;
+  let lastCompletedReadyAtMs = null;
+  let lastPointerEvent = null;
+  const visibilityEvents = [];
+  const completedIntervalsMs = [];
+  const submittedDrawCpuMs = [];
+  const submittedEngineUpdateMs = [];
+  const submitToCompleteMs = [];
+  const rafIntervalsMs = [];
+  const MAX_RING = 2400;
+  const pushBounded = (arr, v) => {
+    if (!Number.isFinite(v) || v < 0) return;
+    if (arr.length >= MAX_RING) arr.shift();
+    arr.push(Number(v.toFixed(3)));
+  };
+
+  let activePerfWindow = null;
+  let lastRafAt = null;
+  const onRaf = (ts) => {
+    if (lastRafAt !== null) {
+      const dt = ts - lastRafAt;
+      pushBounded(rafIntervalsMs, dt);
+      if (activePerfWindow) activePerfWindow.rafIntervalsMs.push(Number(dt.toFixed(3)));
+    }
+    lastRafAt = ts;
+    if (document.visibilityState !== 'hidden') {
+      requestAnimationFrame(onRaf);
+    } else {
+      lastRafAt = null;
+    }
+  };
+  requestAnimationFrame(onRaf);
+
+  const sendPayload = (event, extra = {}, useBeacon = false) => {
+    const body = JSON.stringify({
+      runId,
+      event,
+      sentAtEpochMs: Date.now(),
+      atMs: Number(nowMs().toFixed(2)),
+      ...extra,
+    });
+    if (useBeacon && typeof navigator?.sendBeacon === 'function') {
+      try {
+        const ok = navigator.sendBeacon(ingestUrl, new Blob([body], { type: 'application/json' }));
+        if (ok) return;
+      } catch {}
+    }
+    if (typeof fetch === 'function') {
+      fetch(ingestUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+        keepalive: useBeacon,
+      }).catch(() => {});
+    }
+  };
+
+  window.addEventListener('DOMContentLoaded', () => {
+    milestones.domContentLoadedMs = Number(nowMs().toFixed(2));
+  }, { once: true });
+
+  document.addEventListener('pointerdown', (e) => {
+    lastPointerEvent = {
+      type: e.type,
+      pointerType: e.pointerType,
+      clientX: Number(e.clientX.toFixed(2)),
+      clientY: Number(e.clientY.toFixed(2)),
+      atMs: Number(nowMs().toFixed(2)),
+    };
+  }, true);
+
+  document.addEventListener('visibilitychange', () => {
+    const entry = {
+      state: document.visibilityState,
+      atMs: Number(nowMs().toFixed(2)),
+      completedReadyFrames,
+    };
+    visibilityEvents.push(entry);
+    if (document.visibilityState === 'visible') {
+      lastCompletedReadyAtMs = null;
+      lastRafAt = null;
+      requestAnimationFrame(onRaf);
+    }
+    sendPayload('visibilitychange', entry, document.visibilityState === 'hidden');
+  });
+
+  window.addEventListener('forgeax:frame-submitted', (e) => {
+    totalSubmittedEvents += 1;
+    if (milestones.firstSubmittedFrameMs === null) {
+      milestones.firstSubmittedFrameMs = Number(nowMs().toFixed(2));
+    }
+    const d = e?.detail;
+    if (d && typeof d === 'object') {
+      if (Number.isFinite(d.renderDrawCpuMs)) {
+        pushBounded(submittedDrawCpuMs, d.renderDrawCpuMs);
+        if (activePerfWindow) activePerfWindow.renderDrawCpuMs.push(Number(d.renderDrawCpuMs.toFixed(3)));
+      }
+      if (Number.isFinite(d.engineUpdateMs)) {
+        pushBounded(submittedEngineUpdateMs, d.engineUpdateMs);
+        if (activePerfWindow) activePerfWindow.engineUpdateMs.push(Number(d.engineUpdateMs.toFixed(3)));
+      }
+    }
+  }, true);
+
+  window.addEventListener('forgeax:frame-completed', (e) => {
+    totalCompletedEvents += 1;
+    const d = e?.detail;
+    if (!d || d.presentation !== 'ready') return;
+    const t = nowMs();
+    completedReadyFrames += 1;
+    if (lastCompletedReadyAtMs !== null) {
+      const dt = t - lastCompletedReadyAtMs;
+      pushBounded(completedIntervalsMs, dt);
+      if (activePerfWindow) activePerfWindow.completedIntervalsMs.push(Number(dt.toFixed(3)));
+    }
+    lastCompletedReadyAtMs = t;
+    if (Number.isFinite(d.renderSubmitToCompleteMs)) {
+      pushBounded(submitToCompleteMs, d.renderSubmitToCompleteMs);
+      if (activePerfWindow) activePerfWindow.submitToCompleteMs.push(Number(d.renderSubmitToCompleteMs.toFixed(3)));
+    }
+    if (milestones.firstSceneFrameMs === null) {
+      milestones.firstSceneFrameMs = Number(t.toFixed(2));
+      sendPayload('first-scene-frame', { firstSceneFrameMs: milestones.firstSceneFrameMs, frameId: d.frameId });
+    }
+    if (milestones.interactiveMs === null) {
+      const phase = globalThis.__forgeaxStartup?.inspect?.()?.phase;
+      if (phase === 'fading' || phase === 'entered') {
+        milestones.interactiveMs = Number(t.toFixed(2));
+      }
+    }
+    if (completedReadyFrames === 60 && milestones.frame60Ms === null) {
+      milestones.frame60Ms = Number(t.toFixed(2));
+      if (milestones.interactiveMs === null) milestones.interactiveMs = milestones.frame60Ms;
+      void collectSnapshot().then((snap) => sendPayload('frame-60', { snapshot: snap }));
+    }
+  }, true);
+
+  function measureSafeAreaInsets() {
+    if (!document.body) return null;
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px);padding-right:env(safe-area-inset-right,0px);padding-bottom:env(safe-area-inset-bottom,0px);padding-left:env(safe-area-inset-left,0px)';
+    document.body.appendChild(probe);
+    const cs = getComputedStyle(probe);
+    const insets = {
+      top: Number.parseFloat(cs.paddingTop) || 0,
+      right: Number.parseFloat(cs.paddingRight) || 0,
+      bottom: Number.parseFloat(cs.paddingBottom) || 0,
+      left: Number.parseFloat(cs.paddingLeft) || 0,
+    };
+    probe.remove();
+    return insets;
+  }
+
+  function summarizeSeries(values) {
+    if (!Array.isArray(values) || values.length === 0) return null;
+    const sorted = [...values].sort((a, b) => a - b);
+    const sum = sorted.reduce((acc, v) => acc + v, 0);
+    const pick = (q) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * q)))];
+    let worstWindowMeanMs = null;
+    let worstWindowDurationMs = null;
+    let worstWindowFrames = 0;
+    let winStart = 0;
+    let winSum = 0;
+    for (let i = 0; i < values.length; i++) {
+      winSum += values[i];
+      while (winSum - values[winStart] >= 1000 && winStart < i) {
+        winSum -= values[winStart];
+        winStart += 1;
+      }
+      const count = i - winStart + 1;
+      if (winSum >= 500 && count >= 3) {
+        const mean = winSum / count;
+        if (worstWindowMeanMs === null || mean > worstWindowMeanMs) {
+          worstWindowMeanMs = Number(mean.toFixed(2));
+          worstWindowDurationMs = Number(winSum.toFixed(2));
+          worstWindowFrames = count;
+        }
+      }
+    }
+    return {
+      samples: values.length,
+      meanMs: Number((sum / values.length).toFixed(2)),
+      p50Ms: Number(pick(0.5).toFixed(2)),
+      p95Ms: Number(pick(0.95).toFixed(2)),
+      p99Ms: Number(pick(0.99).toFixed(2)),
+      maxMs: Number(sorted[sorted.length - 1].toFixed(2)),
+      over16_7msCount: values.filter((v) => v > 16.67).length,
+      over33_3msCount: values.filter((v) => v > 33.33).length,
+      worst1sWindow: worstWindowMeanMs === null ? null : {
+        meanIntervalMs: worstWindowMeanMs,
+        durationMs: worstWindowDurationMs,
+        frames: worstWindowFrames,
+      },
+    };
+  }
+
+  function detectBackendFacts(configSnap) {
+    const backendDom = document.querySelector('#forgeax-backend')?.textContent?.trim() || '';
+    let actualBackend = null;
+    if (/webgpu/i.test(backendDom)) actualBackend = 'webgpu';
+    else if (/webgl2/i.test(backendDom)) actualBackend = 'wgpu-webgl2';
+    else if (/native/i.test(backendDom)) actualBackend = 'wgpu-native';
+    else if (canvasContexts.some((c) => c.type === 'webgpu')) actualBackend = 'webgpu';
+    else if (canvasContexts.some((c) => c.type === 'webgl2')) actualBackend = 'wgpu-webgl2';
+
+    let watchdogRaw = null;
+    try {
+      watchdogRaw = localStorage.getItem('forgeax:android-webgpu-watchdog:v1');
+    } catch {}
+    const hasNavigatorGpu = typeof navigator !== 'undefined' && 'gpu' in navigator && Boolean(navigator.gpu);
+    let fallbackReason = null;
+    if (actualBackend === 'wgpu-webgl2') {
+      if (!hasNavigatorGpu) fallbackReason = 'webgpu-unavailable-in-host';
+      else if (watchdogRaw?.startsWith('failed|')) fallbackReason = 'android-webgpu-selftest-failed';
+      else if (watchdogRaw?.startsWith('pending|')) fallbackReason = 'android-webgpu-watchdog-previous-crash';
+      else fallbackReason = 'adapter-null-or-policy-fallback';
+    }
+    const requestedBackend =
+      params.get('forgeax-render-backend') ||
+      configSnap?.applied?.settings?.rendering?.renderBackend ||
+      'auto';
+    return {
+      requestedBackend,
+      actualBackend,
+      backendBadgeText: backendDom || null,
+      hasNavigatorGpu,
+      watchdogState: watchdogRaw,
+      fallbackReason,
+    };
+  }
+
+  function inspectControlsRects() {
+    const host = document.querySelector('#game-ui')?.firstElementChild;
+    const shadow = host?.shadowRoot;
+    if (!shadow) return null;
+    const parts = ['move-stick', 'look-pad', 'jump', 'run', 'transform', 'save-checkpoint'];
+    const rects = {};
+    for (const part of parts) {
+      const el = shadow.querySelector(`[data-ui-part="${part}"]`);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      rects[part] = {
+        left: Number(r.left.toFixed(1)),
+        top: Number(r.top.toFixed(1)),
+        width: Number(r.width.toFixed(1)),
+        height: Number(r.height.toFixed(1)),
+        centerX: Number((r.left + r.width / 2).toFixed(1)),
+        centerY: Number((r.top + r.height / 2).toFixed(1)),
+      };
+    }
+    return {
+      hostClasses: Array.from(host.classList || []),
+      rects,
+    };
+  }
+
+  function inspectCacheSummary() {
+    if (typeof performance?.getEntriesByType !== 'function') return null;
+    const resources = performance.getEntriesByType('resource');
+    let cachedCount = 0;
+    let networkCount = 0;
+    let totalTransferBytes = 0;
+    let totalDecodedBytes = 0;
+    for (const r of resources) {
+      if (typeof r.name === 'string' && r.name.includes('/__mobile-lab/')) continue;
+      const transfer = Number(r.transferSize || 0);
+      const decoded = Number(r.decodedBodySize || 0);
+      totalTransferBytes += transfer;
+      totalDecodedBytes += decoded;
+      if (transfer === 0 && decoded > 0) cachedCount += 1;
+      else networkCount += 1;
+    }
+    return {
+      resourceEntries: cachedCount + networkCount,
+      cachedCount,
+      networkCount,
+      totalTransferBytes,
+      totalDecodedBytes,
+    };
+  }
+
+  async function readPlayer() {
+    try {
+      const fn = globalThis.__forgeaxGameInspection?.read;
+      if (typeof fn !== 'function') return null;
+      return await fn('game-3d.player');
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function collectSnapshot() {
+    const startup = globalThis.__forgeaxStartup?.inspect?.() ?? null;
+    let configSnap = null;
+    try {
+      configSnap = globalThis.__forgeaxGameInspection?.configuration?.() ?? null;
+    } catch {}
+    if (milestones.interactiveMs === null && (startup?.phase === 'fading' || startup?.phase === 'entered')) {
+      milestones.interactiveMs = Number(nowMs().toFixed(2));
+    }
+    const canvas = document.querySelector('canvas');
+    const canvasRect = canvas ? canvas.getBoundingClientRect() : null;
+    const player = await readPlayer();
+    const backend = detectBackendFacts(configSnap);
+    return {
+      runId,
+      capturedAtEpochMs: Date.now(),
+      uptimeMs: Number(nowMs().toFixed(2)),
+      userAgent: navigator.userAgent,
+      platform: navigator.platform || null,
+      hardwareConcurrency: navigator.hardwareConcurrency ?? null,
+      deviceMemoryGiB: navigator.deviceMemory ?? null,
+      isSecureContext: globalThis.isSecureContext === true,
+      crossOriginIsolated: globalThis.crossOriginIsolated === true,
+      visibilityState: document.visibilityState,
+      milestones: { ...milestones },
+      frames: {
+        completedReadyFrames,
+        totalCompletedEvents,
+        totalSubmittedEvents,
+      },
+      backend,
+      executionTopology: {
+        offscreenCanvasTransferred: offscreenTransferred,
+        workerCount: workers.length,
+        workers: [...workers],
+        mode: offscreenTransferred || workers.length > 0 ? 'split-worker' : 'main-thread',
+      },
+      quality: {
+        profileId: configSnap?.applied?.profileId ?? null,
+        selection: configSnap?.applied?.selection ?? null,
+        standardProfile: configSnap?.applied?.preset ?? 'unknown',
+        effectiveGroups: configSnap?.applied?.effectiveGroups ?? null,
+        budgets: configSnap?.applied?.rendering?.profile?.quality ?? null,
+        appliedRevision: configSnap?.applied?.revision ?? null,
+        completedRevision: configSnap?.rendering?.completedRevision ?? null,
+      },
+      display: {
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        devicePixelRatio: window.devicePixelRatio,
+        orientation: screen?.orientation?.type ?? (window.innerWidth >= window.innerHeight ? 'landscape' : 'portrait'),
+        canvas: canvas ? {
+          drawingWidth: canvas.width,
+          drawingHeight: canvas.height,
+          cssWidth: Number((canvasRect?.width ?? 0).toFixed(1)),
+          cssHeight: Number((canvasRect?.height ?? 0).toFixed(1)),
+          cssTop: Number((canvasRect?.top ?? 0).toFixed(1)),
+          cssLeft: Number((canvasRect?.left ?? 0).toFixed(1)),
+        } : null,
+        safeAreaInsets: measureSafeAreaInsets(),
+      },
+      audio: {
+        trackedAudioContexts: audioContexts.length,
+        contextStates: audioContexts.map((c) => c.state),
+        activeEngineSources: player && typeof player === 'object' && 'audioSources' in player ? player.audioSources : null,
+      },
+      cache: inspectCacheSummary(),
+      startup,
+      controls: inspectControlsRects(),
+      lastPointerEvent,
+      visibilityEvents: [...visibilityEvents],
+      timingColumns: {
+        completedFrameInterval: summarizeSeries(completedIntervalsMs),
+        engineWorkerCpuMs: submittedEngineUpdateMs.length > 0
+          ? summarizeSeries(submittedEngineUpdateMs)
+          : { value: null, unavailableReason: 'not-emitted-on-in-process-path' },
+        renderDrawCpuMs: submittedDrawCpuMs.length > 0
+          ? summarizeSeries(submittedDrawCpuMs)
+          : { value: null, unavailableReason: 'not-emitted-by-host' },
+        gpuSubmitToCompleteMs: submitToCompleteMs.length > 0
+          ? summarizeSeries(submitToCompleteMs)
+          : { value: null, unavailableReason: 'not-emitted-on-in-process-path' },
+        screenPresentTimestampMs: {
+          value: null,
+          unavailableReason: 'browser-web-api-does-not-expose-os-display-present-timestamps',
+        },
+        jsRafCallbackIntervalMs: summarizeSeries(rafIntervalsMs),
+      },
+      player,
+      errors: [...errors],
+    };
+  }
+
+  function beginPerfWindow(label = 'perf') {
+    activePerfWindow = {
+      label,
+      startedAtMs: Number(nowMs().toFixed(2)),
+      startCompletedFrames: completedReadyFrames,
+      completedIntervalsMs: [],
+      engineUpdateMs: [],
+      renderDrawCpuMs: [],
+      submitToCompleteMs: [],
+      rafIntervalsMs: [],
+    };
+    return activePerfWindow.startedAtMs;
+  }
+
+  function endPerfWindow() {
+    if (!activePerfWindow) return null;
+    const endedAtMs = Number(nowMs().toFixed(2));
+    const w = activePerfWindow;
+    activePerfWindow = null;
+    const result = {
+      label: w.label,
+      startedAtMs: w.startedAtMs,
+      endedAtMs,
+      durationMs: Number((endedAtMs - w.startedAtMs).toFixed(2)),
+      completedFramesDelta: completedReadyFrames - w.startCompletedFrames,
+      columns: {
+        completedFrameInterval: summarizeSeries(w.completedIntervalsMs),
+        engineWorkerCpuMs: w.engineUpdateMs.length > 0
+          ? summarizeSeries(w.engineUpdateMs)
+          : { value: null, unavailableReason: 'not-emitted-on-in-process-path' },
+        renderDrawCpuMs: w.renderDrawCpuMs.length > 0
+          ? summarizeSeries(w.renderDrawCpuMs)
+          : { value: null, unavailableReason: 'not-emitted-by-host' },
+        gpuSubmitToCompleteMs: w.submitToCompleteMs.length > 0
+          ? summarizeSeries(w.submitToCompleteMs)
+          : { value: null, unavailableReason: 'not-emitted-on-in-process-path' },
+        screenPresentTimestampMs: {
+          value: null,
+          unavailableReason: 'browser-web-api-does-not-expose-os-display-present-timestamps',
+        },
+        jsRafCallbackIntervalMs: summarizeSeries(w.rafIntervalsMs),
+      },
+    };
+    sendPayload('perf-window', { perfWindow: result });
+    return result;
+  }
+
+  globalThis.__forgeaxMobileLab = Object.freeze({
+    runId,
+    snapshot: collectSnapshot,
+    readPlayer,
+    inspectControlsRects,
+    lastPointer: () => lastPointerEvent,
+    beginPerfWindow,
+    endPerfWindow,
+    flush: async (reason = 'manual') => {
+      const snap = await collectSnapshot();
+      sendPayload('flush', { reason, snapshot: snap });
+      return snap;
+    },
+  });
+
+  sendPayload('boot', {
+    userAgent: navigator.userAgent,
+    isSecureContext: globalThis.isSecureContext === true,
+    crossOriginIsolated: globalThis.crossOriginIsolated === true,
+    viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio },
+  });
+})();
+</script>

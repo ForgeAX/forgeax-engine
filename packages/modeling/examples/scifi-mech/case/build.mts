@@ -1,5 +1,3 @@
-// C-410 build: HIGH (per stage) and LOW meshes for the renderer, per-group bake inputs (FXEM),
-// statistics. usage: node build.mts <outDir> [resolution=2048] [padding=16]
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { computeTangentVec4 } from '@forgeax/engine-geometry';
@@ -100,8 +98,8 @@ for (const set of ['set1', 'set2', 'set3'] as const) {
       if (lowFaces === 0) continue;
       const highFaces = hi.count(pick());
       if (highFaces === 0) throw new Error(`unit ${name}.${sub}: low faces without a detail source`);
-      check(s, s.tag(lowSel, `bake:${name}.${sub}`));
-      check(hi, hi.tag(pick(), `bake:${name}.${sub}`));
+      check(s, s.attributes(lowSel, { tag: `bake:${name}.${sub}` }));
+      check(hi, hi.attributes(pick(), { tag: `bake:${name}.${sub}` }));
       units.push({ unit: `${name}.${sub}`, group: name, set, sub, lowFaces, highFaces });
     }
     check(detail, detail.append(hi));

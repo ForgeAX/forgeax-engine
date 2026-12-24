@@ -1,29 +1,25 @@
-import { describe, expect, it } from 'vitest';
-import { DRAW_FLAG_DYNAMIC_ONLY, DRAW_FLAG_STATIC_ONLY } from '../command-stream.js';
-import type { MaterialId, MeshId } from '../handles.js';
-import {
-  BLOOM_LEVEL_COUNT,
-  computeBloomStageWeights,
-  createBloomBlurUboBank,
-  updateBloomBlurParams,
-} from '../pipeline/bloom-kernels.js';
-import { kernelMat4Ortho } from '../pipeline/math.js';
-import {
-  MOTION_BLUR_TILE_COUNT,
-  MOTION_BLUR_TILE_GRID_DIM,
-  MOTION_BLUR_UBO_FLOATS,
-  packMotionBlurUniform,
-} from '../pipeline/motion-blur.js';
+import type { KernelStandardCameraInput } from '@forgeax/engine-shader/kernel-srp';
 import {
   admitStaticShadowAtlas,
+  BLOOM_LEVEL_COUNT,
   ChangedShadowBoundsTracker,
+  computeBloomStageWeights,
+  createBloomBlurUboBank,
   DEFAULT_STATIC_SHADOW_BUDGET_BYTES,
   DEFAULT_STATIC_SHADOW_SETTLE_FRAMES,
   directionalCascadeDue,
   extractFrustumPlanes,
   KernelShadowCacheController,
-} from '../pipeline/shadow-cache.js';
-import type { KernelStandardCameraInput } from '../pipeline/types.js';
+  kernelMat4Ortho,
+  MOTION_BLUR_TILE_COUNT,
+  MOTION_BLUR_TILE_GRID_DIM,
+  MOTION_BLUR_UBO_FLOATS,
+  packMotionBlurUniform,
+  updateBloomBlurParams,
+} from '@forgeax/engine-shader/kernel-srp';
+import { describe, expect, it } from 'vitest';
+import { DRAW_FLAG_DYNAMIC_ONLY, DRAW_FLAG_STATIC_ONLY } from '../command-stream.js';
+import type { MaterialId, MeshId } from '../handles.js';
 import { OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_STATIC, OBJ_FLAG_VISIBLE } from '../scene-delta.js';
 import { KernelSceneObjects } from '../scene-objects.js';
 

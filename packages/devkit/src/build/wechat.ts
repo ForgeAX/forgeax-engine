@@ -508,8 +508,20 @@ async function boot(identity, reload) {
   });
   if (closed) { ui.dispose(); return; }
   if (startupError !== undefined) throw startupError;
-  const host = { document: ui.document, events: ui.document, surface: () => canvas, now: () => platform.now().unwrap(), visible: () => platform.visible(), reducedMotion: false, reload };
-  startup = ${hostStartupScript(true, 'host', loadingLabels, undefined, appOptions.startupUi)};
+  const readWechatEnvironment = () => {
+    try {
+      const dev = typeof wx.getDeviceInfo === 'function' ? wx.getDeviceInfo() : undefined;
+      const appBase = typeof wx.getAppBaseInfo === 'function' ? wx.getAppBaseInfo() : undefined;
+      return {
+        os: dev?.system || dev?.platform || '',
+        device: [dev?.brand, dev?.model].filter(Boolean).join(' '),
+        runtime: [appBase?.version ? 'WeChat ' + appBase.version : 'WeChat', appBase?.SDKVersion ? 'SDK ' + appBase.SDKVersion : ''].filter(Boolean).join(' '),
+        backend: 'WeChat WebGL2',
+      };
+    } catch { return { runtime: 'WeChat' }; }
+  };
+  const host = { document: ui.document, events: ui.document, surface: () => canvas, now: () => platform.now().unwrap(), visible: () => platform.visible(), reducedMotion: false, reload, environment: readWechatEnvironment };
+  startup = ${hostStartupScript(true, 'host', loadingLabels, undefined, appOptions.startupUi, versions)};
   const input = createWechatInputBackend(wx, platform, { ui: ui.input, keyboard: wx, onError: error => console.warn('ForgeAX native input failed', error) }).unwrap();
   releases.push(() => input.detach());
   const audio = createWechatAudioBackend(wx, platform, { onError: error => console.warn('ForgeAX native audio failed', error) });
@@ -560,7 +572,7 @@ async function boot(identity, reload) {
     value(await graphics.initialization); if (closed || generation !== identity) return;
     advance('scene');
     const module = await import('./wechat-game.ts'); if (closed || generation !== identity) return;
-    gameLoading = module.activate({ app, graphics, ui, canvas, virtualControls: gameInput.virtualControls, gameProjection, saves, files, generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
+    gameLoading = module.activate({ app, graphics, ui, canvas, gameProjection, saves, files, generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
     game = await gameLoading;
     if (closed || generation !== identity) { await game.dispose(); return; }
     if (appStartupErrors.length > 0) throw appStartupErrors[0];

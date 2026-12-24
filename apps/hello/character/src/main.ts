@@ -17,10 +17,10 @@ import { PhysicsWorldResource } from '@forgeax/engine-physics';
 import { defineSystem } from "@forgeax/engine-ecs";
 import type { CanvasAppError } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
-import { type EntityHandle, Time, Update, type World } from '@forgeax/engine-ecs';
+import { Time, Update, type World } from '@forgeax/engine-ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 import { vec3 } from '@forgeax/engine-math';
-import { CharacterController, CharacterMotor, stepCharacterMotor,
+import { CharacterController,
   Collider,
   ColliderShapeValue,
   type PhysicsWorld,
@@ -136,7 +136,6 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
         },
       },
       { component: CharacterController, data: {} },
-      { component: CharacterMotor, data: { gravity: GRAVITY, jumpSpeed: JUMP_SPEED } },
     )
     .unwrap();
 
@@ -168,6 +167,8 @@ function driveCharacter(
   character: number,
 ): void {
   const hud = document.querySelector<HTMLPreElement>('#hud');
+  const desired = vec3.create();
+  let verticalVelocity = 0;
 
   const systemToken1 = defineSystem({
       name: 'character-drive',
@@ -205,17 +206,25 @@ function driveCharacter(
       dz = (dz / len) * MOVE_SPEED;
     }
 
-    // The motor owns gravity, the grounded jump and landing; the game supplies intent.
-    stepCharacterMotor(
-      app.world,
-      pw,
-      character as EntityHandle,
-      { velocityX: dx, velocityZ: dz, jump: snap?.keyboard.down(' ') === true },
-      dt,
-    );
+    // Game-owned gravity, jump and landing drive PhysicsWorld.moveAndSlide.
+    const wasGrounded = readGrounded(app.world, character);
+    const jump = snap?.keyboard.down(' ') === true;
+    if (jump && wasGrounded) {
+      verticalVelocity = JUMP_SPEED;
+    } else if (wasGrounded && verticalVelocity < 0) {
+      verticalVelocity = -0.5;
+    }
+    verticalVelocity -= GRAVITY * dt;
+    vec3.set(desired, dx * dt, verticalVelocity * dt, dz * dt);
+    const applied = pw.moveAndSlide(character, desired, { deltaTime: dt });
 
     // Read grounded after the move and visualize it on the capsule.
     const groundedNow = readGrounded(app.world, character);
+    if (groundedNow && verticalVelocity < 0) {
+      verticalVelocity = 0;
+    } else if (!groundedNow && verticalVelocity > 0 && (applied[1] ?? 0) <= 1e-4) {
+      verticalVelocity = 0;
+    }
 
     drawCharacterGizmo(app, character, groundedNow);
 

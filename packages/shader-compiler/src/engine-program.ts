@@ -506,16 +506,12 @@ export function engineShaderDefines(
 ): Record<string, boolean> {
   return {
     STORAGE_BUFFER_AVAILABLE: true,
-    PER_INSTANCE_REGION: false,
     TERRAIN_GEOMETRY_AVAILABLE: false,
     ...standardMaterialDefines(schema),
     ...authored,
     ...selection,
     ...(identifier === 'forgeax::default-standard-pbr-skin' || identifier === 'forgeax::pbr-skin'
       ? { SKINNING_ENABLED: true }
-      : {}),
-    ...(identifier === 'forgeax::sprite-lit' || identifier === 'forgeax_material::sprite-lit'
-      ? { SPRITE_LIT: true }
       : {}),
     STANDARD_POSITION_ONLY_AVAILABLE: identifier === 'forgeax::default-standard-pbr',
     ...(selection.STORAGE_BUFFER_AVAILABLE === false ||

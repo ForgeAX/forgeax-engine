@@ -1,13 +1,6 @@
 /** @typedef {import('../src/scenes.ts').GiCamera} GiCamera */
 /** @typedef {import('../src/scenes.ts').Vec3} Vec3 */
 
-/** The initial CLI request and the H control share one hardware-RT state. */
-export function initialHardwareRayTracing(value = 'on') {
-  if (value === 'on') return true;
-  if (value === 'off') return false;
-  throw new TypeError('--hardware-ray-tracing must be on or off');
-}
-
 /** The initial CLI request and the L control share one HWRT reflection state. */
 export function initialReflections(value = 'on') {
   if (value === 'on') return true;
@@ -168,6 +161,30 @@ export function consumeNativePointerEvents(state, events, input, scaleFactor) {
   return look;
 }
 
+/** Bounded EMA frame-delta smoother for continuous auto-orbit motion so single-frame VSync FIFO
+ * sawtooth (e.g. 33ms -> 4ms -> 33ms) does not cause sudden angular velocity drops / snap-back.
+ */
+export function createOrbitDeltaSmoother({
+  initialDt = 1 / 60,
+  minDt = 1 / 240,
+  maxDt = 0.05,
+  alpha = 0.12,
+} = {}) {
+  let smoothed = initialDt;
+  return {
+    next(rawDeltaSeconds) {
+      const clamped = Number.isFinite(rawDeltaSeconds)
+        ? Math.min(maxDt, Math.max(minDt, rawDeltaSeconds))
+        : smoothed;
+      smoothed += alpha * (clamped - smoothed);
+      return smoothed;
+    },
+    reset(dt = initialDt) {
+      smoothed = dt;
+    },
+  };
+}
+
 /** Buttons and non-repeating key edges feed the same command owner. */
 export function commandForKey(code, modifiers = undefined) {
   if (code === 'F11' && !modifiers?.ctrlKey && !modifiers?.altKey && !modifiers?.metaKey && !modifiers?.shiftKey)
@@ -179,7 +196,7 @@ export function commandForKey(code, modifiers = undefined) {
   if (code === 'F12') return 'capture-rhi-frame';
   return ({ Digit1: 'off', Digit2: 'irradiance-field', Digit3: 'screen-probe',
     KeyF: 'toggle-exposure', BracketLeft: 'exposure-down', BracketRight: 'exposure-up',
-    KeyR: 'reset-camera', KeyH: 'toggle-hardware', KeyL: 'toggle-reflections' })[code];
+    KeyR: 'reset-camera', KeyL: 'toggle-reflections' })[code];
 }
 
 /** Exposure is Camera-owned; this only constructs its public authoring value.
@@ -197,10 +214,9 @@ export function exposureForControls(automatic, ev, ue = false) {
     kind: 'auto',
     ...(ue ? { adaptation: 'ue-eye-adaptation' } : {}),
     fallback: 1,
-    compensationEv: ue ? 1 + compensationEv : compensationEv,
-    // UE5 extended EV100 [-10, 20] maps to inverse gain EV [-20, 10]
-    // with the default lens attenuation. The project applies +1 EV separately.
-    rangeEv: ue ? [-20, 10] : [-4, 8],
+    compensationEv,
+    // Cover sunlit courtyard through dim 1st-floor indoor corridors without clipping highlights.
+    rangeEv: ue ? [-20, 11] : [-4, 8],
     rates: ue ? [3, 1] : [2, 1],
   };
 }

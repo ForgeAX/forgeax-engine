@@ -1,4 +1,4 @@
-import { encodeTape, tapeDigest, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { encodeTape, type Tape, tapeDigest } from '@forgeax/engine-rhi-debug';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -9,15 +9,15 @@ import {
 import type { RhiDebugOperationContext } from '../rhi-debug/operations';
 import { createStubReplayDevice } from './helpers/stub-gpu-device';
 
-const emptyTape: V7Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+const emptyTape: Tape = {
+  header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
   bootstrap: [],
   events: [],
   blobs: [],
 };
 
-const computeTape: V7Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 7, blobCount: 0 },
+const computeTape: Tape = {
+  header: { rhiCaps: {}, eventCount: 7, blobCount: 0 },
   bootstrap: [],
   events: [
     { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1', desc: {} },
@@ -96,25 +96,25 @@ describe('DevKit RHI debug cold start', () => {
     }
   });
 
-  it('routes an old artifact through strict version recovery', async () => {
-    const oldArtifact = new TextEncoder().encode(JSON.stringify({ formatVersion: 5 }));
+  it('routes a malformed artifact through strict tape-invalid recovery', async () => {
+    const malformedArtifact = new TextEncoder().encode(JSON.stringify({ notATape: true }));
     const result = await runRhiDebugOperation(
       'rhi.summary',
       {
         artifact: {
           kind: 'rhi-tape',
-          digest: tapeDigest(oldArtifact),
-          source: 'legacy-source',
+          digest: tapeDigest(malformedArtifact),
+          source: 'malformed-source',
         },
       },
-      artifactContext(oldArtifact),
+      artifactContext(malformedArtifact),
     );
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error.code).toBe('tape-version-unsupported');
+    if (!result.ok) expect(result.error.code).toBe('tape-invalid');
   });
 
   it('routes capability mismatch and unsupported pixel readback by error code', async () => {
-    const capabilityTape: V7Tape = {
+    const capabilityTape: Tape = {
       ...emptyTape,
       header: { ...emptyTape.header, rhiCaps: { textureCompressionBc: true }, eventCount: 1 },
       events: [
@@ -177,8 +177,8 @@ describe('DevKit RHI debug cold start', () => {
   });
 
   it('rejects Ray Query tape replay when FORGEAX_RHI_REPLAY_PROVIDER=dawn explicitly forces Dawn', async () => {
-    const rayQueryTape: V7Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 1, blobCount: 0 },
+    const rayQueryTape: Tape = {
+      header: { rhiCaps: {}, eventCount: 1, blobCount: 0 },
       bootstrap: [],
       events: [
         {

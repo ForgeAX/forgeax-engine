@@ -17,12 +17,12 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { testAssets } from './helpers/runtime-assets';
 import {
   countRgbDifferences,
-  createBarrelRendererFixture,
-  readBarrelPixels,
-} from './barrel-distortion-gpu-fixture';
-import { testAssets } from './helpers/runtime-assets';
+  createGpuRendererFixture,
+  readGpuPixels,
+} from './post-process-gpu-fixture';
 
 it('runs Forward and Deferred screen reflections without rebuilding the graph during view edits', {
   timeout: 90_000,
@@ -30,7 +30,7 @@ it('runs Forward and Deferred screen reflections without rebuilding the graph du
   const width = 97;
   const height = 65;
   const identity = 'fixture:ordered-ssr';
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width,
     height,
     ssrIdentity: {
@@ -106,7 +106,7 @@ it('runs Forward and Deferred screen reflections without rebuilding the graph du
       expect(errors).toEqual([]);
       return receipt;
     };
-    const pixels = () => readBarrelPixels(device, fixture.renderTarget, width, height);
+    const pixels = () => readGpuPixels(device, fixture.renderTarget, width, height);
     const original = renderer.inspect().profile;
     for (const renderPath of ['forward', 'deferred'] as const) {
       renderer

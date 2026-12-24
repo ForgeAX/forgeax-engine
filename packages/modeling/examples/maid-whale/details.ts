@@ -1,4 +1,5 @@
 import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { intersectThreeView, rotateMatrix, scaleMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { buildHairG3, lens } from './forms.ts';
 import { LANDMARK, part, REF, silhouette, viewDrawing } from './reference.ts';
 
@@ -13,8 +14,8 @@ let serial = 0;
 function block(m: Model, size: Tuple3, center: Tuple3, material: string, turns: readonly (readonly ['x' | 'y' | 'z', number])[] = []): void {
   const tag = `b${serial++}`;
   m.box({ size, tag, material });
-  for (const [axis, deg] of turns) m.rotate(sel.tag(tag), axis, deg);
-  m.translate(sel.tag(tag), center);
+  for (const [axis, deg] of turns) m.transform(sel.tag(tag), rotateMatrix(axis, deg));
+  m.transform(sel.tag(tag), translateMatrix(center));
 }
 
 type Point = readonly [number, number];
@@ -107,8 +108,7 @@ export function buildFin(side: 'l' | 'r'): Model {
   const z1 = -sd.bounds[0];
   // Fin blade: the front triangle (base on the head side, tip out and up) intersected
   // with the side triangle (base forward, tip back and up).
-  m.threeView(
-    viewDrawing('fin blade', {
+  intersectThreeView(m, viewDrawing('fin blade', {
       front: { kind: 'polyline', points: [
             [s * inner, y0 + 0.02],
             [s * outer - s * 0.03, y0 + 0.055],
@@ -121,10 +121,7 @@ export function buildFin(side: 'l' | 'r'): Model {
             [-z0, y1],
             [-z0 - 0.035, y0 + 0.035],
           ] },
-    }),
-    ['front', 'right'],
-    { label: 'blade', material: 'navy' },
-  );
+    }), ['front', 'right'], { label: 'blade', material: 'navy' });
   // Stepped trim: three white steps under the blade's lower edge.
   for (let k = 0; k < 4; k++) {
     const x = inner + 0.012 + k * ((outer - inner - 0.035) / 4);
@@ -165,8 +162,8 @@ function bow(m: Model, center: Tuple3, width: number, height: number, tails: num
       material,
     });
   }
-  m.rotate(sel.tag(t), 'y', yaw);
-  m.translate(sel.tag(t), center);
+  m.transform(sel.tag(t), rotateMatrix('y', yaw));
+  m.transform(sel.tag(t), translateMatrix(center));
 }
 
 /** Light-blue ribbons at the headdress ends, in front of the fins (front/side ribbon bounds). */
@@ -208,11 +205,11 @@ export function buildBrooch(): Model {
   const g = part('front', 'brooch');
   const z = 0.112;
   m.cylinder({ radiusTop: g.size[0] * 0.75, radiusBottom: g.size[0] * 0.75, height: 0.006, radialSegments: 8, tag: 'rim', material: 'gold' });
-  m.rotate(sel.tag('rim'), 'x', 90);
-  m.translate(sel.tag('rim'), [g.center[0], g.center[1], z]);
+  m.transform(sel.tag('rim'), rotateMatrix('x', 90));
+  m.transform(sel.tag('rim'), [1, 0, 0, g.center[0], 0, 1, 0, g.center[1], 0, 0, 1, z]);
   m.sphere({ radius: g.size[0] * 0.5, widthSegments: 6, heightSegments: 4, tag: 'gem', material: 'gem' });
-  m.scale(sel.tag('gem'), [1, 1, 0.6]);
-  m.translate(sel.tag('gem'), [g.center[0], g.center[1], z + 0.006]);
+  m.transform(sel.tag('gem'), scaleMatrix([1, 1, 0.6]));
+  m.transform(sel.tag('gem'), [1, 0, 0, g.center[0], 0, 1, 0, g.center[1], 0, 0, 1, z + 0.006]);
   return m;
 }
 

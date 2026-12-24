@@ -2,7 +2,6 @@ import {
   BUILTIN_MATERIAL_MODULES,
   createBuiltinMaterialAsset,
   DEFAULT_MSDF_TEXT_PARAM_SCHEMA,
-  DEFAULT_SPRITE_PARAM_SCHEMA,
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
   DEFAULT_UNLIT_PARAM_SCHEMA,
   ENGINE_MATERIAL_MODULES,
@@ -15,22 +14,24 @@ export default defineFeature({
   catalog: 'Built-in WGSL modules',
   kind: 'headless',
   summary:
-    'The shader package ships engine-owned material modules (Standard PBR, skinned PBR, unlit, sprite, sprite-lit, MSDF text, shadow caster) and their default param schemas.',
+    'The shader package ships engine-owned 3D material modules (Standard PBR, skinned PBR, unlit, MSDF text, shadow caster) and their default param schemas.',
   expect:
-    'All checks pass: every family is in ENGINE_MATERIAL_MODULES, built-in assets point at them, and a game module id is not treated as engine-owned.',
+    'All checks pass: every retained family is in ENGINE_MATERIAL_MODULES, built-in assets point at them, retired sprite modules are absent, and a game module id is not treated as engine-owned.',
   run(checks) {
     for (const id of [
       'forgeax::default-standard-pbr',
       'forgeax::default-standard-pbr-skin',
       'forgeax::default-unlit',
       'forgeax::default-shadow-caster',
-      'forgeax::sprite',
-      'forgeax::sprite-lit',
       'forgeax::msdf-text',
     ]) {
       checks.ok(`engine module ${id}`, (ENGINE_MATERIAL_MODULES as readonly string[]).includes(id));
     }
-    for (const kind of ['standard', 'unlit', 'sprite'] as const) {
+    checks.ok(
+      'retired sprite module absent',
+      !(ENGINE_MATERIAL_MODULES as readonly string[]).includes('forgeax::sprite'),
+    );
+    for (const kind of ['standard', 'unlit'] as const) {
       const asset = createBuiltinMaterialAsset(kind);
       checks.equal(
         `${kind} asset module`,
@@ -48,7 +49,6 @@ export default defineFeature({
       DEFAULT_STANDARD_PBR_PARAM_SCHEMA.some((e) => e.name === 'baseColor'),
     );
     checks.ok('Unlit schema is non-empty', DEFAULT_UNLIT_PARAM_SCHEMA.length > 0);
-    checks.ok('Sprite schema is non-empty', DEFAULT_SPRITE_PARAM_SCHEMA.length > 0);
     checks.ok('MSDF text schema is non-empty', DEFAULT_MSDF_TEXT_PARAM_SCHEMA.length > 0);
   },
 });

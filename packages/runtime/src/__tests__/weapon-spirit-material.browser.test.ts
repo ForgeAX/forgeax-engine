@@ -285,7 +285,7 @@ it.each([
         : '/__weapon-spirit/pack-index.json',
     );
     const child = await assets.load(
-      assets.parseGuid('4846fa5b-8f80-57c0-9cdc-e345102fdb6c'),
+      assets.parseGuid('e2d16443-ee80-589a-8f3b-30187d0a0e55'),
       'material',
     );
     if (!child.ok) throw child.error;
@@ -294,7 +294,7 @@ it.each([
     if (projection === undefined) throw new Error('Pack material projection missing');
     expect(projection.specializationKey).toBeTruthy();
     expect(projection.sourceTemplate?.publication.guid).toBe(
-      '4846fa5b-8f80-57c0-9cdc-e345102fdb6b',
+      'e2d16443-ee80-589a-8f3b-30187d0a0e55',
     );
     expect(projection.passes.every((pass) => pass.programs.length === 0)).toBe(true);
     expect(childContent.values).toMatchObject({

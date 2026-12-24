@@ -57,7 +57,7 @@
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "playwright": "^1.56.1",
-    "vite": "8.3.5",
+    "vite": "8.3.8",
     "vitest": "4.1.12",
     "upstream-webgpu": "npm:webgpu@0.6.2"
   }

@@ -1,12 +1,13 @@
 import { expectTypeOf, it } from 'vitest';
-import type { HoleCutOptions, ThreadDesignation } from '..';
+import type { HoleCutOptions } from '../model-op-types';
+import type { ThreadSpec } from '../threads';
 
-it('closes thread designations and the segments or tolerance choice', () => {
-  expectTypeOf<'M8'>().toExtend<ThreadDesignation>();
-  expectTypeOf<'M8x9'>().not.toExtend<ThreadDesignation>();
+it('requires numeric ThreadSpec on tapped holes and closes segments vs tolerance', () => {
+  expectTypeOf<{ major: number; pitch: number; tapDrill: number }>().toExtend<ThreadSpec>();
+  expectTypeOf<'M8'>().not.toExtend<ThreadSpec>();
   expectTypeOf<{
     kind: 'tapped';
-    thread: 'M8';
+    thread: ThreadSpec;
     depth: 'through';
     centers: [];
     segments: 12;

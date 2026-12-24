@@ -13,7 +13,7 @@ import {
 } from './protocol/event-semantics';
 import type { TapePassEntry, TapeWorkEntry } from './protocol/tape-index';
 import { buildTapeIndex } from './protocol/tape-index';
-import type { Tape as V7Tape } from './protocol/types';
+import type { Tape } from './protocol/types';
 import {
   computeTexture3dTotalBytes,
   computeTextureLayout,
@@ -440,17 +440,18 @@ function unavailableResource(
   };
 }
 
-function frameResources(tape: V7Tape, handles: CreatedHandleIndex, tlas: TlasStates) {
+function frameResources(tape: Tape, handles: CreatedHandleIndex, tlas: TlasStates) {
   const resources = new Map<string, BuildingResource>();
   const unseededResources: UnseededResource[] = [];
   for (const bootstrap of tape.bootstrap) {
-    // Strict v7 decoding validates each bootstrap create record against the same
+    // Strict decoding validates each bootstrap create record against the same
     // RhiCallEvent union before FrameModel construction.
     const create = bootstrap.create as unknown as RhiCallEvent;
     handles.add(create);
     tlas.apply(create);
     if (
       (create.kind === 'createBuffer' || create.kind === 'createTexture') &&
+      bootstrap.seed !== 'written' &&
       !bootstrap.initialData.some((slice) => slice.byteLength > 0)
     ) {
       unseededResources.push({
@@ -664,7 +665,7 @@ function frameWorks(
   return works;
 }
 
-export function buildFrameModel(tape: V7Tape): FrameModel {
+export function buildFrameModel(tape: Tape): FrameModel {
   const index = buildTapeIndex(tape);
   const events = tape.events;
   const { commands, passCommandIndices } = frameCommands(index, events);
@@ -882,7 +883,7 @@ function accumulateOrigin(
 
 /** Join initial v7 ownership to frame events; bootstrap creation has no frame event index. */
 export function buildResourceLifecycle(
-  tape: Pick<V7Tape, 'bootstrap' | 'events'>,
+  tape: Pick<Tape, 'bootstrap' | 'events'>,
 ): ResourceLifecycleSummary {
   const { events } = tape;
   const records = new Map<

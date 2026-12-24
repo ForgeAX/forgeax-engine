@@ -1,14 +1,13 @@
-// Dual-backend GPU parity suite for unified KernelRenderFeatures (SMAA, GTAO, Volumetric Fog,
+import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-feature.js';
+// Dual-backend GPU parity suite for unified KernelRenderFeatures (GTAO, Volumetric Fog,
 // GPU VFX, DebugDraw) executing on BOTH Dawn WebGPU (the WASM kernel on its own device) and Native Rust wgpu
 // (`kernel-wgpu` / Metal / DX12 / Vulkan).
 
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
-  createDebugDrawKernelFeature,
   createFroxelVolumetricFogFeature,
   createGtaoKernelFeature,
-  createSmaaKernelFeature,
   createVfxKernelFeature,
   type KernelAssetApi,
   KernelStandardSceneRenderer,
@@ -52,17 +51,6 @@ function createNativeHarness(): FeatureHarness | undefined {
   };
 }
 
-function makeRotatedQuadMatrix(angleRad: number): Float32Array {
-  const c = Math.cos(angleRad);
-  const s = Math.sin(angleRad);
-  return new Float32Array([c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-}
-
-const QUAD_VERTS = packKernelMeshVertices(
-  [-1.2, -1.2, 0, 1.2, -1.2, 0, 1.2, 1.2, 0, -1.2, 1.2, 0],
-  [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
-  [0, 0, 1, 0, 1, 1, 0, 1],
-);
 const QUAD_INDICES = new Uint16Array([0, 1, 2, 0, 2, 3]);
 
 const BACKENDS: readonly {
@@ -75,92 +63,6 @@ const BACKENDS: readonly {
 
 for (const backend of BACKENDS) {
   describe(`KernelFeaturesParity [${backend.label}]`, () => {
-    it('SmaaKernelFeature anti-aliases high-contrast rotated edges with stencil + LUTs', async () => {
-      const h = await backend.create();
-      if (!h) return;
-
-      const size = 64;
-      const renderer = KernelStandardSceneRenderer.create(h.kernel, {
-        headless: true,
-        outputFormat: 'rgba8unorm',
-      }).unwrap();
-      const smaa = createSmaaKernelFeature(h.assets, { outputFormat: 'rgba8unorm' }).unwrap();
-
-      try {
-        renderer.ensureMesh({ key: 'quad', vertices: QUAD_VERTS, indices: QUAD_INDICES }).unwrap();
-        renderer
-          .ensureMaterial({
-            key: 'white',
-            baseColor: [1, 1, 1, 1],
-            unlit: true,
-          })
-          .unwrap();
-
-        const view = new Float32Array(16);
-        const proj = new Float32Array(16);
-        const viewProj = new Float32Array(16);
-        kernelMat4LookAt([0, 0, 4], [0, 0, 0], [0, 1, 0], view);
-        kernelMat4Perspective((50 * Math.PI) / 180, 1, 0.1, 50, proj);
-        kernelMat4Multiply(proj, view, viewProj);
-
-        const sceneInput = {
-          width: size,
-          height: size,
-          camera: {
-            viewProj,
-            position: [0, 0, 4] as const,
-            clearColor: [0, 0, 0, 1] as const,
-            tonemap: 'none' as const,
-            exposure: 1.0,
-          },
-          lights: [],
-          objects: [
-            {
-              entityId: 1,
-              meshKey: 'quad',
-              materialKey: 'white',
-              worldMatrix: makeRotatedQuadMatrix(0.37),
-            },
-          ],
-        };
-
-        // Baseline without SMAA: hard binary 0/255 pixels only.
-        renderer.renderFrame({ ...sceneInput, readbackTicketId: 1001 }).unwrap();
-        const raw = (await renderer.readbackTicket(1001)).unwrap();
-
-        // With 3-pass SMAA (stencil write -> stencil-masked Area/Search LUT weights -> blend).
-        renderer.registerFeature(smaa.feature);
-        renderer.renderFrame({ ...sceneInput, readbackTicketId: 1002 }).unwrap();
-        const aa = (await renderer.readbackTicket(1002)).unwrap();
-
-        let rawMidCount = 0;
-        let aaMidCount = 0;
-        let diffPixels = 0;
-        for (let i = 0; i < raw.pixels.length; i += 4) {
-          const r0 = raw.pixels[i] ?? 0;
-          const r1 = aa.pixels[i] ?? 0;
-          if (r0 > 15 && r0 < 240) rawMidCount++;
-          if (r1 > 15 && r1 < 240) aaMidCount++;
-          if (Math.abs(r1 - r0) > 10) diffPixels++;
-        }
-
-        // Solid center must remain bright white, corner must remain black.
-        const centerOff = (32 * size + 32) * 4;
-        expect(raw.pixels[centerOff]).toBeGreaterThan(240);
-        expect(aa.pixels[centerOff]).toBeGreaterThan(240);
-        expect(aa.pixels[0]).toBeLessThan(15);
-
-        // SMAA must introduce smooth intermediate edge coverage pixels along the rotated edge.
-        expect(rawMidCount).toBe(0);
-        expect(aaMidCount).toBeGreaterThan(15);
-        expect(diffPixels).toBeGreaterThan(15);
-      } finally {
-        smaa.dispose();
-        renderer.dispose();
-        h.dispose();
-      }
-    });
-
     it('GtaoKernelFeature darkens concave corners with horizon integral + TemporalHistoryPool', async () => {
       const h = await backend.create();
       if (!h) return;

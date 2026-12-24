@@ -1,3 +1,9 @@
+import {
+  buildKernelDeferredLightingWgsl,
+  WGSL_KERNEL_4BGL_PBR_OIT,
+  WGSL_KERNEL_UNIFORM_PBR_OIT,
+} from '@forgeax/engine-shader';
+import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   createTaaKernelFeature,
@@ -16,12 +22,6 @@ import {
   TEXTURE_FORMAT_RG11B10_UFLOAT,
   TRANSPARENT_SORT_MODE_LAYER_Y,
 } from '../index.js';
-import { buildKernelDeferredLightingWgsl } from '../pipeline/deferred-lighting-shader.js';
-import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '../pipeline/forward-screen-shadow.js';
-import {
-  WGSL_KERNEL_4BGL_PBR_OIT,
-  WGSL_KERNEL_UNIFORM_PBR_OIT,
-} from '../pipeline/oit-pbr-shaders.js';
 import { buildKernel4BglPbrWgsl, WGSL_KERNEL_UNIFORM_PBR } from '../pipeline/shaders.js';
 import { kernelPbrDirectLighting } from '../pipeline/shared-shaders.js';
 import { KernelScenePublication, SceneDeltaWriter } from '../scene-delta.js';
@@ -389,7 +389,7 @@ describe('Waves A-D Residual Gaps (GAP-1, GAP-2a/b, GAP-4a, GAP-5) Dawn GPU & Un
     expect(WGSL_KERNEL_UNIFORM_PBR).toContain('let spec_f90 = mix(dielectric_f90, 1.0, metallic);');
     const deferredWgsl = buildKernelDeferredLightingWgsl();
     expect(deferredWgsl).toContain(
-      'dielectric_f90 = clamp(f0_dielectric.g * 50.0, 0.0, 1.0);\n    spec_f90 = mix(dielectric_f90, 1.0, metallic);',
+      'dielectric_f90 = saturate(f0_dielectric.g * 50.0);\n    spec_f90 = mix(dielectric_f90, 1.0, metallic);',
     );
     expect(deferredWgsl).toContain(
       'dielectric_f90 = refl.dielectricSpecular.a;\n    spec_f90 = mix(dielectric_f90, 1.0, metallic);',

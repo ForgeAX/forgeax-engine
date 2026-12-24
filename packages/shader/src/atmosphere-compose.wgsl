@@ -24,21 +24,24 @@ fn atmosphere_surface(input:FullscreenOutput)->AtmosphereSurface{
   return AtmosphereSurface(projected.xyz/projected.w,z);
 }
 fn atmosphere_combine(world:vec3<f32>,depth:f32,air:AtmosphereTransport)->AtmosphereTransport {
-  if v.fogHeightOpacity.y==0.0 {return air;}
-  let ground=vec3<f32>(0.0,v.atmosphere.originRadius.w+0.001,0.0);
-  let solar=atmosphere_solar_transmittance(v.atmosphere,ground,normalize(-v.lightDir),transmittance,filtering);
-  return atmosphere_combine_source(world,depth,air,atmosphere_fog_source()+v.lightColor*solar/(4.0*3.14159265359));
-}
-fn atmosphere_fog_source()->vec3<f32> {
-  if !view_atmosphere_affects_height_fog(v) {return v.fogColorDensity.rgb;}
-  return v.fogColorDensity.rgb+textureLoad(distant,vec2<i32>(0),0).rgb*atmosphere_sun_luminance(v.lightColor);
-}
-fn atmosphere_combine_source(world:vec3<f32>,depth:f32,air:AtmosphereTransport,source:vec3<f32>)->AtmosphereTransport {
+  if v.fogHeightOpacity.y==0.0 || (depth>0.0 && v.fogSky.y>0.5) {return air;}
+  if depth<=0.0 && v.surfaceMipBias.w>0.5 && v.clippingControl.x>0.5 {
+    let clipPlane=v.clippingPlanes[0];
+    let camSide=dot(v.cameraPos,clipPlane.xyz)+clipPlane.w;
+    let rayAlign=dot(world-v.cameraPos,clipPlane.xyz);
+    if (camSide<0.0 && rayAlign<=0.0) || (camSide>0.0 && rayAlign>=0.0) {return air;}
+  }
+  var source=v.fogColorDensity.rgb;
+  if view_atmosphere_affects_height_fog(v) {
+    // UE 5.9.0 HeightFogCommon.ush:191-196: SkyAtmosphere adds distant sky light only
+    // (`GetViewDistanceSkyLightColor()`) — never an isotropic direct-sun `solar / 4π` term.
+    source+=textureLoad(distant,vec2<i32>(0),0).rgb*atmosphere_sun_luminance(v.lightColor);
+  }
   var fog=height_fog_with_source(v,world,source);
   // Fog.skyOpacity scales the fog opacity on background pixels only; 1 keeps
   // the physical distant fog, 0 leaves the sky exactly unfogged.
   if depth<=0.0 && v.fogSky.x<1.0 {
-    let s=clamp(v.fogSky.x,0.0,1.0);
+    let s=saturate(v.fogSky.x);
     fog=FogSample(fog.inscatter*s,1.0-(1.0-fog.transmittance)*s);
   }
   return AtmosphereTransport(fog.inscatter+fog.transmittance*air.luminance,fog.transmittance*air.transmittance);
@@ -55,19 +58,17 @@ fn transport_packed(input:FullscreenOutput)->AtmosphereTransport {
   if surface.depth>0.0 {air=atmosphere_aerial_sample_packed_tables(v,surface.world,transmittance,multiple,packed,filtering);}
   return atmosphere_combine(surface.world,surface.depth,air);
 }
+fn atmosphere_pre_exposure()->f32{return select(1.0,v.ssrQuality.w,v.ssrQuality.w>0.0);}
 // Two draws in one attachment pass implement RGB destination attenuation without
 // a scene-color copy or optional dual-source blending. Coverage is preserved.
 @fragment fn atmosphere_extinction_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(transport(input).transmittance,1.0);}
-@fragment fn atmosphere_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport(input).luminance),0.0);}
+@fragment fn atmosphere_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport(input).luminance*atmosphere_pre_exposure()),0.0);}
 @fragment fn atmosphere_packed_extinction_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(transport_packed(input).transmittance,1.0);}
-@fragment fn atmosphere_packed_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport_packed(input).luminance),0.0);}
+@fragment fn atmosphere_packed_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport_packed(input).luminance*atmosphere_pre_exposure()),0.0);}
 
 fn atmosphere_fast_composite(surface:AtmosphereSurface,air:AtmosphereTransport)->vec4<f32> {
-  var result=air;
-  if v.fogHeightOpacity.y!=0.0 {
-    result=atmosphere_combine_source(surface.world,surface.depth,air,atmosphere_fog_source());
-  }
-  return vec4<f32>(clampLinearHdr(result.luminance),result.transmittance.r);
+  let result=atmosphere_combine(surface.world,surface.depth,air);
+  return vec4<f32>(clampLinearHdr(result.luminance*atmosphere_pre_exposure()),result.transmittance.r);
 }
 @fragment fn atmosphere_fast_fs(input:FullscreenOutput)->@location(0) vec4<f32>{
   let surface=atmosphere_surface(input);

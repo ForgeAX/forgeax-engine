@@ -23,6 +23,7 @@ export const KERNEL_CORNER_CHANNELS = [
   'uv6',
   'uv7',
   'color',
+  'domain',
 ] as const;
 
 export interface RustEditMeshCounts {
@@ -163,7 +164,10 @@ export class RustEditMesh {
       };
     }
     const ptr = this.wasm.mk_scratch_ensure(32);
-    this.wasm.mk_mesh_counts(this.handle, ptr);
+    const status = this.wasm.mk_mesh_counts(this.handle, ptr);
+    if (status !== 0) {
+      throw readKernelError(this.wasm);
+    }
     const u32 = new Uint32Array(this.wasm.memory.buffer, ptr, 8);
     return {
       vertexCount: u32[0] ?? 0,
@@ -188,10 +192,16 @@ export class RustEditMesh {
 
   /** Zero-copy SoA TypedArray views backed directly by WASM linear memory. */
   views(): RustEditMeshSoaViews {
+    if (this.isDisposed) {
+      throw new KernelError('kernel-invalid-handle', 'handle', 'RustEditMesh has been disposed');
+    }
     this.trackBuffer();
     const c = this.counts();
     const ptr = this.wasm.mk_scratch_ensure(64);
-    this.wasm.mk_mesh_soa_ptrs(this.handle, ptr);
+    const status = this.wasm.mk_mesh_soa_ptrs(this.handle, ptr);
+    if (status !== 0) {
+      throw readKernelError(this.wasm);
+    }
     const p = new Uint32Array(this.wasm.memory.buffer, ptr, 16);
     const buf = this.wasm.memory.buffer;
     const vhw = c.vertexHighWater;
@@ -294,7 +304,7 @@ export class RustEditMesh {
     if (this.isDisposed) return;
     const id = KERNEL_CORNER_CHANNELS.indexOf(name);
     if (id < 0) return;
-    const dim = name === 'color' ? 4 : 2;
+    const dim = name === 'color' ? 4 : name === 'domain' ? 3 : 2;
     const ptr = this.wasm.mk_scratch_ensure(dim * 4);
     const f32 = new Float32Array(this.wasm.memory.buffer, ptr, dim);
     for (let i = 0; i < dim; i++) f32[i] = value[i] ?? 0;

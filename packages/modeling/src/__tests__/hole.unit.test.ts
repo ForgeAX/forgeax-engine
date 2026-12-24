@@ -3,7 +3,7 @@ import { cos, sin } from '../dmath';
 import { meshVolume } from '../geom';
 import { type Model, model } from '../model';
 import { sel } from '../selectors';
-import { specOf, threads } from '../threads';
+import { m8 } from './fixtures/thread';
 
 const PLATE: [number, number, number] = [0.1, 0.02, 0.1];
 
@@ -89,25 +89,47 @@ describe('m.hole volumes match the analytic cutter', () => {
 
   it('tapped hole bores the tap drill', () => {
     const m = plate();
-    const t = specOf('M8');
     expect(
-      m.hole(top, { kind: 'tapped', thread: 'M8', depth: 0.012, centers: [[0, 0]] }).status,
+      m.hole(top, { kind: 'tapped', thread: m8, depth: 0.012, centers: [[0, 0]] }).status,
     ).toBe('ok');
-    expect(meshVolume(m.editMesh)).toBeCloseTo(v0 - prism(t.tapDrill / 2, n, 0.012), 12);
+    expect(meshVolume(m.editMesh)).toBeCloseTo(v0 - prism(0.00675 / 2, n, 0.012), 12);
   });
 });
 
 describe('m.hole errors', () => {
-  it('rejects an unknown designation with the closed code', () => {
-    const m = plate();
-    const r = m.hole(top, {
+  it('supports arbitrary non-standard numeric ThreadSpec and rejects invalid dimensions or strings', () => {
+    const custom = { major: 0.0073, pitch: 0.0011, tapDrill: 0.0062, flankAngle: 57.5 };
+    const okPlate = plate();
+    expect(
+      okPlate.hole(top, {
+        kind: 'tapped',
+        thread: custom,
+        depth: 0.012,
+        centers: [[0, 0]],
+        segments: 24,
+      }).status,
+    ).toBe('ok');
+    expect(meshVolume(okPlate.editMesh)).toBeCloseTo(
+      0.1 * 0.02 * 0.1 - prism(custom.tapDrill / 2, 24, 0.012),
+      12,
+    );
+
+    const badStr = plate().hole(top, {
       kind: 'tapped',
-      thread: 'M7' as 'M8',
+      thread: 'M7' as unknown as typeof custom,
       depth: 0.01,
       centers: [[0, 0]],
     });
-    expect(r.error?.code).toBe('model-invalid-argument');
-    expect(r.error?.detail).toMatchObject({ option: 'thread', value: 'M7' });
+    expect(badStr.error?.code).toBe('model-invalid-argument');
+    expect(badStr.error?.detail).toMatchObject({ option: 'thread', value: 'M7' });
+
+    const badDims = plate().hole(top, {
+      kind: 'tapped',
+      thread: { major: 0.006, pitch: 0.001, tapDrill: 0.0065 },
+      depth: 0.01,
+      centers: [[0, 0]],
+    });
+    expect(badDims.error?.code).toBe('model-invalid-argument');
   });
 
   it('rejects a blind hole deeper than the solid', () => {
@@ -119,7 +141,12 @@ describe('m.hole errors', () => {
 
   it('rejects a thread that leaves no wall', () => {
     const m = plate();
-    const r = m.hole(top, { kind: 'tapped', thread: 'M8', depth: 0.01, centers: [[0.048, 0]] });
+    const r = m.hole(top, {
+      kind: 'tapped',
+      thread: m8,
+      depth: 0.01,
+      centers: [[0.048, 0]],
+    });
     expect(r.error?.code).toBe('model-precondition');
     expect(r.error?.detail).toMatchObject({ reason: 'tap-wall' });
   });
@@ -151,36 +178,6 @@ describe('m.hole errors', () => {
       const r = m.hole(top, bad as never);
       expect(r.error?.code).toBe('model-invalid-argument');
     }
-  });
-});
-
-describe('catalogue', () => {
-  it('looks up every designation to its published facts', () => {
-    const all = threads.all();
-    expect(all.length).toBeGreaterThan(100);
-    for (const d of all) {
-      const t = threads.lookup(d);
-      expect(t.ok).toBe(true);
-      if (!t.ok) continue;
-      expect(t.value.designation).toBe(d);
-      expect(t.value.tapDrill).toBeLessThan(t.value.major);
-      expect(t.value.pitch).toBeGreaterThan(0);
-    }
-    expect(new Set(all).size).toBe(all.length);
-  });
-
-  it('matches standard values', () => {
-    expect(specOf('M8')).toMatchObject({ major: 0.008, pitch: 0.00125, tapDrill: 0.00675 });
-    expect(specOf('M1.6').pitch).toBeCloseTo(0.00035, 12);
-    expect(specOf('M64').pitch).toBeCloseTo(0.006, 12);
-    expect(specOf('1/4-20').major).toBeCloseTo(0.00635, 9);
-    expect(specOf('1/4-20').pitch).toBeCloseTo(0.0254 / 20, 9);
-    expect(specOf('#10-32').major).toBeCloseTo(0.19 * 0.0254, 6);
-    expect(specOf('G1/8')).toMatchObject({ family: 'g', flankAngle: 55 });
-    expect(specOf('G1/8').major).toBeCloseTo(0.009728, 6);
-    expect(specOf('G1/8').pitch).toBeCloseTo(0.0254 / 28, 9);
-    expect(specOf('Rp1/8').family).toBe('rp');
-    expect(specOf('M8').flankAngle).toBe(60);
   });
 });
 

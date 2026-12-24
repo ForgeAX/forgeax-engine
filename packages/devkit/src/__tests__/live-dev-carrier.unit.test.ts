@@ -1156,6 +1156,80 @@ describe('live readiness waiting', () => {
   });
 
   it.each([
+    'coalesced',
+    'newer-edit',
+  ] as const)('coalesces explicit dev reload into an in-flight input reload unless a newer edit arrives (%s)', async (scenario) => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-coalesce-reload-'));
+    const port = await freePort();
+    await mkdir(join(root, '.forgeax'), { recursive: true });
+    fixtures.page.evaluate.mockResolvedValue('2');
+    let diskVersion = 'v1';
+    let publishSecondReady: (() => void) | undefined;
+    let spawnCount = 0;
+    const prevSpawnImpl = fixtures.spawn.getMockImplementation();
+    fixtures.readLiveProjectInputs.mockImplementation(async () => diskVersion);
+    fixtures.spawn.mockImplementation((_command, args) => {
+      spawnCount += 1;
+      const gen = Number(args[3]);
+      const compiledVersion = diskVersion;
+      const emitReady = () =>
+        fixtures.child.stdout.emit(
+          'data',
+          `${JSON.stringify({
+            ready: true,
+            generation: gen,
+            url: fixtures.project.url,
+            inputPaths: [join(root, 'assets/plugin.ts')],
+            inputVersion: compiledVersion,
+          })}\n`,
+        );
+      if (spawnCount === 2) {
+        publishSecondReady = emitReady;
+      } else {
+        queueMicrotask(emitReady);
+      }
+      return fixtures.child;
+    });
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
+      carrier: {} as BrowserCarrierAdapter,
+    });
+    const bridge = reconnectingBridge(port, (message) =>
+      message.type === 'status' ? { worldIdentity: 'coalesce-world' } : {},
+    );
+    try {
+      await vi.waitFor(async () =>
+        expect(await request(port, '/status', 'GET')).toMatchObject({ value: { phase: 'ready' } }),
+      );
+      expect(fixtures.spawn).toHaveBeenCalledTimes(1);
+
+      // Edit on disk triggers file-watcher input reload (spawn #2).
+      diskVersion = 'v2';
+      await vi.waitFor(() => expect(publishSecondReady).toBeDefined(), { timeout: 3000 });
+
+      // Explicit `forgeax dev reload` arrives while input reload is still compiling (before page open).
+      const explicitReload = request(port, '/reload', 'POST');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      if (scenario === 'newer-edit') {
+        diskVersion = 'v3';
+      }
+      publishSecondReady?.();
+      await explicitReload;
+      await vi.waitFor(async () =>
+        expect(await request(port, '/status', 'GET')).toMatchObject({ value: { phase: 'ready' } }),
+      );
+      // Coalesced case avoids the duplicate cold reload (2 spawns total, not 3).
+      // Newer-edit case still performs a 3rd spawn so v3 is never missed.
+      expect(fixtures.spawn).toHaveBeenCalledTimes(scenario === 'coalesced' ? 2 : 3);
+    } finally {
+      if (prevSpawnImpl) fixtures.spawn.mockImplementation(prevSpawnImpl);
+      bridge.close();
+      await request(port, '/stop', 'POST');
+      await daemon;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
     false,
     true,
   ])('does not rebuild unchanged input when a pending broad scan finishes after compiler scope adoption (rejected: %s)', async (rejected) => {

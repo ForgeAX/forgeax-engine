@@ -567,20 +567,10 @@ export class Fxp1Polyline extends Fxp1BaseShape {
   readonly type = Fxp1ShapeType.Polyline;
   vertices: Float32Array;
   indices: Uint32Array;
-  constructor(vertices: Float32Array, indices?: Uint32Array | null, is2D = false) {
+  constructor(vertices: Float32Array, indices?: Uint32Array | null) {
     super();
-    const stride = is2D ? 2 : 3;
-    const count = Math.floor(vertices.length / stride);
-    if (stride === 2) {
-      const v3 = new Float32Array(count * 3);
-      for (let i = 0; i < count; i++) {
-        v3[i * 3] = vertices[i * 2] ?? 0;
-        v3[i * 3 + 1] = vertices[i * 2 + 1] ?? 0;
-      }
-      this.vertices = v3;
-    } else {
-      this.vertices = Float32Array.from(vertices);
-    }
+    const count = Math.floor(vertices.length / 3);
+    this.vertices = Float32Array.from(vertices);
     if (indices) {
       this.indices = Uint32Array.from(indices);
     } else {
@@ -655,14 +645,12 @@ export class Fxp1Heightfield extends Fxp1BaseShape {
   heights: Float32Array;
   scale: Fxp1Vec3;
   flags: number;
-  readonly is2D: boolean;
   constructor(
     nrows: number,
     ncols: number,
     heights: Float32Array,
     scale: { x: number; y: number; z?: number },
     flags = 0,
-    is2D = false,
   ) {
     super();
     this.nrows = nrows;
@@ -670,7 +658,6 @@ export class Fxp1Heightfield extends Fxp1BaseShape {
     this.heights = Float32Array.from(heights);
     this.scale = normVec3(scale);
     this.flags = flags;
-    this.is2D = is2D;
   }
 }
 
@@ -961,10 +948,8 @@ export class Fxp1RigidBodyDesc {
   status: number;
   translation: Fxp1Vec3 = { x: 0, y: 0, z: 0 };
   rotation: Fxp1Quat = { x: 0, y: 0, z: 0, w: 1 };
-  rotationAngle2D = 0;
   linvel: Fxp1Vec3 = { x: 0, y: 0, z: 0 };
   angvel: Fxp1Vec3 = { x: 0, y: 0, z: 0 };
-  angvel2D = 0;
   gravityScale = 1;
   linearDamping = 0;
   angularDamping = 0;
@@ -1010,13 +995,7 @@ export class Fxp1RigidBodyDesc {
     return this;
   }
   setRotation(rot: { x: number; y: number; z: number; w: number } | number): this {
-    if (typeof rot === 'number') {
-      this.rotationAngle2D = rot;
-      this.rotation = normQuat(rot);
-    } else {
-      this.rotation = normQuat(rot);
-      this.rotationAngle2D = 2 * Math.atan2(this.rotation.z, this.rotation.w);
-    }
+    this.rotation = normQuat(rot);
     return this;
   }
   setLinvel(xOrVec: number | { x: number; y: number; z?: number }, y = 0, z = 0): this {
@@ -1024,13 +1003,7 @@ export class Fxp1RigidBodyDesc {
     return this;
   }
   setAngvel(v: { x: number; y: number; z: number } | number): this {
-    if (typeof v === 'number') {
-      this.angvel2D = v;
-      this.angvel = { x: 0, y: 0, z: v };
-    } else {
-      this.angvel = normVec3(v);
-      this.angvel2D = this.angvel.z;
-    }
+    this.angvel = typeof v === 'number' ? { x: 0, y: 0, z: v } : normVec3(v);
     return this;
   }
   setGravityScale(scale: number): this {
@@ -1249,12 +1222,8 @@ export class Fxp1ColliderDesc {
   ): Fxp1ColliderDesc {
     return new Fxp1ColliderDesc(new Fxp1Triangle(a, b, c));
   }
-  static polyline(
-    vertices: Float32Array,
-    indices?: Uint32Array | null,
-    is2D = false,
-  ): Fxp1ColliderDesc {
-    return new Fxp1ColliderDesc(new Fxp1Polyline(vertices, indices, is2D));
+  static polyline(vertices: Float32Array, indices?: Uint32Array | null): Fxp1ColliderDesc {
+    return new Fxp1ColliderDesc(new Fxp1Polyline(vertices, indices));
   }
   static halfspace(normal: { x: number; y: number; z?: number }): Fxp1ColliderDesc {
     return new Fxp1ColliderDesc(new Fxp1HalfSpace(normal));
@@ -1275,34 +1244,13 @@ export class Fxp1ColliderDesc {
     return new Fxp1ColliderDesc(new Fxp1TriMesh(vertices, indices, flags));
   }
   static heightfield(
-    nrowsOrHeights: number | Float32Array,
-    ncolsOrScale: number | { x: number; y: number; z?: number },
-    heightsOrFlags?: Float32Array | number,
-    scale?: { x: number; y: number; z?: number } | number,
+    nrows: number,
+    ncols: number,
+    heights: Float32Array,
+    scale: { x: number; y: number; z?: number } = { x: 1, y: 1, z: 1 },
     flags = 0,
   ): Fxp1ColliderDesc {
-    if (nrowsOrHeights instanceof Float32Array) {
-      const s =
-        typeof ncolsOrScale === 'number'
-          ? { x: ncolsOrScale, y: ncolsOrScale, z: 1 }
-          : ncolsOrScale;
-      const fl = typeof heightsOrFlags === 'number' ? heightsOrFlags : 0;
-      return new Fxp1ColliderDesc(
-        new Fxp1Heightfield(nrowsOrHeights.length, 1, nrowsOrHeights, s, fl, true),
-      );
-    }
-    const s =
-      typeof scale === 'number' ? { x: scale, y: scale, z: 1 } : (scale ?? { x: 1, y: 1, z: 1 });
-    return new Fxp1ColliderDesc(
-      new Fxp1Heightfield(
-        nrowsOrHeights,
-        ncolsOrScale as number,
-        heightsOrFlags as Float32Array,
-        s,
-        flags,
-        false,
-      ),
-    );
+    return new Fxp1ColliderDesc(new Fxp1Heightfield(nrows, ncols, heights, scale, flags));
   }
   static voxels(
     dataOrVoxelSize: Int32Array | Float32Array | { x: number; y: number; z?: number },

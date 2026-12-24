@@ -18,7 +18,7 @@ import type { PatchSide } from './nurbs';
 import { requireSegments } from './ops';
 import type { Point2 } from './primitives';
 import { type EdgeSelector, Selector } from './selectors';
-import type { ThreadDesignation, ThreadGeometry } from './threads';
+import type { ThreadGeometry, ThreadSpec } from './threads';
 import type { PerspectiveView } from './views';
 
 // ---- cut.ts ----
@@ -71,7 +71,7 @@ type HoleShape =
     }
   | {
       readonly kind: 'tapped';
-      readonly thread: ThreadDesignation;
+      readonly thread: ThreadSpec;
       /** 'modeled' sweeps the helical groove into the bore; 'cosmetic' (default) leaves it smooth. */
       readonly threadGeometry?: ThreadGeometry;
     };
@@ -448,7 +448,8 @@ export type WeightedTransform =
       readonly degrees: number;
       readonly pivot: Tuple3;
     }
-  | { readonly kind: 'scale'; readonly factor: Tuple3; readonly pivot: Tuple3 };
+  | { readonly kind: 'scale'; readonly factor: Tuple3; readonly pivot: Tuple3 }
+  | { readonly kind: 'matrix'; readonly matrix: readonly number[]; readonly pivot?: Tuple3 };
 
 export function checkTransform(t: WeightedTransform): Result<WeightedTransform, ModelingError> {
   const finite = (v: readonly number[]) =>
@@ -471,6 +472,26 @@ export function checkTransform(t: WeightedTransform): Result<WeightedTransform, 
     return err(
       modelingError('model-invalid-argument', 'degrees is a finite angle', { degrees: t.degrees }),
     );
+  }
+  if (t.kind === 'matrix') {
+    if (
+      !Array.isArray(t.matrix) ||
+      t.matrix.length !== 12 ||
+      t.matrix.some((c) => !Number.isFinite(c))
+    ) {
+      return err(
+        modelingError('model-invalid-argument', 'matrix is 12 finite numbers', {
+          matrix: t.matrix,
+        }),
+      );
+    }
+    if (t.pivot !== undefined && !finite(t.pivot)) {
+      return err(
+        modelingError('model-invalid-argument', 'pivot is three finite numbers', {
+          pivot: t.pivot,
+        }),
+      );
+    }
   }
   return ok(t);
 }

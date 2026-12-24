@@ -290,8 +290,10 @@ export interface RustFfDeviationSide {
 }
 
 export interface RustFfDeviationReport {
-  readonly pass: boolean;
-  readonly tolerance: number;
+  /** Present when an explicit `tolerance` was requested, or `false` on zero measured samples (`nothing-checked`). */
+  readonly pass?: boolean;
+  /** Echoes the caller's explicit `tolerance` when provided. */
+  readonly tolerance?: number;
   readonly toSurfaces: RustFfDeviationSide;
   readonly toTarget?: RustFfDeviationSide;
   readonly issues: readonly RustFfIssue<RustFfDeviationCode>[];
@@ -352,7 +354,8 @@ export interface RustFfCurveFairness {
   readonly curvatureRate: number;
   readonly rateRatio: number;
   readonly rateAt: RustFfCurvePlace;
-  readonly pass: boolean;
+  /** Present only when at least one explicit fairness limit was requested; omitted for measurement-only calls. */
+  readonly pass?: boolean;
 }
 
 export interface RustFfPatchTransition {
@@ -400,7 +403,8 @@ export interface RustFfWorst {
 export interface RustFfSurfaceDensity {
   readonly name: string;
   readonly net: readonly [number, number];
-  readonly pass: boolean;
+  /** Present only when `maxNet` was explicitly requested; omitted when unbounded. */
+  readonly pass?: boolean;
 }
 
 export interface RustFfContinuityEdge {
@@ -415,13 +419,15 @@ export interface RustFfContinuityEdge {
   readonly gap: RustFfWorst;
   readonly angle: RustFfWorst;
   readonly curvature: RustFfWorst;
-  readonly rate: RustFfWorst;
+  /** Omitted when curvature rate was not measured (below G2 without an explicit rate/rateRatio limit, or degenerate samples). */
+  readonly rate?: RustFfWorst;
   readonly class: RustFfEdgeClass;
   readonly achieved: RustNurbsContinuity | 'none';
-  readonly required: RustNurbsContinuity;
+  readonly required?: RustNurbsContinuity;
   readonly feature?: string;
   readonly designedBreak: boolean;
-  readonly pass: boolean;
+  /** Present only when a continuity requirement or explicit metric limit applies; omitted for measurement-only calls. */
+  readonly pass?: boolean;
 }
 
 export type RustFfSurfaceQualityCode =
@@ -440,18 +446,19 @@ export interface RustFfSurfaceQualityThresholds {
   readonly curvature?: number;
   readonly rate: number;
   readonly classes: Partial<Readonly<Record<RustFfEdgeClass, RustFfEdgeLimits>>>;
-  readonly continuity: RustNurbsContinuity;
+  readonly continuity?: RustNurbsContinuity;
   readonly adjacency: number;
   readonly reach: number;
-  readonly maxNet: readonly [number, number];
-  readonly maxInflections: number;
-  readonly spike: number;
+  readonly maxNet?: readonly [number, number];
+  readonly maxInflections?: number;
+  readonly spike?: number;
   readonly maxCurvatureRate?: number;
-  readonly maxRateRatio: number;
+  readonly maxRateRatio?: number;
 }
 
 export interface RustFfSurfaceQualityReport {
-  readonly pass: boolean;
+  /** Present only when at least one checkable constraint (or empty-input `nothing-checked`) applies; omitted for measurement-only calls. */
+  readonly pass?: boolean;
   readonly thresholds: RustFfSurfaceQualityThresholds;
   readonly surfaces: readonly RustFfSurfaceDensity[];
   readonly edges: readonly RustFfContinuityEdge[];

@@ -9,12 +9,12 @@ import {
   ANTIALIAS_NONE,
   BLOOM_DISABLED,
   Camera,
-  createAsyncDynamicGeometryHost,
   DirectionalLight,
   Materials,
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { createAsyncDynamicGeometryHost } from '@forgeax/engine-runtime';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';

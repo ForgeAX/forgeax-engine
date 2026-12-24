@@ -35,7 +35,7 @@ export const UI_AUTHORING_PROFILE: UiAuthoringProfile = {
   html: {
     nativeElements: words(`
       a abbr article aside b button br caption code col colgroup dd details div dl dt em fieldset
-      figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr img input i kbd label li main nav
+      figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr img input i kbd label legend li main nav
       ol option optgroup output p pre progress section select small span strong sub summary sup
       table tbody td template textarea tfoot th thead tr ul u s del ins mark wbr
     `),
@@ -45,13 +45,13 @@ export const UI_AUTHORING_PROFILE: UiAuthoringProfile = {
     // blitz-dom input editing + ui-blitz DOM activation/number validity. Native
     // pickers (file/date/color) have no host adapter in this implementation.
     inputTypes: words(
-      'text search email url tel password number range checkbox radio button submit reset hidden inert',
+      'text search email url tel password number range checkbox radio button submit reset hidden',
     ),
     hooks: words(
       'data-ui-part data-ui-action data-ui-template data-ui-slot data-ui-setting data-framework-island',
     ),
     globalAttributes: words(
-      'class id role title hidden tabindex aria-label aria-labelledby aria-live aria-hidden',
+      'class id role title hidden inert tabindex aria-label aria-labelledby aria-live aria-hidden',
     ),
     urlAttributes: ['href', 'src'],
   },
@@ -106,7 +106,7 @@ export const UI_AUTHORING_PROFILE: UiAuthoringProfile = {
       transition-timing-function
       pointer-events touch-action cursor user-select caret-color filter clip clip-path
       mask mask-image mask-mode mask-position mask-size mask-repeat mask-origin mask-clip
-      mask-composite
+      mask-composite will-change color-scheme scroll-behavior
     `),
     fontFaceDescriptors: words(
       'font-family src font-style font-weight font-stretch font-display unicode-range font-feature-settings font-variation-settings',

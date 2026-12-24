@@ -11,7 +11,7 @@ export default defineProject({
     // failed whichever test the load happened to push over.
     testTimeout: 60_000,
     setupFiles: ['./src/__tests__/setup.ts'],
-    include: ['src/**/*.test.ts', 'examples/**/*.test.ts', 'scripts/quad-eval/**/*.test.ts'],
+    include: ['src/**/*.test.ts', 'examples/**/*.test.ts'],
     exclude: ['**/node_modules/**', '**/dist/**', '**/*.browser.test.ts', '**/*.dawn.test.ts'],
     typecheck: { enabled: true, tsconfig: './tsconfig.test.json' },
     coverage: {

@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import type { MeshDiff } from '@forgeax/engine-modeling';
+import type { MeshDiff } from '@forgeax/engine-modeling/recipes';
 import { createModelingTools, MODEL_DIFF_REPORT } from '@forgeax/engine-modeling/tools';
 import { operationCommandPath } from '@forgeax/engine-tool-runtime';
 import { describe, expect, it } from 'vitest';

@@ -1,4 +1,4 @@
-import { MESH_JOB_COOK_KIND } from '@forgeax/engine-modeling';
+import { MESH_JOB_COOK_KIND } from '@forgeax/engine-modeling/tools';
 import { describe, expect, it } from 'vitest';
 import pack from '../s7.pack';
 import { S7_OUTPUTS } from '../s7-job';

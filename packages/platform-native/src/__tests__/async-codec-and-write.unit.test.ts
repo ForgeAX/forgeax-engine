@@ -1,6 +1,6 @@
 import { err, ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { createNativeImageBitmapFactory } from '../web-host/media.js';
+import { createNativeImageBitmapFactory } from '../media.js';
 
 describe('Async image decoding in createNativeImageBitmapFactory', () => {
   it('supports async RgbaImageDecoder and resize options', async () => {

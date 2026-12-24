@@ -61,11 +61,11 @@ export function buildWheel(
   tire.revolve({ points: [[0.235, -0.085], [0.25, -0.095], [0.28, -0.105], [0.31, -0.11], [0.325, -0.105], [r, -0.095], [r, -0.041], [r - g, -0.041], [r - g, -0.029], [r, -0.029], [r, 0.029], [r - g, 0.029], [r - g, 0.041], [r, 0.041], [r, 0.095], [0.325, 0.105], [0.31, 0.11], [0.28, 0.105], [0.25, 0.095], [0.235, 0.085], [0.235, -0.085]], segments: n, label: 'tire', material: 'rubber' });
   tire.inset(ribs, { thickness: 0.006, region: 'perFace', label: 'block' });
   tire.extrude(sel.createdBy('block', 'inner'), { distance: -p.pocketDepth, region: 'perFace', label: 'pocket' });
-  tire.markSharp(sel.edges.dihedral('>', 40));
+  tire.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   // Before: box projection at the atlas texel density (overlapping, stretched islands).
   tire.uv.project({ mode: 'box', scale: 2 });
-  tire.markSeam(radialLine(1).or(radialLine(-1)));
-  tire.markSeam(lowerWall.boundary().or(upperWall.boundary()));
+  tire.attributes(radialLine(1).or(radialLine(-1)), { seam: true });
+  tire.attributes(lowerWall.boundary().or(upperWall.boundary()), { seam: true });
   // First attempt: pockets and groove walls keep the long tread strip from developing (the metrics and a warning say so).
   tire.uv.unwrap({ method: 'lscm' });
   // Hard edges become seams too: ribs, groove walls and floors, pocket walls and floors develop on their own.
@@ -79,10 +79,10 @@ export function buildWheel(
   cap.extrude(sel.createdBy('emblem', 'inner'), { distance: 0.004, region: 'merged', label: 'badge' });
   cap.inset(sel.inBox([-1, 0.0199, -1], [1, 0.0351, 1], { by: 'all' }), { thickness: 0.003, region: 'perFace', label: 'vent' });
   cap.extrude(sel.createdBy('vent', 'inner'), { distance: -0.004, region: 'perFace', label: 'vent-depth' });
-  cap.assign(sel.createdBy('badge'), 'badge');
-  cap.assign(sel.createdBy('vent-depth'), 'vent');
-  cap.markSharp(sel.edges.dihedral('>', 35));
-  cap.markSeam(radialLine(1).or(radialLine(-1)));
+  cap.attributes(sel.createdBy('badge'), { material: 'badge' });
+  cap.attributes(sel.createdBy('vent-depth'), { material: 'vent' });
+  cap.attributes(sel.edges.dihedral('>', 35), { sharp: true });
+  cap.attributes(radialLine(1).or(radialLine(-1)), { seam: true });
   cap.uv.unwrap({ method: 'lscm', seams: 'sharp' });
   cap.uv.unwrap({ method: 'expmap', faces: sel.createdBy('badge', 'top') });
   cap.uv.pack(ATLAS);

@@ -30,7 +30,7 @@ it('shows English version and completed-frame diagnostics without intercepting g
     await page.addScriptTag({
       content: `
       const startup = ${hostStartupScript()};
-      startup.bindSession('game');
+      startup.bindSession('game', 'webgpu');
       startup.prepare();
       const canvas = document.querySelector('#app');
       const detail = { frameId: 1, deviceGeneration: 1, presentation: 'ready', worldIdentity: 'game' };
@@ -43,7 +43,7 @@ it('shows English version and completed-frame diagnostics without intercepting g
       const hud = page.locator('#forgeax-status');
       await hud.waitFor({ state: 'visible' });
       expect(await hud.textContent()).toMatch(
-        /^Game 123456abcdef \| Engine abcdef123456 \| Render FPS /,
+        /^Game 123456abcdef \| Engine abcdef123456 \| WebGPU \| Render FPS /,
       );
       const layout = await hud.evaluate((node) => {
         const bounds = node.getBoundingClientRect();
@@ -70,6 +70,90 @@ it('shows English version and completed-frame diagnostics without intercepting g
       });
       expect(layout.right).toBeLessThanOrEqual(width - 10);
     }
+  } finally {
+    await browser.close();
+  }
+});
+
+it('keeps the bottom progress bar pinned while showing slow Reload under the title after 60s', async () => {
+  const executablePath = [
+    process.env.FORGEAX_BROWSER_EXECUTABLE,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/opt/google/chrome/chrome',
+    '/usr/bin/google-chrome',
+    chromium.executablePath(),
+  ].find((path): path is string => path !== undefined && existsSync(path));
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+    chromiumSandbox: true,
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.setContent(hostStartupDocument('Forest Quest'));
+    await page.addScriptTag({
+      content: `
+      const startup = ${hostStartupScript()};
+      startup.bindSession('game');
+      startup.progress({ percent: 42, activity: 'Loading assets', detail: 'world.pack' });
+    `,
+    });
+
+    const readGeometry = () =>
+      page.evaluate(() => {
+        const rect = (selector: string) => {
+          const el = document.querySelector<HTMLElement>(selector);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            top: Math.round(r.top),
+            bottom: Math.round(r.bottom),
+            left: Math.round(r.left),
+            right: Math.round(r.right),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            display: getComputedStyle(el).display,
+          };
+        };
+        return {
+          title: rect('#forgeax-loading-title'),
+          slow: rect('#forgeax-loading-slow'),
+          reload: rect('#forgeax-loading-reload'),
+          brand: rect('#forgeax-loading-brand'),
+          logo: rect('#forgeax-loading-logo'),
+          summary: rect('#forgeax-loading-summary'),
+          progress: rect('#forgeax-loading-progress'),
+        };
+      });
+
+    const before = await readGeometry();
+    expect(before.brand?.width).toBeGreaterThan(0);
+    expect(before.logo?.width).toBeGreaterThan(0);
+    expect(before.summary?.width).toBeGreaterThan(0);
+    expect(before.progress?.width).toBeGreaterThan(0);
+    expect(before.slow?.display).toBe('none');
+    expect(before.reload?.display).toBe('none');
+
+    await page.clock.fastForward(59_999);
+    const almostSlow = await readGeometry();
+    expect(almostSlow.slow?.display).toBe('none');
+    expect(almostSlow.reload?.display).toBe('none');
+
+    await page.clock.fastForward(1);
+    const after = await readGeometry();
+    expect(after.slow?.display).toBe('block');
+    expect(after.reload?.display).not.toBe('none');
+    expect(after.reload?.width).toBeGreaterThan(0);
+    expect(after.reload?.height).toBeGreaterThan(0);
+    expect(after.title?.top).toBe(before.title?.top);
+    expect(after.progress?.top).toBe(before.progress?.top);
+    expect(after.progress?.bottom).toBe(before.progress?.bottom);
+    expect(after.slow?.top).toBeGreaterThanOrEqual(after.title?.bottom ?? 0);
+    expect(after.reload?.top).toBeGreaterThanOrEqual(after.slow?.bottom ?? 0);
+    expect(after.reload?.bottom).toBeLessThanOrEqual(after.progress?.top ?? 0);
   } finally {
     await browser.close();
   }

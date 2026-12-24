@@ -56,8 +56,6 @@ export interface DilateAtlasOptions {
   readonly mips?: boolean;
   /** Alpha cutoff for opacity-style mip preservation (default unused). */
   readonly alphaCutoff?: number;
-  /** Execution backend selector (retained for API compatibility; CPU dilation runs in Rust). */
-  readonly backend?: 'auto' | 'rust' | 'ts';
 }
 
 export interface DilateAtlasResult {

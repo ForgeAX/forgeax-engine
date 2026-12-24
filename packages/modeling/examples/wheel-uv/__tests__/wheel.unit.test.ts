@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import { measureUv, type OpReport, sel } from '@forgeax/engine-modeling';
+import { measureUv } from '@forgeax/engine-modeling/recipes';
+import { type OpReport, sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
 import { buildWheel, WHEEL_DEFAULTS, type WheelParameters } from '../wheel';

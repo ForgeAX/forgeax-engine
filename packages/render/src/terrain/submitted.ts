@@ -1,24 +1,52 @@
-import { type TerrainSurface, terrainSurfaceHeight } from '@forgeax/engine-terrain';
+import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
+import { parseKtx2, transcodeBasis, transcodeKtx2 } from '@forgeax/engine-codec';
+import type { World } from '@forgeax/engine-ecs';
+import * as K from '@forgeax/engine-render-kernel';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
+import {
+  Terrain,
+  type TerrainSurface,
+  terrainHeightAtlas,
+  terrainHeightMipOffset,
+  terrainSurfaceHeight,
+} from '@forgeax/engine-terrain';
 import { err, ok, type Result, type TerrainError } from '@forgeax/engine-types';
-import type { FrameReceipt } from '../render-contract.js';
+import { ShadowParticipation } from '../components/index';
+import type { FrameReceipt } from '../render-contract';
+import { TERRAIN_LAYER_BAKE_FRAGMENT_SHADER, TERRAIN_LAYER_BAKE_SHADER } from './layer-bake';
 
-export interface SubmittedTerrainSection {
-  readonly entity: number;
-  readonly section: number;
-  readonly asset: number;
-  readonly version: number;
-  readonly sectionOrigin: readonly [number, number];
-  readonly translation: readonly [number, number, number];
+K.configureTerrainLayerBakeShaders(TERRAIN_LAYER_BAKE_SHADER, TERRAIN_LAYER_BAKE_FRAGMENT_SHADER);
+K.configureKernelTerrainHooks({
+  Terrain,
+  Transform,
+  GlobalTransform,
+  ShadowParticipation,
+  runtimeAssetReference: (reg, guid) => runtimeAssetReference(reg as never, guid),
+  terrainHeightAtlas,
+  terrainHeightMipOffset,
+  parseKtx2,
+  transcodeKtx2: (p, fmt) => transcodeKtx2(p as never, fmt) as never,
+  transcodeBasis: (b, fmt) => transcodeBasis(b, fmt) as never,
+});
+
+export type SubmittedTerrainSection = Readonly<
+  Record<'entity' | 'section' | 'asset' | 'version', number>
+> & {
   readonly surface: TerrainSurface;
-}
-function unavailable(field: string, expected: string): TerrainError {
-  return {
-    code: 'terrain-query-unavailable',
-    expected,
-    hint: 'use an accepted current-generation receipt and an explicitly identified view',
-    detail: { field },
-  };
-}
+  readonly translation: readonly [number, number, number];
+  readonly sectionOrigin: readonly [number, number];
+};
+export type SubmittedTerrainHeightRequest = Readonly<Record<'entity' | 'x' | 'z', number>> & {
+  readonly view?: string;
+  readonly expectedAsset?: number;
+  readonly expectedVersion?: number;
+};
+const unavail = (field: string, expected: string): TerrainError => ({
+  code: 'terrain-query-unavailable',
+  expected,
+  hint: 'use an accepted current-generation receipt and an explicitly identified view',
+  detail: { field },
+});
 interface ViewSections {
   readonly view: string;
   readonly sections: readonly SubmittedTerrainSection[];
@@ -28,97 +56,68 @@ const receiptData = new WeakMap<
   { readonly views: readonly ViewSections[]; readonly isCurrent: () => boolean }
 >();
 
-/** Eight submitted receipts per Renderer; this retains CPU facts, never backend resources. */
-export function createTerrainReceiptOwner(isCurrent: (receipt: FrameReceipt) => boolean) {
+export function createTerrainReceiptOwner(isCurrent: (r: FrameReceipt) => boolean) {
   const order: FrameReceipt[] = [];
   return {
     register(receipt: FrameReceipt, views: readonly ViewSections[]): void {
-      if (!views.some((view) => view.sections.length > 0)) return;
+      if (!views.some((v) => v.sections.length > 0)) return;
       receiptData.set(receipt, { views, isCurrent: () => isCurrent(receipt) });
       order.push(receipt);
       while (order.length > 8) {
-        const expired = order.shift();
-        if (expired) receiptData.delete(expired);
+        const exp = order.shift();
+        if (exp) receiptData.delete(exp);
       }
     },
     clear(): void {
-      for (const receipt of order) receiptData.delete(receipt);
+      for (const r of order) receiptData.delete(r);
       order.length = 0;
     },
   };
 }
 
-export interface SubmittedTerrainHeightRequest {
-  readonly entity: number;
-  readonly x: number;
-  readonly z: number;
-  readonly view?: string;
-  /** Optional replacement barrier: a held view or old root must not satisfy it. */
-  readonly expectedAsset?: number;
-  /** Exact root version barrier for edits retaining the same asset identity. */
-  readonly expectedVersion?: number;
-}
-
-/** Canonical height using the submitted bytes, topology, LOD and pose; GPU arithmetic may differ. */
 export async function querySubmittedTerrainHeight(
   receipt: FrameReceipt,
-  request: SubmittedTerrainHeightRequest,
+  req: SubmittedTerrainHeightRequest,
 ): Promise<Result<number | undefined, TerrainError>> {
-  if (!Number.isInteger(request.entity) || ![request.x, request.z].every(Number.isFinite))
-    return err(unavailable('request', 'finite coordinates and integer source identities'));
-  if (
-    request.expectedAsset !== undefined &&
-    (!Number.isSafeInteger(request.expectedAsset) || request.expectedAsset <= 0)
-  )
-    return err(unavailable('expectedAsset', 'a positive shared TerrainAsset identity'));
-  if (
-    request.expectedVersion !== undefined &&
-    (!Number.isSafeInteger(request.expectedVersion) || request.expectedVersion <= 0)
-  )
-    return err(unavailable('expectedVersion', 'a positive Terrain asset version'));
-  const completed = await receipt.completed,
-    record = receiptData.get(receipt);
-  if (
-    receipt.presentation !== 'ready' ||
-    !completed.ok ||
-    record === undefined ||
-    !record.isCurrent()
-  )
-    return err(unavailable('receipt', 'a retained completed successful terrain receipt'));
-  const views =
-    request.view === undefined
-      ? record.views
-      : record.views.filter((view) => view.view === request.view);
-  if (views.length !== 1)
+  const posInt = (v: number) => Number.isSafeInteger(v) && v > 0;
+  if (!Number.isInteger(req.entity) || ![req.x, req.z].every(Number.isFinite))
+    return err(unavail('request', 'finite coordinates and integer source identities'));
+  if (req.expectedAsset !== undefined && !posInt(req.expectedAsset))
+    return err(unavail('expectedAsset', 'a positive shared TerrainAsset identity'));
+  if (req.expectedVersion !== undefined && !posInt(req.expectedVersion))
+    return err(unavail('expectedVersion', 'a positive Terrain asset version'));
+  const [completed, rec] = [await receipt.completed, receiptData.get(receipt)];
+  if (receipt.presentation !== 'ready' || !completed.ok || !rec?.isCurrent())
+    return err(unavail('receipt', 'a retained completed successful terrain receipt'));
+  const views = req.view === undefined ? rec.views : rec.views.filter((v) => v.view === req.view);
+  if (views.length !== 1 || !views[0])
     return err(
-      unavailable('view', 'exactly one view; name the view when multiple views were composed'),
+      unavail('view', 'exactly one view; name the view when multiple views were composed'),
     );
-  const view = views[0];
-  if (view === undefined) return err(unavailable('view', 'one submitted view'));
-  const sections = view.sections.filter((section) => section.entity === request.entity);
-  if (sections.length === 0)
-    return err(unavailable('entity', 'a terrain drawn in this receipt and view'));
-  if (
-    request.expectedAsset !== undefined &&
-    sections.some((section) => section.asset !== request.expectedAsset)
-  )
-    return err(unavailable('asset', 'the requested terrain root actually drawn in this view'));
-  if (
-    request.expectedVersion !== undefined &&
-    sections.some((section) => section.version !== request.expectedVersion)
-  )
+  const secs = views[0].sections.filter((s) => s.entity === req.entity);
+  if (!secs.length) return err(unavail('entity', 'a terrain drawn in this receipt and view'));
+  if (req.expectedAsset !== undefined && secs.some((s) => s.asset !== req.expectedAsset))
+    return err(unavail('asset', 'the requested terrain root actually drawn in this view'));
+  if (req.expectedVersion !== undefined && secs.some((s) => s.version !== req.expectedVersion))
     return err(
-      unavailable('version', 'the requested Terrain asset version actually drawn in this view'),
+      unavail('version', 'the requested Terrain asset version actually drawn in this view'),
     );
-  for (const section of sections) {
-    const height = terrainSurfaceHeight(
-      section.surface,
-      request.x,
-      request.z,
-      section.sectionOrigin,
-      section.translation,
-    );
-    if (height !== undefined) return ok(height);
+  for (const s of secs) {
+    const h = terrainSurfaceHeight(s.surface, req.x, req.z, s.sectionOrigin, s.translation);
+    if (h !== undefined) return ok(h);
   }
   return ok(undefined);
+}
+
+export const EcsTerrainSync = K.KernelTerrainSync;
+export type EcsTerrainSync = K.KernelTerrainSync;
+
+export function collectSubmittedTerrainSectionsWithLod(
+  world: World,
+  camPos: readonly [number, number, number] = [0, 0, 0],
+): readonly SubmittedTerrainSection[] {
+  return K.collectSubmittedTerrainSectionsWithLod(
+    world as never,
+    camPos,
+  ) as unknown as readonly SubmittedTerrainSection[];
 }

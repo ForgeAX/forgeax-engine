@@ -1,4 +1,5 @@
 import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -32,8 +33,8 @@ export function buildCreaseNeck(
   b.subdivide(undefined, { levels: 1, scheme: 'simple' });
   b.checkpoint('cage');
 
-  b.scale(sel.facing('+y'), [p.taper, 1, p.taper]);
-  b.markCrease(sel.facing('+y').boundary(), p.sharpness);
+  b.transform(sel.facing('+y'), scaleMatrix([p.taper, 1, p.taper]));
+  b.attributes(sel.facing('+y').boundary(), { crease: p.sharpness });
   b.checkpoint('rim-crease');
 
   b.subdivide(undefined, { levels: 1 });

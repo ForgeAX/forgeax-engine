@@ -10,7 +10,12 @@ import {
 import { cookTerrain } from '../cook.js';
 import { terrainVertexCoordinates } from '../lod.js';
 import { terrainHeight, terrainHeightfield } from '../query.js';
-import { terrainSurfaceHeight, terrainSurfaceVertex } from '../submitted-surface.js';
+import {
+  terrainSubmittedSurfaceHeight,
+  terrainSurfaceComparison,
+  terrainSurfaceHeight,
+  terrainSurfaceVertex,
+} from '../submitted-surface.js';
 import { validateTerrain } from '../validation.js';
 
 const source = (columns: number, rows: number, heights: number[]): TerrainSource => ({
@@ -489,4 +494,66 @@ it('retains authored controls and admits the shared Terrain detail through its c
     }).ok,
   ).toBe(false);
   expect(cookTerrain(detailed, { kind: 'ids', maxWeightError: 0.001 }).ok).toBe(false);
+});
+
+it('qualifies submitted terrain surfaces by generation, view, branch and step and compares authored error in metres', () => {
+  const n = 8;
+  const heights = Array.from(
+    { length: n * n },
+    (_, i) => Math.sin((i % n) * 1.4 + Math.floor(i / n) * 1.1) * 2,
+  );
+  const authored = { ...source(n, n, heights), subsectionVertices: n };
+  const cooked = cookTerrain(authored).unwrap();
+  const unsubmitted = {
+    vertices: n,
+    width: n - 1,
+    lod: 1.5,
+    neighbors: [1.5, 1.5, 1.5, 1.5],
+    textureWidth: cooked.height.shape.extent.width,
+    textureHeight: cooked.height.shape.extent.height,
+    sectionIndex: 0,
+    heights: cooked.height.data,
+  };
+  const expected = {
+    sourceGeneration: 4,
+    viewIdentity: 'main-camera',
+    branch: 'forward-lod',
+    sourceTimeSeconds: 1.25,
+    simulationStep: 75,
+  };
+  expect(terrainSubmittedSurfaceHeight(unsubmitted, 2.25, 2.25, expected)).toMatchObject({
+    ok: false,
+    error: { code: 'terrain-surface-unsubmitted' },
+  });
+  const submitted = { ...unsubmitted, identity: expected };
+  const sampled = terrainSubmittedSurfaceHeight(submitted, 2.25, 2.25, expected).unwrap();
+  expect(sampled).toBe(terrainSurfaceHeight(submitted, 2.25, 2.25));
+  expect(
+    terrainSubmittedSurfaceHeight(submitted, 2.25, 2.25, { ...expected, sourceGeneration: 5 }),
+  ).toMatchObject({ ok: false, error: { code: 'terrain-surface-stale-generation' } });
+  expect(
+    terrainSubmittedSurfaceHeight(submitted, 2.25, 2.25, { ...expected, viewIdentity: 'shadow' }),
+  ).toMatchObject({ ok: false, error: { code: 'terrain-surface-view-mismatch' } });
+  expect(
+    terrainSubmittedSurfaceHeight(submitted, 2.25, 2.25, { ...expected, branch: 'depth-only' }),
+  ).toMatchObject({ ok: false, error: { code: 'terrain-surface-branch-mismatch' } });
+  expect(
+    terrainSubmittedSurfaceHeight(submitted, 2.25, 2.25, { ...expected, sourceTimeSeconds: 2.0 }),
+  ).toMatchObject({ ok: false, error: { code: 'terrain-surface-stale-time' } });
+  expect(
+    terrainSubmittedSurfaceHeight(submitted, 2.25, 2.25, { ...expected, simulationStep: 76 }),
+  ).toMatchObject({ ok: false, error: { code: 'terrain-surface-stale-step' } });
+
+  const comparison = terrainSurfaceComparison(authored, submitted, 2.25, 2.25);
+  expect(comparison).toMatchObject({
+    unit: 'm',
+    lod: 1.5,
+    submittedHeightM: sampled,
+    authoredHeightM: terrainHeight(authored, 2.25, 2.25),
+  });
+  expect(comparison?.absErrorM).toBeGreaterThan(0);
+  expect(comparison?.signedErrorM).toBeCloseTo(
+    (comparison?.submittedHeightM ?? 0) - (comparison?.authoredHeightM ?? 0),
+    6,
+  );
 });

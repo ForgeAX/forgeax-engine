@@ -156,11 +156,13 @@ fn decodeDepth(packed : f32) -> f32 {
 fn temporalAt(pixel : vec2<i32>, dimensions : vec2<i32>) -> TemporalSample {
   let samplePixel = clamp(pixel, vec2<i32>(0), dimensions - vec2<i32>(1));
   let packed = textureLoad(sceneTemporal, samplePixel, 0);
-  let invalidMotion = packed.w >= 2.0;
+  let hasAnim = packed.w >= 4.0;
+  let baseW = packed.w - select(0.0, 4.0, hasAnim);
+  let invalidMotion = baseW >= 2.0;
   return TemporalSample(
     packed.xy,
     decodeDepth(packed.z),
-    clamp(packed.w - select(0.0, 2.0, invalidMotion), 0.0, 1.0),
+    saturate(baseW - select(0.0, 2.0, invalidMotion)),
     packed.z >= 0.0,
     !invalidMotion,
   );
@@ -280,7 +282,7 @@ fn scanTileNeighbourhood(workgroupBase : vec2<i32>, dimensions : vec2<i32>) {
     }
   }
   let maxLength = max(best.primaryLen, best.secondaryLen);
-  let upperRadius = min(maxLength * clamp(params.shutterAngle / 360.0, 0.0, 1.0) * 0.5, params.maxRadiusPixels);
+  let upperRadius = min(maxLength * saturate(params.shutterAngle / 360.0) * 0.5, params.maxRadiusPixels);
   let safelyShort = params.maxRadiusPixels <= LONG_SUPPORT_PIXELS || upperRadius < LONG_SUPPORT_PIXELS * 0.9999;
   let safelyStationary = upperRadius < MIN_SUPPORT_PIXELS * 0.9999;
   neighbourhoodMotionClass = select(select(COMPLEX_MOTION, SHORT_MOTION, safelyShort), STATIONARY_MOTION, safelyStationary);
@@ -334,7 +336,7 @@ fn resolveMotionBlurSupport(
     false,
   );
   if (!inBounds || !center.validDepth || !center.motionValid) { return empty; }
-  let shutter = clamp(params.shutterAngle / 360.0, 0.0, 1.0);
+  let shutter = saturate(params.shutterAngle / 360.0);
   let centerMotion = sourceMotionPixels(center, dimensions);
   let centerLength = length(centerMotion);
   var best = MotionLanePair(
@@ -563,7 +565,7 @@ fn integrateLongColor(
   // Preserve the color target's authored alpha as the output floor. It is
   // separate from the RGB test below, which identifies an empty background
   // receiver without treating alpha as a scene-coverage attachment.
-  let missingForeground = 1.0 - clamp(centerColor.a, 0.0, 1.0);
+  let missingForeground = 1.0 - saturate(centerColor.a);
   let edgeCoverage = select(missingForeground, 1.0, centerMoving);
   let edgeFill = acceptedColor * edgeCoverage * EDGE_FILL_FACTOR;
   let movingFallback = select(centerColor.rgb, edgeFill, hasAcceptedSource && validCount > 0.0);
@@ -580,7 +582,7 @@ fn integrateLongColor(
   );
   let acceptedCoverage = validCount + missingForeground * conservedUncovered;
   let reconstructedAlpha = acceptedAlpha * acceptedCoverage / max(f32(count), 1.0);
-  let outputAlpha = clamp(max(centerColor.a, reconstructedAlpha), 0.0, 1.0);
+  let outputAlpha = saturate(max(centerColor.a, reconstructedAlpha));
   let emptyReceiver =
     !centerMoving &&
     hasAcceptedSource &&
@@ -613,7 +615,7 @@ fn longSupportFilter(
   let useSecondDirection = support.secondaryRadius > 1e-5 && distinctDirection(support.primaryMotion, support.secondaryMotion);
   let primaryCount = select(supportCount, max(supportCount / 2u, 1u), useSecondDirection);
   let secondaryCount = max(supportCount - primaryCount, 1u);
-  let shutter = clamp(params.shutterAngle / 360.0, 0.0, 1.0);
+  let shutter = saturate(params.shutterAngle / 360.0);
   var filtered = array<vec4<f32>, 4>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
   var validCount = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
   var hasAccepted = array<bool, 4>(false, false, false, false);
@@ -938,7 +940,7 @@ fn reconstruct(
   let supportCount = max(count - 1u, 1u);
   let primaryCount = select(supportCount, max(supportCount / 2u, 1u), useSecondDirection);
   let secondaryCount = max(supportCount - primaryCount, 1u);
-  let shutter = clamp(params.shutterAngle / 360.0, 0.0, 1.0);
+  let shutter = saturate(params.shutterAngle / 360.0);
   let centerMotion = sourceMotionPixels(center, colorDimensions);
   let centerRadius = sourceRadius(centerMotion, shutter);
   let centerMoving = center.validDepth && center.motionValid && centerRadius > MIN_SUPPORT_PIXELS;

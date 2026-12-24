@@ -292,3 +292,123 @@ describe('WaterMesh LOD selection', () => {
     if (!exhausted) expect(mixedLod).toBeGreaterThan(0);
   });
 });
+
+describe('WaterMesh UE 5.8 pooling, bilinear base-height interpolation & 3D exclusion culling', () => {
+  it('pools unit grid MeshAsset instances statically across independent zone builds', () => {
+    const first = buildWaterMeshView(zone([64, 64], 3), {
+      viewId: 'pool-a',
+      observerM: [0, 8, 0],
+    }).unwrap();
+    const second = buildWaterMeshView(
+      { ...zone([128, 128], 3), zoneGuid: '00000000-0000-7000-8000-000000000999' },
+      { viewId: 'pool-b', observerM: [16, 8, 16] },
+    ).unwrap();
+    const firstDense = first.buckets.find((bucket) => bucket.densityIndex === 0);
+    const secondDense = second.buckets.find((bucket) => bucket.densityIndex === 0);
+    expect(firstDense).toBeDefined();
+    expect(firstDense?.mesh).toBe(secondDense?.mesh);
+    expect(firstDense?.mesh.vertices).toBe(secondDense?.mesh.vertices);
+    expect(firstDense?.mesh.indices).toBe(secondDense?.mesh.indices);
+  });
+
+  it('interpolates observer baseWaterY bilinearly across adjacent water bodies of different heights', () => {
+    const dualHeightInput: WaterMeshBuildInput = {
+      zoneGuid: '00000000-0000-7000-8000-000000000777',
+      zoneGeneration: 1,
+      originXZ: [-32, -16],
+      extentM: [64, 32],
+      tileSizeM: 16,
+      tessellationFactor: 4,
+      lodScale: 1,
+      bodies: [
+        {
+          ...body,
+          guid: 'low-lake',
+          type: 'lake',
+          baseHeightM: 0,
+          polygon: {
+            outer: [
+              [-32, -16],
+              [0, -16],
+              [0, 16],
+              [-32, 16],
+            ],
+          },
+        },
+        {
+          ...body,
+          guid: 'high-lake',
+          type: 'lake',
+          priority: 1,
+          baseHeightM: 32,
+          polygon: {
+            outer: [
+              [0, -16],
+              [32, -16],
+              [32, 16],
+              [0, 16],
+            ],
+          },
+        },
+      ],
+    };
+
+    // Sample across the x = 0 seam within [-8, +8] (between leaf centers at -8 and +8):
+    // interpolated baseWaterY transitions smoothly from 0 -> 16 -> 32 instead of step-jumping at x = 0.
+    const morphAt = (observerX: number) => {
+      const built = buildWaterMeshView(dualHeightInput, {
+        viewId: 'seam',
+        observerM: [observerX, 60, 0],
+      }).unwrap();
+      return built.instances[0]?.heightMorph01 ?? 0;
+    };
+    const morphLeft = morphAt(-6);
+    const morphCenter = morphAt(0);
+    const morphRight = morphAt(6);
+    expect(morphLeft).not.toBe(morphCenter);
+    expect(morphCenter).not.toBe(morphRight);
+  });
+
+  it('prunes homogeneous full subtrees and culls tiles completely swallowed by 3D exclusion volumes', () => {
+    const pruned = buildWaterMeshView(zone([64, 64], 3), {
+      viewId: 'pruned',
+      observerM: [0, 500, 0],
+    }).unwrap();
+    // Homogeneous ocean across [64, 64] prunes all 64 leaf nodes into 1 root leaf, then subdivides on-stack as needed.
+    expect(pruned.leafCount).toBe(1);
+
+    const identityMatrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const excluded = buildWaterMeshView(
+      {
+        ...zone([32, 32], 2),
+        originXZ: [0, 0],
+        tileSizeM: 8,
+        bodies: [
+          {
+            ...body,
+            exclusionVolumes: [
+              {
+                entity: 42,
+                centerM: [8, 0, 8],
+                halfExtentsM: [8.5, 5, 8.5],
+                worldMatrixM: identityMatrix,
+              },
+            ],
+          },
+        ],
+      },
+      { viewId: 'excluded', observerM: [16, 4, 16] },
+    ).unwrap();
+
+    // The [0..16] x [0..16] quadrant (4 of 16 leaf tiles) is completely swallowed in 3D and culled.
+    const swallowedTiles = excluded.instances.filter(
+      (tile) =>
+        tile.originXZ[0] >= 0 &&
+        tile.originXZ[0] + tile.extentXZ[0] <= 16 &&
+        tile.originXZ[1] >= 0 &&
+        tile.originXZ[1] + tile.extentXZ[1] <= 16,
+    );
+    expect(swallowedTiles).toHaveLength(0);
+    expect(excluded.instances.length).toBeGreaterThan(0);
+  });
+});

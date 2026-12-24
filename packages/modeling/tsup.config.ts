@@ -6,9 +6,10 @@ export default defineConfig({
   splitting: true,
   entry: {
     index: 'src/index.ts',
-    'poly/index': 'src/poly/index.ts',
-    'brep/index': 'src/brep/index.ts',
+    'bake/index': 'src/bake/index.ts',
+    'surface/index': 'src/surface/index.ts',
     'quad/index': 'src/quad/index.ts',
+    'recipes/index': 'src/recipes/index.ts',
     'tools/index': 'src/tools/index.ts',
     'tools/capture-worker': 'src/tools/capture-worker.ts',
     'tools/capture-host': 'src/tools/capture-host.ts',
@@ -16,7 +17,7 @@ export default defineConfig({
     'tools/mesh-job-worker': 'src/tools/mesh-job-worker.ts',
   },
   // The capture Worker must share the modeling module instance the captured Pack imports.
-  external: ['@forgeax/engine-modeling', '@forgeax/engine-modeling/poly'],
+  external: ['@forgeax/engine-modeling'],
   // The published package ships src/, which the maps reference; embedding it again as
   // sourcesContent doubled the package and pushed the bundled Engine past its budget.
   esbuildOptions(options) {

@@ -73,6 +73,8 @@ export const STANDARD_OUTPUT_V2_ENTRY_POINTS = {
   smaaEncode: 'fs_smaa_encode',
   final: 'fs_final',
   finalFxaa: 'fs_final_fxaa',
+  sceneFxaa: 'fs_scene_fxaa',
+  spatialFinish: 'fs_spatial_finish',
 } as const;
 
 export type StandardOutputV2EntryPoint =

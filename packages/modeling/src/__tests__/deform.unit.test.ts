@@ -340,12 +340,13 @@ describe('smooth (Taubin)', () => {
   function noisy(): Model {
     const m = model();
     m.sphere({ radius: 1, widthSegments: 24, heightSegments: 16 });
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     for (const v of mesh.vertices()) {
       const p = mesh.position(v);
       const k = 1 + 0.08 * (((v * 7919) % 13) / 13 - 0.5);
       mesh.setPosition(v, p[0] * k, p[1] * k, p[2] * k);
     }
+    m.importMesh(mesh).unwrap();
     return m;
   }
 
@@ -371,11 +372,12 @@ describe('smooth (Taubin)', () => {
   it('pins boundary and sharp vertices by default', () => {
     const m = model();
     m.plane({ width: 1, height: 1, widthSegments: 6, heightSegments: 6 });
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     for (const v of mesh.vertices()) {
       const p = mesh.position(v);
       mesh.setPosition(v, p[0], p[1], 0.02 * ((v * 31) % 5));
     }
+    m.importMesh(mesh).unwrap();
     const rim = sel.edges.meshBoundary();
     const before = m.bounds(rim);
     m.smooth(sel.all(), { iterations: 5 });
@@ -384,7 +386,11 @@ describe('smooth (Taubin)', () => {
     free.plane({ width: 1, height: 1, widthSegments: 6, heightSegments: 6 });
     for (const v of free.editMesh.vertices()) {
       const p = free.editMesh.position(v);
-      free.editMesh.setPosition(v, p[0], p[1], 0.02 * ((v * 31) % 5));
+      free
+        .editSnapshot(free.readSnapshot(), (__draft) => {
+          __draft.setPosition(v, p[0], p[1], 0.02 * ((v * 31) % 5));
+        })
+        .unwrap();
     }
     const rimBefore = free.bounds(rim);
     free.smooth(sel.all(), { iterations: 5, pin: { boundary: false } });

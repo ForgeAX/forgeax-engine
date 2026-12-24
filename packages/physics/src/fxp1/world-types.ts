@@ -38,7 +38,7 @@ export interface KccMoveResult {
 }
 
 export interface Fxp1WorldHost {
-  readonly dim: 2 | 3;
+  readonly dim: 3;
   readonly colliderPoseEpoch: number;
   setBodyEntityKey(slot: number, entityKey: number): void;
   getBodyType(slot: number): number;
@@ -62,8 +62,6 @@ export interface Fxp1WorldHost {
   ): void;
   getBodyRotation3D(slot: number): Fxp1Quat;
   getBodyNextRotation3D(slot: number): Fxp1Quat;
-  getBodyRotation2D(slot: number): number;
-  getBodyNextRotation2D(slot: number): number;
   setBodyRotation(
     slot: number,
     handle: number,

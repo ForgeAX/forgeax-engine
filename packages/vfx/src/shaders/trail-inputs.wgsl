@@ -27,7 +27,7 @@ fn vs_main(input: SegmentInput, @builtin(vertex_index) vertexIndex: u32) -> Vert
   var output: VertexOutput;
   output.position = vec4<f32>(clipPosition, 1.0);
   output.clip_position = vec4<f32>(clipPosition, vertex_height_fog(view, ndc_world(view, clipPosition)));
-  let heat = clamp(input.particle_inputs.x, 0.0, 1.0);
+  let heat = saturate(input.particle_inputs.x);
   output.color = input.color * (0.35 + 0.65 * heat);
   output.uv = corner;
   return output;

@@ -633,6 +633,19 @@ impl WasmWgpuRenderKernel {
         }
     }
 
+    /// The browser `GPUBuffer` owned by kernel buffer handle `id`, or `undefined` if `id` is not
+    /// live or the kernel is not running on WebGPU.
+    #[cfg(target_arch = "wasm32")]
+    pub fn native_buffer(&self, id: u32) -> JsValue {
+        match self.executor.buffer(id).and_then(|buffer| buffer.as_webgpu()) {
+            Some(buffer) => {
+                let value: &JsValue = buffer.as_ref();
+                value.clone()
+            }
+            None => JsValue::UNDEFINED,
+        }
+    }
+
     /// Binds a `GPUExternalTexture` imported on `native_device()` under external id `id`, or
     /// clears the id when `external` is `undefined`. The browser expires the handle after the
     /// current task, so the host sets it again before each frame that samples it.
@@ -763,19 +776,15 @@ impl WasmWgpuRenderKernel {
 
     /// Limits of the device this kernel owns, in the order `KERNEL_DEVICE_LIMIT_NAMES` lists.
     pub fn device_limits(&self) -> Vec<u32> {
-        let limits = self.executor.device.limits();
-        vec![
-            limits.max_texture_dimension_2d,
-            limits.max_texture_array_layers,
-            limits.max_sampled_textures_per_shader_stage,
-            limits.max_samplers_per_shader_stage,
-            limits.max_uniform_buffers_per_shader_stage,
-            limits.max_storage_buffers_per_shader_stage,
-            limits.max_bind_groups,
-            limits.max_vertex_attributes,
-            limits.max_color_attachments,
-            limits.max_color_attachment_bytes_per_sample,
-        ]
+        self.executor.device_limits_vec()
+    }
+
+    pub fn supports_primitive_index(&self) -> bool {
+        self.executor.supports_primitive_index()
+    }
+
+    pub fn peak_mesh_retiring_bytes(&self) -> f64 {
+        self.executor.peak_mesh_retiring_bytes() as f64
     }
 
     /// Nanoseconds per timestamp tick, or `undefined` without timestamp queries.
@@ -1393,9 +1402,13 @@ impl WasmWgpuRenderKernel {
         self.executor.end_frame_batch();
     }
 
-    /// Aborts any open frame batch without submitting its recorded GPU commands.
+    /// Aborts any open frame batch without submitting its recorded GPU commands, and invalidates
+    /// incremental scene/material GPU upload caches so the retry frame re-uploads authoritative state.
     pub fn abort_frame_batch(&mut self) {
         self.executor.abort_frame_batch();
+        self.core.scene.materials.for_each_live_mut(|_, mat| {
+            mat.param_dirty = true;
+        });
     }
 
     pub fn cull_vp_ptr(&mut self) -> *mut f32 {

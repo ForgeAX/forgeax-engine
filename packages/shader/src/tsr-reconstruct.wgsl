@@ -1,3 +1,12 @@
+@group(0) @binding(20) var<storage, read> reprojectionFieldBuffer: array<vec4<u32>>;
+fn tsrHasReprojectionFieldBuffer() -> bool { let vp = max(vec2<u32>(params.inputSize), vec2<u32>(1u)); return arrayLength(&reprojectionFieldBuffer) >= vp.x * vp.y; }
+fn tsrLoadReprojectionField(p: vec2<i32>) -> vec4<u32> {
+  let vp = max(vec2<i32>(params.inputSize), vec2<i32>(1));
+  let cp = clamp(p, vec2<i32>(0), vp - vec2<i32>(1));
+  let idx = u32(cp.y) * u32(vp.x) + u32(cp.x);
+  if (idx >= arrayLength(&reprojectionFieldBuffer)) { return vec4<u32>(0u); }
+  return reprojectionFieldBuffer[idx];
+}
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var dilated: texture_2d<f32>;
 @group(0) @binding(2) var previousColor: texture_2d<f32>;
@@ -37,7 +46,8 @@ fn tsrCoverageGeometry(center: vec2<i32>, radius: i32, origin: vec2<i32>, column
   let extent = textureDimensions(coverage);
   let centerLocal = center - origin;
   var packed = tsrUnpackRgba16(reconstructCoverageTile[u32(centerLocal.y * 15 + centerLocal.x)]);
-  if (packed.z >= 0.0 && packed.w >= 1.0) { return TsrGeometry(packed, false); }
+  let centerTemporal = unpackSceneTemporalV1(packed);
+  if (centerTemporal.validDepth && (!centerTemporal.motionValid || centerTemporal.reactive >= 1.0)) { return TsrGeometry(packed, false); }
   var background = packed.z < 0.0;
   var farthest = packed.z;
   for (var y = -radius; y <= radius; y++) {
@@ -60,6 +70,7 @@ fn tsrCachedScene(p: vec2<i32>, origin: vec2<i32>) -> vec4<f32> {
 }
 fn tsrLoadInputDecision(p: vec2<i32>) -> vec4<f32> { return textureLoad(decision, p, 0); }
 fn tsrLoadInputDilated(p: vec2<i32>) -> vec4<f32> { return textureLoad(dilated, p, 0); }
+fn tsrLoadInputDilatedEdge(p: vec2<i32>) -> vec4<f32> { return textureLoad(dilatedEdge, p, 0); }
 fn tsrLoadInputDilatedEdgeB(p: vec2<i32>) -> f32 { return textureLoad(dilatedEdge, p, 0).b; }
 fn tsrLoadInputSpatial(p: vec2<i32>) -> vec4<f32> { return textureLoad(spatial, p, 0); }
 
@@ -119,7 +130,7 @@ fn tsr_reconstruct(@builtin(global_invocation_id) id: vec3<u32>,
   let secondaryOrigin = tsrPixel(firstUv, secondarySize) - vec2<i32>(3);
   let secondaryLast = tsrPixel(lastUv, secondarySize) + vec2<i32>(3);
   let secondaryFootprint = secondaryLast - secondaryOrigin + vec2<i32>(1);
-  let useSecondaryCache = params.hasSecondary != 0u && secondaryFootprint.x <= 14 && secondaryFootprint.y <= 14;
+  let useSecondaryCache = tsrHasSecondaryInput(params) && secondaryFootprint.x <= 14 && secondaryFootprint.y <= 14;
   if (useSecondaryCache) {
     let secSize = vec2<i32>(secondarySize);
     for (var n = lane; n < u32(secondaryFootprint.y) * 14u; n += 64u) {
@@ -150,8 +161,9 @@ fn tsr_reconstruct(@builtin(global_invocation_id) id: vec3<u32>,
       if (i32(nx) >= coverageFootprint.x) { continue; }
       let p = clamp(coverageOrigin + vec2<i32>(i32(nx), i32(ny)), vec2<i32>(0), maxCov);
       let packedCoverage = textureLoad(coverage, p, 0);
+      let covTemporal = unpackSceneTemporalV1(packedCoverage);
       reconstructCoverageTile[n] = tsrPackRgba16(packedCoverage);
-      needsRows = needsRows || packedCoverage.z < 0.0 || packedCoverage.w < 1.0;
+      needsRows = needsRows || !covTemporal.validDepth || (covTemporal.motionValid && covTemporal.reactive < 1.0);
     }
     if (needsRows) { atomicOr(&coverageNeedsRows, 1u); }
     workgroupBarrier();
@@ -174,7 +186,8 @@ fn tsr_reconstruct(@builtin(global_invocation_id) id: vec3<u32>,
         let candidate = tsrUnpackRgba16(reconstructCoverageTile[index]);
         background = background || candidate.z < 0.0;
         farthest = max(farthest, candidate.z);
-        if (candidate.z >= 0.0 && candidate.w < 2.0 && (selected == 65535u || candidate.z < nearestDepth)) {
+        let candTemporal = unpackSceneTemporalV1(candidate);
+        if (candTemporal.validDepth && candTemporal.motionValid && (selected == 65535u || candidate.z < nearestDepth)) {
           selected = index;
           nearestDepth = candidate.z;
         }

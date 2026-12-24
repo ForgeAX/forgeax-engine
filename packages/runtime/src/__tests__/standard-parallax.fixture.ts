@@ -385,6 +385,7 @@ export async function verifyStandardParallax(
               source: lease,
             },
             frame === frameCount - 1 ? ['linear-hdr'] : undefined,
+            { stageTimeoutMs: 45_000 },
           );
         }
         if (recorder !== undefined && capture !== undefined) {

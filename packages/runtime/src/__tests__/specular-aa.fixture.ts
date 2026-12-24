@@ -18,7 +18,7 @@ import {
   openReplay,
   type RecorderAttachment,
   requestReplayBackend,
-  type V7Tape,
+  type Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
@@ -316,7 +316,7 @@ export const stripSpecularAa = (wgsl: string) =>
   wgsl.replace(ROUGHNESS_CALL, (head, _name, roughness) => `${head} return ${roughness};`);
 
 /** Removes only specular AA from the recorded G-buffer shader module, leaving every other resource intact. */
-function withoutSpecularAa(tape: V7Tape, geometry: WorkEntry): V7Tape {
+function withoutSpecularAa(tape: Tape, geometry: WorkEntry): Tape {
   const handleId = geometry.pipeline.shaders.find(
     (shader) => shader.stage === 'fragment',
   )?.moduleHandleId;
@@ -332,7 +332,7 @@ function withoutSpecularAa(tape: V7Tape, geometry: WorkEntry): V7Tape {
   });
   if (patched !== 1)
     throw new Error(`expected one recorded G-buffer module with specular AA, patched ${patched}`);
-  return { ...tape, bootstrap } as V7Tape;
+  return { ...tape, bootstrap } as Tape;
 }
 
 /**
@@ -389,7 +389,7 @@ export async function verifySpecularAaGBuffer(
     const sources = geometry.map(
       (work) => work.pipeline.shaders.find((shader) => shader.stage === 'fragment')?.source ?? '',
     );
-    const read = async (source: V7Tape, label: string) => {
+    const read = async (source: Tape, label: string) => {
       const device = (await requestReplayBackend(source, navigator.gpu)).unwrap();
       const replay = (await openReplay(source, device)).unwrap();
       try {

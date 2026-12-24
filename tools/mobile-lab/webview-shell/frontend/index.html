@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <title>ForgeAX Mobile Lab WebView Shell</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: grid;
+        place-items: center;
+        background: #0b1320;
+        color: #d8e9fb;
+        padding: env(safe-area-inset-top, 16px) env(safe-area-inset-right, 16px)
+          env(safe-area-inset-bottom, 16px) env(safe-area-inset-left, 16px);
+        box-sizing: border-box;
+      }
+      main {
+        max-width: 32rem;
+        border: 1px solid #274060;
+        border-radius: 12px;
+        padding: 20px;
+        background: #111d30;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 18px;
+      }
+      p {
+        margin: 6px 0;
+        font-size: 13px;
+        line-height: 1.45;
+        color: #a9c1d9;
+      }
+      code {
+        color: #ffdf76;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>ForgeAX Mobile Lab WebView Shell</h1>
+      <p>Standby fallback page. Pass a target HTTPS URL via Android Intent extra (<code>--es target_url https://...</code>) or iOS launch argument (<code>--target-url https://...</code>).</p>
+      <p>Remote pages receive zero Tauri native command permissions.</p>
+    </main>
+  </body>
+</html>

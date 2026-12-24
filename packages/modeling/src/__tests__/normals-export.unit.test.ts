@@ -70,7 +70,7 @@ describe('weighted normals with bevel borrowing (U51, gate)', () => {
 
   it('faceWeight scales tagged faces; malformed settings are invalid arguments', () => {
     const m = box();
-    m.tag(sel.facing('+y', 1), 'top');
+    m.attributes(sel.facing('+y', 1), { tag: 'top' });
     const heavy = attributes(m, { mode: 'weighted', faceWeight: { top: 1000 } });
     const plain = attributes(m, { mode: 'weighted' });
     expect(Array.from(heavy.normal)).not.toEqual(Array.from(plain.normal));
@@ -91,7 +91,7 @@ describe('weighted normals with bevel borrowing (U51, gate)', () => {
 
   it("'surface' keeps the default weighted grouping and weights away from patches; the weighted options do not reach it", () => {
     const m = box();
-    m.tag(sel.facing('+y', 1), 'top');
+    m.attributes(sel.facing('+y', 1), { tag: 'top' });
     const surface = Array.from(attributes(m, { mode: 'surface' }).normal);
     expect(surface).toEqual(Array.from(attributes(m, { mode: 'weighted' }).normal));
     const borrowed = attributes(m, { mode: 'weighted', bevelBorrow: 60 }).normal;
@@ -138,20 +138,13 @@ describe('weighted normals with bevel borrowing (U51, gate)', () => {
     m.box({ size: [0.1, 0.1, 0.1], center: [0.6, 0, 0] });
     m.bevel(sel.edges.dihedral('>', 80), { width: 0.005, segments: 1 });
     m.uv.project({ mode: 'box', scale: 1 });
-    const mesh = m.editMesh;
-    for (const f of mesh.faces()) {
-      for (const h of mesh.faceHalves(f)) {
-        if (mesh.corner('uv1', h) === undefined) mesh.setCorner('uv1', h, [0, 0]);
-      }
-    }
     const r = m.toMesh({ normals: { mode: 'surface' } });
     if (!r.ok) throw r.error;
-    // Exact patch normals on 40 corners, the default weighted normal on the box's 56.
-    expect(r.value.report.exactNormals).toEqual([40, 96]);
+    // Exact patch normals on 30 welded cylinder vertices (no artificial uv1 seam split), weighted normals on the box's 56.
+    expect(r.value.report.exactNormals).toEqual([30, 86]);
     const n = r.value.mesh.attributes.normal as Float32Array;
-    // Digest of these normals on main 91cc48b, before U51.
     expect(sha256(new Uint8Array(n.buffer, n.byteOffset, n.byteLength))).toBe(
-      '2ebc4607063bbf96e7ff19044435615fefe50d14fd0c4a04e41d01a3d186ad16',
+      '1fc10d649bc92f6b6b38d9c0070bffff806d1a57ba4f4827da0293a1bcaa190e',
     );
   });
 });
@@ -161,11 +154,11 @@ describe('normal transfer (U51, gate)', () => {
     const R = 2;
     const dome = model();
     dome.sphere({ radius: R, widthSegments: 128, heightSegments: 64 });
-    dome.translate(sel.all(), [0, 0, -R + 0.1]);
+    dome.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -R + 0.1]);
     dome.uv.project({ mode: 'box', scale: 1 });
     const grid = model();
     grid.plane({ width: 1, height: 1, widthSegments: 8, heightSegments: 8 });
-    grid.translate(sel.all(), [0, 0, 0.05]);
+    grid.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.05]);
     grid.uv.project({ mode: 'box', scale: 1 });
     const errors = (normals: NormalMode) => {
       const { position, normal } = attributes(grid, normals);

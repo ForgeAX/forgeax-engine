@@ -1,5 +1,5 @@
-import { type AtmosphereOptics, groundSolarTransmittance } from '../../environment/ground-solar';
-import type { CloudSyncSun } from '../../kernel/ecs-cloud-sync';
+import type { CloudSyncSun } from '../syncer/cloud-sync';
+import { type AtmosphereOptics, groundSolarTransmittance } from './ground-solar';
 
 function evalDistantSkyLightCpu(
   sun: CloudSyncSun,
@@ -15,7 +15,6 @@ function evalDistantSkyLightCpu(
   absorptionHalfWidthMeters: number,
 ): readonly [number, number, number] {
   // Matches `atmosphere_ue5_distant_sky_ray` in `packages/shader/src/atmosphere-table-kernels.wgsl`:
-  // spherical average at 6 km altitude with isotropic phase 1/(4*PI).
   const bottomR = Math.max(planetRadiusMeters * 0.001, 1);
   const atmoH = Math.max(atmosphereHeightMeters * 0.001, 0.1);
   const topR = bottomR + atmoH;
@@ -33,14 +32,12 @@ function evalDistantSkyLightCpu(
   const ozPeak = absorptionPeakHeightMeters * 0.001;
   const ozHalf = Math.max(absorptionHalfWidthMeters * 0.001, 1e-3);
   const isoPhase = 1 / (4 * Math.PI);
-
   const sx = sun.towardSun[0];
   const sy = sun.towardSun[1];
   const sz = sun.towardSun[2];
   const lightR = sun.color[0] * Math.max(sun.intensity, 0);
   const lightG = sun.color[1] * Math.max(sun.intensity, 0);
   const lightB = sun.color[2] * Math.max(sun.intensity, 0);
-
   let solR = 1;
   let solG = 1;
   let solB = 1;
@@ -82,7 +79,6 @@ function evalDistantSkyLightCpu(
     solG = Math.exp(-tg);
     solB = Math.exp(-tb);
   };
-
   const rayCount = 16;
   const stepCount = 6;
   let sumR = 0;
@@ -146,15 +142,11 @@ function evalDistantSkyLightCpu(
   }
   return [sumR / rayCount, sumG / rayCount, sumB / rayCount];
 }
-
 type Rgb = readonly [number, number, number];
-
-/** Cache one physical lighting environment per renderer; wind-only edits do not change it. */
 export class CloudAtmosphereLighting {
   private readonly previous = new Float64Array(22);
   private readonly current = new Float64Array(22);
   private result?: { readonly skyRadiance: Rgb; readonly sunIlluminance: Rgb };
-
   sample(a: AtmosphereOptics, sun: CloudSyncSun) {
     const k = this.current;
     k.set(sun.towardSun, 0);

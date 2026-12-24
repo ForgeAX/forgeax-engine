@@ -395,14 +395,17 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
       // Bundle entries move into their extracted value; there is no second stored copy.
       return ok({ stored: decoded.value, decoded: decoded.value });
     }
-    const key = JSON.stringify([
-      url,
-      descriptor.mediaType,
-      descriptor.contentEncoding ?? 'identity',
-      descriptor.byteLength,
-      descriptor.integrity?.algorithm,
-      descriptor.integrity?.digest,
-    ]);
+    const key =
+      descriptor.decodedRange !== undefined
+        ? JSON.stringify([url, descriptor.contentEncoding ?? 'identity'])
+        : JSON.stringify([
+            url,
+            descriptor.mediaType,
+            descriptor.contentEncoding ?? 'identity',
+            descriptor.byteLength,
+            descriptor.integrity?.algorithm,
+            descriptor.integrity?.digest,
+          ]);
     let reading = inflight.get(key);
     if (reading === undefined) {
       const current = readPackage(fetcher, url, bytesOf, { signal: lifetime.signal }).then(

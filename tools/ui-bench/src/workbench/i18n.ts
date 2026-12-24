@@ -138,6 +138,10 @@ export const UI_STRINGS = {
     en: 'Pixel Heatmap',
     zh: '像素差异热力图',
   },
+  noiseDiff: {
+    en: 'Pixel Noise Map',
+    zh: '像素差异噪点图',
+  },
   htmlNative: {
     en: 'Browser Standard HTML (Ground Truth)',
     zh: '浏览器标准 HTML 渲染 (真值基线)',
@@ -161,6 +165,10 @@ export const UI_STRINGS = {
   pixelDiffPane: {
     en: 'Pixel Diff Heatmap & 8×8 Divergence Hotspots',
     zh: '像素级差异热力图与 8×8 偏差热点框',
+  },
+  noiseDiffPane: {
+    en: 'Pixel Consistency Noise Map (0-Tolerance RGBA Diff)',
+    zh: '逐像素一致性噪点图（0 容差 RGBA 色差标注）',
   },
   hotspotMeta: {
     en: '8×8 Hotspot & Probe Analysis',
@@ -269,6 +277,10 @@ export const UI_STRINGS = {
   stressViewPixel: {
     en: 'Pixel Heatmap',
     zh: '像素差异热力图',
+  },
+  stressViewNoise: {
+    en: 'Pixel Noise Map',
+    zh: '像素差异噪点图',
   },
   stressViewGeom: {
     en: 'Wireframe Diff',

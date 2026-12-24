@@ -63,7 +63,7 @@ fn evaluateStandardSpecular(uvs : PhysicalMaterialUvs, metallic : f32, dielectri
     ).rgb;
   }
 #endif
-  var specularWeight = clamp(finiteScalar(material.specular, 1.0), 0.0, 1.0);
+  var specularWeight = saturate(finiteScalar(material.specular, 1.0));
 #ifdef SPECULAR_TEXTURE_AVAILABLE
   if (standardUsesSpecularTexture()) {
     let specularWeightUv = transformedMaterialUv(
@@ -149,7 +149,7 @@ fn evaluateStandardIridescence(uvs : PhysicalMaterialUvs) -> vec3<f32> {
       iridescenceThicknessUv,
       material.iridescenceThicknessTextureCoordinatesMetadata.zw,
     );
-    iridescenceThicknessFactor = clamp(iridescenceThicknessSample.g, 0.0, 1.0);
+    iridescenceThicknessFactor = saturate(iridescenceThicknessSample.g);
   }
 #endif
   let filmThickness = mix(
@@ -205,16 +205,14 @@ fn evaluateStandardTransmission(uvs : PhysicalMaterialUvs) -> StandardTransmissi
     ).g;
   }
 #endif
-  let transmissionFactor = clamp(
+  let transmissionFactor = saturate(
     finiteScalar(material.transmission, 0.0) * finiteScalar(transmissionSample, 1.0),
-    0.0,
-    1.0,
   );
   return StandardTransmissionParameters(
     transmissionFactor,
     finiteScalar(material.thickness, 0.0),
     finiteScalar(thicknessSample, 1.0),
-    clamp(finiteColor(material.attenuationColor, vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0)),
+    saturate(finiteColor(material.attenuationColor, vec3<f32>(1.0))),
     max(finiteScalar(material.attenuationDistance, 0.0), 0.0),
   );
 }
@@ -256,12 +254,10 @@ fn evaluateStandardDiffuseTransmission(uvs : PhysicalMaterialUvs) -> vec4<f32> {
     ).rgb;
   }
 #endif
-  let diffuseTransmissionFactor = clamp(
+  let diffuseTransmissionFactor = saturate(
     finiteScalar(material.diffuseTransmission, 0.0) * finiteScalar(diffuseTransmissionSample, 1.0),
-    0.0,
-    1.0,
   );
-  return vec4<f32>(clamp(diffuseTransmissionTint, vec3<f32>(0.0), vec3<f32>(1.0)), diffuseTransmissionFactor);
+  return vec4<f32>(saturate(diffuseTransmissionTint), diffuseTransmissionFactor);
 }
 #endif
 
@@ -301,10 +297,8 @@ fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> SheenLay
     ).a;
   }
 #endif
-  let sheenRoughness = clamp(
+  let sheenRoughness = saturate(
     roughness * sheenRoughnessFactor,
-    0.0,
-    1.0,
   );
 #ifdef CLOTH_SHADING_MODEL
   return SheenLayer(sheenColor, sheenRoughness, saturate(finiteScalar(material.clothWeight, 1.0)));
@@ -316,7 +310,7 @@ fn evaluateStandardSheen(uvs : PhysicalMaterialUvs, roughness : f32) -> SheenLay
 
 #ifdef CLEARCOAT_AVAILABLE
 fn evaluateStandardClearcoat(uvs : PhysicalMaterialUvs) -> vec2<f32> {
-  var clearcoatFactor = clamp(material.clearcoat, 0.0, 1.0);
+  var clearcoatFactor = saturate(material.clearcoat);
 #ifdef CLEARCOAT_TEXTURE_AVAILABLE
   if (standardUsesClearcoatTexture()) {
     let clearcoatUv = transformedMaterialUv(
@@ -325,15 +319,13 @@ fn evaluateStandardClearcoat(uvs : PhysicalMaterialUvs) -> vec2<f32> {
       material.clearcoatTextureCoordinatesRotation,
       uvs,
     );
-    clearcoatFactor = clamp(
+    clearcoatFactor = saturate(
       material.clearcoat * sampleMaterialTextureBiased(
         clearcoatTexture,
         clearcoatTexture_sampler,
         clearcoatUv,
         material.clearcoatTextureCoordinatesMetadata.zw,
       ).r,
-      0.0,
-      1.0,
     );
   }
 #endif

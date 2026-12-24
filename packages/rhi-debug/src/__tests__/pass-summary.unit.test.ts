@@ -5,7 +5,7 @@ import type { Tape } from '../protocol/types';
 
 function makeTape(texture: Record<string, unknown> = {}, view: Record<string, unknown> = {}): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
     bootstrap: [
       {
         handleId: 'tex:hdr',

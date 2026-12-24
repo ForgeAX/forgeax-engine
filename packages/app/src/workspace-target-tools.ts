@@ -13,7 +13,13 @@ import {
   isViewportOutputMode,
   readEditorAssistance,
 } from '@forgeax/engine-render';
-import { pickDisplay, pickTriangleDisplay } from '@forgeax/engine-runtime/picking';
+import {
+  displayToScenePixel,
+  pickDisplay,
+  pickTriangleDisplay,
+  type SubmittedDisplayMapping,
+} from '@forgeax/engine-runtime/picking';
+import { type AssetHandle, unpackGen, unpackSlot } from '@forgeax/engine-types';
 import { readBrowserFrameSubmitted } from './browser-frame-signal';
 import type { GameProjectionValue, GameReadDef } from './game-context';
 import { projectComponentIntrospection } from './internal/component-introspection';
@@ -51,6 +57,170 @@ function projectValue(value: unknown, depth = 0): unknown {
   return { unavailable: 'opaque-value' };
 }
 
+export interface EngineWorkspaceEntityAssetProvenance {
+  readonly component: string;
+  readonly field: string;
+  readonly origin: 'component' | 'mesh-default' | 'engine-default';
+  readonly guid: string;
+  readonly kind?: string;
+  readonly slotName?: string;
+  readonly sourcePath?: string;
+  readonly sourceRevision?: string;
+  readonly digest?: string;
+  readonly outputSetDigest?: string;
+  readonly generation?: number;
+}
+
+export interface EngineWorkspacePickEntityIdentity {
+  readonly handle: EntityHandle;
+  readonly index: number;
+  readonly generation: number;
+  readonly name: string | null;
+}
+
+export interface EngineWorkspacePickCoordinates {
+  readonly display: { readonly x: number; readonly y: number };
+  readonly scene: { readonly x: number; readonly y: number };
+  readonly normalized: { readonly u: number; readonly v: number };
+  readonly customDisplayMapping: boolean;
+}
+
+export interface EngineWorkspacePickCamera {
+  readonly projection: 'perspective' | 'orthographic';
+  readonly far: number;
+  readonly viewMatrix: readonly number[];
+  readonly projectionMatrix: readonly number[];
+}
+
+export interface EngineWorkspacePickResult {
+  readonly targetId: string;
+  readonly worldId: string;
+  readonly frameId: number;
+  readonly deviceGeneration: number;
+  readonly viewIdentity: string;
+  readonly entityId: string | null;
+  readonly entity: EngineWorkspacePickEntityIdentity | null;
+  readonly granularity: EngineWorkspacePickGranularity;
+  readonly objectIdentityAvailable: true;
+  readonly viewport: {
+    readonly width: number;
+    readonly height: number;
+    readonly canvasWidth: number;
+    readonly canvasHeight: number;
+  };
+  readonly coordinates: EngineWorkspacePickCoordinates;
+  readonly camera?: EngineWorkspacePickCamera;
+  readonly configurationRevision?: number;
+  readonly publicationRevision?: number;
+  readonly helper?: string;
+  readonly assetProvenance?: readonly EngineWorkspaceEntityAssetProvenance[];
+}
+
+export interface ParsedWorkspaceEntityId {
+  readonly targetId: string;
+  readonly worldId: string;
+  readonly handle: EntityHandle;
+  readonly index: number;
+  readonly generation: number;
+}
+
+/** Parse `${targetId}:${worldId}:${u32Handle}` without discarding entity generation. */
+export function parseWorkspaceEntityId(
+  entityId: string,
+  expectedTargetId?: string,
+  expectedWorldId?: string,
+): ParsedWorkspaceEntityId | undefined {
+  if (typeof entityId !== 'string') return undefined;
+  const lastColon = entityId.lastIndexOf(':');
+  if (lastColon <= 0 || lastColon === entityId.length - 1) return undefined;
+  const rawHandle = entityId.slice(lastColon + 1);
+  const handleNum = Number(rawHandle);
+  if (
+    !Number.isSafeInteger(handleNum) ||
+    handleNum < 0 ||
+    handleNum > 0xffffffff ||
+    String(handleNum) !== rawHandle
+  )
+    return undefined;
+  const prefix = entityId.slice(0, lastColon);
+  let targetId: string;
+  let worldId: string;
+  if (expectedTargetId !== undefined && expectedWorldId !== undefined) {
+    if (prefix !== `${expectedTargetId}:${expectedWorldId}`) return undefined;
+    targetId = expectedTargetId;
+    worldId = expectedWorldId;
+  } else {
+    const worldColon = prefix.lastIndexOf(':');
+    if (worldColon <= 0 || worldColon === prefix.length - 1) return undefined;
+    targetId = prefix.slice(0, worldColon);
+    worldId = prefix.slice(worldColon + 1);
+  }
+  const handle = handleNum as EntityHandle;
+  return {
+    targetId,
+    worldId,
+    handle,
+    index: unpackSlot(handle),
+    generation: unpackGen(handle),
+  };
+}
+
+function findLiveGenerationAtSlot(world: World, slot: number): number | undefined {
+  for (const query of [world.query({}).unwrap(), world.query({ with: [Disabled] }).unwrap()]) {
+    for (const row of query) {
+      const candidate = row.entity as EntityHandle;
+      if (unpackSlot(candidate) === slot) return unpackGen(candidate);
+    }
+  }
+  return undefined;
+}
+
+function collectEntityAssetProvenance(
+  world: World,
+  assets: AssetRegistry | undefined,
+  entity: EntityHandle,
+): EngineWorkspaceEntityAssetProvenance[] {
+  if (assets === undefined) return [];
+  const inspected = inspectWorkspaceAssetReferences(world, assets, entity);
+  const provenance: EngineWorkspaceEntityAssetProvenance[] = [];
+  for (const ref of inspected.references) {
+    if (ref.status !== 'resolved' || ref.guid === undefined) continue;
+    let publication:
+      | {
+          readonly sourcePath?: string;
+          readonly sourceRevision?: string;
+          readonly digest?: string;
+          readonly outputSetDigest?: string;
+          readonly generation?: number;
+        }
+      | undefined;
+    if (ref.handle !== undefined) {
+      const source = assets.source(ref.handle as AssetHandle);
+      if (source.ok && source.value?.publication !== undefined) {
+        publication = source.value.publication;
+      }
+    }
+    provenance.push({
+      component: ref.component,
+      field: ref.field,
+      origin: ref.origin,
+      guid: ref.guid,
+      ...(ref.kind === undefined ? {} : { kind: ref.kind }),
+      ...(ref.slotName === undefined ? {} : { slotName: ref.slotName }),
+      ...(publication?.sourcePath === undefined ? {} : { sourcePath: publication.sourcePath }),
+      ...(publication?.sourceRevision === undefined
+        ? {}
+        : { sourceRevision: publication.sourceRevision }),
+      ...(publication?.digest === undefined ? {} : { digest: publication.digest }),
+      ...(publication?.outputSetDigest === undefined
+        ? {}
+        : { outputSetDigest: publication.outputSetDigest }),
+      ...(publication?.generation === undefined ? {} : { generation: publication.generation }),
+    });
+  }
+  return provenance;
+}
+
 function observationEntity(world: World, entityId: string, targetId: string): EntityHandle {
   const prefix = `${targetId}:${world.identity}:`;
   if (typeof entityId !== 'string' || !entityId.startsWith(prefix))
@@ -67,12 +237,24 @@ function observationEntity(world: World, entityId: string, targetId: string): En
       'The entity reference is invalid',
       'Use a reference returned by the Engine target tools.',
     );
-  if (!world.componentsOf(entity as EntityHandle).ok)
+  if (!world.componentsOf(entity as EntityHandle).ok) {
+    const slot = unpackSlot(entity as EntityHandle);
+    const requestedGeneration = unpackGen(entity as EntityHandle);
+    const liveGeneration = findLiveGenerationAtSlot(world, slot);
     throw new EngineWorkspaceError(
       'engine-workspace-reference-stale',
       'The entity reference is stale',
-      'Refresh the entity tree before inspecting again.',
+      liveGeneration !== undefined
+        ? 'The original entity was destroyed and its slot was reused by a newer generation; refresh the entity reference instead of reusing the slot index.'
+        : 'Refresh the entity tree before inspecting again.',
+      {
+        reason: liveGeneration !== undefined ? 'reused-slot-generation-mismatch' : 'destroyed',
+        entityIndex: slot,
+        requestedGeneration,
+        ...(liveGeneration === undefined ? {} : { liveGeneration }),
+      },
     );
+  }
   return entity as EntityHandle;
 }
 
@@ -85,6 +267,8 @@ function createObservationInspection(
   const identity = (entity: EntityHandle) => ({
     entity,
     entityId: reference(entity),
+    entityIndex: unpackSlot(entity),
+    entityGeneration: unpackGen(entity),
     name: observationEntityName(world, entity) ?? null,
   });
   return {
@@ -156,6 +340,7 @@ function createObservationInspection(
       const entity = observationEntity(world, entityId, targetId);
       const components = world.componentsOf(entity).unwrap();
       const assets = registry?.();
+      const assetProvenance = collectEntityAssetProvenance(world, assets, entity);
       return {
         ...identity(entity),
         targetId,
@@ -164,6 +349,7 @@ function createObservationInspection(
         ...(assets
           ? { assetReferences: inspectWorkspaceAssetReferences(world, assets, entity) }
           : {}),
+        ...(assetProvenance.length > 0 ? { assetProvenance } : {}),
         components: components.flatMap((component) => {
           const value = world.get(entity, component).unwrap();
           return projectComponentIntrospection(new Map([[component.name, component]])).map(
@@ -189,13 +375,13 @@ function requirePickDisplayFrame(canvas: HTMLCanvasElement, worldIdentity: strin
     ? 'missing-frame'
     : frame.worldIdentity !== worldIdentity
       ? 'world-mismatch'
-      : !frame.barrelDistortion?.camera
+      : !frame.displayMapping?.camera
         ? 'missing-mapping'
-        : frame.barrelDistortion.width !== canvas.width ||
-            frame.barrelDistortion.height !== canvas.height
+        : frame.displayMapping.width !== canvas.width ||
+            frame.displayMapping.height !== canvas.height
           ? 'extent-mismatch'
           : undefined;
-  if (reason || !frame?.barrelDistortion?.camera)
+  if (reason || !frame?.displayMapping?.camera)
     throw new EngineWorkspaceError(
       'engine-workspace-frame-unavailable',
       'A current submitted display frame from this World',
@@ -207,11 +393,11 @@ function requirePickDisplayFrame(canvas: HTMLCanvasElement, worldIdentity: strin
         frameId: frame?.frameId,
         deviceGeneration: frame?.deviceGeneration,
         frameExtent:
-          frame?.barrelDistortion === undefined
+          frame?.displayMapping === undefined
             ? undefined
             : {
-                width: frame.barrelDistortion.width,
-                height: frame.barrelDistortion.height,
+                width: frame.displayMapping.width,
+                height: frame.displayMapping.height,
               },
         canvasExtent: { width: canvas.width, height: canvas.height },
       },
@@ -426,21 +612,120 @@ export const engineWorkspaceTargetToolsPlugin: Plugin.Object<{
               const canvas = display.canvas;
               const frame = requirePickDisplayFrame(canvas, ctx.world.identity);
               const helper = editor?.pick({ x, y, ...submitted });
-              if (helper?.action !== undefined)
+              const buildPickResult = (params: {
+                readonly frameId: number;
+                readonly deviceGeneration: number;
+                readonly viewIdentity: string;
+                readonly mapping: SubmittedDisplayMapping;
+                readonly scenePoint: { readonly x: number; readonly y: number };
+                readonly entityHandle: EntityHandle | null;
+                readonly configurationRevision?: number | undefined;
+                readonly publicationRevision?: number | undefined;
+                readonly helperKind?: string | undefined;
+              }): EngineWorkspacePickResult => {
+                const entityId =
+                  params.entityHandle === null
+                    ? null
+                    : `${options.targetId}:${ctx.world.identity}:${params.entityHandle}`;
+                const entityInfo: EngineWorkspacePickEntityIdentity | null =
+                  params.entityHandle === null
+                    ? null
+                    : {
+                        handle: params.entityHandle,
+                        index: unpackSlot(params.entityHandle),
+                        generation: unpackGen(params.entityHandle),
+                        name: observationEntityName(ctx.world, params.entityHandle) ?? null,
+                      };
+                const assetProvenance =
+                  params.entityHandle === null
+                    ? []
+                    : collectEntityAssetProvenance(
+                        ctx.world,
+                        ctx.get('assets', false) || undefined,
+                        params.entityHandle,
+                      );
+                const camera = params.mapping.camera;
                 return {
                   targetId: options.targetId,
-                  frameId: helper.frame.frameId,
-                  entityId: `${options.targetId}:${ctx.world.identity}:${helper.action.entity}`,
+                  worldId: ctx.world.identity,
+                  frameId: params.frameId,
+                  deviceGeneration: params.deviceGeneration,
+                  viewIdentity: params.viewIdentity,
+                  entityId,
+                  entity: entityInfo,
                   granularity,
-                  helper: helper.action.kind,
+                  objectIdentityAvailable: true,
+                  viewport: {
+                    width: params.mapping.width,
+                    height: params.mapping.height,
+                    canvasWidth: canvas.width,
+                    canvasHeight: canvas.height,
+                  },
+                  coordinates: {
+                    display: { x, y },
+                    scene: { x: params.scenePoint.x, y: params.scenePoint.y },
+                    normalized: {
+                      u: params.mapping.width > 0 ? x / params.mapping.width : 0,
+                      v: params.mapping.height > 0 ? y / params.mapping.height : 0,
+                    },
+                    customDisplayMapping: params.mapping.mapDisplayToScene !== undefined,
+                  },
+                  ...(camera === undefined
+                    ? {}
+                    : {
+                        camera: {
+                          projection: camera.projection,
+                          far: camera.far,
+                          viewMatrix: Array.from(camera.viewMatrix),
+                          projectionMatrix: Array.from(camera.projectionMatrix),
+                        },
+                      }),
+                  ...(params.configurationRevision === undefined
+                    ? {}
+                    : { configurationRevision: params.configurationRevision }),
+                  ...(params.publicationRevision === undefined
+                    ? {}
+                    : { publicationRevision: params.publicationRevision }),
+                  ...(params.helperKind === undefined ? {} : { helper: params.helperKind }),
+                  ...(assetProvenance.length > 0 ? { assetProvenance } : {}),
                 };
+              };
+              const resolveScenePoint = (
+                mapping: SubmittedDisplayMapping,
+                fallback?: { readonly x: number; readonly y: number },
+              ) => {
+                if (fallback !== undefined) return fallback;
+                const point = { x, y };
+                displayToScenePixel(point, mapping, x, y);
+                return point;
+              };
+              if (helper?.action !== undefined) {
+                const helperMapping = helper.frame.displayMapping ?? frame.displayMapping;
+                if (helperMapping === undefined)
+                  throw new EngineWorkspaceError(
+                    'engine-workspace-frame-unavailable',
+                    'A submitted display mapping',
+                  );
+                return buildPickResult({
+                  frameId: helper.frame.frameId,
+                  deviceGeneration: helper.frame.deviceGeneration,
+                  viewIdentity: helper.viewIdentity ?? submitted.viewIdentity ?? 'primary',
+                  mapping: helperMapping,
+                  scenePoint: helper.point,
+                  entityHandle: helper.action.entity,
+                  configurationRevision: helper.frame.configurationRevision,
+                  helperKind: helper.action.kind,
+                });
+              }
               const matched = helper?.frame ?? frame;
-              const mapping = matched.barrelDistortion;
+              const mapping = matched.displayMapping;
               if (mapping?.camera === undefined)
                 throw new EngineWorkspaceError(
                   'engine-workspace-frame-unavailable',
                   'A submitted camera mapping',
                 );
+              const viewIdentity = helper?.viewIdentity ?? submitted.viewIdentity ?? 'primary';
+              const scenePoint = resolveScenePoint(mapping, helper?.point);
               if (granularity === 'visible-entity') {
                 const unavailable = (reason: string) =>
                   new EngineWorkspaceError(
@@ -466,7 +751,7 @@ export const engineWorkspaceTargetToolsPlugin: Plugin.Object<{
                   assertAvailable();
                   signal?.throwIfAborted();
                   const current = readBrowserFrameSubmitted(canvas);
-                  const currentMapping = current?.barrelDistortion;
+                  const currentMapping = current?.displayMapping;
                   if (
                     result.kind === 'stale' ||
                     current?.worldIdentity !== matched.worldIdentity ||
@@ -474,9 +759,9 @@ export const engineWorkspaceTargetToolsPlugin: Plugin.Object<{
                     current.configurationRevision !== matched.configurationRevision ||
                     canvas.width !== mapping.width ||
                     canvas.height !== mapping.height ||
-                    currentMapping?.strength !== mapping.strength ||
-                    currentMapping.centerX !== mapping.centerX ||
-                    currentMapping.centerY !== mapping.centerY
+                    currentMapping === undefined ||
+                    currentMapping.width !== mapping.width ||
+                    currentMapping.height !== mapping.height
                   )
                     throw new EngineWorkspaceError(
                       'engine-workspace-frame-unavailable',
@@ -485,20 +770,27 @@ export const engineWorkspaceTargetToolsPlugin: Plugin.Object<{
                       { reason: result.kind === 'stale' ? result.reason : 'frame-identity' },
                     );
                   if (result.kind === 'unavailable') throw unavailable(result.reason);
-                  const entityId =
-                    result.entity === null
-                      ? null
-                      : `${options.targetId}:${ctx.world.identity}:${result.entity}`;
-                  if (entityId !== null) observationEntity(ctx.world, entityId, options.targetId);
-                  return {
-                    targetId: options.targetId,
+                  const entityHandle =
+                    result.entity === null ? null : (result.entity as EntityHandle);
+                  if (entityHandle !== null)
+                    observationEntity(
+                      ctx.world,
+                      `${options.targetId}:${ctx.world.identity}:${entityHandle}`,
+                      options.targetId,
+                    );
+                  return buildPickResult({
                     frameId: result.frameId,
-                    entityId,
-                    granularity,
-                  };
+                    deviceGeneration: current.deviceGeneration,
+                    viewIdentity,
+                    mapping: currentMapping,
+                    scenePoint: resolveScenePoint(currentMapping),
+                    entityHandle,
+                    configurationRevision: current.configurationRevision,
+                    publicationRevision: result.publicationRevision,
+                  });
                 });
               }
-              let entityId: string | null;
+              let entityHandle: EntityHandle | null;
               if (granularity === 'triangle') {
                 const result = pickTriangleDisplay(
                   ctx.world,
@@ -515,22 +807,20 @@ export const engineWorkspaceTargetToolsPlugin: Plugin.Object<{
                     'Wait for supported current mesh geometry or request bounds picking.',
                     { reason: result.reason, entities: result.entities },
                   );
-                entityId =
-                  result.status === 'hit'
-                    ? `${options.targetId}:${ctx.world.identity}:${result.hit.entity}`
-                    : null;
+                entityHandle = result.status === 'hit' ? (result.hit.entity as EntityHandle) : null;
               } else {
                 const result = pickDisplay(ctx.world, x, y, mapping, canvas.width, canvas.height);
-                entityId = result
-                  ? `${options.targetId}:${ctx.world.identity}:${result.entity}`
-                  : null;
+                entityHandle = result ? (result.entity as EntityHandle) : null;
               }
-              return {
-                targetId: options.targetId,
+              return buildPickResult({
                 frameId: matched.frameId,
-                entityId,
-                granularity,
-              };
+                deviceGeneration: matched.deviceGeneration,
+                viewIdentity,
+                mapping,
+                scenePoint,
+                entityHandle,
+                configurationRevision: matched.configurationRevision,
+              });
             },
             highlight(input: { entityId?: string }) {
               assertAvailable();

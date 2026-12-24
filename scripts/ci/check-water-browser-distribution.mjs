@@ -27,7 +27,7 @@ const server = await createServer({
         import * as publicWater from '@forgeax/engine-water';
         import * as internalWater from '@forgeax/engine-water/internal';
         globalThis.__waterDistribution = {
-          publicWaterSystem: typeof publicWater.WaterSystem,
+          publicBuildPackOutputs: typeof publicWater.buildWaterPackOutputs,
           internalSchema: internalWater.WATER_MESH_INSTANCE_SCHEMA_VERSION,
         };
       `;
@@ -65,7 +65,7 @@ try {
     throw new Error(`Water dist browser import failed: ${errors.join(' | ') || error.message}`);
   }
   assert.deepEqual(await page.evaluate(() => globalThis.__waterDistribution), {
-    publicWaterSystem: 'function',
+    publicBuildPackOutputs: 'function',
     internalSchema: 8,
   });
   assert.deepEqual(errors, []);

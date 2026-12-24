@@ -40,7 +40,7 @@ const events: readonly RhiCallEvent[] = [
 
 function tape(tapeEvents: readonly RhiCallEvent[] = events): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: tapeEvents.length, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: tapeEvents.length, blobCount: 0 },
     bootstrap: [],
     events: tapeEvents,
     blobs: [],
@@ -107,7 +107,7 @@ function bootstrapBufferTape(withInitialData: boolean): Tape {
     { kind: 'submit', cmdHandleIds: ['encoder:bootstrap'] },
   ];
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 1 },
+    header: { rhiCaps: {}, eventCount: events.length, blobCount: 1 },
     bootstrap: [bootstrap],
     events,
     blobs: [

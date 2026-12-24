@@ -226,3 +226,75 @@ it.each([
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it('caches immutable Engine capability closures across reloads while preserving shared-dependency violation checks', async () => {
+  const root = await realpath(await mkdtemp(resolve(tmpdir(), 'forgeax-dev-cap-cache-')));
+  let server: ViteDevServer | undefined;
+  try {
+    for (const name of ['@forgeax/engine-extra', 'shared-lib']) {
+      const directory = resolve(root, 'node_modules', name);
+      await mkdir(directory, { recursive: true });
+      await writeFile(
+        resolve(directory, 'package.json'),
+        JSON.stringify({ name, version: '1', type: 'module', exports: './index.js' }),
+      );
+      await writeFile(
+        resolve(directory, 'index.js'),
+        name === 'shared-lib' ? 'export const token = {};' : "export { token } from 'shared-lib';",
+      );
+    }
+    await writeFile(
+      resolve(root, 'clean.js'),
+      "import { token } from '@forgeax/engine-extra'; export default () => token;",
+    );
+    await writeFile(
+      resolve(root, 'violating.js'),
+      "import { token as a } from '@forgeax/engine-extra'; import { token as b } from 'shared-lib'; export default () => a === b;",
+    );
+    server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [executionWorkerEntries([]), resourceEvidence],
+      server: { middlewareMode: true },
+      optimizeDeps: { noDiscovery: true, include: [] },
+    });
+    const environment = defined(server.environments.client);
+    const originalTransform = environment.transformRequest.bind(environment);
+    let capabilityTransforms = 0;
+    environment.transformRequest = async (url, ...rest) => {
+      if (url.includes('@forgeax/engine-extra')) capabilityTransforms += 1;
+      return originalTransform(url, ...rest);
+    };
+
+    const first = await captureDevPluginPrograms(
+      server,
+      new Map([['plugin', '/clean.js']]),
+      'engine',
+    );
+    expect(first.archive.error).toBeUndefined();
+    expect(capabilityTransforms).toBeGreaterThan(0);
+
+    const transformsAfterFirst = capabilityTransforms;
+    // Subsequent capture on the same server must hit the capability closure cache
+    // (zero additional transformRequest calls) while still flagging shared deps.
+    const violating = await captureDevPluginPrograms(
+      server,
+      new Map([['plugin', '/violating.js']]),
+      'engine',
+    );
+    expect(violating.archive.error).toContain('Engine dependency');
+    expect(capabilityTransforms).toBe(transformsAfterFirst);
+
+    const secondClean = await captureDevPluginPrograms(
+      server,
+      new Map([['plugin', '/clean.js']]),
+      'engine',
+    );
+    expect(secondClean.archive.error).toBeUndefined();
+    expect(capabilityTransforms).toBe(transformsAfterFirst);
+  } finally {
+    await server?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

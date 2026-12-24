@@ -1,12 +1,6 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { mat4, ray, vec2 } from '@forgeax/engine-math';
 import {
-  type BarrelDistortionMapping,
-  type DisplayPoint,
-  mapDisplayToScene,
-  mapSceneToDisplay,
-} from '@forgeax/engine-render';
-import {
   computeScreenRayFromMatrices,
   type PickHit,
   pickWithScreenRay,
@@ -19,6 +13,118 @@ import {
   type VertexHit,
 } from './pick-vertex';
 
+/** 2D pixel coordinate in display or scene space. */
+export interface DisplayPoint {
+  x: number;
+  y: number;
+}
+
+/** Frozen camera frame captured with a submitted render frame. */
+export interface SubmittedDisplayCameraFrame {
+  readonly projection: 'perspective' | 'orthographic';
+  readonly far: number;
+  readonly viewMatrix: readonly number[] | Float32Array;
+  readonly projectionMatrix: readonly number[] | Float32Array;
+}
+
+/**
+ * Generic display-to-scene coordinate mapping for an accepted submitted frame (D11).
+ *
+ * Compatible with `@forgeax/engine-render`'s `ViewportDisplayMapping`. When
+ * `mapDisplayToScene` / `mapSceneToDisplay` are omitted, coordinates map 1:1
+ * within `[0, width] x [0, height]`. Projects applying custom fullscreen display
+ * warps supply their own forward/inverse mappers here.
+ */
+export interface SubmittedDisplayMapping {
+  readonly width: number;
+  readonly height: number;
+  readonly camera?: SubmittedDisplayCameraFrame | undefined;
+  readonly mapDisplayToScene?:
+    | ((out: DisplayPoint, displayX: number, displayY: number) => boolean)
+    | undefined;
+  readonly mapSceneToDisplay?:
+    | ((out: DisplayPoint, sceneX: number, sceneY: number) => boolean)
+    | undefined;
+}
+
+/** Return an immutable shallow copy (with cloned camera matrices) of a submitted mapping. */
+export function freezeSubmittedDisplayMapping(
+  mapping: SubmittedDisplayMapping,
+): SubmittedDisplayMapping {
+  const camera =
+    mapping.camera === undefined
+      ? undefined
+      : Object.freeze({
+          projection: mapping.camera.projection,
+          far: mapping.camera.far,
+          viewMatrix: Object.freeze(Array.from(mapping.camera.viewMatrix)),
+          projectionMatrix: Object.freeze(Array.from(mapping.camera.projectionMatrix)),
+        });
+  return Object.freeze({
+    width: mapping.width,
+    height: mapping.height,
+    ...(camera === undefined ? {} : { camera }),
+    ...(mapping.mapDisplayToScene === undefined
+      ? {}
+      : { mapDisplayToScene: mapping.mapDisplayToScene }),
+    ...(mapping.mapSceneToDisplay === undefined
+      ? {}
+      : { mapSceneToDisplay: mapping.mapSceneToDisplay }),
+  });
+}
+
+function mapSubmittedDisplayToScene(
+  out: DisplayPoint,
+  mapping: SubmittedDisplayMapping,
+  displayX: number,
+  displayY: number,
+): boolean {
+  if (
+    !Number.isFinite(mapping.width) ||
+    !Number.isFinite(mapping.height) ||
+    !(mapping.width > 0) ||
+    !(mapping.height > 0) ||
+    !Number.isFinite(displayX) ||
+    !Number.isFinite(displayY) ||
+    displayX < 0 ||
+    displayX > mapping.width ||
+    displayY < 0 ||
+    displayY > mapping.height
+  ) {
+    return false;
+  }
+  if (mapping.mapDisplayToScene !== undefined) {
+    return mapping.mapDisplayToScene(out, displayX, displayY);
+  }
+  out.x = displayX;
+  out.y = displayY;
+  return true;
+}
+
+function mapSubmittedSceneToDisplay(
+  out: DisplayPoint,
+  mapping: SubmittedDisplayMapping,
+  sceneX: number,
+  sceneY: number,
+): boolean {
+  if (
+    !Number.isFinite(mapping.width) ||
+    !Number.isFinite(mapping.height) ||
+    !(mapping.width > 0) ||
+    !(mapping.height > 0) ||
+    !Number.isFinite(sceneX) ||
+    !Number.isFinite(sceneY)
+  ) {
+    return false;
+  }
+  if (mapping.mapSceneToDisplay !== undefined) {
+    return mapping.mapSceneToDisplay(out, sceneX, sceneY);
+  }
+  out.x = sceneX;
+  out.y = sceneY;
+  return true;
+}
+
 interface DisplayVertexPickOptions {
   readonly limit?: number;
   /** Maximum distance in displayed physical pixels; omitted keeps all ray hits. */
@@ -30,15 +136,15 @@ interface DisplayVertexPickOptions {
  *
  * `undefined` is the fail-closed signal that no accepted submitted frame is
  * available. It is not an identity mapping; callers must wait for a new
- * submitted frame (including an explicit zero-strength mapping).
+ * submitted frame.
  */
 export function displayToScenePixel(
   out: DisplayPoint,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   displayX: number,
   displayY: number,
 ): boolean {
-  return mapping !== undefined && mapDisplayToScene(out, mapping, displayX, displayY);
+  return mapping !== undefined && mapSubmittedDisplayToScene(out, mapping, displayX, displayY);
 }
 
 const _dispViewProj = mat4.create();
@@ -48,7 +154,7 @@ const _dispPt: DisplayPoint = { x: 0, y: 0 };
 function displayQuery(
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
 ) {
@@ -81,7 +187,7 @@ function displayQuery(
 export function computeDisplayScreenRay(
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
 ): ScreenRay | undefined {
@@ -93,7 +199,7 @@ export function pickDisplay(
   world: World,
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
 ): PickHit | undefined {
@@ -101,12 +207,12 @@ export function pickDisplay(
   return query === undefined ? undefined : pickWithScreenRay(world, query.screenRay);
 }
 
-/** Exact triangle pick through the camera and distortion mapping of a submitted frame. */
+/** Exact triangle pick through the camera and display mapping of a submitted frame. */
 export function pickTriangleDisplay(
   world: World,
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
 ): TrianglePickResult {
@@ -120,7 +226,7 @@ function remapVertexHits(
   hits: readonly VertexHit[],
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping,
+  mapping: SubmittedDisplayMapping,
   screenRay: ScreenRay,
   viewportWidth: number,
   viewportHeight: number,
@@ -132,7 +238,12 @@ function remapVertexHits(
     if (
       ray.worldToScreen(_dispScenePt, hit.worldPos, _dispViewProj, viewportWidth, viewportHeight)
         .behind ||
-      !mapSceneToDisplay(_dispPt, mapping, _dispScenePt[0] as number, _dispScenePt[1] as number)
+      !mapSubmittedSceneToDisplay(
+        _dispPt,
+        mapping,
+        _dispScenePt[0] as number,
+        _dispScenePt[1] as number,
+      )
     )
       continue;
     const screenDist = Math.hypot(_dispPt.x - displayX, _dispPt.y - displayY);
@@ -146,7 +257,7 @@ function pickDisplayVertices(
   world: World,
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
   options: DisplayVertexPickOptions | undefined,
@@ -199,7 +310,7 @@ export function pickVertexDisplay(
   world: World,
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
   options?: DisplayVertexPickOptions,
@@ -220,7 +331,7 @@ export function pickVertexOnEntityDisplay(
   world: World,
   displayX: number,
   displayY: number,
-  mapping: BarrelDistortionMapping | undefined,
+  mapping: SubmittedDisplayMapping | undefined,
   viewportWidth: number,
   viewportHeight: number,
   entity: EntityHandle,

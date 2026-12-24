@@ -37,7 +37,7 @@ async function replay(kind: 'buffer' | 'texture', slice: InitialDataSlice) {
     { kind: 'submit', cmdHandleIds: ['encoder'] },
   ];
   const tape: Tape = {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 1 },
+    header: { rhiCaps: {}, eventCount: events.length, blobCount: 1 },
     events,
     blobs: [
       { hash: 'payload', bytes: new Uint8Array([9, 8, 1, 2, 3, 4, 7, 6]), compression: 'none' },

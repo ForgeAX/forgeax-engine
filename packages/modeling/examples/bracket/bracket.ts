@@ -63,8 +63,8 @@ export function buildBracket(
   b.checkpoint('bevelled');
 
   // Finish: machined surfaces get their own slot; remaining creases stay crisp.
-  b.assign(sel.createdBy('slot-cut').or(sel.createdBy('slot-round')).or(sel.createdBy('boss')).or(sel.createdBy('boss-chamfer')), 'machined');
-  b.markSharp(sel.edges.dihedral('>', 40));
+  b.attributes(sel.createdBy('slot-cut').or(sel.createdBy('slot-round')).or(sel.createdBy('boss')).or(sel.createdBy('boss-chamfer')), { material: 'machined' });
+  b.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   b.uv.project({ mode: 'box', scale: 0.1 });
   return b;
 }

@@ -6,6 +6,7 @@ import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it } from 'vitest';
 import { STANDARD_SCRIPTABLE_PACK_SCAN_OPTIONS, scanInventory } from '../scanner.js';
 import {
+  createPersistentScriptablePackMetadataCache,
   createScriptablePackMetadataCache,
   createScriptablePackSourceSnapshot,
 } from '../scriptable-pack-node.js';
@@ -106,3 +107,31 @@ it('evicts the least recently used closure beyond its bound', () => {
   expect(cache.get('a')).toBe(definition);
   expect(cache.get('c')).toBe(definition);
 });
+
+it('persists JSON-serializable Pack metadata across instances and invalidates on namespace change', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'forgeax-persistent-meta-')));
+  roots.push(root);
+  const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  await mkdir(join(root, 'node_modules', '@forgeax'), { recursive: true });
+  await symlink(pkgRoot, join(root, 'node_modules', '@forgeax', 'engine-pack'), 'dir');
+  await symlink(
+    resolve(pkgRoot, '../types'),
+    join(root, 'node_modules', '@forgeax', 'engine-types'),
+    'dir',
+  );
+  const first = join(root, 'first.pack.ts');
+  const second = join(root, 'second.pack.ts');
+  await writeFile(first, pack('81'));
+  await writeFile(second, pack('82'));
+  const filePath = join(root, 'cache', 'pack-metadata-v1.json');
+
+  const writer = createPersistentScriptablePackMetadataCache({ filePath, namespace: 'ns-a' });
+  expect(await scanLoads(root, writer)).toEqual([first, second]);
+  writer.flush();
+
+  const reader = createPersistentScriptablePackMetadataCache({ filePath, namespace: 'ns-a' });
+  expect(await scanLoads(root, reader)).toEqual([]);
+
+  const staleNs = createPersistentScriptablePackMetadataCache({ filePath, namespace: 'ns-b' });
+  expect(await scanLoads(root, staleNs)).toEqual([first, second]);
+}, 60_000);

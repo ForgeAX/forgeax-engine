@@ -19,7 +19,7 @@ export type RhiRayQueryCaps =
   | ({ readonly supported: true } & RhiRayQueryLimits);
 
 /** The unsupported value shared by every backend family without acceleration structures. */
-export const RAY_QUERY_BACKEND_UNSUPPORTED: RhiRayQueryCaps = Object.freeze({
+export const RAY_QUERY_BACKEND_UNSUPPORTED: RhiRayQueryCaps = /* @__PURE__ */ Object.freeze({
   supported: false,
   reason: 'backend-has-no-ray-query',
 });

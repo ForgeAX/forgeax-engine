@@ -24,6 +24,8 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "!dist/**/*.map",
+    "content",
     "examples",
     "README.md",
     "RELEASING.md",
@@ -39,7 +41,6 @@
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-audio": "workspace:*",
     "@forgeax/engine-codec": "workspace:*",
-    "@forgeax/engine-content": "workspace:*",
     "@forgeax/engine-devkit": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-fbx": "workspace:*",
@@ -53,11 +54,8 @@
     "@forgeax/engine-mesh-io": "workspace:*",
     "@forgeax/engine-modeling": "workspace:*",
     "@forgeax/engine-native-runtime": "workspace:*",
-    "@forgeax/engine-navigation": "workspace:*",
-    "@forgeax/engine-net": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
-    "@forgeax/engine-physics-rapier2d": "workspace:*",
     "@forgeax/engine-physics-rapier3d": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-platform-native": "workspace:*",
@@ -87,6 +85,9 @@
     "@forgeax/engine-xr": "workspace:*"
   },
   "forgeax": {
+    "assetLibraries": {
+      "@forgeax/engine/content": "content/assets"
+    },
     "metrics": {
       "bundle-size": {
         "enabled": true,

@@ -2,9 +2,9 @@ import {
   buildFrameModel,
   type FrameModel,
   type ReplayReadbackResult,
+  type RhiCallEvent,
   type RhiDebugError,
-  type V7RhiCallEvent,
-  type V7Tape,
+  type Tape,
 } from '@forgeax/engine-rhi-debug';
 import type { Result } from '@forgeax/engine-types';
 
@@ -22,7 +22,7 @@ export type {
 
 /** The viewer consumes the producer-owned model and adds only tape events. */
 export type ViewerModel = FrameModel & {
-  readonly events: readonly V7RhiCallEvent[];
+  readonly events: readonly RhiCallEvent[];
 };
 
 export type ViewerResource = FrameModel['resources'][number];
@@ -49,6 +49,6 @@ export type InspectWork = (
   signal?: AbortSignal,
 ) => Promise<Result<ViewerInspection, RhiDebugError>>;
 
-export function buildViewerModel(tape: V7Tape): ViewerModel {
+export function buildViewerModel(tape: Tape): ViewerModel {
   return { ...buildFrameModel(tape), events: tape.events };
 }

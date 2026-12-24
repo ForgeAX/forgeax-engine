@@ -35,7 +35,7 @@ export function operands(seed: number, native?: ComputeBackend): Operands {
 /** The volume of `target op tool`, 0 when the operands do not meet, or the structured refusal. */
 export function apply(target: Model, op: FuzzOp, tool: Model): Outcome {
   const before = target.validate().volume;
-  const report = target[op](tool);
+  const report = target.boolean(op, tool);
   if (report.status === 'ok') return { kind: 'ok', volume: target.validate().volume };
   const code = report.error?.code ?? 'unknown';
   if (code === 'model-op-no-effect') {

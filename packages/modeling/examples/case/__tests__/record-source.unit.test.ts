@@ -25,8 +25,8 @@ describe('case journal source correspondence', () => {
     body.box({ size: [1, 1, 1] });
     const detail = recording.session('detail');
     detail.box({ size: [0.5, 0.5, 0.5] });
-    detail.markRole(sel.all(), 'detail');
-    body.union(detail);
+    detail.attributes(sel.all(), { role: 'detail' });
+    body.boolean('union', detail);
     expect(body.poisoned).toBeUndefined();
     expect(attachSourceLines(recording.steps, file).map(step => step.line)).toEqual([2, 4, 5, 5]);
     writeFileSync(file, source.replace("'union'", "'difference'"));

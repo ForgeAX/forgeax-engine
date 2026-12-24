@@ -19,7 +19,7 @@ fn cloud_sky_light(ambient: vec4f, enabled: bool, outerSun: vec3f,
   if !enabled { return vec3f(0.0); }
   if ambient.w > 0.5 {
 #ifdef ATMOSPHERE_AVAILABLE
-    if view_atmosphere_ue5(view) { return atmosphereDistantSkyBuffer.rgb; }
+    if view_atmosphere_ue5(view.atmosphereControl) { return atmosphereDistantSkyBuffer.rgb; }
 #endif
     return textureLoad(distantSky, vec2i(0), 0).rgb * outerSun;
   }
@@ -43,7 +43,7 @@ fn cloud_double_henyey_greenstein(g: f32, g2: f32, blend: f32, cosine: f32) -> f
   return mix(
     cloud_henyey_greenstein(g, cosine),
     cloud_henyey_greenstein(g2, cosine),
-    clamp(blend, 0.0, 1.0)
+    saturate(blend)
   );
 }
 
@@ -67,9 +67,9 @@ fn cloud_optical_octaves(
   let scattering = extinctionPerMeter * select(albedo, vec3f(albedo.r), grayScale);
   var octaves: array<CloudOpticalOctave, 3>;
   octaves[0] = CloudOpticalOctave(scattering, extinctionPerMeter, basePhase);
-  var contribution = select(max(0.0, contributionInput), clamp(contributionInput, 0.0, 1.0), clampContribution);
-  var occlusion = clamp(occlusionInput, 0.0, 1.0);
-  var eccentricity = clamp(eccentricityInput, 0.0, 1.0);
+  var contribution = select(max(0.0, contributionInput), saturate(contributionInput), clampContribution);
+  var occlusion = saturate(occlusionInput);
+  var eccentricity = saturate(eccentricityInput);
   for (var octave = 1u; octave <= min(2u, extraOctaves); octave += 1u) {
     let previous = octaves[octave - 1u];
     octaves[octave] = CloudOpticalOctave(

@@ -1545,6 +1545,26 @@ describe('standalone host', () => {
     });
     expect(page.loading.style.display).toBe('grid');
 
+    const inFlightBeforePrepare = execute('');
+    inFlightBeforePrepare.startup.bindSession('session-inflight');
+    inFlightBeforePrepare.canvas.dispatch('forgeax:frame-submitted', {
+      detail: { frameId: 1, deviceGeneration: 1, worldIdentity: 'session-inflight' },
+    });
+    inFlightBeforePrepare.startup.prepare();
+    inFlightBeforePrepare.canvas.dispatch('forgeax:frame-completed', {
+      detail: {
+        frameId: 1,
+        deviceGeneration: 1,
+        worldIdentity: 'session-inflight',
+        presentation: 'ready',
+      },
+    });
+    expect(inFlightBeforePrepare.loading.attributes.get('data-fading')).toBe('true');
+    const inFlightFade = inFlightBeforePrepare.history.find((entry) => entry.delay === 150)?.id;
+    expect(inFlightFade).toBeDefined();
+    inFlightBeforePrepare.runTimer(inFlightFade);
+    expect(inFlightBeforePrepare.loading.style.display).toBe('none');
+
     const overlap = execute('');
     overlap.startup.bindSession('session-overlap');
     overlap.startup.prepare();
@@ -1770,11 +1790,11 @@ describe('standalone host', () => {
 
     const lateSession = execute('');
     lateSession.startup.bindSession('session-initial');
-    lateSession.setNow(14_000);
+    lateSession.setNow(59_000);
     lateSession.startup.bindSession('session-late');
     const lateSlowTimer = lateSession.history.filter((entry) => entry.delay === 1_000).at(-1)?.id;
     expect(lateSlowTimer).toBeDefined();
-    lateSession.setNow(15_000);
+    lateSession.setNow(60_000);
     lateSession.runTimer(lateSlowTimer);
     expect(lateSession.loadingSlow.style.display).toBe('block');
     expect(lateSession.loadingReload.style.display).toBe('inline-block');

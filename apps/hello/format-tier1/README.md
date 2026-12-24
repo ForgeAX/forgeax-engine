@@ -12,10 +12,8 @@
 |:--|:--|:--|
 | Immutable request | `forgeax-format-classification.csv` | Which rows are in tier one; source SHA-256 is `a87159400f5de776ce46304540999c2e7f84cec07defceaa661d0a0926a9c2d5`. |
 | Support-matrix schema | [`format-support-matrix.schema.json`](evidence/format-support-matrix.schema.json) | Contract for locally generated support records. |
-| Judgment input | `judgment-input.md` | Release decision, acceptance mapping, and remaining blockers. |
 | Browser dogfood producer | [`apps/hello/format-tier1`](.) | Vite page at `http://127.0.0.1:5173/`; the glTF fixture is built by `gltfImporter` into Pack/Catalog and loaded through the asset owner’s `assets.load` route. |
 | Recovery evidence | [`run-format-tier1-recovery.mjs`](../../../scripts/forgeax/run-format-tier1-recovery.mjs) | Inspect, producer failure, rebuild/cold-cook, same-identity verify for all three formats. |
-| AI index | `ai-discovery.md` | Short route from a format, error, GUID, or evidence cell to its owner. |
 
 ## Tier-one scope
 

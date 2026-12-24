@@ -1,0 +1,10 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "emitDeclarationOnly": false,
+    "types": ["@webgpu/types"],
+    "typeRoots": ["../../../packages/shader/node_modules"]
+  },
+  "include": ["src/**/*"]
+}

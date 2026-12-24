@@ -5,30 +5,25 @@ import {
   type SamplerId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
-import {
-  MeshBasicNodeMaterial,
-  MeshStandardNodeMaterial,
-} from 'three/src/materials/nodes/NodeMaterials.js';
+import { MeshBasicNodeMaterial } from 'three/src/materials/nodes/NodeMaterials.js';
 import {
   BoxGeometry,
   BufferAttribute,
   Color,
   DataTexture,
-  DoubleSide,
+  LinearFilter,
   MeshStandardMaterial,
+  RepeatWrapping,
   RGBAFormat,
+  Texture,
   UnsignedByteType,
   Vector3,
 } from 'three/src/Three.Core.js';
-import { texture, uniform, vec3 } from 'three/src/Three.TSL.js';
+import { texture, uniform } from 'three/src/Three.TSL.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ThreeDirectAssetCache } from '../direct/direct-asset-cache';
-import { DirectCompatibilityLedger } from '../direct/direct-compat-ledger';
-import {
-  configureMaterialContractAuditTestHooks,
-  setMaterialContractAuditMode,
-  setStatic,
-} from '../direct/direct-static-contract';
+import { ThinThreeAssetBridge } from '../assets/thin-asset-bridge.js';
+import { setStatic } from '../scene/static-contract.js';
+import { ForgeaxWGSLNodeBuilder } from '../tsl/forgeax-wgsl-node-builder.js';
 
 function createMockRenderer() {
   let nextTexId = 1;
@@ -37,6 +32,7 @@ function createMockRenderer() {
   const samplers = new Map<string, SamplerId>();
   const stats = {
     ensureMaterialCalls: 0,
+    removeMaterialCalls: 0,
     updateExtraParamsCalls: 0,
     updateTextureCalls: 0,
   };
@@ -65,9 +61,20 @@ function createMockRenderer() {
       stats.updateExtraParamsCalls += 1;
       return true;
     },
-    removeMaterial: () => true,
+    removeMaterial: () => {
+      stats.removeMaterialCalls += 1;
+      return true;
+    },
     getMaterialRecord: () => undefined,
-    ensureMesh: () => ok(1 as never),
+    ensureMesh: () =>
+      ok({
+        meshId: 1,
+        vertexCount: 24,
+        indexCount: 36,
+        submeshes: [{ firstIndex: 0, indexCount: 36, baseVertex: 0 }],
+        boundsMin: [-0.5, -0.5, -0.5] as const,
+        boundsMax: [0.5, 0.5, 0.5] as const,
+      } as never),
     removeMesh: () => true,
   } as unknown as KernelStandardSceneRenderer;
   return { renderer, stats };
@@ -79,377 +86,365 @@ function makeTex(r: number, g: number, b: number): DataTexture {
   return t;
 }
 
-describe('Phase A ThreeDirect thin-layer material contracts', () => {
+describe('Phase A ThreeDirect thin-layer material contracts (#6140)', () => {
   afterEach(() => {
-    setMaterialContractAuditMode('off');
-    configureMaterialContractAuditTestHooks();
+    vi.restoreAllMocks();
   });
 
-  it('validates dynamic material structure, scalars, and texture versions once per frame', () => {
+  it('does not rebuild materials every frame for pending/un-uploaded textures, yet still rebinds on load or eviction (#6140)', () => {
     const { renderer, stats } = createMockRenderer();
-    const assets = new ThreeDirectAssetCache(renderer);
+    const assets = new ThinThreeAssetBridge(renderer, {
+      tslBuilder: new ForgeaxWGSLNodeBuilder(),
+    });
     const geo = new BoxGeometry(1, 1, 1);
-    const texA = makeTex(255, 0, 0);
-    const texB = makeTex(0, 255, 0);
-    const mat = new MeshStandardMaterial({ color: 0xffffff, roughness: 0.4, map: texA });
 
-    assets.beginFrameEpoch();
-    const e1 = assets.ensureMaterial(mat, false, 'triangle-list', geo);
+    // Pending async textures (no image yet => not in rTex, gpuGeneration === 0)
+    const pendingMap = new Texture();
+    const pendingExt = new Texture();
+    const mat = new MeshStandardMaterial({
+      name: 'pending_tex_mat',
+      map: pendingMap,
+      alphaMap: pendingExt,
+    });
+
+    assets.beginFrame();
+    const e1 = assets.ensureRuntimeMaterial(mat, { geometry: geo });
     expect(e1).toBeDefined();
     if (e1 === undefined) return;
     expect(stats.ensureMaterialCalls).toBe(1);
+    expect(stats.removeMaterialCalls).toBe(0);
 
-    // Direct mutations of a dynamic material must invalidate its previous binding and pipeline.
-    mat.side = DoubleSide;
-    mat.normalMap = texB;
-    assets.beginFrameEpoch();
-    const eStructure = assets.validateCachedMaterialEntry(e1, mat, false, 'triangle-list', geo);
-    expect(eStructure).toBeDefined();
-    if (eStructure === undefined) return;
-    expect(eStructure).not.toBe(e1);
-    expect(eStructure.doubleSided).toBe(true);
-    expect(eStructure.textures.normTex?.source).toBe(texB);
+    // Steady frames while pending texture is still loading must reuse cached entry with 0 rebuilds
+    for (let f = 0; f < 5; f++) {
+      assets.beginFrame();
+      expect(assets.revalidateRuntimeMaterial(mat, e1, geo, 1, false)).toBe(e1);
+      expect(assets.ensureRuntimeMaterial(mat, { geometry: geo })).toBe(e1);
+    }
+    expect(stats.ensureMaterialCalls).toBe(1);
+    expect(stats.removeMaterialCalls).toBe(0);
+
+    // Loading alphaMap alone must invalidate the material without a primary map change.
+    pendingExt.image = { width: 1, height: 1, data: new Uint8Array([255, 255, 255, 255]) };
+    pendingExt.needsUpdate = true;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, e1, geo, 1, false)).toBeUndefined();
+    const withAlphaMap = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    expect(withAlphaMap).toBeDefined();
+    if (withAlphaMap === undefined) return;
+    expect(withAlphaMap).not.toBe(e1);
+    expect(withAlphaMap.texGens.find((bt) => bt.tex === pendingExt)?.gen).toBeGreaterThan(0);
+    expect(stats.ensureMaterialCalls).toBe(2);
+    expect(stats.removeMaterialCalls).toBe(1);
+
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, withAlphaMap, geo, 1, false)).toBe(withAlphaMap);
     expect(stats.ensureMaterialCalls).toBe(2);
 
-    // Scalar change WITHOUT needsUpdate=true STILL updates immediately.
-    mat.roughness = 0.8;
-    assets.beginFrameEpoch();
-    const eScalar = assets.validateCachedMaterialEntry(
-      eStructure,
-      mat,
-      false,
-      'triangle-list',
-      geo,
-    );
-    expect(eScalar).toBe(eStructure);
-    expect(eStructure.roughness).toBeCloseTo(0.8);
+    // Once the pending primary texture finishes loading and bumps version, rebuild cleanly once
+    pendingMap.image = { width: 1, height: 1, data: new Uint8Array([255, 0, 0, 255]) };
+    pendingMap.needsUpdate = true;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, withAlphaMap, geo, 1, false)).toBeUndefined();
+    const e2 = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    expect(e2).toBeDefined();
+    expect(e2).not.toBe(withAlphaMap);
+    expect(stats.ensureMaterialCalls).toBe(3);
+    expect(stats.removeMaterialCalls).toBe(2);
 
-    // Texture content update (tex.needsUpdate / tex.version) WITHOUT material.needsUpdate STILL syncs.
-    texA.needsUpdate = true;
-    assets.beginFrameEpoch();
-    const eTexVer = assets.validateCachedMaterialEntry(
-      eStructure,
-      mat,
-      false,
-      'triangle-list',
-      geo,
-    );
-    expect(eTexVer).toBe(eStructure);
+    // Subsequent steady frames after upload stay at 0 rebuilds
+    if (e2 === undefined) return;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, e2, geo, 1, false)).toBe(e2);
+    expect(stats.ensureMaterialCalls).toBe(3);
+    expect(stats.removeMaterialCalls).toBe(2);
 
-    // Setting material.needsUpdate = true bumps material.version and rebuilds cleanly.
-    mat.needsUpdate = true;
-    assets.beginFrameEpoch();
-    const eRebuilt = assets.validateCachedMaterialEntry(
-      eStructure,
-      mat,
-      false,
-      'triangle-list',
-      geo,
-    );
-    expect(eRebuilt).toBeDefined();
-    expect(eRebuilt).not.toBe(eStructure);
-    expect(eRebuilt?.doubleSided).toBe(true);
-    expect(eRebuilt?.textures.normTex?.source).toBe(texB);
+    // Evicting an already-uploaded texture (gpuGeneration !== 0) still invalidates and rebuilds cleanly
+    pendingMap.dispose();
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, e2, geo, 1, false)).toBeUndefined();
+    const e3 = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    expect(e3).toBeDefined();
+    expect(e3).not.toBe(e2);
+    expect(stats.ensureMaterialCalls).toBe(4);
+    expect(stats.removeMaterialCalls).toBe(3);
   });
 
-  it('deduplicates shared UniformNode polling once per frame across many TSL materials and tier-2 static materials', () => {
+  it('keeps static materials with pending textures at 0 rebuilds until load completes (#6140)', () => {
     const { renderer, stats } = createMockRenderer();
-    const assets = new ThreeDirectAssetCache(renderer);
+    const assets = new ThinThreeAssetBridge(renderer, {
+      tslBuilder: new ForgeaxWGSLNodeBuilder(),
+    });
     const geo = new BoxGeometry(1, 1, 1);
+    const pendingMap = new Texture();
+    const mat = new MeshStandardMaterial({ map: pendingMap });
+    setStatic(mat, true);
 
-    const backingColor = new Color(0.2, 0.4, 0.6);
-    const uShared = uniform(backingColor);
-    let valueReads = 0;
-    const originalVal = uShared.value;
-    Object.defineProperty(uShared, 'value', {
-      configurable: true,
-      get() {
-        valueReads += 1;
-        return originalVal;
-      },
-    });
+    assets.beginFrame();
+    const e1 = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    expect(e1).toBeDefined();
+    if (!e1) return;
+    expect(stats.ensureMaterialCalls).toBe(1);
 
-    const materials: MeshBasicNodeMaterial[] = [];
-    const entries: NonNullable<ReturnType<ThreeDirectAssetCache['ensureMaterial']>>[] = [];
-    assets.beginFrameEpoch();
-    for (let i = 0; i < 8; i++) {
-      const m = new MeshBasicNodeMaterial();
-      m.colorNode = uShared.mul(0.5 + i * 0.05);
-      if (i === 7) setStatic(m);
-      const e = assets.ensureMaterial(m, false, 'triangle-list', geo);
-      expect(e).toBeDefined();
-      if (e === undefined) return;
-      materials.push(m);
-      entries.push(e);
+    for (let f = 0; f < 4; f++) {
+      assets.beginFrame();
+      expect(assets.ensureRuntimeMaterial(mat, { geometry: geo })).toBe(e1);
     }
+    expect(stats.ensureMaterialCalls).toBe(1);
 
-    // Steady frame: shared UniformNode is read ONCE across all 8 materials, zero extraParams uploads!
-    valueReads = 0;
-    stats.updateExtraParamsCalls = 0;
-    assets.beginFrameEpoch();
-    for (let i = 0; i < materials.length; i++) {
-      const entry = entries[i];
-      const mat = materials[i];
-      if (entry === undefined || mat === undefined) continue;
-      expect(assets.validateCachedMaterialEntry(entry, mat, false, 'triangle-list', geo)).toBe(
-        entry,
-      );
-    }
-    expect(valueReads).toBe(1);
-    expect(stats.updateExtraParamsCalls).toBe(0);
-
-    // Mutate shared UniformNode: polled ONCE on material #0, then updates visible materials #0..#5 and #7
-    // (skipping culled material #6 this frame).
-    backingColor.setRGB(0.9, 0.1, 0.3);
-    valueReads = 0;
-    stats.updateExtraParamsCalls = 0;
-    assets.beginFrameEpoch();
-    for (let i = 0; i < materials.length; i++) {
-      if (i === 6) continue;
-      const entry = entries[i];
-      const mat = materials[i];
-      if (entry === undefined || mat === undefined) continue;
-      assets.validateCachedMaterialEntry(entry, mat, false, 'triangle-list', geo);
-    }
-    expect(stats.updateExtraParamsCalls).toBe(7);
-
-    // Next frame with NO uniform change: materials #0..#5 and #7 skip upload, while previously-culled
-    // material #6 STILL catches up because lastChangedEpoch > entry.lastTslUniformSyncEpoch!
-    valueReads = 0;
-    stats.updateExtraParamsCalls = 0;
-    assets.beginFrameEpoch();
-    for (let i = 0; i < materials.length; i++) {
-      const entry = entries[i];
-      const mat = materials[i];
-      if (entry === undefined || mat === undefined) continue;
-      assets.validateCachedMaterialEntry(entry, mat, false, 'triangle-list', geo);
-    }
-    expect(valueReads).toBe(2); // 1 poll + 1 pack for material #6 catching up
-    expect(stats.updateExtraParamsCalls).toBe(1);
+    pendingMap.image = { width: 1, height: 1, data: new Uint8Array([0, 255, 0, 255]) };
+    pendingMap.needsUpdate = true;
+    assets.beginFrame();
+    const e2 = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    expect(e2).toBeDefined();
+    expect(e2).not.toBe(e1);
+    expect(stats.ensureMaterialCalls).toBe(2);
   });
 
-  it('caches geometry attr signatures by geometry.id with zero WeakRef allocations across shared TSL materials', () => {
-    const { renderer } = createMockRenderer();
-    const assets = new ThreeDirectAssetCache(renderer);
-    const geoA = new BoxGeometry(1, 1, 1);
-    const geoB = new BoxGeometry(2, 2, 2);
-    const uVal = uniform(new Vector3(1, 0, 0));
-    const mat = new MeshBasicNodeMaterial();
-    mat.colorNode = uVal;
-
-    assets.beginFrameEpoch();
-    const entry = assets.ensureMaterial(mat, false, 'triangle-list', geoA);
-    expect(entry).toBeDefined();
-    if (entry === undefined) return;
-    // Warm geoB id in cache
-    assets.validateCachedMaterialEntry(entry, mat, false, 'triangle-list', geoB);
-
-    const origWeakRef = globalThis.WeakRef;
-    const weakRefCtor = vi.fn((target: object) => new origWeakRef(target));
-    vi.stubGlobal('WeakRef', weakRefCtor);
-    try {
-      for (let f = 0; f < 5; f++) {
-        assets.beginFrameEpoch();
-        expect(assets.validateCachedMaterialEntry(entry, mat, false, 'triangle-list', geoA)).toBe(
-          entry,
-        );
-        expect(assets.validateCachedMaterialEntry(entry, mat, false, 'triangle-list', geoB)).toBe(
-          entry,
-        );
-      }
-      expect(weakRefCtor).not.toHaveBeenCalled();
-    } finally {
-      vi.stubGlobal('WeakRef', origWeakRef);
-    }
-  });
-
-  it('rebinds changed, added, and cleared texture slots on dynamic materials', () => {
+  it('rebinds changed, added, and cleared texture slots on dynamic standard and TSL materials', () => {
     const { renderer, stats } = createMockRenderer();
-    const assets = new ThreeDirectAssetCache(renderer);
-    const violations: string[] = [];
-    setMaterialContractAuditMode('strict');
-    configureMaterialContractAuditTestHooks({
-      onViolation: (detail) => violations.push(detail),
+    const assets = new ThinThreeAssetBridge(renderer, {
+      tslBuilder: new ForgeaxWGSLNodeBuilder(),
     });
-
     const geo = new BoxGeometry(1, 1, 1);
     const texA = makeTex(255, 0, 0);
     const texB = makeTex(0, 0, 255);
     const normA = makeTex(128, 128, 255);
     const normB = makeTex(128, 255, 128);
 
-    // 1. Standard material: already-bound mat.map & mat.normalMap swap (texA -> texB) & clear (tex -> null)
     const stdMat = new MeshStandardMaterial({ name: 'swap_std', map: texA, normalMap: normA });
-    assets.beginFrameEpoch();
-    const s1 = assets.ensureMaterial(stdMat, false, 'triangle-list', geo);
+    assets.beginFrame();
+    const s1 = assets.ensureRuntimeMaterial(stdMat, { geometry: geo });
     expect(s1).toBeDefined();
-    if (s1 === undefined) return;
+    if (!s1) return;
     const stdCallsAfterInit = stats.ensureMaterialCalls;
 
-    setMaterialContractAuditMode('off');
     stdMat.map = texB;
-    assets.beginFrameEpoch();
-    const s2 = assets.validateCachedMaterialEntry(s1, stdMat, false, 'triangle-list', geo);
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(stdMat, s1, geo, 1, false)).toBeUndefined();
+    const s2 = assets.ensureRuntimeMaterial(stdMat, { geometry: geo });
     expect(s2).toBeDefined();
     expect(s2).not.toBe(s1);
-    expect(s2?.textures.mapTex?.source).toBe(texB);
     expect(stats.ensureMaterialCalls).toBeGreaterThan(stdCallsAfterInit);
 
-    // Swap normalMap under strict audit: must rebind cleanly with 0 audit violations
-    setMaterialContractAuditMode('strict');
     stdMat.normalMap = normB;
-    assets.beginFrameEpoch();
-    const s3 = assets.validateCachedMaterialEntry(
-      s2 as NonNullable<typeof s2>,
-      stdMat,
-      false,
-      'triangle-list',
-      geo,
-    );
+    assets.beginFrame();
+    const s3 = assets.ensureRuntimeMaterial(stdMat, { geometry: geo });
     expect(s3).toBeDefined();
     expect(s3).not.toBe(s2);
-    expect(s3?.textures.normTex?.source).toBe(normB);
-    expect(violations).toEqual([]);
 
-    // Clear bound slot (tex -> null) falls back cleanly to rebuild
-    setMaterialContractAuditMode('off');
     stdMat.map = null;
-    assets.beginFrameEpoch();
-    const s4 = assets.validateCachedMaterialEntry(
-      s3 as NonNullable<typeof s3>,
-      stdMat,
-      false,
-      'triangle-list',
-      geo,
-    );
+    assets.beginFrame();
+    const s4 = assets.ensureRuntimeMaterial(stdMat, { geometry: geo });
     expect(s4).toBeDefined();
     expect(s4).not.toBe(s3);
-    expect(s4?.textures.mapTex).toBeUndefined();
 
-    // Adding a texture to a previously empty slot takes effect on the next frame.
     const callsBeforeNullAdd = stats.ensureMaterialCalls;
     stdMat.map = texA;
-    assets.beginFrameEpoch();
-    const s5 = assets.validateCachedMaterialEntry(
-      s4 as NonNullable<typeof s4>,
-      stdMat,
-      false,
-      'triangle-list',
-      geo,
-    );
+    assets.beginFrame();
+    const s5 = assets.ensureRuntimeMaterial(stdMat, { geometry: geo });
     expect(s5).toBeDefined();
     expect(s5).not.toBe(s4);
-    expect(s5?.textures.mapTex?.source).toBe(texA);
     expect(stats.ensureMaterialCalls).toBe(callsBeforeNullAdd + 1);
 
-    // Explicit material invalidation still creates a fresh entry with the new binding.
-    stdMat.needsUpdate = true;
-    assets.beginFrameEpoch();
-    const s6 = assets.validateCachedMaterialEntry(
-      s5 as NonNullable<typeof s5>,
-      stdMat,
-      false,
-      'triangle-list',
-      geo,
-    );
-    expect(s6).toBeDefined();
-    expect(s6).not.toBe(s5);
-    expect(s6?.textures.mapTex?.source).toBe(texA);
-
-    // 2. TSL TextureNode.value swap (texA -> texB -> texA) without material.needsUpdate or audit violations
+    // TSL TextureNode.value swap (texA -> texB -> texA) without material.needsUpdate
     const texNode = texture(texA);
     const tslMat = new MeshBasicNodeMaterial({ name: 'baker_mat' });
     tslMat.colorNode = texNode;
 
-    assets.beginFrameEpoch();
-    const e1 = assets.ensureMaterial(tslMat, false, 'triangle-list', geo);
+    assets.beginFrame();
+    const e1 = assets.ensureRuntimeMaterial(tslMat, { geometry: geo });
     expect(e1).toBeDefined();
-    if (e1 === undefined) return;
-    const callsAfterInit = stats.ensureMaterialCalls;
+    if (!e1) return;
+    const callsAfterTslInit = stats.ensureMaterialCalls;
 
-    setMaterialContractAuditMode('off');
     texNode.value = texB;
-    assets.beginFrameEpoch();
-    const e2 = assets.validateCachedMaterialEntry(e1, tslMat, false, 'triangle-list', geo);
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(tslMat, e1, geo, 1, false)).toBeUndefined();
+    const e2 = assets.ensureRuntimeMaterial(tslMat, { geometry: geo });
     expect(e2).toBeDefined();
     expect(e2).not.toBe(e1);
-    expect(stats.ensureMaterialCalls).toBeGreaterThan(callsAfterInit);
-
-    setMaterialContractAuditMode('strict');
-    texNode.value = texA;
-    assets.beginFrameEpoch();
-    const e3 = assets.validateCachedMaterialEntry(
-      e2 as NonNullable<typeof e2>,
-      tslMat,
-      false,
-      'triangle-list',
-      geo,
-    );
-    expect(e3).toBeDefined();
-    expect(e3).not.toBe(e2);
-    expect(violations).toEqual([]);
+    expect(stats.ensureMaterialCalls).toBeGreaterThan(callsAfterTslInit);
   });
 
-  it('catches silent structural, null->tex slot addition, TSL root, and geometry attr mutations under --contract-audit=strict', () => {
-    const { renderer } = createMockRenderer();
-    const ledger = new DirectCompatibilityLedger();
-    const assets = new ThreeDirectAssetCache(renderer, ledger);
-    const violations: string[] = [];
-    setMaterialContractAuditMode('strict');
-    configureMaterialContractAuditTestHooks({
-      onViolation: (detail) => violations.push(detail),
+  it('validates TSL geometries with zero WeakRef allocations across shared TSL materials', () => {
+    const { renderer, stats } = createMockRenderer();
+    const assets = new ThinThreeAssetBridge(renderer, {
+      tslBuilder: new ForgeaxWGSLNodeBuilder(),
     });
+    const geoA = new BoxGeometry(1, 1, 1);
+    const geoB = new BoxGeometry(2, 2, 2);
+    const backingColor = new Color(0.2, 0.4, 0.8);
+    const uColor = uniform(backingColor);
+    const uVec = uniform(new Vector3(1, 0, 0));
+    const mat = new MeshBasicNodeMaterial();
+    mat.colorNode = uColor.mul(uVec);
 
-    const geo = new BoxGeometry(1, 1, 1);
-    const texB = makeTex(0, 0, 255);
-    const mat = new MeshStandardNodeMaterial({ name: 'audit_mat' });
-    mat.colorNode = vec3(1, 0, 0);
+    assets.beginFrame();
+    const entry = assets.ensureRuntimeMaterial(mat, { geometry: geoA });
+    expect(entry).toBeDefined();
+    if (!entry) return;
+    assets.revalidateRuntimeMaterial(mat, entry, geoB, 1, false);
 
-    assets.beginFrameEpoch();
-    const e1 = assets.ensureMaterial(mat, false, 'triangle-list', geo);
-    expect(e1).toBeDefined();
-    if (e1 === undefined) return;
+    const origWeakRef = globalThis.WeakRef;
+    const weakRefCtor = vi.fn((target: object) => new origWeakRef(target));
+    vi.stubGlobal('WeakRef', weakRefCtor);
+    try {
+      stats.updateExtraParamsCalls = 0;
+      for (let f = 0; f < 5; f++) {
+        assets.beginFrame();
+        expect(assets.revalidateRuntimeMaterial(mat, entry, geoA, 1, false)).toBe(entry);
+        expect(assets.revalidateRuntimeMaterial(mat, entry, geoB, 1, false)).toBe(entry);
+      }
+      expect(weakRefCtor).not.toHaveBeenCalled();
+      expect(stats.updateExtraParamsCalls).toBe(0);
 
-    // 1. Silent side + unbound null->tex material.map addition without material.needsUpdate = true
-    mat.side = DoubleSide;
-    mat.map = texB;
-    assets.beginFrameEpoch();
-    const e2 = assets.validateCachedMaterialEntry(e1, mat, false, 'triangle-list', geo);
+      backingColor.setRGB(0.9, 0.1, 0.3);
+      assets.beginFrame();
+      expect(assets.revalidateRuntimeMaterial(mat, entry, geoA, 1, false)).toBe(entry);
+      expect(stats.updateExtraParamsCalls).toBe(1);
+    } finally {
+      vi.stubGlobal('WeakRef', origWeakRef);
+    }
+  });
+
+  it('clears reusable revalOpts.geometry immediately on hit and miss so disposed geometries are never retained', () => {
+    const { renderer } = createMockRenderer();
+    const assets = new ThinThreeAssetBridge(renderer);
+    let transientGeo: BoxGeometry | undefined = new BoxGeometry(1, 1, 1);
+    const mat = new MeshStandardMaterial({ color: 0x4488cc });
+
+    assets.beginFrame();
+    const entry = assets.ensureRuntimeMaterial(mat, { geometry: transientGeo });
+    expect(entry).toBeDefined();
+    if (!entry || !transientGeo) return;
+
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, entry, transientGeo, 1, false)).toBe(entry);
+    const internalRevalOpts = (assets as unknown as { revalOpts: { geometry: unknown } }).revalOpts;
+    expect(internalRevalOpts.geometry).toBeUndefined();
+
+    mat.roughness = 0.12;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, entry, transientGeo, 1, false)).toBeUndefined();
+    expect(internalRevalOpts.geometry).toBeUndefined();
+    transientGeo.dispose();
+    transientGeo = undefined;
+  });
+
+  it('detects newly attached secondary attributes, version bumps, drawRange, index, and groups edits on fast-path geometries', () => {
+    const { renderer } = createMockRenderer();
+    const assets = new ThinThreeAssetBridge(renderer);
+    for (const secName of ['color', 'tangent', 'uv1', 'uv2', 'uv3'] as const) {
+      const geo = new BoxGeometry(1, 1, 1);
+      assets.beginFrame();
+      const gEntry = assets.ensureRuntimeGeometry(geo);
+      expect(gEntry).toBeDefined();
+      if (!gEntry) return;
+
+      assets.beginFrame();
+      expect(assets.revalidateRuntimeGeometry(geo, gEntry, false)).toBe(gEntry);
+
+      const count = geo.getAttribute('position').count;
+      const itemSize = secName === 'tangent' ? 4 : secName === 'color' ? 3 : 2;
+      geo.setAttribute(secName, new BufferAttribute(new Float32Array(count * itemSize), itemSize));
+      assets.beginFrame();
+      expect(assets.revalidateRuntimeGeometry(geo, gEntry, false)).toBeUndefined();
+    }
+
+    const geo2 = new BoxGeometry(1, 1, 1);
+    assets.beginFrame();
+    const e2 = assets.ensureRuntimeGeometry(geo2);
     expect(e2).toBeDefined();
-    expect(e2).not.toBe(e1);
-    expect(violations.some((v) => v.includes('audit_mat') && v.includes('side'))).toBe(true);
-    expect(violations.some((v) => v.includes('map added (null -> tex)'))).toBe(true);
+    if (!e2) return;
 
-    // 2. Silent TSL root node swap without material.needsUpdate = true
-    if (e2 === undefined) return;
-    mat.colorNode = vec3(0, 1, 0);
-    assets.beginFrameEpoch();
-    const e3 = assets.validateCachedMaterialEntry(e2, mat, false, 'triangle-list', geo);
+    geo2.setDrawRange(0, 12);
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeGeometry(geo2, e2, false)).toBeUndefined();
+
+    const e3 = assets.ensureRuntimeGeometry(geo2);
     expect(e3).toBeDefined();
-    expect(e3).not.toBe(e2);
-    expect(violations.some((v) => v.includes('TSL surface root node changed'))).toBe(true);
+    if (!e3) return;
+    (geo2.getAttribute('position') as BufferAttribute).needsUpdate = true;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeGeometry(geo2, e3, false)).toBeUndefined();
 
-    // 3. Silent geometry attribute mutation on cached geometry.id
-    if (e3 === undefined) return;
-    geo.setAttribute('color', new BufferAttribute(new Float32Array(24 * 3), 3));
-    assets.beginFrameEpoch();
-    assets.validateCachedMaterialEntry(e3, mat, false, 'triangle-list', geo);
-    expect(violations.some((v) => v.includes('mutated attribute layout'))).toBe(true);
-    expect(ledger.snapshot().issues.some((i) => i.code === 'material-contract-violation')).toBe(
-      true,
-    );
+    const e4 = assets.ensureRuntimeGeometry(geo2);
+    expect(e4).toBeDefined();
+    if (!e4) return;
+    geo2.addGroup(0, 6, 0);
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeGeometry(geo2, e4, false)).toBeUndefined();
+  });
 
-    // 4. throwOnViolation mode throws immediately on next silent mutation
-    configureMaterialContractAuditTestHooks({ throwOnViolation: true });
-    const std = new MeshStandardMaterial({ name: 'throw_mat' });
-    assets.beginFrameEpoch();
-    const se1 = assets.ensureMaterial(std, false, 'triangle-list', geo);
-    expect(se1).toBeDefined();
-    if (se1 === undefined) return;
-    std.transparent = true;
-    assets.beginFrameEpoch();
-    expect(() => assets.validateCachedMaterialEntry(se1, std, false, 'triangle-list', geo)).toThrow(
-      /\[three-contract-audit\].*throw_mat.*transparent/,
-    );
+  it('detects standard texture slot swaps, sampler mutations, auto-UV transforms, manual UV matrices, flipY, and channel edits', () => {
+    const { renderer } = createMockRenderer();
+    const assets = new ThinThreeAssetBridge(renderer);
+    const geo = new BoxGeometry(1, 1, 1);
+    const texA = makeTex(200, 100, 50);
+    const texB = makeTex(50, 100, 200);
+    const mat = new MeshStandardMaterial({ map: texA });
+
+    const assertInvalidatedAndRebind = () => {
+      assets.beginFrame();
+      const prev = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+      expect(prev).toBeDefined();
+      return prev;
+    };
+
+    let cur = assertInvalidatedAndRebind();
+    if (!cur) return;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBe(cur);
+
+    // Auto-UV offset / repeat / rotation / center
+    texA.offset.x = 0.25;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
+    cur = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    if (!cur) return;
+
+    texA.repeat.y = 2.0;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
+    cur = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    if (!cur) return;
+
+    texA.rotation = 0.5;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
+    cur = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    if (!cur) return;
+
+    // Sampler wrap / filter & channel / flipY
+    texA.wrapS = RepeatWrapping;
+    texA.minFilter = LinearFilter;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
+    cur = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    if (!cur) return;
+
+    texA.channel = 1;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
+    cur = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    if (!cur) return;
+
+    texA.flipY = !texA.flipY;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
+    cur = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    if (!cur) return;
+
+    // Manual matrixAutoUpdate = false UV matrix mutation & slot swap
+    texA.matrixAutoUpdate = false;
+    texA.matrix.elements[6] = 0.75;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
+    cur = assets.ensureRuntimeMaterial(mat, { geometry: geo });
+    if (!cur) return;
+
+    mat.map = texB;
+    assets.beginFrame();
+    expect(assets.revalidateRuntimeMaterial(mat, cur, geo, 1, false)).toBeUndefined();
   });
 });

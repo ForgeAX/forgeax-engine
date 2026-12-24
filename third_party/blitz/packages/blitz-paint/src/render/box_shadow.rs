@@ -60,7 +60,7 @@ impl ElementCx<'_, '_> {
                         });
 
                         let spread = shadow.spread.px() as f64 * self.scale;
-                        let blur = shadow.base.blur.px() as f64;
+                        let blur = shadow.base.blur.px() as f64 * self.scale;
 
                         // Without blur or spread the shadow is exactly the element's shape,
                         // so fill the border box path directly (preserving individual radii)
@@ -79,8 +79,9 @@ impl ElementCx<'_, '_> {
                         let radius = self.frame.border_radii.average();
                         let rect = self.frame.border_box.inflate(spread, spread);
 
-                        // Fill the color
-                        scene.draw_box_shadow(transform, rect, shadow_color, radius, blur);
+                        // CSS Backgrounds & Borders Level 3 §7.1: Gaussian std_dev = blur_radius / 2.
+                        let std_dev = blur * 0.5;
+                        scene.draw_box_shadow(transform, rect, shadow_color, radius, std_dev);
                     }
                 }
             },
@@ -97,21 +98,22 @@ impl ElementCx<'_, '_> {
 
         let padding_box = self.frame.padding_box_path();
 
-        for shadow in box_shadow.iter().filter(|s| s.inset) {
+        // CSS Backgrounds & Borders Level 3 §7.1: first shadow paints on top of subsequent ones.
+        for shadow in box_shadow.iter().filter(|s| s.inset).rev() {
             let shadow_color = shadow
                 .base
                 .color
                 .resolve_to_absolute(&current_color)
                 .as_srgb_color();
-            if shadow_color == Color::TRANSPARENT {
-                return;
+            if shadow_color.components[3] == 0.0 {
+                continue;
             }
 
             // TODO draw shadows with matching individual radii instead of averaging
             let radius = self.frame.border_radii.average();
             let transform = self.transform.then_translate(Vec2 {
-                x: shadow.base.horizontal.px() as f64,
-                y: shadow.base.vertical.px() as f64,
+                x: shadow.base.horizontal.px() as f64 * self.scale,
+                y: shadow.base.vertical.px() as f64 * self.scale,
             });
 
             scene.push_layer(
@@ -140,16 +142,12 @@ impl ElementCx<'_, '_> {
                 None,
                 None,
             );
-            // The unshadowed area is the padding box shrunk by the spread radius
+            // The unshadowed area is the padding box shrunk by the spread radius.
+            // CSS Backgrounds & Borders Level 3 §7.1: Gaussian std_dev = blur_radius / 2.
             let spread = shadow.spread.px() as f64 * self.scale;
             let hole = self.frame.padding_box.inflate(-spread, -spread);
-            scene.draw_box_shadow(
-                transform,
-                hole,
-                Color::WHITE,
-                radius,
-                shadow.base.blur.px() as f64 * self.scale,
-            );
+            let std_dev = shadow.base.blur.px() as f64 * self.scale * 0.5;
+            scene.draw_box_shadow(transform, hole, Color::WHITE, radius, std_dev);
 
             scene.pop_layer();
             scene.pop_layer();

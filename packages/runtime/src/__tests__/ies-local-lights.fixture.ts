@@ -4,7 +4,6 @@ import { createBoxGeometry, createPlaneGeometry } from '@forgeax/engine-geometry
 import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
-  createRenderPublisher,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -12,9 +11,9 @@ import {
   PointLightShadow,
   RectAreaLight,
   type Renderer,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, IesProfileAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';
@@ -208,7 +207,9 @@ export async function verifyLocalIes(
           renderValue(armed);
         }
         const receipt = renderValue(renderer.draw(input));
-        renderValue(await receipt.completed);
+        // Only publication packets need to survive until recycling below. For a
+        // leased scene the readiness helper owns the GPU fence, including first use.
+        if (packet !== undefined) renderValue(await receipt.completed);
         return receipt;
       } finally {
         if (packet !== undefined)

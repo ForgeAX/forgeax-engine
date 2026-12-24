@@ -50,6 +50,7 @@ import {
   adoptRustMesh,
   decodeFxemToRustStore,
   kernelErrorToModelingError,
+  projectMutableMeshFromStore,
   type RustEditMeshStore,
   resolveAuthorSelector,
   syncTsToRust,
@@ -2522,28 +2523,13 @@ export interface ModelBooleanHost<P extends ModelBooleanPeer> {
   isPeer(operand: unknown): operand is P;
   liveRustStore(): RustEditMeshStore | undefined;
   swapRustStore(next: RustEditMeshStore): void;
-  joinCarrier(
-    part: P | Uint8Array,
-    mesh: EditMesh | RustEditMeshStore | undefined,
-  ): Result<() => void, ModelingError>;
+  adoptPeerSurfaces(part: P): void;
   runRust(
     op: string,
     args: unknown,
     placement: object,
     body: (
       store: RustEditMeshStore,
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-    ) => Result<RoleCounts, ModelingError>,
-  ): OpReport;
-  runBridge(
-    op: string,
-    faces: FaceSelector | undefined,
-    args: object,
-    placement: object,
-    body: (
-      mesh: EditMesh,
-      ids: number[],
       attribution: Attribution,
       diagnostics: OpDiagnostic[],
     ) => Result<RoleCounts, ModelingError>,
@@ -2585,8 +2571,6 @@ function executeBooleanBodyOnRust<P extends ModelBooleanPeer>(
       );
     }
     if (operand.poisoned !== undefined) return err(poisonedOperand(operand.poisoned));
-    const joined = host.joinCarrier(operand, undefined);
-    if (!joined.ok) return joined;
     const liveOperand = operand._liveRustStore();
     if (liveOperand !== undefined) {
       const res = booleanOnRustStore(
@@ -2598,7 +2582,7 @@ function executeBooleanBodyOnRust<P extends ModelBooleanPeer>(
         ctx,
         diagnostics,
       );
-      if (res.ok) joined.value();
+      if (res.ok) host.adoptPeerSurfaces(operand);
       return res;
     }
     const synced = syncTsToRust(operand.editMesh);
@@ -2613,7 +2597,7 @@ function executeBooleanBodyOnRust<P extends ModelBooleanPeer>(
         ctx,
         diagnostics,
       );
-      if (res.ok) joined.value();
+      if (res.ok) host.adoptPeerSurfaces(operand);
       return res;
     } finally {
       synced.value.dispose();
@@ -2622,19 +2606,7 @@ function executeBooleanBodyOnRust<P extends ModelBooleanPeer>(
   const decoded = decodeOperandToRustStore(operand);
   if (!decoded.ok) return decoded;
   try {
-    const joined = host.joinCarrier(operand, decoded.value);
-    if (!joined.ok) return joined;
-    const res = booleanOnRustStore(
-      store,
-      decoded.value,
-      operation,
-      options,
-      attr,
-      ctx,
-      diagnostics,
-    );
-    if (res.ok) joined.value();
-    return res;
+    return booleanOnRustStore(store, decoded.value, operation, options, attr, ctx, diagnostics);
   } finally {
     decoded.value.dispose();
   }
@@ -2648,70 +2620,90 @@ function executeInjectedNativeBoolean<P extends ModelBooleanPeer>(
   operand: P | Uint8Array | FaceSelector,
   options: BooleanOptions,
 ): OpReport {
-  return host.runBridge(
-    op,
-    undefined,
-    { ...described, ...options },
-    options,
-    (mesh, _ids, attribution, diagnostics) => {
-      let target: { readonly mesh: EditMesh } | { readonly faces: readonly number[] };
-      let adopt = () => {};
-      if (operand instanceof Selector) {
-        const ids = (operand as FaceSelector).resolve(mesh);
-        if (!ids.ok) return ids;
-        target = { faces: ids.value };
-      } else if (host.isPeer(operand)) {
-        if (host.isSelf(operand)) {
-          return err(
-            modelingError(
-              'model-invalid-argument',
-              'the operand is another session, an FXEM snapshot or a selection',
-              {},
-            ),
-          );
-        }
-        if (operand.poisoned !== undefined) return err(poisonedOperand(operand.poisoned));
-        const joined = host.joinCarrier(operand, undefined);
-        if (!joined.ok) return joined;
-        adopt = joined.value;
-        target = { mesh: operand.editMesh };
-      } else {
-        const decoded = decodeOperand(operand);
-        if (!decoded.ok) return decoded;
-        const joined = host.joinCarrier(operand, decoded.value);
-        if (!joined.ok) return joined;
-        adopt = joined.value;
-        target = { mesh: decoded.value };
+  return host.runRust(op, { ...described, ...options }, options, (store, _attr, diagnostics) => {
+    const projected = projectMutableMeshFromStore(store);
+    if (!projected.ok) return projected;
+    const mesh = projected.value;
+    let target: { readonly mesh: EditMesh } | { readonly faces: readonly number[] };
+    let adopt = () => {};
+    if (operand instanceof Selector) {
+      const ids = (operand as FaceSelector).resolve(mesh);
+      if (!ids.ok) return ids;
+      target = { faces: ids.value };
+    } else if (host.isPeer(operand)) {
+      if (host.isSelf(operand)) {
+        return err(
+          modelingError(
+            'model-invalid-argument',
+            'the operand is another session, an FXEM snapshot or a selection',
+            {},
+          ),
+        );
       }
-      const combined = booleanOp(
-        mesh,
-        operation,
-        target,
-        options,
-        attribution,
-        host.context,
-        diagnostics,
-      );
-      if (combined.ok) adopt();
-      return combined;
-    },
-  );
+      if (operand.poisoned !== undefined) return err(poisonedOperand(operand.poisoned));
+      adopt = () => host.adoptPeerSurfaces(operand);
+      target = { mesh: operand.editMesh.clone() };
+    } else {
+      const decoded = decodeOperand(operand);
+      if (!decoded.ok) return decoded;
+      target = { mesh: decoded.value };
+    }
+    const attribution: Attribution = {
+      label: options.label === undefined ? 0 : mesh.nameIndex(mesh.labelNames, options.label),
+      material:
+        options.material === undefined ? 0 : mesh.nameIndex(mesh.materialNames, options.material),
+      tag: options.tag === undefined ? -1 : mesh.tagIndex(options.tag, true),
+    };
+    const combined = booleanOp(
+      mesh,
+      operation,
+      target,
+      options,
+      attribution,
+      host.context,
+      diagnostics,
+    );
+    if (!combined.ok) return combined;
+    const synced = syncTsToRust(mesh);
+    if (!synced.ok) return synced;
+    host.swapRustStore(synced.value);
+    adopt();
+    return combined;
+  });
 }
 
 /** Execute `Model.{union,difference,intersection,splitBy}` directly on live Rust handles. */
+const BOOLEAN_OPERATIONS: ReadonlySet<string> = new Set([
+  'union',
+  'difference',
+  'intersection',
+  'split',
+]);
+
 export function executeModelBoolean<P extends ModelBooleanPeer>(
   host: ModelBooleanHost<P>,
   operation: BooleanOperation,
   operand: P | Uint8Array | FaceSelector,
   options: BooleanOptions,
 ): OpReport {
-  const op = operation === 'split' ? 'splitBy' : operation;
+  const op = 'boolean';
   const described =
     operand instanceof Selector
-      ? { selector: operand.description }
+      ? { kind: operation, selector: operand.description }
       : host.isPeer(operand)
-        ? { operand: 'session' }
-        : { operand: `fxem(${operand.length} bytes)` };
+        ? { kind: operation, operand: 'session' }
+        : { kind: operation, operand: `fxem(${operand?.length ?? 0} bytes)` };
+  if (!BOOLEAN_OPERATIONS.has(operation)) {
+    return host.runRust(op, { ...described, ...options }, options, () =>
+      err(
+        modelingError(
+          'model-invalid-argument',
+          "boolean kind is 'union', 'difference', 'intersection', or 'split'",
+          { kind: operation },
+        ),
+      ),
+    );
+  }
   const effectivePolicy = options.compute ?? host.context.policy;
   if (effectivePolicy === 'native' && host.context.native === undefined) {
     return host.runRust(op, { ...described, ...options }, options, () =>

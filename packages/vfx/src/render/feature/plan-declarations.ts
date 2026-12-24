@@ -2,9 +2,9 @@ import { isRenderFeatureTextureSource } from '@forgeax/engine-render';
 // Pure sizing, naming and declaration helpers of the GPU particle feature plan.
 
 import type { RenderFeatureWorkPlan } from '@forgeax/engine-render';
+import { RENDER_FEATURE_VERTEX_LAYOUTS } from '@forgeax/engine-render/internal';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { ok } from '@forgeax/engine-types';
-import { RENDER_FEATURE_VERTEX_LAYOUTS } from '../../../../render/src/features/prepared-graphics';
 import type {
   ParticleRendererSourceV3,
   VfxDataInterfaceResource,

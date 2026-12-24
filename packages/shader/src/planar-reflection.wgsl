@@ -9,6 +9,9 @@ struct PlanarReflectionUniform {
   receiverFade : vec4<f32>,
 };
 
+// Standalone and unspecialized passes inspect the live capture uniforms.
+fn skip_scene_captures() -> bool { return false; }
+
 // Upper bound of capture taps along a glossy lobe's major axis, and the
 // lobe half-span they cover in units of 2 alpha (89% of its marginal).
 const PLANAR_GLOSSY_MAX_TAPS : u32 = 12u;
@@ -61,19 +64,33 @@ fn samplePlanarGlossy(planar : PlanarReflectionUniform, reflection : texture_2d<
   let minor = cross(r, major);
   let size = vec2<f32>(textureDimensions(reflection, 0));
   // Capture uv per radian along each lobe axis (finite difference over 0.01 rad).
-  let majorUv = (planarDirectionUv(planar, normalize(r + 0.01 * major)).xy - center.xy) * 100.0;
+  var majorUv = (planarDirectionUv(planar, normalize(r + 0.01 * major)).xy - center.xy) * 100.0;
+  let majorUvLen = length(majorUv);
+  if (majorUvLen > 2.5) {
+    majorUv = majorUv * (2.5 / majorUvLen);
+  }
   let minorUv = (planarDirectionUv(planar, normalize(r + 0.01 * minor)).xy - center.xy) * 100.0;
   let nDotV = clamp(dot(normal, toEye), 1e-3, 1.0);
-  // Texels per unit of x = offset / 2 alpha along the major axis, and the
-  // half-maximum full width across it (1.53 units of 2 alpha N.V).
-  let unit = 2.0 * alpha * length(majorUv * size);
-  let minorTexels = 1.53 * 2.0 * alpha * nDotV * length(minorUv * size);
+  // Texels per unit of x = offset / alpha along the major axis, and the
+  // half-maximum full width across it (1.53 * alpha * N.V). Using the GGX
+  // half-angle scale `alpha` keeps glossy surfaces (roughness 0.12..0.38)
+  // softly blurred with crisp grazing streaks instead of over-blurring into
+  // low-resolution mip soup.
+  let unit = alpha * length(majorUv * size);
+  let minorTexels = 1.53 * alpha * nDotV * length(minorUv * size);
   let span = 2.0 * PLANAR_GLOSSY_SPAN * unit;
   // Taps sit at most 1.25 mip footprints apart; like a hardware anisotropy
   // limit, a lobe longer than the taps cover widens its mip instead.
   let footprint = max(max(minorTexels, span / (1.25 * f32(PLANAR_GLOSSY_MAX_TAPS - 1u))), 1.0);
   let steps = min(ceil(span / (1.25 * footprint)), f32(PLANAR_GLOSSY_MAX_TAPS - 1u));
-  let lod = min(log2(footprint), max(planar.capture.z - 1.0, 0.0));
+  // Cap glossy mip sampling above the degenerate 4x2..1x1 tail so off-horizon
+  // sky/clipped texels cannot bleed across the entire planar reflection capture.
+  let maxGlossyLod = select(
+    max(planar.capture.z - 1.0, 0.0),
+    max(planar.capture.z - 4.0, 0.0),
+    planar.capture.z >= 5.0,
+  );
+  let lod = min(log2(footprint), maxGlossyLod);
   if (steps < 2.0) { return textureSampleLevel(reflection, linearSampler, lookup, lod); }
   var sum = vec4<f32>(0.0);
   var total = 0.0;
@@ -82,7 +99,7 @@ fn samplePlanarGlossy(planar : PlanarReflectionUniform, reflection : texture_2d<
     let weight = pow(1.0 + x * x, -1.5);
     // A tap past the capture edge clamps to it, as the mirror lookup does, so
     // the lobe keeps the capture's coverage instead of mixing in the sky.
-    let uv = clamp(lookup + majorUv * (2.0 * alpha * x), vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv = saturate(lookup + majorUv * (alpha * x));
     total += weight;
     sum += textureSampleLevel(reflection, linearSampler, uv, lod) * weight;
   }
@@ -93,32 +110,48 @@ fn samplePlanarGlossy(planar : PlanarReflectionUniform, reflection : texture_2d<
 fn samplePlanarReflection(planar : PlanarReflectionUniform, reflection : texture_2d<f32>,
   linearSampler : sampler, position : vec3<f32>, normal : vec3<f32>, toEye : vec3<f32>,
   roughness : f32) -> vec4<f32> {
+  if (skip_scene_captures()) { return vec4<f32>(0.0); }
   if (planar.capture.x == 0.0) { return vec4<f32>(0.0); }
   let distance = abs(dot(planar.plane, vec4<f32>(position, 1.0)));
-  let distanceFade = 1.0 - clamp(distance * planar.receiverFade.x + planar.receiverFade.y, 0.0, 1.0);
-  let angleFade = clamp(dot(normal, planar.plane.xyz) * planar.receiverFade.z + planar.receiverFade.w, 0.0, 1.0);
+  let distanceFade = 1.0 - saturate(distance * planar.receiverFade.x + planar.receiverFade.y);
+  let angleFade = saturate(dot(normal, planar.plane.xyz) * planar.receiverFade.z + planar.receiverFade.w);
   let mipped = planar.capture.z > 1.0;
-  let roughnessFade = select(1.0 - clamp((roughness - 0.2) * 10.0, 0.0, 1.0), 1.0, mipped);
+  // Unmipped captures fade out by roughness 0.30 (mirror-only); mipped captures
+  // retain full glossy reflections through frosted/veined surfaces (0.04..0.55)
+  // and smoothly hand off to 360-degree IBL/probes as roughness approaches matte.
+  let mippedFade = 1.0 - smoothstep(0.55, 0.92, roughness);
+  let roughnessFade = select(1.0 - saturate((roughness - 0.2) * 10.0), mippedFade, mipped);
   let weight = distanceFade * angleFade * roughnessFade;
   if (weight <= 0.0) { return vec4<f32>(0.0); }
 
-  let clip = planar.viewProjection * vec4<f32>(position, 1.0);
-  if (clip.w <= 0.0) { return vec4<f32>(0.0); }
-  let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return vec4<f32>(0.0); }
-
   // Approximate the intersection by projecting the reflected ray at the
-  // authored sphere radius, in the capture's mirrored camera space.
-  var lookup = uv;
-  if (planar.capture.y > 0.0) {
+  // authored sphere radius in the capture's mirrored camera space (UE 5.9
+  // PlanarReflectionShared.ush:37-51). Clamp lookup UV to [0, 1] rather than
+  // hard-rejecting `position` at `uv > 1.0`, which otherwise cuts a sharp
+  // horizontal seam across receivers slightly below the reflection plane near
+  // the bottom of the viewport.
+  var hasLookup = false;
+  var lookup = vec2<f32>(0.5);
+  // Skip virtual-sphere offset when shading normal matches the reflection plane within
+  // G-Buffer octahedral quantization tolerance, preventing sub-degree quantization jitter
+  // on flat Deferred mirrors from stretching grazing reflections.
+  let normalTiltSq = dot(normal - planar.plane.xyz, normal - planar.plane.xyz);
+  if (planar.capture.y > 0.0 && normalTiltSq > 1.6e-5) {
     let probe = planar.viewProjection *
       vec4<f32>(position + reflect(-toEye, normal) * planar.capture.y, 1.0);
     if (probe.w > 0.0) {
       lookup = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+      hasLookup = true;
     }
   }
-  let reflected = samplePlanarGlossy(planar, reflection, linearSampler,
-    clamp(lookup, vec2<f32>(0.0), vec2<f32>(1.0)), normal, toEye, clamp(roughness, 0.0, 1.0));
-  return vec4<f32>(reflected.rgb, clamp(reflected.a, 0.0, 1.0)) * weight;
+  if (!hasLookup) {
+    let clip = planar.viewProjection * vec4<f32>(position, 1.0);
+    if (clip.w <= 0.0) { return vec4<f32>(0.0); }
+    lookup = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+  }
+  let rawReflected = samplePlanarGlossy(planar, reflection, linearSampler,
+    saturate(lookup), normal, toEye, saturate(roughness));
+  let reflected = select(vec4<f32>(0.0), max(rawReflected, vec4<f32>(0.0)), rawReflected.a > 1e-4);
+  return vec4<f32>(reflected.rgb, saturate(reflected.a)) * weight;
 }
 

@@ -1,6 +1,7 @@
 import { defineComponent, World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { MaterialAsset, MaterialRootAsset } from '@forgeax/engine-types';
+import { STANDARD_MATERIAL_STATIC_SWITCH_NAMES } from '@forgeax/engine-types/internal/material-static-switches';
 import { describe, expect, test } from 'vitest';
 import { AssetRegistry } from '../asset-registry';
 import { runtimeAssets } from '../internal/runtime-assets';
@@ -42,6 +43,98 @@ describe('runtime Registry content', () => {
     });
     expect(assets.read(reference).unwrap().staticSwitches).toBeUndefined();
     expect(observer.read().unwrap().changes).toHaveLength(0);
+  });
+
+  test('admits built-in standard runtime planarReflection while keeping custom surface modules gated', () => {
+    const assets = new AssetRegistry();
+    const builtinStandardPlanar: MaterialRootAsset = {
+      kind: 'material',
+      domain: 'surface',
+      passes: [{ name: 'main', program: { module: 'forgeax_material::standard' } }],
+      parameters: [
+        { name: 'roughness', type: 'f32', default: 1, optional: true },
+        { name: 'metallic', type: 'f32', default: 0, optional: true },
+        { name: 'planarReflection', type: 'u32', default: 1, optional: true },
+      ],
+      values: { roughness: 0.12, metallic: 0, planarReflection: 1 },
+    };
+    const created = assets.create(builtinStandardPlanar);
+    expect(created.ok).toBe(true);
+
+    const customSurfacePlanar: MaterialRootAsset = {
+      kind: 'material',
+      domain: 'surface',
+      passes: [
+        {
+          name: 'main',
+          program: {
+            module: 'forgeax_material::standard',
+            moduleSlots: { surface: 'game::custom_wet_road' },
+          },
+        },
+      ],
+      parameters: [{ name: 'planarReflection', type: 'u32', default: 1, optional: true }],
+      values: { planarReflection: 1 },
+    };
+    expect(assets.create(customSurfacePlanar)).toMatchObject({
+      ok: false,
+      error: { code: 'material-specialization-not-cooked' },
+    });
+  });
+
+  test('admits all standard static switches directly at runtime while gating water and custom surface modules', () => {
+    const assets = new AssetRegistry();
+    for (const switchName of STANDARD_MATERIAL_STATIC_SWITCH_NAMES) {
+      for (const enabled of [true, false]) {
+        const created = assets.create({
+          kind: 'material',
+          domain: 'surface',
+          passes: [{ name: 'main', program: { module: 'forgeax_material::standard' } }],
+          parameters: [
+            { name: 'baseColor', type: 'vec4', default: [1, 1, 1, 1], optional: true },
+            { name: 'baseColorTexture', type: 'texture', optional: true },
+            { name: 'roughness', type: 'f32', default: 0.5, optional: true },
+          ],
+          staticSwitches: { [switchName]: enabled },
+          values: { baseColor: [1, 1, 1, 1], roughness: 0.5 },
+        });
+        expect(created.ok, `${switchName}=${enabled}`).toBe(true);
+      }
+    }
+
+    expect(
+      assets.create({
+        kind: 'material',
+        domain: 'surface',
+        passes: [{ name: 'main', program: { module: 'forgeax_material::standard' } }],
+        staticSwitches: { waterWaves: true },
+        values: {},
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: 'material-specialization-not-cooked' },
+    });
+
+    expect(
+      assets.create({
+        kind: 'material',
+        domain: 'surface',
+        passes: [
+          {
+            name: 'main',
+            program: {
+              module: 'forgeax_material::standard',
+              moduleSlots: { surface: 'game::custom_surface' },
+            },
+          },
+        ],
+        staticSwitches: { textures: false },
+        values: {},
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: 'material-specialization-not-cooked' },
+    });
   });
 
   test('validates numeric parameters before a material write is accepted', () => {
@@ -271,21 +364,18 @@ describe('runtime Registry content', () => {
     }
   });
 
-  test('adopts complete material inheritance and never consults it during runtime reads', async () => {
+  test('rejects legacy material parent inheritance explicitly at runtime create', async () => {
     const assets = new AssetRegistry();
     publishRuntimeAssets(assets, [{ guid, asset: material() }]);
     (await assets.load(guid, 'material')).unwrap();
     const parsed = AssetGuid.parse(guid);
     if (!parsed.ok) throw parsed.error;
-    const child = assets
-      .create({ kind: 'material', parent: parsed.value, values: { roughness: 0.2 } })
-      .unwrap();
-    expect(assets.read(child).unwrap().parent).toBeUndefined();
-    expect(assets.read(child).unwrap().values).toEqual({ roughness: 0.2, metallic: 0 });
-    publishRuntimeAssets(assets, [{ guid, asset: material(0.8) }]);
-    const before = runtimeAssets(assets).version(child).unwrap();
-    expect(assets.read(child).unwrap().values?.roughness).toBe(0.2);
-    expect(runtimeAssets(assets).version(child).unwrap()).toBe(before);
+    const child = assets.create({
+      kind: 'material',
+      parent: parsed.value as never,
+      values: { roughness: 0.2 },
+    });
+    expect(child).toMatchObject({ ok: false, error: { code: 'material-parent-unsupported' } });
   });
 
   test('source adoption captures the versions of resource dependencies', async () => {

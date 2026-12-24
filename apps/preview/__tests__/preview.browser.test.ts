@@ -234,7 +234,8 @@ describe('apps/preview e2e -- apps/game-capability-lab loads + renders error-fre
     heldKeys.add('d');
     tickWorld();
     const movementSnapshot = app.world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY);
-    const movementInputSeen = movementSnapshot?.action('moveRight').isPressed() ?? false;
+    const movementInputSeen =
+      (movementSnapshot?.keyboard.down('d') || movementSnapshot?.keyboard.down('D')) ?? false;
     const movedCameraX = readCameraX();
     heldKeys.delete('d');
     expect(movementInputSeen).toBe(true);
@@ -247,7 +248,9 @@ describe('apps/preview e2e -- apps/game-capability-lab loads + renders error-fre
     heldKeys.add('r');
     tickWorld();
     const resetSnapshot = app.world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY);
-    expect(resetSnapshot?.action('reset').justPressed()).toBe(true);
+    expect(
+      (resetSnapshot?.keyboard.justPressed('r') || resetSnapshot?.keyboard.justPressed('R')) ?? false,
+    ).toBe(true);
     heldKeys.delete('r');
     heldKeys.delete('R');
     tickWorld();

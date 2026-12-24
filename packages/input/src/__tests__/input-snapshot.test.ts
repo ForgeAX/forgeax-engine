@@ -17,7 +17,6 @@ describe('snapshot focus lifecycle', () => {
     });
     const lost = snapshotFromSample(
       { ...createEmptyInputBackendSample(), focused: false, focusReset: true },
-      undefined,
       held,
     );
     expect(held.focused).toBe(true);
@@ -25,11 +24,7 @@ describe('snapshot focus lifecycle', () => {
     expect(lost.focused).toBe(false);
     expect(lost.focusReset).toBe(true);
     expect(lost.keyboard.upCode('KeyE')).toBe(false);
-    const resumed = snapshotFromSample(
-      { ...createEmptyInputBackendSample(), focused: true },
-      undefined,
-      lost,
-    );
+    const resumed = snapshotFromSample({ ...createEmptyInputBackendSample(), focused: true }, lost);
     expect(resumed.focused).toBe(true);
     expect(resumed.focusReset).toBe(false);
     expect(lost.focusReset).toBe(true);
@@ -74,8 +69,8 @@ function sample(
 describe('keyboard snapshot edges', () => {
   it('derives justPressed from the previous frozen snapshot', () => {
     const first = snapshotFromSample(sample(['a']));
-    const held = snapshotFromSample(sample(['a']), undefined, first);
-    const released = snapshotFromSample(sample([], ['a']), undefined, held);
+    const held = snapshotFromSample(sample(['a']), first);
+    const released = snapshotFromSample(sample([], ['a']), held);
 
     expect(first.keyboard.down('a')).toBe(true);
     expect(first.keyboard.justPressed('a')).toBe(true);
@@ -107,7 +102,7 @@ describe('keyboard snapshot edges', () => {
     expect(snap.keyboard.upCode('KeyA')).toBe(true);
     expect(snap.keyboard.justPressedCode('KeyA')).toBe(true);
 
-    const next = snapshotFromSample(sample([]), undefined, snap);
+    const next = snapshotFromSample(sample([]), snap);
     expect(next.keyboard.justPressed('a')).toBe(false);
     expect(next.keyboard.up('a')).toBe(false);
   });
@@ -136,16 +131,8 @@ describe('mouse snapshot edges', () => {
       ...sample([]),
       buttons: [true, false, false],
     });
-    const held = snapshotFromSample(
-      { ...sample([]), buttons: [true, false, false] },
-      undefined,
-      first,
-    );
-    const released = snapshotFromSample(
-      { ...sample([]), buttons: [false, false, false] },
-      undefined,
-      held,
-    );
+    const held = snapshotFromSample({ ...sample([]), buttons: [true, false, false] }, first);
+    const released = snapshotFromSample({ ...sample([]), buttons: [false, false, false] }, held);
 
     expect(first.mouse.button(0)).toBe(true);
     expect(first.mouse.justPressed(0)).toBe(true);
@@ -167,7 +154,7 @@ describe('mouse snapshot edges', () => {
     expect(tap.mouse.justPressed(0)).toBe(true);
     expect(tap.mouse.justReleased(0)).toBe(true);
 
-    const next = snapshotFromSample(sample([]), undefined, tap);
+    const next = snapshotFromSample(sample([]), tap);
     expect(next.mouse.justPressed(0)).toBe(false);
     expect(next.mouse.justReleased(0)).toBe(false);
   });

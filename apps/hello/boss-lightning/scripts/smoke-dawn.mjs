@@ -40,7 +40,7 @@ const eventScenario = 'event-sub-emitter';
 const eventOverflow = 'overflow';
 const missingDepth = 'missing-depth';
 const requiredStageId = 'turbulence';
-const advancedRendererFields = ['textureSheet', 'pivot', 'softParticle', 'sorting', 'ribbon', 'trail', 'beam'];
+const advancedRendererFields = ['textureSheet', 'pivot', 'softParticle', 'sorting', 'ribbon', 'trail'];
 
 if (!existsSync(resolve(distRoot, 'pack-index.json'))) {
   const build = spawnSync('pnpm', ['--filter', '@forgeax/hello-boss-lightning', 'build'], {
@@ -946,7 +946,7 @@ if (!m35Mode && !benchmarkMode && falsifier.length === 0 && !result.arcNovaLayer
   console.error(`[smoke-dawn] FAIL Arc Nova GPU layer is not running ${JSON.stringify(result)}`);
   process.exit(1);
 }
-if (!m35Mode && !['ribbon', 'trail', 'beam'].every((kind) => result.indirectDraws.includes(kind))) {
+if (!m35Mode && !['ribbon', 'trail'].every((kind) => result.indirectDraws.includes(kind))) {
   console.error(`[smoke-dawn] FAIL independent topology evidence is missing ${JSON.stringify(result)}`);
   process.exit(1);
 }

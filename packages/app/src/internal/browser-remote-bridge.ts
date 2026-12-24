@@ -7,7 +7,7 @@
 // app.remote stays undefined — the running engine is unreachable in a real
 // `pnpm --filter <app> dev` browser. But a page CAN dial OUT. So we open a
 // WebSocket CLIENT to the loopback relay
-// (skills/forgeax-engine-cli/scripts/remote-bridge-server.mjs) and run
+// (scripts/remote/remote-bridge-server.mjs) and run
 // @forgeax/engine-remote/execute (the ws-free eval core) in the page realm
 // against the live world/renderer/assets/rhiCapture. A CLI POSTs to the relay;
 // the relay forwards to us; we eval and reply. This is the engine-side mirror of

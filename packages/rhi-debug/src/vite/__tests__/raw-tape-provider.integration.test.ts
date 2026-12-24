@@ -7,7 +7,7 @@ import { createRawTapeProvider, RHITAPE_MIME, vitePluginRhiDebug } from '../inde
 
 async function validTapeBytes(): Promise<Uint8Array> {
   const encoded = encodeTape({
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
     bootstrap: [],
     events: [],
     blobs: [],

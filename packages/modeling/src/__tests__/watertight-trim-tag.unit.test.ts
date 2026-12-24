@@ -7,7 +7,8 @@ function openBox(tagged: number) {
   const m = model();
   m.box({ size: [1, 1, 1], tag: 'body' });
   m.delete(sel.facing('+y'));
-  for (const n of ['+x', '-x', '+z', '-z'].slice(0, tagged)) m.tag(sel.facing(n as '+x'), 'trim');
+  for (const n of ['+x', '-x', '+z', '-z'].slice(0, tagged))
+    m.attributes(sel.facing(n as '+x'), { tag: 'trim' });
   return m.validate({ watertight: true });
 }
 

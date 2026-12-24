@@ -22,8 +22,8 @@ import {
   type ReplayReadbackResult,
   type ReplaySession,
   requestReplayBackend,
+  type Tape,
   tapeDigest,
-  type V7Tape,
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
@@ -126,7 +126,7 @@ async function readGBufferStages(
 }
 
 async function verifyMissingLightingFalsifier(
-  tape: V7Tape,
+  tape: Tape,
   lighting: WorkEntry,
   expected: readonly number[],
   emissive: readonly number[],

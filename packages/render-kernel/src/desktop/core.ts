@@ -3,21 +3,35 @@ import {
   getGlobalForgeaxNative,
   type NativeExtensionRegistry,
 } from '@forgeax/engine-native-runtime/cabi';
-import { decodeTangentFrame32Word } from '../pipeline/standard-material-contract.js';
+import { decodeTangentFrame32Word } from '@forgeax/engine-shader/kernel-srp';
+
 // Opt-in Node-API native Rust wgpu 30 dedicated OS render thread backend for @forgeax/engine-render-kernel.
 // Keeps the main `@forgeax/engine-render-kernel` entrypoint 100% browser-portable while enabling
 // off-main-thread culling, pass planning, and native Metal/DX12/Vulkan command encoding in Node hosts.
 
+import type { KernelStandardRendererOptions } from '@forgeax/engine-shader/kernel-srp';
+import {
+  kernelMat4Invert,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Ortho,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+  packKernelSkinnedMeshChannels,
+} from '@forgeax/engine-shader/kernel-srp';
 import { FrameRecorder } from '../command-stream.js';
 import type {
   FrameSubmitReceipt,
+  KernelAssetApi,
   KernelBackendKind,
   KernelCullParams,
   KernelCullSummary,
   KernelMeshDesc,
   KernelMeshVertexStreamDesc,
   KernelOwnedAssetApi,
+  PendingFrameSubmission,
 } from '../contract.js';
+import { pendingFrameSubmission, TEXTURE_FORMAT_R64_UINT } from '../contract.js';
 import { isByteDynamicSource } from '../dynamic-texture.js';
 import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
 import type {
@@ -29,17 +43,7 @@ import type {
   ShaderProgramId,
   TextureId,
 } from '../handles.js';
-import {
-  kernelMat4Invert,
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Ortho,
-  kernelMat4Perspective,
-  packKernelMeshChannels,
-  packKernelSkinnedMeshChannels,
-} from '../pipeline/math.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
-import type { KernelStandardRendererOptions } from '../pipeline/types.js';
 import { SceneDeltaWriter } from '../scene-delta.js';
 import type { NativeVideoDecoder } from './video.js';
 import type { NativeDrawableSize } from './viewport.js';
@@ -161,9 +165,9 @@ export interface NativeRhiCaptureOptions {
   readonly frames?: number;
   /** Optional output `.rhitape` path written atomically on the native worker without copying raw tape bytes to JS. */
   readonly outputPath?: string;
-  /** Maximum byte size for any single snapshotted pre-capture resource (default: 64 MiB). */
+  /** Maximum byte size for any single snapshotted pre-capture resource (default: 128 MiB). */
   readonly maxResourceBytes?: number;
-  /** Total pre-capture snapshot byte budget across all live resources (default: 256 MiB). */
+  /** Total pre-capture snapshot byte budget across all retained resources (default: 2 GiB). */
   readonly byteBudget?: number;
   /** Blob compression policy (`'auto'` | `'gzip'` | `'none'`, default: `'auto'`). */
   readonly compression?: 'auto' | 'gzip' | 'none';
@@ -426,13 +430,18 @@ export interface NativeThreadStats {
   readonly surfaceFormat?: string;
   readonly adapterName: string;
   readonly backendName: string;
+  readonly adapterDriver?: string;
+  readonly adapterDriverInfo?: string;
   readonly textureCompressionBc?: boolean;
   readonly textureCompressionEtc2?: boolean;
   readonly textureCompressionAstc?: boolean;
   readonly timestampQuery?: boolean;
   readonly timestampPeriodNs?: number;
+  readonly peakMeshRetiringBytes?: number;
   readonly maxTextureArrayLayers?: number;
   readonly rayQuery?: boolean;
+  readonly shaderF16?: boolean;
+  readonly textureAtomic64?: boolean;
   readonly maxBlasPrimitiveCount?: number;
   readonly maxBlasGeometryCount?: number;
   readonly maxTlasInstanceCount?: number;
@@ -455,6 +464,7 @@ export interface NativeAddonHandle {
   setFullscreen?(fullscreen: boolean): boolean;
   setImeArea(area?: number[] | null): number;
   createMesh(descJson: string, vertexBytes: Uint8Array, indexBytes?: Uint8Array): number;
+  setMeshExternalVertexBuffer(id: number, bufferId: number): void;
   updateMeshVertices?(id: number, vertexBytes: Uint8Array): void;
   updateMeshIndices?(id: number, indexBytes: Uint8Array, byteOffset?: number): void;
   updateMeshSubmeshes?(id: number, submeshesJson: string): void;
@@ -468,11 +478,21 @@ export interface NativeAddonHandle {
     width: number,
     height: number,
     bytes: Uint8Array,
+    asyncUpload?: boolean,
   ): boolean;
+  uploadDynamicTextureAsync?(
+    id: number,
+    revision: number,
+    width: number,
+    height: number,
+    bytes: Uint8Array,
+  ): void;
   destroyDynamicTexture(id: number): void;
   createBuffer(descJson: string, initialBytes?: Uint8Array): number;
   writeBuffer(id: number, offset: number, bytes: Uint8Array): void;
   destroyBuffer(id: number): void;
+  beginReadBuffer?(id: number, size: number): number;
+  pollReadBuffer?(ticketId: number): Uint8Array;
   createSampler(descJson: string): number;
   destroySampler(id: number): void;
   registerShaderProgram(descJson: string): number;
@@ -489,6 +509,8 @@ export interface NativeAddonHandle {
   supportsCompute?(): boolean;
   supportsScene4Bgl?(): boolean;
   supportsSplitVertexStreams?(): boolean;
+  supportsPrimitiveIndex?(): boolean;
+  deviceLimits?(): number[];
   supportsForwardExtras?(): boolean;
   supportsExtendedLighting?(): boolean;
   commitSceneDelta(bytes: Uint8Array): number;
@@ -504,6 +526,15 @@ export interface NativeAddonHandle {
     inputCmds: Uint32Array,
     uniformBytes: Uint8Array,
   ): Omit<NativeFrameReceipt, 'status'>;
+  enqueueFrame?(
+    frameId: number,
+    width: number,
+    height: number,
+    cullsBytes: Uint8Array,
+    inputCmds: Uint32Array,
+    uniformBytes: Uint8Array,
+  ): void;
+  finishFrame?(wait: boolean): Omit<NativeFrameReceipt, 'status'> | undefined;
   submitPipelinedFrameAsync(
     frameId: number,
     width: number,
@@ -1051,6 +1082,8 @@ export interface CreateNativeRenderKernelOptions {
   readonly maxInFlight?: number;
   /** Optional native OS window for direct zero-copy `wgpu::Surface` presentation via `SURFACE_SWAPCHAIN_HANDLE`. */
   readonly window?: NativeWindowOptions;
+  /** Allow the display consumer to join the render thread at the next draw. */
+  readonly queueDisplaySubmission?: boolean;
   /** Optional explicit path to a prebuilt/relocated `forgeax-native.<platform>-<arch>.node` binary. */
   readonly addonPath?: string;
 }
@@ -1061,7 +1094,13 @@ export interface NativeFrameReceipt extends FrameSubmitReceipt {
   readonly encodeSubmitUs: number;
 }
 
-export interface NativeKernelAssetApi extends KernelOwnedAssetApi {}
+export interface NativeKernelAssetApi extends KernelOwnedAssetApi {
+  setMeshExternalVertexBuffer(
+    id: MeshId,
+    bufferId: BufferId | undefined,
+  ): Result<void, KernelError>;
+  getSceneRowToObjectId?(): ArrayLike<number>;
+}
 
 interface NativeCanvasFrame {
   readonly id: TextureId;
@@ -1080,6 +1119,119 @@ export interface NativeOffscreenCanvasTarget {
  * Accepts the exact same binary SceneDelta (`FXK1`) and FrameRecorder bytecode as TS/WASM kernels
  * and adds non-blocking `submitPipelinedFrameAsync` to keep JS main-thread render overhead near zero.
  */
+function applyMirroredUpserts(
+  dv: DataView,
+  cursor: number,
+  count: number,
+  objectIds: number[],
+  objectToRow: Map<number, number>,
+): void {
+  for (let i = 0; i < count; i++) {
+    const oid = dv.getUint32(cursor + i * 56, true);
+    if (oid !== 0 && !objectToRow.has(oid)) {
+      objectToRow.set(oid, objectIds.length);
+      objectIds.push(oid);
+    }
+  }
+}
+
+function applyMirroredRemovals(
+  dv: DataView,
+  cursor: number,
+  count: number,
+  objectIds: number[],
+  objectToRow: Map<number, number>,
+): void {
+  for (let i = 0; i < count; i++) {
+    const oid = dv.getUint32(cursor + i * 4, true);
+    const row = objectToRow.get(oid);
+    if (row === undefined) continue;
+    objectToRow.delete(oid);
+    const lastIdx = objectIds.length - 1;
+    if (row !== lastIdx) {
+      const movedId = objectIds[lastIdx] as number;
+      objectIds[row] = movedId;
+      objectToRow.set(movedId, row);
+    }
+    objectIds.pop();
+  }
+}
+
+const FIXED_OP_STRIDES: Readonly<Record<number, number>> = {
+  3: 68,
+  5: 36,
+  8: 96,
+  11: 4,
+};
+
+function advanceSceneDeltaOpCursor(
+  dv: DataView,
+  cursor: number,
+  end: number,
+  opCode: number,
+  countOrLen: number,
+  objectIds: number[],
+  objectToRow: Map<number, number>,
+): number {
+  if (opCode === 0x01) {
+    const needed = countOrLen * 56;
+    if (cursor + needed > end) return -1;
+    applyMirroredUpserts(dv, cursor, countOrLen, objectIds, objectToRow);
+    return cursor + needed;
+  }
+  if (opCode === 0x02) {
+    const needed = countOrLen * 4;
+    if (cursor + needed > end) return -1;
+    applyMirroredRemovals(dv, cursor, countOrLen, objectIds, objectToRow);
+    return cursor + needed;
+  }
+  if (opCode === 0x06) {
+    if (cursor + 8 > end) return -1;
+    const byteLen = dv.getUint32(cursor + 4, true) >>> 16;
+    return cursor + 8 + ((byteLen + 3) & ~3);
+  }
+  if (opCode === 0x09) return cursor + 64;
+  if (opCode === 0x04 || opCode === 0x07 || opCode === 0x0a) {
+    return cursor + ((countOrLen + 3) & ~3);
+  }
+  const stride = FIXED_OP_STRIDES[opCode];
+  return stride === undefined ? -1 : cursor + countOrLen * stride;
+}
+
+function mirrorSceneDeltaObjectRows(
+  bytes: Uint8Array,
+  objectIds: number[],
+  objectToRow: Map<number, number>,
+): void {
+  if (bytes.byteLength < 64 || (bytes.byteLength & 3) !== 0) return;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, true) !== 0x4658_4b31 || dv.getUint32(4, true) !== 2) return;
+  const flags = dv.getUint32(20, true);
+  const opCount = dv.getUint32(24, true);
+  const end = 64 + dv.getUint32(28, true);
+  if (end > bytes.byteLength) return;
+  if ((flags & 0x5) !== 0) {
+    objectIds.length = 0;
+    objectToRow.clear();
+  }
+  let cursor = 64;
+  for (let op = 0; op < opCount; op++) {
+    if (cursor + 8 > end) return;
+    const opCode = dv.getUint32(cursor, true) & 0xffff;
+    const countOrLen = dv.getUint32(cursor + 4, true);
+    cursor = advanceSceneDeltaOpCursor(
+      dv,
+      cursor + 8,
+      end,
+      opCode,
+      countOrLen,
+      objectIds,
+      objectToRow,
+    );
+    if (cursor < 0 || cursor > end) return;
+  }
+}
+
 export class NativeRenderKernel {
   readonly backendKind: KernelBackendKind = 'rust-wgpu-native';
   readonly mode = 'native' as const;
@@ -1087,16 +1239,28 @@ export class NativeRenderKernel {
   readonly supportsScene4Bgl: boolean;
   readonly supportsForwardExtras: boolean;
   readonly supportsExtendedLighting: boolean;
-  private sceneAccelSupported: boolean;
+  private sceneAccelSupported = false;
+  private deviceCaps = { textureAtomic64: false };
+  private specializeOpaquePbr = false;
+  private enabledShaderF16 = false;
+  get supportsShaderF16(): boolean {
+    return this.enabledShaderF16;
+  }
   readonly version: string;
   readonly assets: NativeKernelAssetApi;
 
   private readonly handle: NativeAddonHandle;
   private readonly deltaWriter = new SceneDeltaWriter();
+  private readonly sceneRowObjectIds: number[] = [];
+  private readonly sceneObjectToRow = new Map<number, number>();
   private readonly recorder = new FrameRecorder();
   private readonly camScratch = new Float32Array(3);
   private readonly trimListeners = new Set<() => void>();
   private trimmingPool = false;
+  readonly enqueueFrame?: (
+    recorder: FrameRecorder,
+    culls: readonly KernelCullParams[],
+  ) => Result<PendingFrameSubmission, KernelError>;
   private pendingFrameId = 0;
   private pendingWidth = 1;
   private pendingHeight = 1;
@@ -1111,6 +1275,7 @@ export class NativeRenderKernel {
     maxInFlight = 2,
     window?: NativeWindowOptions,
     handle?: NativeAddonHandle,
+    queueDisplaySubmission = false,
   ) {
     this.version = addon.nativeKernelVersion();
     this.handle =
@@ -1119,11 +1284,47 @@ export class NativeRenderKernel {
         maxInFlight,
         window !== undefined ? JSON.stringify(window) : null,
       );
+    const enqueue = this.handle.enqueueFrame?.bind(this.handle);
+    const finish = this.handle.finishFrame?.bind(this.handle);
+    if (queueDisplaySubmission && window && enqueue && finish) {
+      this.enqueueFrame = (recorder, culls) => {
+        const queued = this.wrap('enqueueFrame', () =>
+          enqueue(
+            this.pendingFrameId,
+            this.pendingWidth,
+            this.pendingHeight,
+            packPipelinedCullsBinary(culls, this.cullBinaryScratch),
+            recorder.commandSlice,
+            recorder.uniformDataSlice,
+          ),
+        );
+        if (!queued.ok) return queued;
+        const expected = this.pendingFrameId;
+        return ok(
+          pendingFrameSubmission((wait) => {
+            const receipt = this.wrap('finishFrame', () => {
+              const value = finish(wait);
+              if (value === undefined) {
+                if (wait) throw new Error('Native frame join returned no receipt');
+                return undefined;
+              }
+              if (value.frameId !== expected) throw new Error('Native frame receipt mismatch');
+              return this.frameReceipt(value);
+            });
+            if (!receipt.ok || receipt.value !== undefined) {
+              if (this.pendingRhiCaptures.size > 0) this.pollPendingRhiCaptures();
+            }
+            if (!receipt.ok) return receipt;
+            return receipt.value === undefined ? undefined : ok(receipt.value);
+          }),
+        );
+      };
+    }
     this.supportsScene4Bgl = this.handle.supportsScene4Bgl?.() ?? true;
     this.supportsCompute = this.handle.supportsCompute?.() ?? this.supportsScene4Bgl;
     this.supportsForwardExtras = this.handle.supportsForwardExtras?.() ?? this.supportsScene4Bgl;
     this.supportsExtendedLighting = this.handle.supportsExtendedLighting?.() ?? false;
-    this.sceneAccelSupported = this.readNativeSceneAccelSupport();
+    this.refreshNativeCapabilities();
     const updateMeshVertices = this.handle.updateMeshVertices?.bind(this.handle);
     const updateMeshIndices = this.handle.updateMeshIndices?.bind(this.handle);
     const updateMeshSubmeshes = this.handle.updateMeshSubmeshes?.bind(this.handle);
@@ -1147,6 +1348,10 @@ export class NativeRenderKernel {
             ) as MeshId,
         );
       },
+      setMeshExternalVertexBuffer: (id, bufferId) =>
+        this.wrap('setMeshExternalVertexBuffer', () =>
+          this.handle.setMeshExternalVertexBuffer(id, bufferId ?? 0),
+        ),
       ...(updateMeshVertices === undefined
         ? {}
         : {
@@ -1169,11 +1374,20 @@ export class NativeRenderKernel {
           }),
       destroyMesh: (id) => this.wrap('destroyMesh', () => this.handle.destroyMesh(id)),
       nativeEnvPrefilter: true,
-      createTexture: (desc, initialBytes) =>
-        this.wrap(
+      createTexture: (desc, initialBytes) => {
+        if (desc.format === TEXTURE_FORMAT_R64_UINT && !this.supportsTextureAtomic64) {
+          return kernelErr(
+            'kernel-capability-unsupported',
+            'NativeRenderKernel.createTexture',
+            'atomic r64uint storage',
+            'the active device did not negotiate 64-bit image atomics',
+          );
+        }
+        return this.wrap(
           'createTexture',
           () => this.handle.createTexture(JSON.stringify(desc), initialBytes) as TextureId,
-        ),
+        );
+      },
       destroyTexture: (id) => this.wrap('destroyTexture', () => this.handle.destroyTexture(id)),
       createDynamicTexture: (desc) =>
         this.wrap(
@@ -1199,6 +1413,24 @@ export class NativeRenderKernel {
           this.handle.uploadDynamicTexture(id, revision, width, height, source),
         );
       },
+      uploadDynamicTextureAsync: (id, revision, width, height, source) => {
+        if (!isByteDynamicSource(source)) {
+          return kernelErr(
+            'kernel-backend-runtime-error',
+            'NativeRenderKernel.uploadDynamicTextureAsync',
+            'Uint8Array / ArrayBufferView byte source',
+            'native wgpu thread requires raw pixel bytes rather than DOM canvas/video sources',
+            id,
+          );
+        }
+        return this.wrap('uploadDynamicTextureAsync', () => {
+          if (typeof this.handle.uploadDynamicTextureAsync === 'function') {
+            this.handle.uploadDynamicTextureAsync(id, revision, width, height, source);
+          } else {
+            this.handle.uploadDynamicTexture(id, revision, width, height, source, true);
+          }
+        });
+      },
       destroyDynamicTexture: (id) =>
         this.wrap('destroyDynamicTexture', () => this.handle.destroyDynamicTexture(id)),
       createBuffer: (desc, initialBytes) =>
@@ -1209,6 +1441,24 @@ export class NativeRenderKernel {
       writeBuffer: (id, offset, bytes) =>
         this.wrap('writeBuffer', () => this.handle.writeBuffer(id, offset, bytes)),
       destroyBuffer: (id) => this.wrap('destroyBuffer', () => this.handle.destroyBuffer(id)),
+      beginReadBuffer: (id, size) => {
+        if (typeof this.handle.beginReadBuffer !== 'function') return undefined;
+        try {
+          return this.handle.beginReadBuffer(id, size);
+        } catch {
+          return undefined;
+        }
+      },
+      pollReadBuffer: (ticketId) => {
+        if (typeof this.handle.pollReadBuffer !== 'function') return undefined;
+        try {
+          const buf = this.handle.pollReadBuffer(ticketId);
+          if (buf.byteLength === 0) return undefined;
+          return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        } catch {
+          return undefined;
+        }
+      },
       createSampler: (desc) =>
         this.wrap(
           'createSampler',
@@ -1216,6 +1466,19 @@ export class NativeRenderKernel {
         ),
       destroySampler: (id) => this.wrap('destroySampler', () => this.handle.destroySampler(id)),
       registerShaderProgram: (desc) => {
+        if (
+          !this.supportsTextureAtomic64 &&
+          desc.bindGroupLayouts?.some((group) =>
+            group.some((entry) => entry.storageTexture?.access === 'atomic'),
+          )
+        ) {
+          return kernelErr(
+            'kernel-capability-unsupported',
+            'NativeRenderKernel.registerShaderProgram',
+            'atomic r64uint storage',
+            'the active device did not negotiate 64-bit image atomics',
+          );
+        }
         const { vertexStreamMask: _nativeStreamMask, ...nativeDesc } = desc;
         const effectiveDesc =
           this.assets.supportsSplitVertexStreams && _nativeStreamMask !== undefined
@@ -1245,6 +1508,7 @@ export class NativeRenderKernel {
               this.wrap('updateMaterialParams', () => updateMaterialParams(id, paramBytes)),
           }),
       destroyMaterial: (id) => this.wrap('destroyMaterial', () => this.handle.destroyMaterial(id)),
+      getSceneRowToObjectId: () => this.sceneRowObjectIds,
       ...(setSkinJoints === undefined
         ? {}
         : {
@@ -1286,7 +1550,12 @@ export class NativeRenderKernel {
   }
 
   commitSceneDelta(writer: SceneDeltaWriter): Result<number, KernelError> {
-    return this.wrap('commitSceneDelta', () => this.handle.commitSceneDelta(writer.finish()));
+    const bytes = writer.finish();
+    const res = this.wrap('commitSceneDelta', () => this.handle.commitSceneDelta(bytes));
+    if (res.ok) {
+      mirrorSceneDeltaObjectRows(bytes, this.sceneRowObjectIds, this.sceneObjectToRow);
+    }
+    return res;
   }
 
   beginFrame(
@@ -1321,31 +1590,35 @@ export class NativeRenderKernel {
     );
   }
 
+  private frameReceipt(r: Omit<NativeFrameReceipt, 'status'>): NativeFrameReceipt {
+    return {
+      frameId: r.frameId,
+      sceneRevision: r.sceneRevision,
+      status: r.pendingPipelineCount > 0 ? 'pending-pipelines' : 'ready',
+      submittedPassCount: r.submittedPassCount,
+      mergedPassCount: r.mergedPassCount,
+      submittedDrawCount: r.submittedDrawCount,
+      submittedSceneDrawCount: r.submittedSceneDrawCount,
+      submittedTriangleCount: r.submittedTriangleCount,
+      submittedIndirectCount: r.submittedIndirectCount,
+      pendingPipelineCount: r.pendingPipelineCount,
+      firstMissingObjectId: r.firstMissingObjectId,
+      firstMissingSubmesh: r.firstMissingSubmesh,
+      poolTextureCount: r.poolTextureCount,
+      poolAllocations: r.poolAllocations,
+      poolReuses: r.poolReuses,
+      executedPasses: r.executedPasses,
+      planUs: r.planUs,
+      encodeSubmitUs: r.encodeSubmitUs,
+      resolvedPhysicalCommands: r.resolvedPhysicalCommands,
+      submittedBitmap: r.submittedBitmap,
+    };
+  }
+
   submitFrame(recorder: FrameRecorder): Result<NativeFrameReceipt, KernelError> {
     const submitted = this.wrap<NativeFrameReceipt>('submitFrame', () => {
       const r = this.handle.submitFrameSync(recorder.commandSlice, recorder.uniformDataSlice);
-      return {
-        frameId: r.frameId,
-        sceneRevision: r.sceneRevision,
-        status: r.pendingPipelineCount > 0 ? 'pending-pipelines' : 'ready',
-        submittedPassCount: r.submittedPassCount,
-        mergedPassCount: r.mergedPassCount,
-        submittedDrawCount: r.submittedDrawCount,
-        submittedSceneDrawCount: r.submittedSceneDrawCount,
-        submittedTriangleCount: r.submittedTriangleCount,
-        submittedIndirectCount: r.submittedIndirectCount,
-        pendingPipelineCount: r.pendingPipelineCount,
-        firstMissingObjectId: r.firstMissingObjectId,
-        firstMissingSubmesh: r.firstMissingSubmesh,
-        poolTextureCount: r.poolTextureCount,
-        poolAllocations: r.poolAllocations,
-        poolReuses: r.poolReuses,
-        executedPasses: r.executedPasses,
-        planUs: r.planUs,
-        encodeSubmitUs: r.encodeSubmitUs,
-        resolvedPhysicalCommands: r.resolvedPhysicalCommands,
-        submittedBitmap: r.submittedBitmap,
-      };
+      return this.frameReceipt(r);
     });
     if (this.pendingRhiCaptures.size > 0) {
       this.pollPendingRhiCaptures();
@@ -1525,18 +1798,49 @@ export class NativeRenderKernel {
     return this.sceneAccelSupported;
   }
 
-  private readNativeSceneAccelSupport(): boolean {
+  get hasSceneReflectionBindings(): boolean | undefined {
+    // Native currently binds the empty capture resources. If publication is
+    // added, keep the full path until the binding owner reports its live IDs.
+    const assets: Partial<KernelAssetApi> = this.assets;
+    return assets.sceneLighting?.setReflectionProbes ||
+      assets.setReflectionProbes ||
+      assets.setScenePlanarReflection ||
+      'setScenePlanarReflection' in this
+      ? undefined
+      : false;
+  }
+
+  get supportsTextureAtomic64(): boolean {
+    return this.deviceCaps.textureAtomic64;
+  }
+
+  get prefersSpecializedOpaquePbr(): boolean {
+    return this.specializeOpaquePbr;
+  }
+
+  private refreshNativeCapabilities(): void {
     try {
-      return this.handle.stats?.()?.rayQuery === true;
+      const stats = this.handle.stats?.();
+      this.sceneAccelSupported = stats?.rayQuery === true;
+      this.enabledShaderF16 = stats?.shaderF16 === true;
+      this.deviceCaps.textureAtomic64 = stats?.textureAtomic64 === true;
+      // The smaller fragment program is profitable on native Vulkan. Keep
+      // the shared program on other backends until they show a net benefit.
+      this.specializeOpaquePbr = this.supportsScene4Bgl && stats?.backendName === 'Vulkan';
     } catch {
-      return false;
+      this.sceneAccelSupported = false;
+      this.deviceCaps.textureAtomic64 = false;
+      this.specializeOpaquePbr = false;
+      this.enabledShaderF16 = false;
     }
   }
 
   recoverDevice(): Result<number, KernelError> {
     const res = this.wrap('recoverDevice', () => this.handle.recoverDevice());
     if (res.ok) {
-      this.sceneAccelSupported = this.readNativeSceneAccelSupport();
+      this.sceneRowObjectIds.length = 0;
+      this.sceneObjectToRow.clear();
+      this.refreshNativeCapabilities();
     }
     return res;
   }
@@ -1624,6 +1928,51 @@ export class NativeRenderKernel {
     return this.wrap('getThreadStats', () => this.handle.stats());
   }
 
+  supportsPrimitiveIndex(): boolean {
+    try {
+      return this.handle.supportsPrimitiveIndex?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  deviceLimits(): Readonly<Record<string, number>> | undefined {
+    try {
+      const values = this.handle.deviceLimits?.();
+      if (!Array.isArray(values) || values.length === 0) return undefined;
+      const names = [
+        'maxTextureDimension2D',
+        'maxTextureArrayLayers',
+        'maxSampledTexturesPerShaderStage',
+        'maxSamplersPerShaderStage',
+        'maxUniformBuffersPerShaderStage',
+        'maxStorageBuffersPerShaderStage',
+        'maxBindGroups',
+        'maxVertexAttributes',
+        'maxColorAttachments',
+        'maxColorAttachmentBytesPerSample',
+        'maxStorageTexturesPerShaderStage',
+        'maxComputeWorkgroupsPerDimension',
+        'maxStorageBufferBindingSize',
+        'maxBufferSize',
+      ] as const;
+      const limits: Record<string, number> = {};
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        const value = values[i];
+        if (name !== undefined && typeof value === 'number') limits[name] = value;
+      }
+      return limits;
+    } catch {
+      return undefined;
+    }
+  }
+
+  peakMeshRetiringBytes(): number | undefined {
+    const s = this.getThreadStats();
+    return s.ok ? (s.value.peakMeshRetiringBytes ?? 0) : undefined;
+  }
+
   setPassLabels(labels: readonly string[]): void {
     try {
       this.handle.setPassLabels?.(labels);
@@ -1661,6 +2010,8 @@ export class NativeRenderKernel {
       undefined,
       this.handle.createOffscreen(),
     );
+    // Only the device owner recovers. Child kernels keep using its negotiated capabilities.
+    offscreen.deviceCaps = this.deviceCaps;
     let sourceId: TextureId | undefined;
     let imported: NativeCanvasFrame | null = null;
     let disposed = false;
@@ -1730,7 +2081,15 @@ export function createNativeRenderKernel(
   const addonRes = loadNativeAddon(options?.addonPath);
   if (!addonRes.ok) return addonRes;
   try {
-    return ok(new NativeRenderKernel(addonRes.value, options?.maxInFlight ?? 2, options?.window));
+    return ok(
+      new NativeRenderKernel(
+        addonRes.value,
+        options?.maxInFlight ?? 2,
+        options?.window,
+        undefined,
+        options?.queueDisplaySubmission,
+      ),
+    );
   } catch (error) {
     return kernelErr(
       'kernel-capability-unsupported',
@@ -1811,7 +2170,6 @@ export function createNativeStandardSceneRenderer(
   });
 }
 
-export type { KernelError } from '../errors.js';
 export type {
   KernelResourceKey,
   KernelStandardBloomInput,
@@ -1832,7 +2190,8 @@ export type {
   KernelStandardSubmeshInput,
   KernelStandardTextureInput,
   KernelStandardWitnessFrameResult,
-} from '../pipeline/types.js';
+} from '@forgeax/engine-shader/kernel-srp';
+export type { KernelError } from '../errors.js';
 export {
   KernelStandardSceneRenderer,
   kernelMat4Invert,

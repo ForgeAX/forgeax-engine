@@ -4,8 +4,8 @@ import { GlyphText } from '@forgeax/engine/render/authoring';
 import { Transform } from '@forgeax/engine/scene';
 import type { SamplerAsset } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';
+import { spawnOrthoCamera } from './_shared/ortho-view';
 import { buildSdfFont } from './_shared/sdf-font';
-import { spawnOrthoCamera } from './_shared/sprite';
 
 const ATLAS_GUID = '019f2d10-0000-7000-8000-00000000a701';
 const SAMPLER_GUID = '019f2d10-0000-7000-8000-00000000a702';

@@ -16,7 +16,6 @@ const output = resolve(process.env.FORGEAX_TEMPLATE_MATRIX_DIR ?? resolve(root, 
 const cases = [
   { slug: 'game-capability-lab', game: 'game-default', visible: true },
   { slug: 'game-3d', game: 'game-3d', visible: true },
-  { slug: 'brotato-3d', game: 'brotato-3d', visible: true },
   { slug: 'empty', game: 'empty', visible: false },
 ];
 const selected = process.env.FORGEAX_TEMPLATE_MATRIX_CASES?.split(',').filter(Boolean);

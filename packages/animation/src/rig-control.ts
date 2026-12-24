@@ -54,10 +54,7 @@ interface SlotColumns {
   loops: number[];
 }
 
-function readColumns(
-  world: World,
-  rig: RigState,
-): Result<{ columns: SlotColumns; graph: number }, ControlError> {
+function readColumns(world: World, rig: RigState): Result<SlotColumns, ControlError> {
   const player = world.get(rig.player, AnimationPlayer);
   if (!player.ok) return err(invalid('the rig player has no AnimationPlayer', rig.player));
   const ap = player.value;
@@ -67,16 +64,13 @@ function readColumns(
       values.length === count ? (values[i] ?? fallback) : fallback,
     );
   return ok({
-    graph: ap.graph as unknown as number,
-    columns: {
-      clips: Array.from(ap.clips as ArrayLike<number>),
-      times: Array.from(ap.times),
-      weights: Array.from(ap.weights),
-      speeds: Array.from(ap.speeds),
-      masks: column(ap.masks as ArrayLike<number>, 0),
-      layers: column(ap.layers, 0),
-      loops: column(ap.loops, ap.looping ? 1 : 0),
-    },
+    clips: Array.from(ap.clips as ArrayLike<number>),
+    times: Array.from(ap.times),
+    weights: Array.from(ap.weights),
+    speeds: Array.from(ap.speeds),
+    masks: column(ap.masks as ArrayLike<number>, 0),
+    layers: column(ap.layers, 0),
+    loops: column(ap.loops, ap.looping ? 1 : 0),
   });
 }
 
@@ -124,9 +118,7 @@ export function playOnRig(
   if ((rig.layerPriority[layer] as number) > priority) return ok(false);
   const read = readColumns(world, rig);
   if (!read.ok) return read;
-  if (read.value.graph !== 0)
-    return err(invalid('rig actions drive direct playback; clear the graph first', rig.player));
-  const columns = read.value.columns;
+  const columns = read.value;
   removeLayer(columns, layer);
   columns.clips.push(clip as unknown as number);
   columns.times.push(options.time ?? 0);
@@ -155,8 +147,8 @@ export function stopOnRig(
   if (durationError !== undefined) return err(durationError);
   const read = readColumns(world, rig);
   if (!read.ok) return read;
-  removeLayer(read.value.columns, layer);
-  writeColumns(world, rig.player, read.value.columns);
+  removeLayer(read.value, layer);
+  writeColumns(world, rig.player, read.value);
   rig.layerPriority[layer] = Number.NEGATIVE_INFINITY;
   rig.transition(duration);
   return ok(undefined);

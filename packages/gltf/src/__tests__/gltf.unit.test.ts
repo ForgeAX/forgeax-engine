@@ -2013,16 +2013,12 @@ function unwrapReimport(result: ReturnType<typeof reimportReuseMeta>) {
       const mat = produced.find((p) => p.guid === MAT_GUID);
       expect(mat).toBeDefined();
       const parentRefs = mat?.refs.filter((r) => r.sourceField?.fieldName === 'parent');
-      expect(parentRefs?.map((ref) => ref.guid)).toEqual(['019e2cc6-0c86-79da-aa76-b0984c86d4ff']);
+      expect(parentRefs).toEqual([]);
       expect(mat?.payload).toMatchObject({
         kind: 'material',
-        parent: '019e2cc6-0c86-79da-aa76-b0984c86d4ff',
+        colorSpace: 'linear',
       });
-      expect(Object.keys((mat?.payload ?? {}) as Record<string, unknown>).sort()).toEqual([
-        'kind',
-        'parent',
-        'values',
-      ]);
+      expect((mat?.payload as Record<string, unknown>).parent).toBeUndefined();
     });
 
     it('(e) material refs texture edges: sourceField.componentName="<material>" and fieldName is texture slot', async () => {

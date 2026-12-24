@@ -42,7 +42,6 @@ export function sampleIronBallEntry(
     positionM: dynamics.positionM,
     timeSeconds: clock.simulationTimeSeconds,
     expectedBodyGeneration: body.sceneGeneration,
-    nativePhysics: { completedStep: clock.completedStep, timeSeconds: clock.simulationTimeSeconds },
     flags:
       WaterQueryFlags.ComputeLocation |
       WaterQueryFlags.ComputeNormal |

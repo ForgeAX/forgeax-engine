@@ -10,43 +10,45 @@ function heightfield(
   skip: (x: number, y: number) => boolean = () => false,
 ): Model {
   const m = model();
-  const mesh = m.editMesh;
-  const ids: number[] = [];
-  for (let j = 0; j <= n; j++) {
-    for (let i = 0; i <= n; i++) {
-      const x = -0.5 + i / n;
-      const y = -0.5 + j / n;
-      ids.push(mesh.addVertex(x, y, f(x, y)));
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const ids: number[] = [];
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const x = -0.5 + i / n;
+        const y = -0.5 + j / n;
+        ids.push(mesh.addVertex(x, y, f(x, y)));
+      }
     }
-  }
-  for (let j = 0; j < n; j++) {
-    for (let i = 0; i < n; i++) {
-      if (skip(-0.5 + (i + 0.5) / n, -0.5 + (j + 0.5) / n)) continue;
-      const a = ids[j * (n + 1) + i] as number;
-      const b = ids[j * (n + 1) + i + 1] as number;
-      const c = ids[(j + 1) * (n + 1) + i + 1] as number;
-      const d = ids[(j + 1) * (n + 1) + i] as number;
-      mesh.addFace([a, b, c]);
-      mesh.addFace([a, c, d]);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        if (skip(-0.5 + (i + 0.5) / n, -0.5 + (j + 0.5) / n)) continue;
+        const a = ids[j * (n + 1) + i] as number;
+        const b = ids[j * (n + 1) + i + 1] as number;
+        const c = ids[(j + 1) * (n + 1) + i + 1] as number;
+        const d = ids[(j + 1) * (n + 1) + i] as number;
+        mesh.addFace([a, b, c]);
+        mesh.addFace([a, c, d]);
+      }
     }
-  }
+  });
   return m;
 }
 
 function plate(): Model {
   const m = model();
-  const mesh = m.editMesh;
-  const f = mesh.addFace([
-    mesh.addVertex(-0.5, -0.5, 0),
-    mesh.addVertex(0.5, -0.5, 0),
-    mesh.addVertex(0.5, 0.5, 0),
-    mesh.addVertex(-0.5, 0.5, 0),
-  ]);
-  if (!f.ok) throw new Error('plate');
-  for (const h of mesh.faceHalves(f.value)) {
-    const p = mesh.position(mesh.hVert[h] as number);
-    mesh.setCorner('uv0', h, [(p[0] as number) + 0.5, (p[1] as number) + 0.5]);
-  }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const f = mesh.addFace([
+      mesh.addVertex(-0.5, -0.5, 0),
+      mesh.addVertex(0.5, -0.5, 0),
+      mesh.addVertex(0.5, 0.5, 0),
+      mesh.addVertex(-0.5, 0.5, 0),
+    ]);
+    if (!f.ok) throw new Error('plate');
+    for (const h of mesh.faceHalves(f.value)) {
+      const p = mesh.position(mesh.hVert[h] as number);
+      mesh.setCorner('uv0', h, [(p[0] as number) + 0.5, (p[1] as number) + 0.5]);
+    }
+  });
   return m;
 }
 
@@ -63,7 +65,6 @@ function bake(detail: Model, cage: { offset: number; maxRay: number }) {
   if (!r.ok) throw new Error(`${r.error.code} ${r.error.message}`);
   const g = r.value.provenance.groups[0];
   return {
-    pass: r.value.pass,
     issues: r.value.issues.map((i) => i.code),
     clusters: g?.missClusters ?? [],
     samples: g?.samples,
@@ -81,7 +82,6 @@ describe('bake nearest-point fallback is reported as ray-miss clusters (M-B2)', 
     );
     expect(out.nearest ?? 0).toBeGreaterThan(0);
     expect(out.issues.some((c) => c === 'ray-miss' || c === 'cage-clip')).toBe(true);
-    expect(out.pass).toBe(false);
     expect(out.clusters).toHaveLength(1);
     expect(out.clusters[0]?.samples).toBe(out.nearest);
   });
@@ -97,7 +97,6 @@ describe('bake nearest-point fallback is reported as ray-miss clusters (M-B2)', 
     );
     expect(out.nearest ?? 0).toBeGreaterThan(0);
     expect(out.issues.some((c) => c === 'ray-miss' || c === 'cage-clip')).toBe(true);
-    expect(out.pass).toBe(false);
     expect(out.clusters).toHaveLength(1);
     const box = out.clusters[0]?.bounds;
     expect(Math.abs((box?.min[0] ?? 1) + (box?.max[0] ?? 1))).toBeLessThan(0.03);

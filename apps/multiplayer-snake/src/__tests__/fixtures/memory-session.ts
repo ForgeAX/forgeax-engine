@@ -1,67 +1,67 @@
-import { World } from '@forgeax/engine-ecs';
-import {
-  createMemoryEndpointPair,
-  createReplicaCoordinator,
-  type EndpointEvent,
-  type NetEndpoint,
-  NetSession,
-  NetSessionResource,
-  type PeerId,
-} from '@forgeax/engine-net';
-import { ok } from '@forgeax/engine-types';
+import type { World } from '@forgeax/engine-ecs';
 import { createServerWorld } from '../../server';
 import { encodeCommand, type SnakeCommand } from '../../shared/commands';
-import { snakeProfile } from '../../shared/components';
+import { SnakeAuthorityResource, SnakeClientSession } from '../../shared/session';
+import {
+  createMemorySocketPair,
+  type SnakeServerEvent,
+  type SnakeServerTransport,
+  type SnakeSocket,
+} from '../../shared/transport';
 
-/** Real memory transports and coordinators; commands follow accepted baseline ACKs. */
+/** Real in-memory transports and direct Snake sessions; commands follow accepted baseline ACKs. */
 export async function createMemorySnake(ids: readonly number[] = []) {
   const clients = new Map<
     number,
     {
-      host: NetEndpoint;
-      endpoint: NetEndpoint;
-      session: NetSession;
-      replica: ReturnType<typeof createReplicaCoordinator>;
+      readonly host: SnakeSocket;
+      readonly socket: SnakeSocket;
+      readonly session: SnakeClientSession;
     }
   >();
-  const injected: EndpointEvent[] = [];
+  const injected: SnakeServerEvent[] = [];
   const sent: { peerId: number; data: Uint8Array }[] = [];
   const client = (id: number) => {
     const value = clients.get(id);
     if (value === undefined) throw new Error(`Unknown memory fixture peer ${id}`);
     return value;
   };
-  const endpoint: NetEndpoint = {
-    poll: () =>
-      [...clients]
-        .flatMap(([id, value]) =>
-          value.host.poll().map((event) => ({
-            ...event,
-            peerId: id as PeerId,
-          })),
-        )
-        .concat(injected.splice(0)),
-    send: (peerId, data) => {
-      sent.push({ peerId, data });
-      return client(peerId).host.send(2 as PeerId, data);
+  const transport: SnakeServerTransport = {
+    poll: () => {
+      const events: SnakeServerEvent[] = [];
+      for (const [id, value] of clients) {
+        for (const ev of value.host.poll()) {
+          if (ev.kind === 'open') events.push({ kind: 'peer-connected', connectionId: id });
+          else if (ev.kind === 'close')
+            events.push({ kind: 'peer-disconnected', connectionId: id });
+          else events.push({ kind: 'message', connectionId: id, data: ev.data });
+        }
+      }
+      return events.concat(injected.splice(0));
     },
-    disconnect: (peerId) => client(peerId).host.disconnect(2 as PeerId),
+    send: (connectionId, data) => {
+      sent.push({ peerId: connectionId, data });
+      return client(connectionId).host.send(data);
+    },
+    disconnect: (connectionId) => {
+      clients.get(connectionId)?.host.close();
+    },
     close: () => {
       for (const value of clients.values()) value.host.close();
-      return ok(undefined);
     },
   };
-  const server = await createServerWorld(endpoint);
-  const authority = server.world.getResource(NetSessionResource);
+
+  const server = await createServerWorld(transport);
+  const authority = server.world.getResource(SnakeAuthorityResource);
+
   const connect = (id: number) => {
     if (clients.has(id)) throw new Error(`Duplicate memory fixture peer ${id}`);
-    const [host, endpoint] = createMemoryEndpointPair();
-    const session = new NetSession({ endpoint, sessionId: id, maxRawMessages: 32 });
-    const replica = createReplicaCoordinator(new World(), snakeProfile);
-    session.attachReplica(replica, snakeProfile.limits);
-    clients.set(id, { host, endpoint, session, replica });
+    const [host, socket] = createMemorySocketPair();
+    const session = new SnakeClientSession({ socket, sessionId: id });
+    clients.set(id, { host, socket, session });
     session.receiveEvents();
   };
+
   const update = (delta = 1 / 60): ReturnType<World['update']> => {
     const result = server.world.update(delta);
     if (!result.ok) return result;
@@ -73,17 +73,21 @@ export async function createMemorySnake(ids: readonly number[] = []) {
     if (errors.length) throw errors[0];
     return result;
   };
+
   const send = (id: number, data: Uint8Array) => {
     const session = client(id).session;
     return session.sendToAuthority(session.getRecoverySnapshot().sessionId, data);
   };
-  const command = (id: number, command: SnakeCommand) => {
-    const encoded = encodeCommand(command);
+
+  const command = (id: number, cmd: SnakeCommand) => {
+    const encoded = encodeCommand(cmd);
     if (!encoded.ok) throw encoded.error;
     send(id, encoded.value).unwrap();
   };
+
   for (const id of ids) connect(id);
   update().unwrap();
+
   return {
     server,
     client,
@@ -92,7 +96,7 @@ export async function createMemorySnake(ids: readonly number[] = []) {
     update,
     send,
     command,
-    inject: (event: EndpointEvent) => injected.push(event),
+    inject: (event: SnakeServerEvent) => injected.push(event),
     async dispose() {
       for (const value of clients.values()) value.session.dispose();
       await server.host.dispose();

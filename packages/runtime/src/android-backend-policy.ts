@@ -7,6 +7,8 @@
 
 import type { AndroidBackendPolicy } from '@forgeax/engine-render';
 
+import { androidGpuFamily, mobileGpuPolicy } from '@forgeax/engine-render/internal/host-data';
+
 export type { AndroidBackendPolicy };
 
 export type AndroidWatchdogState = 'unknown' | 'pending' | 'ok' | 'failed';
@@ -190,7 +192,10 @@ export function isKnownBrokenAndroidGpu(profile: AndroidGpuProfile): boolean {
     return true;
   }
   const adreno = extractFirstNumberAfter(text, 'adreno');
-  if (adreno !== undefined && adreno >= 500 && adreno < 600) {
+  if (
+    adreno !== undefined &&
+    ((adreno >= 500 && adreno < 600) || mobileGpuPolicy(`Adreno ${adreno}`).avoidVulkan)
+  ) {
     return true;
   }
   return false;
@@ -474,6 +479,12 @@ export async function resolveAndroidBrowserBackend(
   const host = options.host ?? readDefaultHostInfo();
   if (!isAndroidBrowserHost(host)) {
     return { backend: 'webgpu', reason: 'non-android' };
+  }
+
+  // Select before requesting an adapter, including in a split render worker.
+  // WebGPU metadata alone can mask the affected series as adreno-6xx.
+  if (mobileGpuPolicy(androidGpuFamily()).avoidVulkan) {
+    return { backend: 'wgpu-webgl2', reason: 'gpu-known-broken-vulkan' };
   }
 
   const probe = await probeAndroidWebGpuAdapter(options);

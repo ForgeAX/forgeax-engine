@@ -131,3 +131,92 @@ test('runs a pending frame on redraw, retries a missed redraw and stops cleanly'
     vi.useRealTimers();
   }
 });
+
+test('projects mobile safe-area insets in logical units and emits display updates on inset changes', () => {
+  let facts: NativeWindowFacts = {
+    width: 2532,
+    height: 1170,
+    scaleFactor: 3,
+    visible: true,
+    safeAreaTop: 0,
+    safeAreaRight: 47,
+    safeAreaBottom: 21,
+    safeAreaLeft: 47,
+  };
+  const initial = nativeWindowDisplay(facts);
+  expect(initial).toEqual({
+    width: 844,
+    height: 390,
+    drawingWidth: 2532,
+    drawingHeight: 1170,
+    pixelRatio: 3,
+    safeArea: { x: 47, y: 0, width: 750, height: 369 },
+  });
+
+  const platform = createNativePlatform({
+    spi: { nowMs: () => 0 } as NativeHostSpi,
+    initialDisplay: initial,
+  });
+  const seen: PlatformEvent[] = [];
+  platform.subscribe((event) => seen.push(event)).unwrap();
+  const router = createNativeWindowRouter({
+    platform,
+    facts: () => facts,
+    input: () => {},
+    close: () => {},
+  });
+
+  facts = { ...facts, safeAreaLeft: 0, safeAreaRight: 0, safeAreaTop: 47, safeAreaBottom: 34 };
+  router.route([{ kind: 'redraw' }]);
+  expect(seen).toEqual([
+    {
+      kind: 'display',
+      display: {
+        width: 844,
+        height: 390,
+        drawingWidth: 2532,
+        drawingHeight: 1170,
+        pixelRatio: 3,
+        safeArea: { x: 0, y: 47, width: 844, height: 309 },
+      },
+    },
+  ]);
+  platform.dispose();
+});
+
+test('continuous redraws share a single poll timer and resume through hidden polls', () => {
+  vi.useFakeTimers();
+  try {
+    let visible = true;
+    const now = vi.fn(() => 0);
+    const poll = vi.fn(() => [{ kind: 'redraw' as const }]);
+    const pump = createNativeFramePump({
+      poll,
+      now,
+      fail: (error) => {
+        throw error;
+      },
+    });
+    const stop = pump.start({
+      visible: () => visible,
+      route: (events) => ({ closed: false, redraw: events[0]?.kind === 'redraw' }),
+    });
+    const next = vi.fn();
+    pump.requestHostFrame(() => pump.requestHostFrame(next));
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersToNextTimer();
+    expect(vi.getTimerCount()).toBe(1);
+    visible = false;
+    vi.advanceTimersToNextTimer();
+    expect(next).not.toHaveBeenCalled();
+    visible = true;
+    vi.advanceTimersByTime(4);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(poll).toHaveBeenCalledTimes(3);
+    expect(now).not.toHaveBeenCalled();
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

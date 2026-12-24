@@ -17,7 +17,7 @@ fn fs_oit_composite(@builtin(position) position : vec4<f32>) -> @location(0) vec
   let dim = vec2<i32>(textureDimensions(oitAccum));
   let pixel = clamp(vec2<i32>(position.xy), vec2<i32>(0), dim - vec2<i32>(1));
   let accum = textureLoad(oitAccum, pixel, 0);
-  let revealage = clamp(accum.a, 0.0, 1.0);
+  let revealage = saturate(accum.a);
   if (revealage >= 1.0) {
     discard;
   }

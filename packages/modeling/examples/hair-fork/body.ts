@@ -1,4 +1,5 @@
 import { type Model, model, type OpReport, type Tuple3 } from '@forgeax/engine-modeling';
+import { buildPipeNetwork } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -64,10 +65,10 @@ function checked(report: OpReport): void {
 /** Equal fork, 1:2 fork, tapering fork and tapering lock, box UVs last. */
 export function buildHairFork(session: SessionFactory = () => model()): Model {
   const equal = session('equal');
-  checked(equal.pipeNetwork({ ...FORK, radius: C127.trunk, ringSegments: C127.ringSegments }));
+  checked(buildPipeNetwork(equal, { ...FORK, radius: C127.trunk, ringSegments: C127.ringSegments }));
   const fork = session('fork');
   checked(
-    fork.pipeNetwork({
+    buildPipeNetwork(fork, {
       ...FORK,
       radius: C127.trunk,
       edgeRadius: FORK_EDGE_RADIUS,
@@ -76,7 +77,7 @@ export function buildHairFork(session: SessionFactory = () => model()): Model {
   );
   const taper = session('taper');
   checked(
-    taper.pipeNetwork({
+    buildPipeNetwork(taper, {
       ...FORK,
       radius: C127.trunk,
       nodeRadius: FORK_NODE_RADIUS,
@@ -85,7 +86,7 @@ export function buildHairFork(session: SessionFactory = () => model()): Model {
   );
   const lock = session('lock');
   checked(
-    lock.pipeNetwork({
+    buildPipeNetwork(lock, {
       ...LOCK,
       radius: C127.trunk,
       nodeRadius: LOCK_NODE_RADIUS,

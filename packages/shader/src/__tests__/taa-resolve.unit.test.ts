@@ -6,6 +6,10 @@ const source = readFileSync(resolve(import.meta.dirname, '../taa-resolve.wgsl'),
 const pbrTemporal = readFileSync(resolve(import.meta.dirname, '../pbr-temporal.wgsl'), 'utf8');
 const sceneTemporal = readFileSync(resolve(import.meta.dirname, '../scene-temporal.wgsl'), 'utf8');
 const alphaHash = readFileSync(resolve(import.meta.dirname, '../alpha-hash.wgsl'), 'utf8');
+const velocityRecon = readFileSync(
+  resolve(import.meta.dirname, '../scene-velocity-reconstruction.wgsl'),
+  'utf8',
+);
 
 describe('taa-resolve.wgsl', () => {
   it('preserves receiver motion/depth, merges secondary reactivity and stores stability separately', () => {
@@ -16,15 +20,16 @@ describe('taa-resolve.wgsl', () => {
     expect(source).toContain('return TaaResolveOutput(');
     expect(source).toContain('temporal,');
     expect(source).toContain('current.a');
-    expect(source).toContain('1.0 - clamp(temporal.w');
-    expect(source).not.toContain('1.0 - clamp(current.a');
+    expect(source).toContain('1.0 - saturate(temporal.w');
+    expect(source).not.toMatch(/1\.0 - (?:clamp|saturate)\(current\.a/);
     expect(source).toContain('vec4<f32>(sceneTemporal.xyz,');
     expect(source).toContain('max(sceneTemporal.w, sampleSecondaryReactivity(currentUv))');
   });
 
   it('contains every v1 rejection and adaptive weighting term', () => {
-    expect(source).toContain('in.uv + params.currentJitterUv');
-    expect(source).toContain('in.uv - temporal.xy');
+    expect(source).toContain('in.position.xy / outputSize + params.currentJitterUv');
+    expect(source).toContain('in.position.xy - temporal.xy * outputSize');
+    expect(source).toContain('sampleTaaHistory(historyCenter, outputSize)');
     expect(source).toContain('closestCurrentTemporal(pixel, temporalDimensions)');
     expect(source).toContain('historyInBounds');
     expect(source).toContain('depthDelta > depthThreshold');
@@ -74,7 +79,7 @@ fn fs_temporal_probe() -> @location(0) vec4<f32> {
     expect(compiled.ok, compiled.ok ? undefined : String(compiled.error)).toBe(true);
     if (!compiled.ok) return;
     expect(compiled.value.wgsl).toContain('resolvePbrTemporalReactive');
-    expect(compiled.value.wgsl).toContain('max(clamp(reactive');
+    expect(compiled.value.wgsl).toContain('max(saturate(reactive');
     const discardIndex = pbrTemporal.indexOf('alphaCoverage(');
     const reactiveIndex = pbrTemporal.indexOf('var reactiveCoverage');
     expect(discardIndex).toBeGreaterThanOrEqual(0);
@@ -93,7 +98,7 @@ fn fs_temporal_probe() -> @location(0) vec4<f32> {
 
   it('max-combines SurfaceData.reactive into both G-buffer temporal lanes', () => {
     expect(pbrTemporal).toContain('fn surfaceTemporalReactive(reactive : f32) -> f32');
-    expect(pbrTemporal).toContain('select(0.0, clamp(reactive, 0.0, 1.0), reactive >= 0.0)');
+    expect(pbrTemporal).toContain('select(0.0, saturate(reactive), reactive >= 0.0)');
     const shared = readFileSync(
       resolve(import.meta.dirname, '../material/standard-raster-surface.wgsl'),
       'utf8',
@@ -124,5 +129,21 @@ fn fs_temporal_probe() -> @location(0) vec4<f32> {
     expect(pbrTemporal).toContain('resolvePbrTemporalReactive');
     expect(pbrTemporal).toContain('coverageReactive');
     expect(pbrTemporal).not.toContain('return packSceneTemporal(currentClip, previousClip, 0.0)');
+  });
+
+  it('reprojects sky via pure camera rotation and rescales flicker GCS history per UE 5.9 PreExposureCorrectGCS', () => {
+    expect(source).toContain('let gScaled = gOld * preExpCorr;');
+    expect(source).toContain(
+      'let gCorr = clamp(gScaled / max(gScaled + (1.0 - gOld), 1e-6), 0.0, 1.0);',
+    );
+    expect(source).toContain('@location(2) stability : f32');
+    expect(source).not.toContain('filterCurrentEnabled');
+    expect(source).not.toContain('resolveTaaClippingAdaptive');
+    expect(source).not.toMatch(/light[_-]?shaft/i);
+
+    expect(velocityRecon).toContain('const SKY_TEMPORAL_DEPTH : f32 = 32.0;');
+    expect(velocityRecon).toContain('let dirH = vec4<f32>(ray / rayLen, 0.0);');
+    expect(velocityRecon).toContain('return vec4<f32>(currUv - prevUv, SKY_TEMPORAL_DEPTH, 0.0);');
+    expect(sceneTemporal).toContain('SCENE_DATA_TEMPORAL_V1_CLEAR');
   });
 });

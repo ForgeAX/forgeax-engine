@@ -44,6 +44,7 @@ const CHANNEL_IDS: Record<string, number> = {
   uv6: 6,
   uv7: 7,
   color: 8,
+  domain: 9,
 };
 
 type ScratchArrayType = {
@@ -2014,6 +2015,11 @@ export type KernelWeightedTransform =
       readonly axis: 'x' | 'y' | 'z';
       readonly degrees: number;
       readonly pivot: readonly [number, number, number];
+    }
+  | {
+      readonly kind: 'matrix';
+      readonly matrix: readonly number[];
+      readonly pivot?: readonly [number, number, number];
     };
 
 function encodeFalloff(falloff: KernelFalloffSpec | undefined): [number, number, number, number] {
@@ -2030,14 +2036,39 @@ function encodeFalloff(falloff: KernelFalloffSpec | undefined): [number, number,
   return [1, falloff.radius, curve, dist];
 }
 
+function writeMatrixPayload(
+  wasm: ModelingKernelWasmExports,
+  ptr: number,
+  matrix: readonly number[],
+  pivot: readonly [number, number, number] | undefined,
+): void {
+  const buf = new Float64Array(wasm.memory.buffer, ptr, 16);
+  for (let i = 0; i < 12; i++) buf[i] = matrix[i] ?? Number.NaN;
+  if (pivot !== undefined) {
+    buf[12] = 1;
+    buf[13] = pivot[0];
+    buf[14] = pivot[1];
+    buf[15] = pivot[2];
+  } else {
+    buf[12] = 0;
+    buf[13] = 0;
+    buf[14] = 0;
+    buf[15] = 0;
+  }
+}
+
 function encodeTransform(
   t: KernelWeightedTransform,
+  matrixPtr = 0,
 ): [number, number, number, number, number, number, number] {
   if (t.kind === 'translate') {
     return [0, t.offset[0], t.offset[1], t.offset[2], 0, 0, 0];
   }
   if (t.kind === 'scale') {
     return [1, t.factor[0], t.factor[1], t.factor[2], t.pivot[0], t.pivot[1], t.pivot[2]];
+  }
+  if (t.kind === 'matrix') {
+    return [3, matrixPtr, 0, 0, 0, 0, 0];
   }
   const axis = t.axis === 'x' ? 0 : t.axis === 'y' ? 1 : 2;
   return [2, axis, t.degrees, 0, t.pivot[0], t.pivot[1], t.pivot[2]];
@@ -2064,6 +2095,30 @@ export function rustExtTransformVerts(
   verts: ArrayLike<number>,
   transform: KernelWeightedTransform,
 ): KernelResult<number> {
+  if (transform.kind === 'matrix') {
+    const wasm = mesh.wasm;
+    const vBytes = align8(Math.max(4, verts.length * 4));
+    const mBytes = 16 * 8;
+    const base = align8(wasm.mk_scratch_ensure(mBytes + vBytes + 16));
+    const mPtr = base;
+    const vPtr = mPtr + mBytes;
+    writeMatrixPayload(wasm, mPtr, transform.matrix, transform.pivot);
+    writeI32(wasm, vPtr, verts);
+    const [kind, p0, p1, p2, px, py, pz] = encodeTransform(transform, mPtr);
+    const rc = wasm.mk_mesh_transform_verts(
+      mesh.rawHandle,
+      vPtr,
+      verts.length,
+      kind,
+      p0,
+      p1,
+      p2,
+      px,
+      py,
+      pz,
+    );
+    return rc < 0 ? err(readKernelError(wasm)) : ok(rc);
+  }
   const [kind, p0, p1, p2, px, py, pz] = encodeTransform(transform);
   return runIndexOp(mesh, verts, (wasm, ptr, len) =>
     wasm.mk_mesh_transform_verts(mesh.rawHandle, ptr, len, kind, p0, p1, p2, px, py, pz),
@@ -2080,14 +2135,19 @@ export function rustExtSoftTransform(
 ): KernelResult<KernelSoftTransformReport> {
   const wasm = mesh.wasm;
   const f64Bytes = 204 * 8;
+  const mBytes = 16 * 8;
   const i32Bytes = align8(139 * 4);
   const vBytes = Math.max(4, verts.length * 4);
-  const base = align8(wasm.mk_scratch_ensure(f64Bytes + i32Bytes + vBytes + 16));
+  const base = align8(wasm.mk_scratch_ensure(f64Bytes + mBytes + i32Bytes + vBytes + 16));
   const f64Ptr = base;
-  const i32Ptr = f64Ptr + f64Bytes;
+  const mPtr = f64Ptr + f64Bytes;
+  const i32Ptr = mPtr + mBytes;
   const vPtr = i32Ptr + i32Bytes;
+  if (transform.kind === 'matrix') {
+    writeMatrixPayload(wasm, mPtr, transform.matrix, transform.pivot);
+  }
   writeI32(wasm, vPtr, verts);
-  const [kind, p0, p1, p2, px, py, pz] = encodeTransform(transform);
+  const [kind, p0, p1, p2, px, py, pz] = encodeTransform(transform, mPtr);
   const [hasFalloff, radius, curve, dist] = encodeFalloff(falloff);
   const r = wasm.mk_mesh_soft_transform(
     mesh.rawHandle,

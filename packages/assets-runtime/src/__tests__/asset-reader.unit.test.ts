@@ -62,7 +62,7 @@ describe('runtime asset reads', () => {
 });
 
 describe('prepared material content', () => {
-  it('resolves source children from the authored parent after its runtime contract is selected', async () => {
+  it('selects active contract parameters on a flat material and rejects legacy parent children', async () => {
     const assets = new AssetRegistry();
     publishRuntimeAssets(assets, [
       {
@@ -95,9 +95,7 @@ describe('prepared material content', () => {
         .parameters?.map((parameter) => parameter.name),
     ).toEqual(['baseColor']);
     const loaded = await assets.load(otherGuid, 'material');
-    expect(loaded.ok, JSON.stringify(loaded)).toBe(true);
-    if (!loaded.ok) throw loaded.error;
-    expect(assets.read(loaded.value).unwrap().values).toEqual({ baseColor: [0.2, 0.3, 0.4, 1] });
+    expect(loaded.ok).toBe(false);
   });
 
   it('removes disabled defaults and values before runtime admission', () => {
@@ -117,9 +115,9 @@ describe('prepared material content', () => {
     expect(selected.values).toEqual({ baseColor: [1, 1, 1, 1] });
   });
 
-  it('preserves passes, inherited values, root defaults and child zero overrides', async () => {
+  it('preserves passes, parameter defaults, and explicit zero overrides on flat materials', async () => {
     const { assets, world } = setup();
-    const parent = mat({
+    const base = mat({
       parameters: [
         { name: 'extra', type: 'f32' },
         { name: 'amount', type: 'f32', default: 0.7 },
@@ -127,57 +125,29 @@ describe('prepared material content', () => {
       ],
       values: { extra: 2 },
     });
+    const variant = { ...base, values: { ...base.values, amount: 0 } };
     publishRuntimeAssets(assets, [
-      { guid: parentGuid, asset: parent },
-      {
-        guid: otherGuid,
-        asset: { kind: 'material', parent: parentGuid as never, values: { amount: 0 } },
-        refs: [parentGuid],
-      },
+      { guid: parentGuid, asset: base },
+      { guid: otherGuid, asset: variant },
     ]);
-    const child = (await assets.load(otherGuid, 'material')).unwrap();
+    const loadedVariant = (await assets.load(otherGuid, 'material')).unwrap();
     const root = (await assets.load(parentGuid, 'material')).unwrap();
     expect(readMaterialContent(runtimeAssets(world.assets), root).unwrap().values.amount).toBe(0.7);
-    expect(readMaterialContent(runtimeAssets(world.assets), child).unwrap()).toMatchObject({
+    expect(readMaterialContent(runtimeAssets(world.assets), loadedVariant).unwrap()).toMatchObject({
       passes: [{ name: 'main' }],
       values: { amount: 0, tint: [0.5, 0.5, 0.5, 1], extra: 2 },
     });
     assets.update(root, { values: { amount: 9 } }).unwrap();
-    expect(readMaterialContent(runtimeAssets(world.assets), child).unwrap().values.amount).toBe(0);
-    expect(parent.values).toEqual({ extra: 2 });
+    expect(
+      readMaterialContent(runtimeAssets(world.assets), loadedVariant).unwrap().values.amount,
+    ).toBe(0);
+    expect(base.values).toEqual({ extra: 2 });
   });
 
-  it.each([
-    'parameters',
-    'passes',
-  ] as const)('rejects child %s contract overrides before creation', async (field) => {
-    const { assets } = setup();
-    publishRuntimeAssets(assets, [
-      { guid: parentGuid, asset: mat() },
-      {
-        guid: otherGuid,
-        refs: [parentGuid],
-        asset: {
-          kind: 'material',
-          parent: parentGuid as never,
-          [field]: field === 'passes' ? mat().passes : [{ name: 'x', type: 'f32' }],
-        } as MaterialAsset,
-      },
-    ]);
-    const result = await assets.load(otherGuid, 'material');
-    expect(result).toMatchObject({
-      ok: false,
-      error: {
-        code: 'asset-package-invalid',
-        detail: { reason: 'material owner validation failed' },
-      },
-    });
-  });
-
-  it('rejects missing parents and cycles before runtime admission', () => {
+  it('rejects legacy parent-bearing materials explicitly before runtime admission', () => {
     expect(
       prepareRuntimeAsset({ kind: 'material', parent: parentGuid as never }, () => undefined),
-    ).toMatchObject({ ok: false, error: { code: 'material-parent-not-found' } });
+    ).toMatchObject({ ok: false, error: { code: 'material-parent-unsupported' } });
     const sources = new Map([
       [parentGuid, { kind: 'material' as const, parent: otherGuid as never }],
       [otherGuid, { kind: 'material' as const, parent: parentGuid as never }],
@@ -186,6 +156,6 @@ describe('prepared material content', () => {
       prepareRuntimeAsset({ kind: 'material', parent: parentGuid as never }, (guid) =>
         sources.get(guid),
       ),
-    ).toMatchObject({ ok: false, error: { code: 'material-circular-inheritance' } });
+    ).toMatchObject({ ok: false, error: { code: 'material-parent-unsupported' } });
   });
 });

@@ -1196,4 +1196,82 @@ describe('software browser session', () => {
       );
     }
   });
+
+  it('evicts the rejected hardware browser and caches software fallback across retained auto reloads', async () => {
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-retained-auto-'));
+    const executable = resolve(root, 'chrome');
+    await Promise.all([
+      writeFile(executable, ''),
+      writeFile(
+        resolve(root, 'forge.json'),
+        `${JSON.stringify({
+          id: 'retained-auto',
+          name: 'Retained Auto',
+          schemaVersion: '3.0.0',
+          roots: {},
+        })}\n`,
+      ),
+      writeFile(resolve(root, 'package.json'), `${JSON.stringify({ name: 'retained-auto' })}\n`),
+    ]);
+
+    const launched: Array<{
+      readonly close: ReturnType<typeof vi.fn>;
+      readonly newContext: ReturnType<typeof vi.fn>;
+      readonly args: readonly string[];
+    }> = [];
+    browserMocks.launch.mockImplementation((async (options?: {
+      readonly args?: readonly string[];
+    }) => {
+      let connected = true;
+      const close = vi.fn(async () => {
+        connected = false;
+      });
+      const newContext = vi.fn(async () => ({
+        newPage: vi.fn(async () => browserMocks.page),
+        close: vi.fn(async () => undefined),
+      }));
+      const entry = { close, newContext, args: options?.args ?? [] };
+      launched.push(entry);
+      return {
+        isConnected: () => connected,
+        newContext,
+        newPage: vi.fn(async () => browserMocks.page),
+        version: vi.fn(() => '153.0.0.0'),
+        once: vi.fn(),
+        close,
+      };
+    }) as never);
+
+    const capture = createBrowserCapture(root, { retainBrowser: true });
+    try {
+      const first = await capture.open({
+        backend: 'auto',
+        browser: executable,
+        headless: true,
+        serverUrl: 'http://127.0.0.1:43123/',
+      });
+      expect(launched).toHaveLength(2);
+      // Rejected hardware browser was evicted and closed immediately instead of staying resident.
+      expect(launched[0]?.close).toHaveBeenCalledTimes(1);
+      expect(launched[1]?.close).toHaveBeenCalledTimes(0);
+      await first.close();
+
+      // Reloading with backend='auto' goes straight to the warm retained software browser.
+      const second = await capture.open({
+        backend: 'auto',
+        browser: executable,
+        headless: true,
+        serverUrl: 'http://127.0.0.1:43123/',
+      });
+      expect(launched).toHaveLength(2);
+      expect(launched[1]?.newContext).toHaveBeenCalledTimes(2);
+      await second.close();
+
+      await capture.close();
+      expect(launched[1]?.close).toHaveBeenCalledTimes(1);
+    } finally {
+      await capture.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

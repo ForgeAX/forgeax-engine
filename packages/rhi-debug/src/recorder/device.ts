@@ -49,6 +49,7 @@ import { createRenderBundleProxy } from './pass';
 
 const UNKNOWN_EXTERNAL = 'externalTexture:unknown' as HandleId;
 const RGBA8_BYTES = 4;
+const MAX_TINY_TEXTURE_SHADOWS = 4096;
 
 type AnyFn = (...args: unknown[]) => unknown;
 
@@ -238,6 +239,9 @@ function rememberTinyTextureUpload(
     const start = offset + layer * imageStride;
     tight.set(raw.subarray(start, start + block.bytesPerBlock), layer * block.bytesPerBlock);
   }
+  if (!s.tinyTextureShadow.has(handleId) && s.tinyTextureShadow.size >= MAX_TINY_TEXTURE_SHADOWS) {
+    return;
+  }
   s.tinyTextureShadow.set(handleId, tight);
 }
 
@@ -270,6 +274,39 @@ function hookDestroy(
   });
 }
 
+function recordTextureView(
+  s: RecorderInternal,
+  texture: GPUTexture,
+  view: GPUTextureView,
+  desc?: GPUTextureViewDescriptor,
+): HandleId {
+  const srcId = getHandleId(s, texture, 'texture');
+  const textureError = ensureTextureCreateEvent(s, texture, srcId, desc?.format);
+  if (textureError !== undefined) {
+    throw new Error(textureError.hint);
+  }
+  const viewId = registerHandle(s, view, 'textureView');
+  s.textureViewHandleMap.set(view, viewId);
+  const event: RhiCallEvent = {
+    kind: 'createTextureView',
+    sourceHandleId: srcId,
+    resultHandleId: viewId,
+    desc: {
+      format: desc?.format,
+      dimension: desc?.dimension,
+      usage: (desc as { usage?: number } | undefined)?.usage,
+      aspect: desc?.aspect,
+      baseMipLevel: desc?.baseMipLevel,
+      mipLevelCount: desc?.mipLevelCount,
+      baseArrayLayer: desc?.baseArrayLayer,
+      arrayLayerCount: desc?.arrayLayerCount,
+    },
+  };
+  s.bootstrapCreates.set(viewId, event);
+  pushEvent(s, event);
+  return viewId;
+}
+
 function hookTextureMethods(s: RecorderInternal, texture: GPUTexture): void {
   if (typeof texture.createView === 'function') {
     const originalCreateView = texture.createView.bind(texture);
@@ -278,31 +315,13 @@ function hookTextureMethods(s: RecorderInternal, texture: GPUTexture): void {
       writable: true,
       value: (desc?: GPUTextureViewDescriptor) => {
         if (s._skipRecord || s._insideRecorder > 0) return originalCreateView(desc);
-        const view = runInside(s, () => originalCreateView(desc));
-        const srcId = getHandleId(s, texture, 'texture');
-        const textureError = ensureTextureCreateEvent(s, texture, srcId, desc?.format);
-        if (textureError !== undefined) {
-          throw new Error(textureError.hint);
+        if (!shouldRecord(s) && s.swapchainTextures.has(texture)) {
+          const view = runInside(s, () => originalCreateView(desc));
+          s.deferredSwapchainViews.set(view, { texture, desc });
+          return view;
         }
-        const viewId = registerHandle(s, view, 'textureView');
-        s.textureViewHandleMap.set(view, viewId);
-        const event: RhiCallEvent = {
-          kind: 'createTextureView',
-          sourceHandleId: srcId,
-          resultHandleId: viewId,
-          desc: {
-            format: desc?.format,
-            dimension: desc?.dimension,
-            usage: (desc as { usage?: number } | undefined)?.usage,
-            aspect: desc?.aspect,
-            baseMipLevel: desc?.baseMipLevel,
-            mipLevelCount: desc?.mipLevelCount,
-            baseArrayLayer: desc?.baseArrayLayer,
-            arrayLayerCount: desc?.arrayLayerCount,
-          },
-        };
-        s.bootstrapCreates.set(viewId, event);
-        pushEvent(s, event);
+        const view = runInside(s, () => originalCreateView(desc));
+        recordTextureView(s, texture, view, desc);
         return view;
       },
     });
@@ -356,6 +375,12 @@ function classifyBindGroupEntry(
     return { entry: { binding, resourceKind: 'textureView' }, handleId: viewId };
   }
   const known = s.handleMap.get(obj);
+  if (known === undefined && shouldRecord(s)) {
+    const promoted = s.ensureSwapchainViewHandle(obj);
+    if (promoted !== undefined) {
+      return { entry: { binding, resourceKind: 'textureView' }, handleId: promoted };
+    }
+  }
   if (known !== undefined) {
     if (known.kind === 'buffer') {
       return { entry: { binding, resourceKind: 'buffer' }, handleId: known.handleId };
@@ -446,6 +471,16 @@ export function instrumentGpuDevice(
     blobPool: new Map(),
     handleMap: new WeakMap(),
     textureViewHandleMap: new WeakMap(),
+    swapchainTextures: new WeakSet(),
+    deferredSwapchainViews: new WeakMap(),
+    ensureSwapchainViewHandle(view: object): HandleId | undefined {
+      const existing = s.handleMap.get(view)?.handleId;
+      if (existing !== undefined) return existing;
+      const deferred = s.deferredSwapchainViews.get(view);
+      if (deferred === undefined) return undefined;
+      s.deferredSwapchainViews.delete(view);
+      return recordTextureView(s, deferred.texture, view as GPUTextureView, deferred.desc);
+    },
     externalTextures: new WeakSet(),
     pendingExternalBindings: new WeakMap(),
     bootstrapCreates: new RecorderBootstrap(),
@@ -890,11 +925,12 @@ export function instrumentGpuDevice(
     });
 
     install(queue, 'submit', (direct, rawCommandBuffers) => {
-      const commandBuffers = Array.from(rawCommandBuffers as Iterable<GPUCommandBuffer>);
-      if (shouldRecord(s)) {
-        const cmdHandleIds = commandBuffers.map((cb) => getHandleId(s, cb, 'commandEncoder'));
-        pushEvent(s, { kind: 'submit', cmdHandleIds });
+      if (!shouldRecord(s)) {
+        return runInside(s, () => direct(rawCommandBuffers));
       }
+      const commandBuffers = Array.from(rawCommandBuffers as Iterable<GPUCommandBuffer>);
+      const cmdHandleIds = commandBuffers.map((cb) => getHandleId(s, cb, 'commandEncoder'));
+      pushEvent(s, { kind: 'submit', cmdHandleIds });
       return runInside(s, () => direct(commandBuffers));
     });
   }
@@ -927,9 +963,12 @@ export function instrumentGpuDevice(
     const seenSurfaceTextures = new WeakSet<object>();
     install(surface, 'getCurrentTexture', (direct) => {
       const texture = runInside(s, () => direct()) as GPUTexture;
-      if (texture !== null && typeof texture === 'object' && !seenSurfaceTextures.has(texture)) {
-        seenSurfaceTextures.add(texture);
-        hookTextureMethods(s, texture);
+      if (texture !== null && typeof texture === 'object') {
+        s.swapchainTextures.add(texture);
+        if (!seenSurfaceTextures.has(texture)) {
+          seenSurfaceTextures.add(texture);
+          hookTextureMethods(s, texture);
+        }
       }
       return texture;
     });
@@ -957,6 +996,8 @@ export function instrumentGpuDevice(
       s.blobPool = new Map();
       s.handleMap = new WeakMap();
       s.textureViewHandleMap = new WeakMap();
+      s.swapchainTextures = new WeakSet();
+      s.deferredSwapchainViews = new WeakMap();
       s.externalTextures = new WeakSet();
       s.pendingExternalBindings = new WeakMap();
       s.bootstrapCreates = new RecorderBootstrap();

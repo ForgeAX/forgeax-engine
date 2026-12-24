@@ -122,6 +122,27 @@ pub struct StoredAsBuild {
     pub build_deps: Vec<EntryId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingAccess {
+    /// Uniform buffer, read-only storage buffer, sampled texture, read-only storage texture, or TLAS.
+    Read,
+    /// Write-only storage texture (shader may only write a subset of texels — partial write).
+    Write,
+    /// Read-write storage buffer or read-write storage texture.
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TextureViewMeta {
+    pub parent_texture_id: EntryId,
+    pub format: Option<wgt::TextureFormat>,
+    pub aspect: wgt::TextureAspect,
+    pub base_mip_level: u32,
+    pub mip_level_count: Option<u32>,
+    pub base_array_layer: u32,
+    pub array_layer_count: Option<u32>,
+}
+
 #[derive(Debug)]
 pub struct ResourceEntry {
     pub entry_id: EntryId,
@@ -139,8 +160,12 @@ pub struct ResourceEntry {
     pub destroy_emitted: bool,
     pub buffer_meta: Option<BufferMeta>,
     pub texture_meta: Option<TextureMeta>,
-    /// Underlying texture format for `TextureView` entries (needed for depth/stencil pass channel pruning).
-    pub view_format: Option<wgt::TextureFormat>,
+    /// Parent texture and subresource range for `TextureView` entries.
+    pub view_meta: Option<TextureViewMeta>,
+    /// Explicit binding access modes for `BindGroupLayout` entries (`None` for auto-layout BGLs).
+    pub bgl_binding_access: Option<Vec<(u32, BindingAccess)>>,
+    /// Resolved `(Buffer/Texture/Tlas EntryId, BindingAccess)` entries for `BindGroup` entries.
+    pub bg_resource_access: Vec<(EntryId, BindingAccess)>,
     pub render_bundle: Option<StoredRenderBundle>,
     pub last_as_build: Option<StoredAsBuild>,
 }
@@ -181,7 +206,7 @@ impl ResourceTable {
         created_during_capture: bool,
         buffer_meta: Option<BufferMeta>,
         texture_meta: Option<TextureMeta>,
-        view_format: Option<wgt::TextureFormat>,
+        view_meta: Option<TextureViewMeta>,
         render_bundle: Option<StoredRenderBundle>,
     ) -> EntryId {
         // If an older entry still sat in `active_ptrs` at the exact same `(namespace, raw_ptr)`,
@@ -225,7 +250,9 @@ impl ResourceTable {
             destroy_emitted: false,
             buffer_meta,
             texture_meta,
-            view_format,
+            view_meta,
+            bgl_binding_access: None,
+            bg_resource_access: Vec::new(),
             render_bundle,
             last_as_build: None,
         };
@@ -386,14 +413,12 @@ impl ResourceTable {
         }
     }
 
-    /// Computes backwards-reachable pre-capture (`!created_during_capture`) entries in topological order.
-    pub fn build_topological_bootstrap(
+    /// Computes the backwards-reachable transitive closure of pre-capture (`!created_during_capture`)
+    /// resource `EntryId`s over `dependencies` and `last_as_build.build_deps`.
+    pub fn collect_reachable_pre_capture(
         &self,
         referenced_pre_capture_ids: &HashSet<EntryId>,
-        snapshots: &HashMap<EntryId, SnapshotSeed>,
-        kept_blob_hashes: &mut HashSet<String>,
-    ) -> Vec<Value> {
-        // 1. Expand transitive closure over `dependencies` and `last_as_build.build_deps`.
+    ) -> HashSet<EntryId> {
         let mut reachable: HashSet<EntryId> = HashSet::new();
         let mut stack: Vec<EntryId> = referenced_pre_capture_ids.iter().copied().collect();
         while let Some(id) = stack.pop() {
@@ -412,6 +437,18 @@ impl ResourceTable {
                 }
             }
         }
+        reachable
+    }
+
+    /// Computes backwards-reachable pre-capture (`!created_during_capture`) entries in topological order.
+    pub fn build_topological_bootstrap(
+        &self,
+        referenced_pre_capture_ids: &HashSet<EntryId>,
+        snapshots: &HashMap<EntryId, SnapshotSeed>,
+        kept_blob_hashes: &mut HashSet<String>,
+    ) -> Vec<Value> {
+        // 1. Expand transitive closure over `dependencies` and `last_as_build.build_deps`.
+        let reachable = self.collect_reachable_pre_capture(referenced_pre_capture_ids);
 
         // 2. Deterministic DFS post-order topological sort (sorted by EntryId creation order).
         let mut sorted_candidates: Vec<EntryId> = reachable.iter().copied().collect();
@@ -481,7 +518,7 @@ impl ResourceTable {
             }
 
             let mut initial_data = Vec::new();
-            let mut seed_omitted = false;
+            let mut seed_tag: Option<&'static str> = None;
             match snapshots.get(&id) {
                 Some(SnapshotSeed::Data { hash, byte_length }) => {
                     kept_blob_hashes.insert(hash.clone());
@@ -492,19 +529,18 @@ impl ResourceTable {
                     }));
                 }
                 Some(SnapshotSeed::Empty) => {}
+                Some(SnapshotSeed::Written) => {
+                    seed_tag = Some("written");
+                }
                 Some(SnapshotSeed::Omitted) => {
-                    seed_omitted = true;
+                    seed_tag = Some("omitted");
                 }
                 None => {
                     // Buffers (> 0 B) and non-swapchain textures without a snapshot seed report `seed: "omitted"`.
-                    if let Some(bm) = entry.buffer_meta {
-                        if bm.size > 0 {
-                            seed_omitted = true;
-                        }
-                    } else if let Some(tm) = entry.texture_meta {
-                        if !tm.is_swapchain {
-                            seed_omitted = true;
-                        }
+                    if entry.buffer_meta.is_some_and(|bm| bm.size > 0)
+                        || entry.texture_meta.is_some_and(|tm| !tm.is_swapchain)
+                    {
+                        seed_tag = Some("omitted");
                     }
                 }
             }
@@ -517,8 +553,8 @@ impl ResourceTable {
             rec.insert("kind".to_owned(), Value::String(kind_str.to_owned()));
             rec.insert("create".to_owned(), create_obj);
             rec.insert("initialData".to_owned(), Value::Array(initial_data));
-            if seed_omitted {
-                rec.insert("seed".to_owned(), Value::String("omitted".to_owned()));
+            if let Some(tag) = seed_tag {
+                rec.insert("seed".to_owned(), Value::String(tag.to_owned()));
             }
             out.push(Value::Object(rec));
         }
@@ -529,8 +565,10 @@ impl ResourceTable {
 
 #[derive(Debug, Clone)]
 pub enum SnapshotSeed {
-    /// Zero-byte buffer or swapchain placeholder requiring no bytes.
+    /// Zero-byte buffer requiring no initial bytes.
     Empty,
+    /// Resource is fully overwritten before first read (`seed: "written"`, `initialData: []`).
+    Written,
     /// Captured byte blob stored in `BlobPool`.
     Data { hash: String, byte_length: usize },
     /// Explicitly unseeded (`seed: "omitted"`, `initialData: []`).

@@ -12,16 +12,12 @@ import type { TextureAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import {
-  createBarrelRendererFixture,
-  pixelOffset,
-  readBarrelPixels,
-} from './barrel-distortion-gpu-fixture';
 import { testAssets } from './helpers/runtime-assets';
+import { createGpuRendererFixture, pixelOffset, readGpuPixels } from './post-process-gpu-fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 it('renders two-axis normalScale zero as a flat normal and one as the authored perturbation', async () => {
-  const fixture = await createBarrelRendererFixture({ width: 64, height: 64 });
+  const fixture = await createGpuRendererFixture({ width: 64, height: 64 });
   const world = new World();
   try {
     const lease = renderValue(fixture.renderer.attach(world));
@@ -79,7 +75,7 @@ it('renders two-axis normalScale zero as a flat normal and one as the authored p
         world.update().unwrap();
         await drawReadyFrame(fixture.renderer, { source: lease });
       }
-      const pixels = await readBarrelPixels(fixture.device, fixture.renderTarget, 64, 64);
+      const pixels = await readGpuPixels(fixture.device, fixture.renderTarget, 64, 64);
       const offset = pixelOffset(32, 32, 64);
       samples.push(Array.from(pixels.slice(offset, offset + 3)));
     }

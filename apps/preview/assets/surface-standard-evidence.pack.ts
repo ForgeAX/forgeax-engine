@@ -3,6 +3,7 @@ import { Materials } from '@forgeax/engine/render';
 import { ok, type MaterialAsset } from '@forgeax/engine/types';
 import { buildWaterPackOutputs } from '@forgeax/engine/water';
 import {
+  RUSTED_IRON_EVIDENCE,
   SURFACE_EVIDENCE_PACKAGE_NAMESPACE,
   surfaceEvidenceGuid,
   waterR0RecipeGuid,
@@ -23,15 +24,27 @@ const defaultPhysical: MaterialAsset = Materials.surface({
   clearcoat: 0.82,
   clearcoatRoughness: 0.08,
 });
-const customPhysical: MaterialAsset = Materials.surface({
-  shadingModel: 'clear-coat',
-  surfaceModule: 'game_3d::rusted_iron_surface',
+const rustedIronSurface = {
+  surfaceModule: RUSTED_IRON_EVIDENCE.module,
   parameters: [
     { name: 'ironColor', type: 'color' },
     { name: 'rustDark', type: 'color' },
     { name: 'rustBright', type: 'color' },
     { name: 'noiseScale', type: 'f32' },
   ],
+} as const;
+const customBase: MaterialAsset = Materials.standard({
+  ...rustedIronSurface,
+  values: {
+          ironColor: [0.4, 0.45, 0.47, 1],
+          rustDark: [0.42, 0.085, 0.018, 1],
+          rustBright: [0.95, 0.34, 0.055, 1],
+          noiseScale: 1.85,
+          },
+});
+const customPhysical: MaterialAsset = Materials.surface({
+  shadingModel: 'clear-coat',
+  ...rustedIronSurface,
   values: {
     ironColor: [0.07, 0.08, 0.09, 1],
     rustDark: [0.02, 0.003, 0.001, 1],
@@ -156,13 +169,13 @@ const waterBody = (type: 'river' | 'lake' | 'ocean' | 'custom') => ({
 });
 
 export const SURFACE_EVIDENCE_CUSTOM_PHYSICAL_GUID = surfaceEvidenceGuid(
-  'material/rusted-iron-custom-physical',
+  RUSTED_IRON_EVIDENCE.physical,
 );
 export const SURFACE_EVIDENCE_DEFAULT_PHYSICAL_GUID = surfaceEvidenceGuid(
   'material/painted-evidence',
 );
 export const SURFACE_EVIDENCE_CUSTOM_PHYSICAL_SOURCE_KEY =
-  'preview-surface-standard-evidence:material/rusted-iron-custom-physical';
+  `preview-surface-standard-evidence:${RUSTED_IRON_EVIDENCE.physical}`;
 
 const opticalMaterials = Object.fromEntries(
   SURFACE_OPTICAL_CASES.map((surfaceCase) => [
@@ -237,7 +250,8 @@ export default definePack({
         ]),
       ),
       'material/painted-evidence': defaultPhysical,
-      'material/rusted-iron-custom-physical': customPhysical,
+      [RUSTED_IRON_EVIDENCE.base]: customBase,
+      [RUSTED_IRON_EVIDENCE.physical]: customPhysical,
       'material/shore-sand': Materials.standard({
         surfaceModule: 'preview::shore_sand',
         parameters: [{ name: 'sandColor', type: 'color' }],

@@ -1,9 +1,5 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { bakeMaps } from '../../bake';
-import { type Shape, validate as validateBrep } from '../../brep';
-import { box as brepBox } from '../../brep/build';
-import { measure } from '../../brep/measure';
-import { measureContinuity } from '../../brep/validate';
 import type { Drawing, DrawingItem } from '../../drawing';
 import { checkEdgeFlow } from '../../edge-flow';
 import type { Tuple3 } from '../../geom';
@@ -13,6 +9,7 @@ import { meshQuality } from '../../mesh-quality';
 import { type Model, model } from '../../model';
 import { type ValidateOptions, type ValidationReport, validateMesh } from '../../model-validation';
 import { type NurbsSurface, nurbs } from '../../nurbs';
+import { attachDrawing } from '../../recipes/index';
 import { sel } from '../../selectors';
 import type { FalsifierRow, PendingCheck, Verdict } from './registry';
 
@@ -54,18 +51,19 @@ function openPlane(): Model {
 /** The flat 1 m plate z = 0 with uv0 over [0, 1]: the base the cage-clip bake projects onto. */
 function bakePlate(): Model {
   const m = model();
-  const mesh = m.editMesh;
-  const f = mesh.addFace([
-    mesh.addVertex(-0.5, -0.5, 0),
-    mesh.addVertex(0.5, -0.5, 0),
-    mesh.addVertex(0.5, 0.5, 0),
-    mesh.addVertex(-0.5, 0.5, 0),
-  ]);
-  if (!f.ok) throw f.error;
-  for (const h of mesh.faceHalves(f.value)) {
-    const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
-    mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
-  }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const f = mesh.addFace([
+      mesh.addVertex(-0.5, -0.5, 0),
+      mesh.addVertex(0.5, -0.5, 0),
+      mesh.addVertex(0.5, 0.5, 0),
+      mesh.addVertex(-0.5, 0.5, 0),
+    ]);
+    if (!f.ok) throw f.error;
+    for (const h of mesh.faceHalves(f.value)) {
+      const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
+      mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
+    }
+  });
   return m;
 }
 
@@ -73,24 +71,25 @@ function bakePlate(): Model {
 function stampDetail(): Model {
   const n = 64;
   const m = model();
-  const mesh = m.editMesh;
-  const ids: number[] = [];
-  for (let j = 0; j <= n; j++)
-    for (let i = 0; i <= n; i++) {
-      const x = -0.5 + i / n;
-      const y = -0.5 + j / n;
-      const z = Math.max(0, Math.min(0.03, 0.06 - Math.max(Math.abs(x), Math.abs(y))));
-      ids.push(mesh.addVertex(x, y, z));
-    }
-  for (let j = 0; j < n; j++)
-    for (let i = 0; i < n; i++) {
-      const a = ids[j * (n + 1) + i] as number;
-      const b = ids[j * (n + 1) + i + 1] as number;
-      const c = ids[(j + 1) * (n + 1) + i + 1] as number;
-      const d = ids[(j + 1) * (n + 1) + i] as number;
-      mesh.addFace([a, b, c]);
-      mesh.addFace([a, c, d]);
-    }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const ids: number[] = [];
+    for (let j = 0; j <= n; j++)
+      for (let i = 0; i <= n; i++) {
+        const x = -0.5 + i / n;
+        const y = -0.5 + j / n;
+        const z = Math.max(0, Math.min(0.03, 0.06 - Math.max(Math.abs(x), Math.abs(y))));
+        ids.push(mesh.addVertex(x, y, z));
+      }
+    for (let j = 0; j < n; j++)
+      for (let i = 0; i < n; i++) {
+        const a = ids[j * (n + 1) + i] as number;
+        const b = ids[j * (n + 1) + i + 1] as number;
+        const c = ids[(j + 1) * (n + 1) + i + 1] as number;
+        const d = ids[(j + 1) * (n + 1) + i] as number;
+        mesh.addFace([a, b, c]);
+        mesh.addFace([a, c, d]);
+      }
+  });
   return m;
 }
 
@@ -231,16 +230,8 @@ function silhouetteSheet(h: number): Drawing {
 function boxWithSheet(h: number): Model {
   const m = model();
   m.box({ size: [1, 1, 1] });
-  if (m.drawing(silhouetteSheet(h)).status !== 'ok') throw new Error('drawing');
+  if (attachDrawing(m, silhouetteSheet(h)).status !== 'ok') throw new Error('drawing');
   return m;
-}
-
-/* ---- brep helpers ---- */
-
-function unitBrepBox(): Shape {
-  const b = brepBox({ size: [1, 1, 1] });
-  if (!b.ok) throw b.error;
-  return b.value;
 }
 
 /* ---- rows ---- */
@@ -265,8 +256,7 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
       codes: debugValidate(closedBox().editMesh).map((v) => v.code),
     }),
     fail: () => {
-      const m = closedBox();
-      const mesh = m.editMesh;
+      const mesh = closedBox().readSnapshot().clone();
       const f = mesh.faces()[0] as number;
       const h = mesh.fHalf[f] as number;
       mesh.hPrev[mesh.hNext[h] as number] = mesh.hNext[h] as number;
@@ -301,36 +291,20 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
     expect: 'bake',
   },
   {
-    check: 'brep.validate',
-    pass: () => {
-      const r = validateBrep(unitBrepBox());
-      return { pass: r.ok, codes: r.issues.map((i) => i.code) };
-    },
-    fail: () => {
-      const s = JSON.parse(JSON.stringify(unitBrepBox())) as Shape & {
-        faces: { reversed: boolean }[];
-      };
-      for (const f of s.faces) f.reversed = !f.reversed;
-      const r = validateBrep(s);
-      return { pass: r.ok, codes: r.issues.map((i) => i.code) };
-    },
-    expect: 'brep-orientation',
-  },
-  {
     check: 'Model.meshQuality',
-    pass: () => qualityVerdict(grid(1, 1, [10, 10]).meshQuality()),
-    fail: () => qualityVerdict(grid(10, 1, [10, 10]).meshQuality()),
+    pass: () => qualityVerdict(grid(1, 1, [10, 10]).meshQuality(undefined, { aspectP50: 2 })),
+    fail: () => qualityVerdict(grid(10, 1, [10, 10]).meshQuality(undefined, { aspectP50: 2 })),
     expect: 'aspectP50',
   },
   {
     check: 'meshQuality',
     pass: () => {
       const m = grid(1, 1, [10, 10]);
-      return qualityVerdict(meshQuality(m.editMesh, m.editMesh.faces()));
+      return qualityVerdict(meshQuality(m.editMesh, m.editMesh.faces(), { aspectP50: 2 }));
     },
     fail: () => {
       const m = grid(10, 1, [10, 10]);
-      return qualityVerdict(meshQuality(m.editMesh, m.editMesh.faces()));
+      return qualityVerdict(meshQuality(m.editMesh, m.editMesh.faces(), { aspectP50: 2 }));
     },
     expect: 'aspectP50',
   },
@@ -365,7 +339,7 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
     pass: () => {
       const m = model();
       m.box({ size: [1, 1, 1], tag: 'form' });
-      m.markRole(sel.tag('form'), 'form');
+      m.attributes(sel.tag('form'), { role: 'form' });
       const r = m.auditVisibility();
       if (!r.ok) throw r.error;
       return { pass: r.value.findings.length === 0, codes: r.value.findings.map((f) => f.code) };
@@ -374,7 +348,7 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
       const m = model();
       m.box({ size: [4, 4, 4], tag: 'shell' });
       m.box({ size: [0.4, 0.4, 0.4], center: [0, 0, 0], tag: 'core' });
-      m.markRole(sel.tag('core'), 'form');
+      m.attributes(sel.tag('core'), { role: 'form' });
       const r = m.auditVisibility();
       if (!r.ok) throw r.error;
       return { pass: r.value.findings.length === 0, codes: r.value.findings.map((f) => f.code) };
@@ -410,7 +384,7 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
           knots: [0, 0, 1, 1],
         },
       });
-      const r = m.validate({ edgeFlow: true, strict: ['edge-flow'] });
+      const r = m.validate({ edgeFlow: { coverage: 0.98 }, strict: ['edge-flow'] });
       return { pass: r.pass, codes: checkCodes(r, 'edge-flow') };
     },
     fail: () => {
@@ -427,7 +401,7 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
           knots: [0, 0, 1, 1],
         },
       });
-      const r = m.validate({ edgeFlow: true, strict: ['edge-flow'] });
+      const r = m.validate({ edgeFlow: { coverage: 0.98 }, strict: ['edge-flow'] });
       return { pass: r.pass, codes: checkCodes(r, 'edge-flow') };
     },
     expect: 'feature-loop',
@@ -445,9 +419,11 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
         { degree: 1 },
       );
       if (!line.ok) throw line.error;
-      const r = checkEdgeFlow(m.editMesh, [{ name: 'waist', curve: line.value }]);
+      const r = checkEdgeFlow(m.editMesh, [{ name: 'waist', curve: line.value }], {
+        coverage: 0.98,
+      });
       if (!r.ok) return fail(r.error.code);
-      return { pass: r.value.pass, codes: r.value.issues.map((i) => i.code) };
+      return { pass: r.value.pass === true, codes: r.value.issues.map((i) => i.code) };
     },
     fail: () => {
       const m = model();
@@ -460,9 +436,11 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
         { degree: 1 },
       );
       if (!line.ok) throw line.error;
-      const r = checkEdgeFlow(m.editMesh, [{ name: 'shoulder', curve: line.value }]);
+      const r = checkEdgeFlow(m.editMesh, [{ name: 'shoulder', curve: line.value }], {
+        coverage: 0.98,
+      });
       if (!r.ok) return fail(r.error.code);
-      return { pass: r.value.pass, codes: r.value.issues.map((i) => i.code) };
+      return { pass: r.value.pass === true, codes: r.value.issues.map((i) => i.code) };
     },
     expect: 'feature-loop',
   },
@@ -487,59 +465,18 @@ export const MESH_ROWS: readonly FalsifierRow[] = [
     check: 'Model.validate',
     variant: 'drawings',
     pass: () => {
-      const r = boxWithSheet(0.5).validate({ drawing: true, strict: ['drawing'] });
+      const r = boxWithSheet(0.5).validate({ drawing: { minIoU: 0.93 }, strict: ['drawing'] });
       return { pass: r.pass, codes: checkCodes(r, 'drawing') };
     },
     fail: () => {
-      const r = boxWithSheet(0.65).validate({ drawing: true, strict: ['drawing'] });
+      const r = boxWithSheet(0.65).validate({ drawing: { minIoU: 0.93 }, strict: ['drawing'] });
       return { pass: r.pass, codes: checkCodes(r, 'drawing') };
     },
     expect: 'silhouette',
   },
-  {
-    check: 'brep.measureContinuity',
-    pass: () => {
-      const r = measureContinuity(unitBrepBox());
-      if (!r.ok) return fail(r.error.code);
-      return { pass: r.value.counts.open === 0, codes: [] };
-    },
-    fail: () => {
-      const s = JSON.parse(JSON.stringify(unitBrepBox())) as Shape;
-      const plane = s.surfaces.find((x) => x.kind === 'plane');
-      if (plane === undefined) throw new Error('no plane surface');
-      const origin = plane.frame.o as unknown as number[];
-      origin[2] = (origin[2] as number) + 0.01;
-      const r = measureContinuity(s);
-      if (!r.ok) return fail(r.error.code);
-      const grades = r.value.edges.filter((e) => e.grade === 'open').map((e) => e.grade);
-      return { pass: r.value.counts.open === 0, codes: grades };
-    },
-    expect: 'open',
-  },
-  {
-    check: 'brep.measure',
-    pass: () => {
-      const r = measure(unitBrepBox());
-      return r.ok ? { pass: true, codes: [] } : fail(r.error.code);
-    },
-    fail: () => {
-      const s = JSON.parse(JSON.stringify(unitBrepBox())) as Shape;
-      const face = s.faces[0] as unknown as { loops: number[] };
-      face.loops = [];
-      const r = measure(s);
-      if (r.ok) return { pass: true, codes: [] };
-      const brep = (r.error.detail as { brep?: string } | undefined)?.brep;
-      return { pass: false, codes: [brep ?? r.error.code] };
-    },
-    expect: 'brep-orientation',
-  },
 ];
 
 export const MESH_PENDING: readonly PendingCheck[] = [
-  {
-    check: 'brep.measureTrimmedFace',
-    reason: 'Returns raw area/volume/moment numbers with no pass threshold or error code to judge.',
-  },
   {
     check: 'checkInvariants',
     reason: 'Global on/off switch for debug checks; its verdict is the debugValidate row.',

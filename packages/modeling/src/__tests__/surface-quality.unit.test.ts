@@ -53,7 +53,8 @@ describe('continuity report', () => {
     expect(edge?.gap.value).toBeLessThan(1e-9);
     expect(edge?.angle.value).toBeLessThan(1e-6);
     expect(edge?.curvature.value).toBeLessThan(1e-6);
-    expect(report.value.pass).toBe(true);
+    expect(edge?.pass).toBeUndefined();
+    expect(report.value.pass).toBeUndefined();
   });
 
   it('reports a tangent joint as G1, not G2', () => {
@@ -89,25 +90,87 @@ describe('continuity report', () => {
     expect(checkSurfaceQuality({ surfaces }, { curvatureFloor: 0 }).ok).toBe(false);
   });
 
-  it('measures a crease and accepts it as a designed break on a G0 feature line', () => {
+  it('measures a crease factually by default, fails under explicit G1, and accepts it on a G0 feature line', () => {
     const surfaces = [
       { name: 'hood', surface: heightPatch([-1, 0], [-1, 1], () => 0) },
       { name: 'fender', surface: heightPatch([0, 1], [-1, 1], (x) => -0.3 * x) },
     ];
-    const plain = checkSurfaceQuality({ surfaces });
-    if (!plain.ok) throw plain.error;
-    expect(plain.value.edges[0]?.achieved).toBe('G0');
-    expect(plain.value.edges[0]?.angle.value).toBeCloseTo((Math.atan(0.3) * 180) / Math.PI, 6);
-    expect(plain.value.pass).toBe(false);
+    const measured = checkSurfaceQuality({ surfaces });
+    if (!measured.ok) throw measured.error;
+    expect(measured.value.edges[0]?.achieved).toBe('G0');
+    expect(measured.value.edges[0]?.required).toBeUndefined();
+    expect(measured.value.edges[0]?.pass).toBeUndefined();
+    expect(measured.value.edges[0]?.angle.value).toBeCloseTo((Math.atan(0.3) * 180) / Math.PI, 6);
+    expect(measured.value.pass).toBeUndefined();
+    expect(measured.value.issues).toEqual([]);
+
+    // Explicit single-metric limits check only that metric without inferring another constraint.
+    const angleLimitFail = checkSurfaceQuality({ surfaces }, { angle: 10 });
+    if (!angleLimitFail.ok) throw angleLimitFail.error;
+    expect(angleLimitFail.value.pass).toBe(false);
+    expect(angleLimitFail.value.edges[0]?.pass).toBe(false);
+    expect(angleLimitFail.value.edges[0]?.required).toBeUndefined();
+    expect(angleLimitFail.value.issues.map((i) => i.code)).toEqual(['surface-continuity']);
+
+    const posLimitPass = checkSurfaceQuality({ surfaces }, { position: 1e-4 });
+    if (!posLimitPass.ok) throw posLimitPass.error;
+    expect(posLimitPass.value.pass).toBe(true);
+    expect(posLimitPass.value.edges[0]?.pass).toBe(true);
+    expect(posLimitPass.value.issues).toEqual([]);
+
+    // S5R-01: inapplicable constraints (single patch with edge limits, curve with maxNet, unmatched/empty class limits) omit pass.
+    const firstSurface = surfaces[0];
+    if (firstSurface === undefined) throw new Error('expected first surface');
+    const singleAngle = checkSurfaceQuality({ surfaces: [firstSurface] }, { angle: 10 });
+    if (!singleAngle.ok) throw singleAngle.error;
+    expect(singleAngle.value.pass).toBeUndefined();
+    const unmatchedClass = checkSurfaceQuality({ surfaces }, { classes: { trim: { angle: 2 } } });
+    if (!unmatchedClass.ok) throw unmatchedClass.error;
+    expect(unmatchedClass.value.pass).toBeUndefined();
+    expect(unmatchedClass.value.edges[0]?.pass).toBeUndefined();
+    const emptyClass = checkSurfaceQuality({ surfaces }, { classes: { primary: {} } });
+    if (!emptyClass.ok) throw emptyClass.error;
+    expect(emptyClass.value.pass).toBeUndefined();
+
+    // S5R-02: explicit rate limit on a 45 deg crease records the real curvature-rate jump in both edge and issue detail; unmeasured G0 creases omit rate.
+    const cubicPair = [
+      { name: 'base', surface: heightPatch([-1, 0], [0, 1], () => 0) },
+      { name: 'lid', surface: heightPatch([0, 1], [0, 1], (x) => x + x * x * x) },
+    ];
+    const unmeasuredCrease = checkSurfaceQuality({ surfaces: cubicPair });
+    if (!unmeasuredCrease.ok) throw unmeasuredCrease.error;
+    expect(unmeasuredCrease.value.edges[0]?.rate).toBeUndefined();
+    const rateFail = checkSurfaceQuality({ surfaces: cubicPair }, { rate: 0.01 });
+    const ratePass = checkSurfaceQuality({ surfaces: cubicPair }, { rate: 2 });
+    const rateWithAngle = checkSurfaceQuality({ surfaces: cubicPair }, { rate: 0.01, angle: 60 });
+    if (!rateFail.ok || !ratePass.ok || !rateWithAngle.ok) throw new Error('rate check');
+    expect(rateFail.value.pass).toBe(false);
+    expect(ratePass.value.pass).toBe(true);
+    expect(rateWithAngle.value.pass).toBe(false);
+    const measuredRate = rateWithAngle.value.edges[0]?.rate;
+    if (measuredRate === undefined) throw new Error('expected measured rate');
+    expect(measuredRate.value).toBeGreaterThan(1.4);
+    expect(rateFail.value.edges[0]?.rate).toEqual(measuredRate);
+    expect(ratePass.value.edges[0]?.rate).toEqual(measuredRate);
+    expect(rateFail.value.issues[0]?.detail.rate).toEqual(measuredRate);
+
+    const plainG1 = checkSurfaceQuality({ surfaces }, { continuity: 'G1' });
+    if (!plainG1.ok) throw plainG1.error;
+    expect(plainG1.value.edges[0]?.achieved).toBe('G0');
+    expect(plainG1.value.edges[0]?.required).toBe('G1');
+    expect(plainG1.value.pass).toBe(false);
     const crease = curve([
       [0, -1, 0],
       [0, 0, 0],
       [0, 1, 0],
     ]);
-    const designed = checkSurfaceQuality({
-      surfaces,
-      curves: [{ name: 'shoulder', curve: crease, continuity: 'G0' }],
-    });
+    const designed = checkSurfaceQuality(
+      {
+        surfaces,
+        curves: [{ name: 'shoulder', curve: crease, continuity: 'G0' }],
+      },
+      { continuity: 'G1' },
+    );
     if (!designed.ok) throw designed.error;
     expect(designed.value.edges[0]).toMatchObject({
       achieved: 'G0',
@@ -171,15 +234,26 @@ describe('continuity report', () => {
 });
 
 describe('control-point density', () => {
-  it('fails a 10 x 8 net and passes 8 x 6 in either orientation', () => {
+  it('applies no implicit density cap by default, and enforces explicit maxNet in either orientation', () => {
     const dense = heightPatch([0, 1], [0, 1], paraboloid, 10);
-    const report = checkSurfaceQuality({
+    const input = {
       surfaces: [
         { name: 'dense', surface: nurbs.transpose(heightPatch([0, 1], [0, 1], paraboloid, 8)) },
         { name: 'ok', surface: heightPatch([2, 3], [0, 1], paraboloid, 6) },
         { name: 'interp', surface: dense },
       ],
-    });
+    };
+    const unbounded = checkSurfaceQuality(input);
+    if (!unbounded.ok) throw unbounded.error;
+    expect(unbounded.value.pass).toBeUndefined();
+    expect(unbounded.value.surfaces.map((s) => [s.name, s.pass])).toEqual([
+      ['dense', undefined],
+      ['ok', undefined],
+      ['interp', undefined],
+    ]);
+    expect(unbounded.value.issues.filter((i) => i.code === 'surface-density')).toEqual([]);
+
+    const report = checkSurfaceQuality(input, { maxNet: [8, 6] });
     if (!report.ok) throw report.error;
     expect(report.value.surfaces.map((s) => [s.name, s.pass])).toEqual([
       ['dense', false],
@@ -207,18 +281,23 @@ describe('curve fairness', () => {
       return [2 * Math.sin(a), 0, 2 * (1 - Math.cos(a))];
     });
 
-  it('passes a fair arc and fails a wavy line on inflections', () => {
+  it('passes a fair arc, measures inflections factually by default, and fails on explicit maxInflections', () => {
     const fair = curveFairness({ name: 'roof', curve: curve(arc(6)) });
     if (!fair.ok) throw fair.error;
     expect(fair.value.inflections).toHaveLength(0);
     expect(fair.value.spikes).toHaveLength(0);
-    expect(fair.value.pass).toBe(true);
-    const wavy = curveFairness({
+    expect(fair.value.pass).toBeUndefined();
+    const wavyLine = {
       name: 'waist',
       curve: curve(
         Array.from({ length: 24 }, (_, i): Tuple3 => [i * 0.1, 0, 0.002 * Math.sin(i * 1.3)]),
       ),
-    });
+    };
+    const wavyMeasured = curveFairness(wavyLine);
+    if (!wavyMeasured.ok) throw wavyMeasured.error;
+    expect(wavyMeasured.value.inflections.length).toBeGreaterThan(4);
+    expect(wavyMeasured.value.pass).toBeUndefined();
+    const wavy = curveFairness(wavyLine, { maxInflections: 0 });
     if (!wavy.ok) throw wavy.error;
     expect(wavy.value.inflections.length).toBeGreaterThan(4);
     expect(wavy.value.pass).toBe(false);
@@ -230,13 +309,17 @@ describe('curve fairness', () => {
       ...base,
       points: base.points.map((p, i): Tuple3 => (i === 10 ? [p[0], p[1], p[2] - d] : p)),
     });
-    const result = curveFairness({ name: 'bump', curve: bump(0.003) });
+    const measured = curveFairness({ name: 'bump', curve: bump(0.003) });
+    if (!measured.ok) throw measured.error;
+    expect(measured.value.inflections).toHaveLength(0);
+    expect(measured.value.spikes).toHaveLength(1);
+    expect(measured.value.spikes[0]?.t).toBeCloseTo(0.53, 1);
+    expect(measured.value.pass).toBeUndefined();
+    const result = curveFairness({ name: 'bump', curve: bump(0.003) }, { spike: 0.5 });
     if (!result.ok) throw result.error;
-    expect(result.value.inflections).toHaveLength(0);
     expect(result.value.spikes).toHaveLength(1);
-    expect(result.value.spikes[0]?.t).toBeCloseTo(0.53, 1);
     expect(result.value.pass).toBe(false);
-    const smooth = curveFairness({ name: 'base', curve: base });
+    const smooth = curveFairness({ name: 'base', curve: base }, { spike: 0.5 });
     if (!smooth.ok) throw smooth.error;
     expect(smooth.value.pass).toBe(true);
   });
@@ -251,17 +334,18 @@ describe('curve fairness', () => {
     const result = curveFairness({ name: 'arch', curve: quarter });
     if (!result.ok) throw result.error;
     expect(result.value.rateRatio).toBeLessThan(15);
-    expect(result.value.pass).toBe(true);
+    expect(result.value.pass).toBeUndefined();
     const strict = curveFairness({ name: 'arch', curve: quarter }, { maxCurvatureRate: 5 });
     expect(strict.ok && strict.value.pass).toBe(false);
   });
 
-  it('dense interpolation of noisy samples fails where a least-squares fit passes', () => {
+  it('dense interpolation of noisy samples fails explicit fairness limits where a least-squares fit passes', () => {
     const noisy = arc(40).map((p, i): Tuple3 => [p[0], p[1], p[2] + 0.0015 * Math.sin(i * 2.7)]);
-    const dense = curveFairness({ name: 'dense', curve: curve(noisy) });
+    const limits = { maxInflections: 0, spike: 0.5, maxRateRatio: 15 };
+    const dense = curveFairness({ name: 'dense', curve: curve(noisy) }, limits);
     const fitted = nurbs.approximate(noisy, { controlPoints: 6 });
     if (!dense.ok || !fitted.ok) throw new Error('fit');
-    const fair = curveFairness({ name: 'fit', curve: fitted.value });
+    const fair = curveFairness({ name: 'fit', curve: fitted.value }, limits);
     if (!fair.ok) throw fair.error;
     expect(dense.value.pass).toBe(false);
     expect(fair.value.pass).toBe(true);
@@ -295,18 +379,21 @@ describe('curve fairness', () => {
     if (!straight.ok) throw straight.error;
     expect(straight.value.rateRatio).toBe(0);
     // F1 roof span whose second control point lies behind the first: a hook at the start.
-    const hooked = curveFairness({
-      name: 'roof',
-      curve: {
-        degree: 2,
-        points: [
-          [-2.2235, 0.9034493849870848, 0],
-          [-2.2473745186217986, 0.9301246894149362, 0],
-          [-0.6835, 1.1038701708438903, 0],
-        ],
-        knots: [0, 0, 0, 1, 1, 1],
+    const hooked = curveFairness(
+      {
+        name: 'roof',
+        curve: {
+          degree: 2,
+          points: [
+            [-2.2235, 0.9034493849870848, 0],
+            [-2.2473745186217986, 0.9301246894149362, 0],
+            [-0.6835, 1.1038701708438903, 0],
+          ],
+          knots: [0, 0, 0, 1, 1, 1],
+        },
       },
-    });
+      { maxRateRatio: 15 },
+    );
     if (!hooked.ok) throw hooked.error;
     expect(hooked.value.pass).toBe(false);
     expect(hooked.value.rateAt.t).toBeLessThan(0.01);
@@ -347,7 +434,9 @@ describe('session surface quality', () => {
     expect(d.surfaces.map((s) => s.name)).toEqual(['hood', 'hood.1']);
     expect(d.featureLines.map((f) => f.name)).toEqual(['wavy']);
     expect(m.validate().issues.some((i) => i.code === 'surface-quality')).toBe(false);
-    const report = m.validate({ surfaceQuality: { continuity: 'G2' } });
+    const report = m.validate({
+      surfaceQuality: { continuity: 'G2', fairness: { maxInflections: 0 } },
+    });
     const quality = report.issues.filter((i) => i.code === 'surface-quality');
     expect(quality.map((i) => i.detail.check).sort()).toEqual([
       'curve-inflection',
@@ -415,17 +504,24 @@ describe('surface fairness', () => {
     }
   });
 
-  it('fails a panel whose control net ripples 2 mm and passes the smooth one', () => {
-    const wavy = checkSurfaceQuality({ surfaces: [{ name: 'hood', surface: panel(0.002) }] });
+  it('fails a panel whose control net ripples 2 mm under explicit fairness limits and passes the smooth one', () => {
+    const fairness = { maxInflections: 0, spike: 0.5, maxRateRatio: 15 };
+    const wavy = checkSurfaceQuality(
+      { surfaces: [{ name: 'hood', surface: panel(0.002) }] },
+      { fairness },
+    );
     if (!wavy.ok) throw wavy.error;
     expect(wavy.value.issues.map((i) => i.code)).toContain('surface-fairness');
     expect(wavy.value.pass).toBe(false);
-    const smooth = checkSurfaceQuality({ surfaces: [{ name: 'hood', surface: panel(0) }] });
+    const smooth = checkSurfaceQuality(
+      { surfaces: [{ name: 'hood', surface: panel(0) }] },
+      { fairness },
+    );
     if (!smooth.ok) throw smooth.error;
     expect(smooth.value.pass).toBe(true);
     const m = model();
     m.surface({ patches: [{ name: 'hood', surface: panel(0.002) }] });
-    const v = m.validate({ surfaceQuality: true });
+    const v = m.validate({ surfaceQuality: { fairness } });
     expect(
       v.issues.some((i) => i.code === 'surface-quality' && i.detail.check === 'surface-fairness'),
     ).toBe(true);
@@ -459,9 +555,14 @@ describe('designed inflections', () => {
     return s.value;
   };
   const checks = (surface: NurbsSurface, inflections?: { u?: number; v?: number }) => {
-    const r = checkSurfaceQuality({
-      surfaces: [{ name: 'flare', surface, ...(inflections === undefined ? {} : { inflections }) }],
-    });
+    const r = checkSurfaceQuality(
+      {
+        surfaces: [
+          { name: 'flare', surface, ...(inflections === undefined ? {} : { inflections }) },
+        ],
+      },
+      { fairness: { maxInflections: 0 } },
+    );
     if (!r.ok) throw r.error;
     return r.value.issues.map((i) => `${i.code}:${(i.detail as { along?: string }).along}`);
   };
@@ -508,14 +609,17 @@ describe('designed feature-line inflections', () => {
         .status,
     ).toBe('ok');
     return m
-      .validate({ surfaceQuality: {} })
+      .validate({ surfaceQuality: { fairness: { maxInflections: 0 } } })
       .issues.filter((i) => i.code === 'surface-quality' && i.detail.check === 'curve-inflection');
   };
 
   it('accepts the S-curve a line declares and reports it as designed', () => {
     expect(issues(s)).toHaveLength(1);
     expect(issues(s, [[0.4, 0.6]])).toEqual([]);
-    const f = curveFairness({ name: 'sill', curve: curve(s), inflections: [[0.4, 0.6]] });
+    const f = curveFairness(
+      { name: 'sill', curve: curve(s), inflections: [[0.4, 0.6]] },
+      { maxInflections: 0 },
+    );
     if (!f.ok) throw f.error;
     expect(f.value.pass).toBe(true);
     expect(f.value.inflections).toEqual([]);

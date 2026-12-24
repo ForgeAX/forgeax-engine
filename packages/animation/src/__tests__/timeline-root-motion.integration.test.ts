@@ -2,19 +2,17 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { ChildOf, Name, Transform } from '@forgeax/engine-scene';
-import type { AnimationClip, AnimationTimelineKey, AssetHandle } from '@forgeax/engine-types';
+import type { AnimationClip, AnimationTimelineKey } from '@forgeax/engine-types';
 import { ok, toShared } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { defineAnimationMask } from '../animation-mask';
 import { AnimationPlayer } from '../animation-player';
 import { AnimationTargetId, bindAnimationTargets } from '../animation-target';
 import { animationClipContribution } from '../assets/animation-decoder';
-import { defineAnimationGraph } from '../graph/define-animation-graph';
 import { playbackInterval } from '../playback-interval';
 import { animationPlugin } from '../plugin';
 import { AnimationRootMotion, extractRootMotion } from '../root-motion';
 import { advanceAnimationPlayer } from '../systems/advance-animation-player';
-import { evaluateAnimationGraph } from '../systems/evaluate-animation-graph';
 import { deriveAnimationTargetId } from '../target-id';
 import { collectTimelineEvents, drainAnimationEvents } from '../timeline';
 
@@ -49,26 +47,15 @@ const clip: AnimationClip = {
   ],
 };
 
-async function fixture(graph = false, source = clip) {
+async function fixture(source = clip) {
   const world = new World({ assets: new AssetRegistry(), ...{ time: { maxDeltaSeconds: 20000 } } });
   const context = await createWorldContext(world, [animationPlugin()]);
   const handle = runtimeAssetRegistry(world.assets).create(source).unwrap();
-  const graphHandle = graph
-    ? runtimeAssetRegistry(world.assets)
-        .create(defineAnimationGraph((b) => b.clip(handle)).unwrap())
-        .unwrap()
-    : undefined;
   const player = world
     .spawn(
       {
         component: AnimationPlayer,
-        data: graph
-          ? {
-              graph: (graphHandle ?? 0) as AssetHandle<'animation-graph'>,
-              nodeTimes: [0.75],
-              nodeSpeeds: [1],
-            }
-          : { clips: [handle], times: [0.75], weights: [1], speeds: [1] },
+        data: { clips: [handle], times: [0.75], weights: [1], speeds: [1] },
       },
       { component: AnimationRootMotion, data: { targetId } },
       { component: Transform, data: {} },
@@ -88,32 +75,21 @@ async function fixture(graph = false, source = clip) {
 
 describe('timeline and root motion use the real default World schedule', () => {
   it.each([
-    { graph: false, key: 0.05, step: 0.0499999999999, first: 0, second: 1 },
-    { graph: true, key: 0.05, step: 0.0499999999999, first: 0, second: 1 },
-    { graph: false, key: 0.050000001, step: 0.050000002, first: 1, second: 0 },
-    { graph: true, key: 0.050000001, step: 0.050000002, first: 1, second: 0 },
-  ])('keeps one clock across nearby cue boundaries (%j)', async ({
-    graph,
-    key,
-    step,
-    first,
-    second,
-  }) => {
-    const { world, player } = await fixture(graph, {
+    { key: 0.05, step: 0.0499999999999, first: 0, second: 1 },
+    { key: 0.050000001, step: 0.050000002, first: 1, second: 0 },
+  ])('keeps one clock across nearby cue boundaries (%j)', async ({ key, step, first, second }) => {
+    const { world, player } = await fixture({
       ...clip,
       events: [{ time: key, targetId, action: { kind: 'method', name: 'cue', args: [] } }],
     });
-    world.set(player, AnimationPlayer, graph ? { nodeTimes: [0] } : { times: [0] }).unwrap();
+    world.set(player, AnimationPlayer, { times: [0] }).unwrap();
     world.update(step).unwrap();
     expect(drainAnimationEvents(world, player)).toHaveLength(first);
     world.update(0.01).unwrap();
     expect(drainAnimationEvents(world, player)).toHaveLength(second);
   });
-  it.each([
-    false,
-    true,
-  ])('publishes loop crossings and extracts before modulo (graph=%s)', async (graph) => {
-    const { world, player, target } = await fixture(graph);
+  it('publishes loop crossings and extracts before modulo', async () => {
+    const { world, player, target } = await fixture();
     world.update(0.5).unwrap();
     expect(drainAnimationEvents(world, player).map((event) => event.time)).toEqual([1, 0, 0.25]);
     expect(drainAnimationEvents(world, player)).toEqual([]);
@@ -125,18 +101,9 @@ describe('timeline and root motion use the real default World schedule', () => {
       5,
     );
   });
-  it.each([
-    false,
-    true,
-  ])('reverse, multi-loop, pause, seek and nonloop clamp (graph=%s)', async (graph) => {
-    const { world, player } = await fixture(graph);
-    world
-      .set(
-        player,
-        AnimationPlayer,
-        graph ? { nodeTimes: [0.25], nodeSpeeds: [-1] } : { times: [0.25], speeds: [-1] },
-      )
-      .unwrap();
+  it('reverse, multi-loop, pause, seek and nonloop clamp', async () => {
+    const { world, player } = await fixture();
+    world.set(player, AnimationPlayer, { times: [0.25], speeds: [-1] }).unwrap();
     world.update(2.5).unwrap();
     const events = drainAnimationEvents(world, player);
     expect(events).toHaveLength(11);
@@ -146,21 +113,13 @@ describe('timeline and root motion use the real default World schedule', () => {
     world.update(0.7).unwrap();
     expect(drainAnimationEvents(world, player)).toHaveLength(0);
     expect(world.get(player, AnimationRootMotion).unwrap().position[0]).toBe(0);
-    world.set(player, AnimationPlayer, graph ? { nodeTimes: [0.6] } : { times: [0.6] }).unwrap();
+    world.set(player, AnimationPlayer, { times: [0.6] }).unwrap();
     world.update(0).unwrap();
     expect(drainAnimationEvents(world, player)).toHaveLength(0);
     world.set(player, AnimationPlayer, { paused: false, looping: false }).unwrap();
     world.update(2).unwrap();
     expect(world.get(player, AnimationRootMotion).unwrap().position[0]).toBeCloseTo(-1.2, 5);
     world.update(2).unwrap();
-    expect(drainAnimationEvents(world, player)).toHaveLength(0);
-    expect(world.get(player, AnimationRootMotion).unwrap().position[0]).toBe(0);
-  });
-  it('consumes a graph interval once without repeating effects or movement', async () => {
-    const { world, player } = await fixture(true);
-    world.update(0.5).unwrap();
-    expect(drainAnimationEvents(world, player).length).toBe(3);
-    advanceAnimationPlayer(world, 0.5);
     expect(drainAnimationEvents(world, player)).toHaveLength(0);
     expect(world.get(player, AnimationRootMotion).unwrap().position[0]).toBe(0);
   });
@@ -204,7 +163,7 @@ describe('timeline and root motion use the real default World schedule', () => {
       })
     ).unwrap();
     expect(restored.events).toEqual(events);
-    const { world, player } = await fixture(false, restored);
+    const { world, player } = await fixture(restored);
     const child = world.spawn({ component: AnimationPlayer, data: {} }).unwrap();
     world.set(player, AnimationPlayer, { times: [0] }).unwrap();
     world.update(0.5).unwrap();
@@ -241,18 +200,15 @@ describe('timeline and root motion use the real default World schedule', () => {
     await context.fiber.restart();
     expect(drainAnimationEvents(world, player)).toHaveLength(0);
   });
-  it.each([
-    false,
-    true,
-  ])('rejects overflow before clock/pose commitment (graph=%s)', async (graph) => {
-    const { world, player, target } = await fixture(graph);
+  it('rejects overflow before clock/pose commitment', async () => {
+    const { world, player, target } = await fixture();
     const before = Array.from(world.get(target, Transform).unwrap().pos);
-    expect(() =>
-      graph ? evaluateAnimationGraph(world, 10000) : advanceAnimationPlayer(world, 10000),
-    ).toThrow(expect.objectContaining({ code: 'animation-timeline-overflow' }));
+    expect(() => advanceAnimationPlayer(world, 10000)).toThrow(
+      expect.objectContaining({ code: 'animation-timeline-overflow' }),
+    );
     expect(Array.from(world.get(target, Transform).unwrap().pos)).toEqual(before);
     const state = world.get(player, AnimationPlayer).unwrap();
-    expect((graph ? state.nodeTimes : state.times)[0]).toBe(0.75);
+    expect(state.times[0]).toBe(0.75);
     const failure = world.update(10000);
     expect(failure).toMatchObject({
       ok: false,
@@ -260,7 +216,7 @@ describe('timeline and root motion use the real default World schedule', () => {
     });
   });
   it('weights motion including a stationary slot, and honors root masks', async () => {
-    const { world, player } = await fixture(false, { ...clip, events: [] });
+    const { world, player } = await fixture({ ...clip, events: [] });
     const moving = world.get(player, AnimationPlayer).unwrap().clips[0];
     if (moving === undefined) throw new Error('Fixture requires a moving clip');
     const still = runtimeAssetRegistry(world.assets)
@@ -303,7 +259,7 @@ describe('timeline and root motion use the real default World schedule', () => {
         },
       ],
     };
-    const { world, player, target } = await fixture(false, huge);
+    const { world, player, target } = await fixture(huge);
     world.set(player, AnimationRootMotion, { accumulatedPosition: [accumulated, 0, 0] }).unwrap();
     const before = Array.from(world.get(player, AnimationRootMotion).unwrap().accumulatedPosition);
     expect(() => advanceAnimationPlayer(world, delta)).toThrow(
@@ -319,10 +275,7 @@ describe('timeline and root motion use the real default World schedule', () => {
 });
 
 describe('interval falsifiers and mathematical root-motion oracles', () => {
-  it.each([
-    false,
-    true,
-  ])('ends the departing cycle before restarting at its seam (graph=%s)', async (graph) => {
+  it('ends the departing cycle before restarting at its seam', async () => {
     const source: AnimationClip = {
       ...clip,
       events: [
@@ -330,16 +283,10 @@ describe('interval falsifiers and mathematical root-motion oracles', () => {
         { time: 1, targetId, action: { kind: 'audio', clip: null, fromPosition: 0 } },
       ],
     };
-    const { world, player } = await fixture(graph, source);
+    const { world, player } = await fixture(source);
     world.update(0.5).unwrap();
     const forward = drainAnimationEvents(world, player);
-    world
-      .set(
-        player,
-        AnimationPlayer,
-        graph ? { nodeTimes: [0.25], nodeSpeeds: [-1] } : { times: [0.25], speeds: [-1] },
-      )
-      .unwrap();
+    world.set(player, AnimationPlayer, { times: [0.25], speeds: [-1] }).unwrap();
     world.update(0.5).unwrap();
     const reverse = drainAnimationEvents(world, player);
     expect(forward.map((event) => event.action)).toEqual([

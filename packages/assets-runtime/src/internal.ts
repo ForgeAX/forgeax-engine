@@ -141,6 +141,7 @@ export function readMaterialContent(source: AssetReader, handle: number) {
     domain: m.domain,
   });
 }
+export * from './internal/bake-data.js';
 export * from './internal/retention-budget.js';
 export {
   adoptWithMeshRanges,
@@ -157,6 +158,15 @@ export {
   completeSourceMaterialPayload,
   createMaterialLoader,
 } from './material/loader.js';
+export { createMaterialAssetContribution } from './material/material-decoder.js';
+export {
+  isMissingMaterialProgram,
+  type MaterialProgramSelection,
+  type MaterialSceneIndexProgramKey,
+  materialProgramKeysForMaterial,
+  materialProgramSelectionsForMaterial as selectMaterialProgramsForMaterial,
+  materialSceneIndexProgramKeysForMaterial,
+} from './material/program-selection.js';
 export {
   type DecodedMaterialTemplate,
   type PrepareMaterialSourceProgram,

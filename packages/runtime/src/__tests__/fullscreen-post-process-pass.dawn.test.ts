@@ -35,7 +35,7 @@ import { validateGraphTargetCaptureReadback } from '@forgeax/engine-render/inter
 import type {
   RendererHostAssembly,
   RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
+} from '@forgeax/engine-render/internal/host-contract';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import {
@@ -531,6 +531,15 @@ describe('feat-20260604 M2 w10: FullscreenPostProcessPass dawn tests', () => {
       }),
     );
     expect(standardOutputFxaa?.captureWritten).toBe(true);
+    expect(inspectionFxaa.output.intermediateFormat).toBe(standardOutputFxaa?.format);
+    expect(inspectionFxaa.observation.surfaceProfile).toBe(inspectionFxaa.output.surfaceProfile);
+    expect(inspectionFxaa.observation.standardOutputColor).toMatchObject({
+      width: WIDTH,
+      height: HEIGHT,
+      format: standardOutputFxaa?.format,
+      domain: 'display-encoded',
+    });
+    expect(inspectionNone.observation.standardOutputColor).toBeUndefined();
 
     expect(pixelsNone.length).toBe(pixelsFxaa.length);
     expect(pixelsNone.length).toBeGreaterThan(0);

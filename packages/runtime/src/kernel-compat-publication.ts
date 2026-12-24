@@ -10,11 +10,19 @@ import {
   MeshFilter,
   type ReceivedWorldSystems,
   type RenderError,
-  type RenderPublicationMessage,
   type RenderSceneBounds,
   type RenderTarget,
   type RenderTargetTextureSource,
 } from '@forgeax/engine-render';
+import {
+  type AssetDecoderContributionRef,
+  err,
+  type MeshAsset,
+  ok,
+  type Result,
+} from '@forgeax/engine-types';
+import { installAssetDecoderContributions } from './install-asset-decoders';
+import { computeEntityWorldBounds } from './kernel-compat-surface-helpers';
 import {
   applyReceivedScene,
   bindReceivedCameraTargets,
@@ -24,11 +32,8 @@ import {
   createReceivedReplica,
   decodeRenderPublication,
   type ReceivedAssetTable,
-  type RenderPublication,
-} from '@forgeax/engine-render/internal';
-import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import { installDefaultAssetDecoders } from './asset-contributions';
-import { computeEntityWorldBounds } from './kernel-compat-surface-helpers';
+} from './publication/index';
+import type { RenderPublication, RenderPublicationMessage } from './publication/record';
 
 type RenderPublicationMetadata = RenderPublication['metadata'];
 
@@ -69,11 +74,15 @@ export class KernelCompatPublicationReceiver {
     readonly onCanvasFrames?: ((frames: RenderPublication['canvasFrames']) => void) | undefined;
     readonly syncPublishedTargets?: SyncPublishedTargets | undefined;
     readonly worldSystems?: readonly InstallReceivedWorldSystems[] | undefined;
+    /** Explicit decoder subset; when omitted, does not silently reinstall default decoders. */
+    readonly assetDecoderContributions?: readonly AssetDecoderContributionRef[] | undefined;
   }) {
     this.assets = new AssetRegistry(
       options?.shaderRegistry === undefined ? {} : { shaderRegistry: options.shaderRegistry },
     );
-    installDefaultAssetDecoders(this.assets);
+    if (options?.assetDecoderContributions !== undefined) {
+      installAssetDecoderContributions(this.assets, options.assetDecoderContributions);
+    }
     this.received = createReceivedAssetTable({
       assets: this.assets,
       targetSource: (key) => this.publishedTargetSources.get(key),

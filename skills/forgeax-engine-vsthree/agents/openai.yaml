@@ -1,0 +1,4 @@
+interface:
+  display_name: "Native vs Three Visual AB"
+  short_description: "Run controlled blind visual, token, and latency A/B benchmarks between native ForgeAX and @forgeax/engine/three"
+  default_prompt: "Use $forgeax-engine-vsthree to run a controlled blind-reviewed 3D visual A/B benchmark comparing native ForgeAX against @forgeax/engine/three, measure token and time cost, diagnose gaps, and verify Engine improvements."

@@ -35,8 +35,6 @@ export interface RigSlot {
   readonly mask: CompiledAnimationMask | undefined;
   /** 0 is the base layer; k selects `definition.layers[k - 1]`. */
   readonly layer: number;
-  /** A graph `add` branch: contributes its delta from time 0 on the base layer. */
-  readonly additive: boolean;
 }
 
 /** Reports a transform channel whose target is not a rig joint, once per clip and topology. */
@@ -307,17 +305,9 @@ function evaluateBase(
   scratch.acc.fill(0, 0, rig.joints.length * LANES);
   for (let s = 0; s < slots.length; s++) {
     const slot = slots[s] as RigSlot;
-    if (slot.layer === 0 && !slot.additive)
-      accumulateBaseSlot(rig, slot, rootTargetId, scratch, missing);
+    if (slot.layer === 0) accumulateBaseSlot(rig, slot, rootTargetId, scratch, missing);
   }
   resolveBase(rig, scratch.acc);
-  // Graph `add` branches: each clip adds its delta from time 0 at its effective weight.
-  for (let s = 0; s < slots.length; s++) {
-    const slot = slots[s] as RigSlot;
-    if (slot.layer !== 0 || !slot.additive) continue;
-    scratch.referenceClock[0] = 0;
-    applyChannelAdditive(rig, slot, rootTargetId, scratch, missing);
-  }
 }
 
 function accumulateBaseSlot(

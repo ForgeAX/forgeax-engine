@@ -7,6 +7,6 @@
 fn tsr_flicker_luma(@builtin(global_invocation_id) id: vec3<u32>) {
   if (any(id.xy >= vec2<u32>(params.inputSize))) { return; }
   let p = vec2<i32>(id.xy);
-  let exposure = tsrExposure(params.flicker.z);
+  let exposure = tsrSceneToExposed(params.flicker.z, params.preExposure.x);
   textureStore(flickerLumaOutput, p, vec4<f32>(tsrFlickerLuma(textureLoad(tsrScene, p, 0).rgb * exposure), 0.0, 0.0, 0.0));
 }

@@ -1,10 +1,10 @@
 import type { RenderFeature } from '@forgeax/engine-render';
-import { ok } from '@forgeax/engine-types';
 import {
   SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
   type SceneDataTarget,
   sceneDataTargetOwner,
-} from '../../../../render/src/temporal/scene-data';
+} from '@forgeax/engine-render-kernel';
+import { ok } from '@forgeax/engine-types';
 import type { Buffer } from '../test-rhi-types.fixture';
 
 export interface ForwardGtaoSceneDataPlan {

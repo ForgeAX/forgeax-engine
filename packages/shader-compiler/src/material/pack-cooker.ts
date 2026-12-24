@@ -144,12 +144,6 @@ export async function captureMaterialSourceSnapshot(
 }
 
 const require = createRequire(import.meta.url);
-const SPRITE_ROOT_MODULES = new Set([
-  'forgeax_material::sprite',
-  'forgeax::sprite',
-  'forgeax_material::sprite-lit',
-  'forgeax::sprite-lit',
-]);
 
 function isEngineModule(moduleId: string): boolean {
   return moduleId.startsWith('forgeax_') || moduleId.startsWith('forgeax::');
@@ -291,7 +285,7 @@ function materialInput(value: unknown): MaterialPackCookInput {
 
 /** Projection uses the shared projector shader. Its Pack payload contains only admitted values and dependencies. */
 function cookProjectedDecal(input: MaterialPackCookInput) {
-  if (input.source.parent === undefined && input.source.domain !== 'decal') return undefined;
+  if (input.source.domain !== 'decal') return undefined;
   const table = { ...input.table, [input.guid]: input.source };
   const resolved = resolveMaterialAsset(input.guid, table);
   if (!resolved.ok) throw resolved.error;
@@ -383,7 +377,7 @@ async function materialModuleAliases(
   }
   if (source === undefined) {
     const fileName = basename(sourcePath);
-    if (fileName === 'default-standard-pbr-skin.wgsl' || fileName === 'sprite-lit.wgsl') {
+    if (fileName === 'default-standard-pbr-skin.wgsl') {
       source = sources.engine.find((candidate) => basename(candidate.path) === fileName);
     }
   }
@@ -687,8 +681,6 @@ function materialRasterRequests(
   storageOnly: boolean,
 ): MaterialRasterRequest[] {
   const { context } = request;
-  const spriteRoot =
-    resolvedAsset.passes?.some((pass) => SPRITE_ROOT_MODULES.has(pass.program.module)) === true;
   const storageOnlyMedium =
     resolvedAsset.surface?.model === 'single-layer-medium' ||
     resolvedAsset.surface?.model === 'single-layer-water';
@@ -730,7 +722,7 @@ function materialRasterRequests(
   }
   const geometries = new Set(ordinaryContexts.map((context) => context.geometry));
   // Single-layer media and GPU particles have no uniform counterpart.
-  if (!(storageOnly || spriteRoot || storageOnlyMedium || gpuParticleRoot)) {
+  if (!(storageOnly || storageOnlyMedium || gpuParticleRoot)) {
     for (const geometry of geometries) {
       for (const backend of ['webgpu', 'webgl2'] as const) {
         rasterRequests.push({
@@ -746,14 +738,6 @@ function materialRasterRequests(
     ...Array.from(geometries, (geometry) => ({ ...context, geometry })),
     ...(publishesVisibleSurface ? [visibleContext] : []),
   ];
-  if (spriteRoot) {
-    const instances = {
-      ...DEFAULT_MATERIAL_VARIANT_CONTEXT,
-      geometry: 'sprite-instances' as const,
-    };
-    rasterRequests.push({ ...request, context: instances });
-    if (!geometries.has(instances.geometry)) textureContexts.push(instances);
-  }
   for (const projection of textureContexts) {
     for (const capability of [
       'storage-buffer-minimum',
@@ -1053,9 +1037,7 @@ export function createMaterialPackCooker(
         const templateAliases = new Map(
           aliases.flatMap((alias) => {
             const owner = sources.engine.find(
-              (source) =>
-                source.path === alias.path &&
-                (isStandardRootModule(source.moduleId) || SPRITE_ROOT_MODULES.has(source.moduleId)),
+              (source) => source.path === alias.path && isStandardRootModule(source.moduleId),
             );
             return owner === undefined ? [] : [[alias.moduleId, owner.moduleId] as const];
           }),

@@ -8,7 +8,7 @@ fn traceForwardReflection(
 ) -> SsrRayHit {
   let size = vec2u(vec2f(view.viewportWidth, view.viewportHeight));
   let uv = ssrClipUv(view.worldViewProj * vec4f(origin, 1.0));
-  let pixel = vec2u(clamp(uv, vec2f(0.0), vec2f(1.0)) * vec2f(size));
+  let pixel = vec2u(saturate(uv) * vec2f(size));
   let direction = ssrReflectionDirection(normal, toCamera, roughness, pixel, u32(view.ssrQuality.w), 0u);
   if (dot(normal, direction) <= 0.0) {
     return SsrRayHit(vec2f(0.0), 0.0, false);

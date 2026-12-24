@@ -19,14 +19,6 @@ function bundle(entry, platform = 'browser') {
 }
 
 describe('public adapter boundaries', () => {
-  it('bundles browser networking without ws and refuses the Node entry', async () => {
-    const socket = await bundle('net/websocket');
-    expect(Object.keys(socket.metafile.inputs)).not.toContainEqual(expect.stringMatching(/\/ws\//));
-    await expect(bundle('net/websocket/node')).rejects.toThrow(/Could not resolve/);
-    const node = await bundle('net/websocket/node', 'node');
-    expect(Object.keys(node.metafile.inputs)).toContainEqual(expect.stringMatching(/\/ws\//));
-  });
-
   it('keeps Host playback out of a Worker importing ECS audio', async () => {
     const worker = await bundle('audio');
     const host = await bundle('audio/webaudio');

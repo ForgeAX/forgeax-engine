@@ -1,12 +1,5 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import {
-  type AcousticEnvironment,
-  type AcousticParameter,
-  type AudioBus,
-  AudioError,
-  prepareAudioBuses,
-  validateAcousticEnvironment,
-} from '../index.js';
+import { AudioError, err, ok, type Result } from '@forgeax/engine-types';
+import { type AudioBus, prepareAudioBuses } from '../audio-buses.js';
 
 interface BusNodes {
   readonly input: GainNode;
@@ -74,7 +67,6 @@ function failure(reason: string): Result<never, AudioError> {
 export class BusGraph {
   private buses = new Map<string, BusState>();
   private ctx: BaseAudioContext | undefined;
-  private environment: readonly AcousticEnvironment[] = [];
   constructor(definitions: readonly AudioBus[]) {
     const result = this.replace(definitions);
     if (!result.ok) throw result.error;
@@ -178,8 +170,6 @@ export class BusGraph {
     }
     if (retained.some((id) => !candidate.has(id)))
       return failure('cannot remove a bus used by a retained source');
-    const environmentCheck = this.checkEnvironment(this.environment, candidate);
-    if (!environmentCheck.ok) return environmentCheck;
     if (this.ctx) {
       const built = this.build(candidate, this.ctx);
       if (!built.ok) return built;
@@ -198,37 +188,11 @@ export class BusGraph {
     this.disconnect(previous);
     return ok(undefined);
   }
-  private checkEnvironment(
-    environment: readonly AcousticEnvironment[],
-    buses = this.buses,
-  ): Result<void, AudioError> {
-    const checked = validateAcousticEnvironment(environment);
-    if (!checked.ok) return checked;
-    for (const control of environment) {
-      const bus = buses.get(control.bus);
-      if (
-        !bus ||
-        (control.wet && !bus.effect) ||
-        control.sends.some(
-          (send) => !(bus.definition.sends ?? []).some((s) => s.bus === send.target),
-        )
-      )
-        return failure('region environment requires an accepted bus effect and existing sends');
-    }
-    return ok(undefined);
-  }
-  setEnvironment(environment: readonly AcousticEnvironment[]): Result<void, AudioError> {
-    const checked = this.checkEnvironment(environment);
-    if (!checked.ok) return checked;
-    this.environment = structuredClone(environment);
-    for (const bus of this.buses.values()) this.applyEnvironment(bus, false);
-    return ok(undefined);
-  }
   setWet(id: string, wet: number): Result<void, AudioError> {
     const bus = this.buses.get(id);
     if (!bus?.effect || !isUnit(wet)) return failure('missing effect bus or wet outside 0..1');
     bus.effect.wet = wet;
-    this.applyEnvironment(bus, false);
+    this.applyControls(bus, false);
     return ok(undefined);
   }
   setSend(id: string, target: string, gain: number): Result<void, AudioError> {
@@ -237,18 +201,12 @@ export class BusGraph {
       return failure('missing send or gain outside finite non-negative native float range');
     bus.sendGains ??= new Map();
     bus.sendGains.set(target, gain);
-    this.applyEnvironment(bus, false);
+    this.applyControls(bus, false);
     return ok(undefined);
   }
-  private applyEnvironment(bus: BusState, initial: boolean): void {
+  private applyControls(bus: BusState, initial: boolean): void {
     if (!bus.nodes) return;
-    const control = this.environment.find((e) => e.bus === bus.definition.id);
-    const blend = (base: number, p: AcousticParameter | undefined) => {
-      if (!p) return base;
-      const weight = Math.min(1, p.weight);
-      return base * (1 - weight) + p.value * weight;
-    };
-    const wet = bus.nodes.effects.length ? blend(bus.effect?.wet ?? 1, control?.wet) : 0;
+    const wet = bus.nodes.effects.length ? (bus.effect?.wet ?? 1) : 0;
     const write = (node: GainNode, value: number) => {
       if (initial) node.gain.value = value;
       else this.ramp(node, value);
@@ -257,14 +215,7 @@ export class BusGraph {
     write(bus.nodes.dry, 1 - wet);
     (bus.definition.sends ?? []).forEach((send, index) => {
       const node = bus.nodes?.sends[index];
-      if (node)
-        write(
-          node,
-          blend(
-            bus.sendGains?.get(send.bus) ?? send.gain,
-            control?.sends.find((s) => s.target === send.bus)?.gain,
-          ),
-        );
+      if (node) write(node, bus.sendGains?.get(send.bus) ?? send.gain);
     });
   }
   effects(
@@ -389,7 +340,7 @@ export class BusGraph {
           (send.tap === 'pre-fader' ? nodes.mix : nodes.fader).connect(gain);
           gain.connect(nodesOf(send.bus).input);
         });
-        this.applyEnvironment(bus, true);
+        this.applyControls(bus, true);
       }
       return ok(undefined);
     } catch (cause) {

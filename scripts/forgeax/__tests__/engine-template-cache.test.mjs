@@ -91,3 +91,28 @@ test('the Engine seed excludes one Pack by receipt GUID from both stores', async
   assert.deepEqual(await buildCacheEntries(staged), expected);
   assert.equal((await buildCacheEntries(cache)).length, 4);
 });
+
+test('parallel per-template caches merge deterministically with deduplication', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'engine-template-cache-parallel-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cacheA = join(root, 'cache-empty');
+  const cacheB = join(root, 'cache-game-3d');
+  const staged = join(root, 'engine-cache');
+  await write(join(cacheA, 'scriptable-pack-products/entries/shared/entry.json'), '{"a":1}');
+  await write(join(cacheA, 'scriptable-pack-products/entries/only-empty/entry.json'), '{"e":1}');
+  await write(join(cacheB, 'scriptable-pack-products/entries/shared/entry.json'), '{"a":1}');
+  await write(join(cacheB, 'scriptable-pack-products/entries/only-game-3d/entry.json'), '{"g":1}');
+  await write(
+    join(cacheB, 'scriptable-pack-product-kinds/entries/discovery/entry.json'),
+    '{"d":1}',
+  );
+
+  const entries = await stageEngineBuildCache([cacheA, cacheB], staged);
+  assert.deepEqual(entries, [
+    'scriptable-pack-product-kinds/discovery',
+    'scriptable-pack-products/only-empty',
+    'scriptable-pack-products/only-game-3d',
+    'scriptable-pack-products/shared',
+  ]);
+  assert.deepEqual(await buildCacheEntries(staged), entries);
+});

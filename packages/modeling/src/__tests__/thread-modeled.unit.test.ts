@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { sin } from '../dmath';
 import { meshVolume } from '../geom';
 import { model } from '../model';
-import { recipes } from '../recipes';
+import { rotateMatrix } from '../recipes/index';
 import { rig } from '../rig';
 import { sel } from '../selectors';
-import { specOf, threadRadii, threadReach, threadSweep } from '../threads';
+import { threadRadii, threadReach, threadSweep } from '../threads';
+import { m8 } from './fixtures/thread';
 
-const m8 = specOf('M8');
 const top = sel.facing('+y');
 const SEGMENTS = 24;
 
@@ -16,7 +16,7 @@ function lowerPlate(geometry: 'cosmetic' | 'modeled' | undefined, depth: number 
   m.box({ size: [0.04, 0.02, 0.04], center: [0, -0.01, 0], label: 'lower' });
   const r = m.hole(sel.createdBy('lower').and(top), {
     kind: 'tapped',
-    thread: 'M8',
+    thread: m8,
     depth,
     centers: [[0, 0]],
     ...(geometry === undefined ? {} : { threadGeometry: geometry }),
@@ -110,19 +110,35 @@ describe('modeled tapped hole', () => {
 });
 
 describe('modeled M8 bolt in its modeled tapped hole', () => {
+  function modeledBolt(length: number) {
+    const b = model({ tolerance: m8.pitch * 1e-6 });
+    const radii = threadRadii(m8, SEGMENTS);
+    const lip = threadReach(m8, SEGMENTS, 'ridge');
+    b.cylinder({
+      radiusTop: radii.root,
+      radiusBottom: radii.root,
+      height: length,
+      radialSegments: SEGMENTS,
+      center: [0, -length / 2, 0],
+      label: 'shank',
+      tag: 'bolt',
+    });
+    const ridge = model({ tolerance: m8.pitch * 1e-6 });
+    ridge.sweep({
+      ...threadSweep(m8, 'ridge', -length + lip, -lip, SEGMENTS),
+      label: 'ridge',
+      tag: 'bolt',
+    });
+    b.boolean('union', ridge, { label: 'thread', tag: 'bolt' });
+    return b;
+  }
+
   function pairs(seat: number, degrees: number): readonly { parts: readonly string[] }[] {
     const { m, r } = lowerPlate('modeled', 'through');
     expect(r.status).toBe('ok');
-    const bolt = recipes.hexBolt({
-      size: 'M8',
-      length: seat + 0.012,
-      threadGeometry: 'modeled',
-      segments: SEGMENTS,
-    });
-    expect(bolt.ok).toBe(true);
-    if (!bolt.ok) return [];
-    if (degrees !== 0) bolt.value.model.rotate(sel.all(), 'y', degrees);
-    expect(m.append(bolt.value.model, { translate: [0, seat, 0] }).status).toBe('ok');
+    const bolt = modeledBolt(seat + 0.012);
+    if (degrees !== 0) bolt.transform(sel.all(), rotateMatrix('y', degrees));
+    expect(m.append(bolt, { translate: [0, seat, 0] }).status).toBe('ok');
     const r2 = rig(m, { joints: [{ name: 'root', parent: null, position: [0, 0, 0] }] });
     r2.bindRigid(sel.all(), 'root', { part: 'lower' });
     r2.bindRigid(sel.tag('bolt'), 'root', { part: 'bolt' });

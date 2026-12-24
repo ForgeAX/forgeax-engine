@@ -360,14 +360,10 @@ async function prepareFocus(plan, assetsSourceRoot, run) {
   // Semantic receipts validate current inputs and every generated output.
   for (const owner of ['render-wasm', 'fbx', 'codec'])
     await run([`packages/${owner}/scripts/ensure-wasm.mjs`]);
-  for (const dimension of ['2d', '3d']) {
-    try {
-      await hydrateRapierPayload(dimension);
-    } catch {
-      console.warn(
-        `[ci-focus] Rapier ${dimension} release unavailable; using the pinned source producer`,
-      );
-    }
+  try {
+    await hydrateRapierPayload('3d');
+  } catch {
+    console.warn('[ci-focus] Rapier 3d release unavailable; using the pinned source producer');
   }
   await run(buildArgs);
 }

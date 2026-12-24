@@ -6,7 +6,7 @@ import {
   encodeClosedLevelRows,
   type PreparedMeshSource,
   publicationAssetPayloadTransfers,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   type LevelRenderSelection,

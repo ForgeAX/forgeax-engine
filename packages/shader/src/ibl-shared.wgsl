@@ -37,7 +37,7 @@ fn standardDiffuseWeight(cosTheta: f32, f0: vec3<f32>, roughness: f32, metallic:
 // Unreal's GetSpecularOcclusion (Lagarde 2014): diffuse occlusion attenuates
 // a glossy lobe less, and not at all at ao = 1. Roughness is perceptual.
 fn standardSpecularOcclusion(nDotV: f32, ao: f32, roughness: f32) -> f32 {
-  return clamp(pow(max(nDotV + ao, 0.0), roughness * roughness) - 1.0 + ao, 0.0, 1.0);
+  return saturate(pow(max(nDotV + ao, 0.0), roughness * roughness) - 1.0 + ao);
 }
 
 // Map a direction vector to equirectangular UV.
@@ -119,7 +119,7 @@ fn importanceSampleGGX(Xi: vec2<f32>, N: vec3<f32>, roughness: f32) -> vec3<f32>
 // Fresnel-Schlick with roughness dampening for IBL specular.
 fn fresnelSchlickRoughness(cosTheta: f32, F0: vec3<f32>, roughness: f32) -> vec3<f32> {
   let oneMinusRough = max(vec3<f32>((1.0 - roughness) * specularF90(F0)), F0);
-  let cosineComplement = clamp(1.0 - cosTheta, 0.0, 1.0);
+  let cosineComplement = saturate(1.0 - cosTheta);
   let squared = cosineComplement * cosineComplement;
   return F0 + (oneMinusRough - F0) * (squared * squared * cosineComplement);
 }

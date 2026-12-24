@@ -4,24 +4,6 @@ export {
   type WorldAssetInvalid,
   worldAssetContribution,
 } from './assets/world-decoder';
-export type {
-  HorizontalMove,
-  OrbitAngles,
-  OrbitClearance,
-  OrbitFollow,
-  OrbitFollowTuning,
-  PointerLookLimits,
-} from './camera-rig';
-export {
-  cameraRelativeMove,
-  createOrbitFollow,
-  facingYaw,
-  followAmount,
-  integratePointerLook,
-  orbitClearDistance,
-  orbitPosition,
-  stepOrbitFollow,
-} from './camera-rig';
 export { collectSubtree } from './collect-subtree';
 export { ChildOf, Children } from './components/children';
 export { Cloth, Flesh } from './components/deformation';
@@ -32,17 +14,6 @@ export {
   mobilityKindFromU32,
 } from './components/mobility';
 export { MorphWeights, Name } from './components/name';
-export {
-  Timer,
-  TimerClock,
-  TimerFinish,
-  TimerMode,
-  Tween,
-  TweenEase,
-  TweenMode,
-  timerFinished,
-  timerFraction,
-} from './components/timer';
 export { GlobalTransform, Transform, TransformTreeChanged } from './components/transform';
 export {
   WaterBodyInstance,
@@ -69,6 +40,11 @@ export {
   type SceneErrorCode,
   type SceneInstanceErrorCode,
 } from './errors';
+export {
+  CORE_SCENE_COMPONENTS,
+  registerCoreSceneComponents,
+  sceneHierarchyPlugin,
+} from './hierarchy-plugin';
 export {
   resolveSceneEntity,
   type SceneBindingError,
@@ -110,7 +86,12 @@ export {
 } from './instances/scene-instances';
 export { setTransformLookAt } from './look-at';
 export * from './mobility-diagnostics';
-export { scenePlugin } from './plugin';
+export {
+  registerWaterSceneComponents,
+  type ScenePluginOptions,
+  scenePlugin,
+  WATER_SCENE_COMPONENTS,
+} from './plugin';
 export {
   readPresentationWorldMatrix,
   resetTransformInterpolation,
@@ -125,4 +106,3 @@ export {
   TransformFixedSet,
   TransformSet,
 } from './systems/propagate-transforms';
-export { TimerFixedSet, TimerSet } from './systems/timers';

@@ -16,7 +16,6 @@ describe('producer-owned asset authoring capability', () => {
       'sampler',
       'font',
       'render-pipeline',
-      'tileset',
       'video',
       'skeleton',
       'skin',

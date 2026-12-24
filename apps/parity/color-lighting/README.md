@@ -3,7 +3,7 @@
 Minimal, evidence-first parity gate for Three.js r184 and ForgeAX color and lighting.
 
 For a complete scene written independently through both public APIs, open
-`scene-authoring.html` and read the scene authoring comparison.
+`scene-authoring.html`.
 It includes CSM, PBR materials, post-processing, live controls and both full sources.
 
 ## Start here
@@ -28,8 +28,7 @@ producer gate is exercised by the direct-light Dawn test.
 | Required pipelines | `urp` and `hdrp` | Generated `status-index.json` |
 
 The current backend and pipeline matrix is generated at
-`report/color-lighting-parity/status-index.json`. Read
-`status-index.md` for the recovery map; this README does
+`report/color-lighting-parity/status-index.json`; this README does
 not duplicate per-case status values.
 
 > [!CAUTION]
@@ -204,8 +203,8 @@ flowchart TD
 
 ## Two-hop navigation
 
-1. Use `status-index.md` to map a report state to its one
-   recovery action.
+1. Read the generated `report/color-lighting-parity/status-index.json` (and per-case
+   `CaseReport` `firstDivergence` fields) to identify the failing case and recovery owner.
 2. Open the named owner and schema:
    [`SceneCase`](./schemas/scene-case.schema.json),
    [`CaseReport`](./schemas/case-report.schema.json),
@@ -213,10 +212,10 @@ flowchart TD
    [error routing](./src/errors.ts), or
    [cross-pipeline audit](./src/integration/__tests__/cross-pipeline-audit.test.ts).
 
-The engine-side recovery entry points are [`forgeax-engine-material`](../../../skills/forgeax-engine-material/SKILL.md),
-[`forgeax-engine-shader`](../../../skills/forgeax-engine-shader/SKILL.md),
-[`forgeax-engine-render-pipeline`](../../../skills/forgeax-engine-render-pipeline/SKILL.md),
-and [`forgeax-engine-rhi-debug`](../../../skills/forgeax-engine-rhi-debug/SKILL.md).
+The engine-side recovery entry points are [`forgeax-engine-material`](../../../packages/render/features/pbr-materials.md),
+[`forgeax-engine-shader`](../../../packages/shader/features/custom-surface-shaders.md),
+[`forgeax-engine-render-pipeline`](../../../packages/render/features/standard-pipeline.md),
+and [`forgeax-engine-rhi-debug`](../../../packages/rhi-debug/features/rhi-frame-debug.md).
 
 ## M5 vertex-color parity lane
 
@@ -343,14 +342,13 @@ Software adapter results establish correctness, not hardware performance.
 
 ## Environment response
 
-Skylight versus Three.js environment lighting provides
-an interactive Forward/Deferred comparison of uniform and directional HDR environments,
-including rotation, material-region means, spatial errors and optional RHI capture.
-Open `environment-response.html` on this app's dev or preview server.
+Open `environment-response.html` on this app's dev or preview server for an
+interactive Forward/Deferred comparison of Skylight versus Three.js uniform and
+directional HDR environments, including rotation, material-region means, spatial
+errors and optional RHI capture.
 
 ## Rendering response
 
-Open `rendering-response.html` for the environment, shadow, transparency, GTAO and
-temporal comparison entry points. Rendering response
-documents the shared inputs, current policies, intentional differences and
-commands that save the numeric evidence and real engine captures.
+Open `rendering-response.html` on this app's dev or preview server for the
+environment, shadow, transparency, GTAO and temporal comparison entry points,
+sharing inputs and exposing numeric evidence and real engine captures.

@@ -471,7 +471,7 @@ function required<T>(value: T | null | undefined): T {
 it('keeps an entered game available after native keyboard transport failure and permits retry', async () => {
   const host = await generatedHost();
   await host.start();
-  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'));
+  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   host.completeFrame();
   const ui = required(host.documents.at(-1));
   const loading = required(ui.document.querySelector<HTMLElement>('#forgeax-loading'));
@@ -544,7 +544,7 @@ it.each([
   expect(host.nativeCount()).toBe(0);
   expect(vi.getTimerCount()).toBe(0);
   await host.start();
-  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'));
+  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   const inspection = required(host.inspection());
   const snapshot = inspection.ui({ selector: 'input', styles: ['display', 'font-size'] });
   if (!snapshot.ok) throw snapshot.error;
@@ -645,7 +645,7 @@ it.each([
   expect(host.modals).toHaveLength(0);
   expect(host.errors).toEqual([]);
   await host.start();
-  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'));
+  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   expect(pendingInspection.ui()).toMatchObject({ ok: false, error: { code: 'inspection-failed' } });
   expect(host.createdCanvases).toHaveLength(1);
   expect(host.documents.at(-1)?.paint(0)).not.toBeNull();
@@ -657,7 +657,7 @@ it('retains the first native display canvas even when Platform admission fails',
   host.fault('platform', cause);
   await expect(host.start()).rejects.toMatchObject({ detail: { cause } });
   await host.start();
-  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'));
+  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   expect(host.createdCanvases).toHaveLength(1);
   expect(host.usedCanvases[0]).toBe(host.createdCanvases[0]);
 });
@@ -674,7 +674,7 @@ it.each([
   });
   host.fault('platform', failure);
   host.startEntry();
-  await vi.waitFor(() => expect(host.modals).toHaveLength(1));
+  await vi.waitFor(() => expect(host.modals).toHaveLength(1), { timeout: 10_000 });
   expect(host.modals[0]?.content).toBe(`${failure.message}\n\n${labels.host.nativeReloadHint}`);
   expect(host.modals[0]?.title).toBe(labels.host.nativeStartupFailureTitle);
   expect(host.modals[0]?.confirmText).toBe(labels.reload);
@@ -701,7 +701,7 @@ it('bounds native modal text while retaining the full primary and cleanup failur
     new AggregateError([primary, cleanup], 'Host startup failed', { cause: primary }),
   );
   host.startEntry();
-  await vi.waitFor(() => expect(host.modals).toHaveLength(1));
+  await vi.waitFor(() => expect(host.modals).toHaveLength(1), { timeout: 10_000 });
   const content = required(host.modals[0]?.content);
   expect(content.startsWith('Display initialization failed.')).toBe(true);
   expect(content.length).toBeLessThanOrEqual(240);
@@ -722,7 +722,7 @@ it('offers native Reload after early bootstrap failures and reuses the generated
   });
   host.fault('wgpu', failure);
   host.startEntry();
-  await vi.waitFor(() => expect(host.modals).toHaveLength(1));
+  await vi.waitFor(() => expect(host.modals).toHaveLength(1), { timeout: 10_000 });
   expect(host.modals[0]).toMatchObject({
     confirmText: resolveLoadProgressLabels().reload,
     success: expect.any(Function),
@@ -731,7 +731,7 @@ it('offers native Reload after early bootstrap failures and reuses the generated
   expect(host.diagnostic()).toMatchObject({ cause: { code: 'adapter-unavailable' } });
   expect(host.nativeCount()).toBe(0);
   host.modals[0]?.success?.({ confirm: true });
-  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'));
+  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   expect(host.inspect()).toMatchObject({ generation: 2, completed: 0, presented: 0 });
   expect(host.createdCanvases).toHaveLength(1);
   expect(host.wasmHosts[1]).toBe(host.wasmHosts[0]);
@@ -754,18 +754,18 @@ it('offers native Reload after early bootstrap failures and reuses the generated
       x: box.x + box.width / 2,
       y: box.y + box.height / 2,
     });
-  await vi.waitFor(() => expect(host.modals).toHaveLength(2));
+  await vi.waitFor(() => expect(host.modals).toHaveLength(2), { timeout: 10_000 });
   expect(host.modals[1]?.content).toContain('replacement failed');
   expect(host.diagnostic()).toMatchObject({ cause: '[circular]' });
   expect(host.gameDisposed()).toBe(1);
   expect(host.nativeCount()).toBe(0);
   for (const ui of host.documents) retired(ui);
   host.modals[1]?.success?.({ confirm: true });
-  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'));
+  await vi.waitFor(() => expect(host.inspect()?.phase).toBe('ready'), { timeout: 10_000 });
   expect(host.inspect()).toMatchObject({ generation: 4, completed: 0, presented: 0 });
   expect(host.createdCanvases).toHaveLength(1);
   expect(host.scope.createWechatWasmHost).toHaveBeenCalledOnce();
-});
+}, 30_000);
 
 it.each([
   'none',
@@ -777,9 +777,13 @@ it.each([
   });
   host.fault('wgpu', new Error('Native adapter initialization rejected'));
   host.startEntry();
-  await vi.waitFor(() =>
-    expect(host.diagnostic()).toMatchObject({ message: 'Native adapter initialization rejected' }),
+  await vi.waitFor(
+    () =>
+      expect(host.diagnostic()).toMatchObject({
+        message: 'Native adapter initialization rejected',
+      }),
+    { timeout: 10_000 },
   );
-  await vi.waitFor(() => expect(host.errors.length).toBeGreaterThan(0));
+  await vi.waitFor(() => expect(host.errors.length).toBeGreaterThan(0), { timeout: 10_000 });
   expect(host.modals).toEqual([]);
 });

@@ -1,6 +1,9 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { Collider } from '@forgeax/engine-physics';
-import type { RapierPhysicsWorld3D, StaticPhysicsGroup } from '@forgeax/engine-physics-rapier3d';
+import {
+  beginStaticPhysicsGroup,
+  Collider,
+  type StaticPhysicsGroup,
+} from '@forgeax/engine-physics';
 import {
   isObsoleteSourceViewFailure,
   type SourceViewPreparation,
@@ -30,7 +33,7 @@ export class CandidateDomains {
       readonly render: CandidateRenderSource;
       readonly host: CandidateRenderHost;
       readonly prepareViews: (current: () => boolean) => SourceViewPreparation;
-      readonly physics: RapierPhysicsWorld3D | undefined;
+      readonly physics: unknown;
       readonly current: () => boolean;
       readonly stopped: (() => boolean) | undefined;
     },
@@ -59,21 +62,18 @@ export class CandidateDomains {
     const effective = new Set(effectiveMembers);
     const colliders = members.filter((entity) => world.hasComponent(entity, Collider));
     if (colliders.length > 0) {
-      if (physics === undefined)
-        throw Error('a prepared static Level requires its actual Rapier3D owner');
-      this.physics = physics
-        ._beginStaticResidency(
-          world,
-          colliders.map((entity) => ({ entity, participates: effective.has(entity) })),
-          () =>
-            current() && host.current()
-              ? source.capture().ok
-                ? ok(undefined)
-                : sourceFailure()
-              : sourceFailure(),
-          effectiveMembers.length,
-        )
-        .unwrap();
+      this.physics = beginStaticPhysicsGroup(
+        physics,
+        world,
+        colliders.map((entity) => ({ entity, participates: effective.has(entity) })),
+        () =>
+          current() && host.current()
+            ? source.capture().ok
+              ? ok(undefined)
+              : sourceFailure()
+            : sourceFailure(),
+        effectiveMembers.length,
+      ).unwrap();
       while (this.physics.prepareStep().unwrap().phase !== 'prepared') yield;
     }
     yield* this.prepareNative();

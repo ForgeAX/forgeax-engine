@@ -9,6 +9,12 @@ type MapStatus = Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
 pub const PASS_KIND_RASTER: u32 = 0;
 pub const PASS_KIND_COMPUTE: u32 = 1;
 
+// This physical pass includes an overlay outside the logical graph's label table.
+#[cfg(feature = "vello-gpu")]
+pub(crate) const OVERLAY_LABEL_ID: u32 = u32::MAX;
+#[cfg(feature = "vello-gpu")]
+pub(crate) const OVERLAY_LABEL: &str = "kernel.fullscreen + kernel.ui-compositor.quads";
+
 const TICK_BYTES: u64 = 8;
 
 struct Slot {
@@ -407,6 +413,12 @@ fn format_pass_timing_frame_json(
                     format!("raster-pass-{label_id}")
                 }
             });
+        #[cfg(feature = "vello-gpu")]
+        let pass_name = if label_id == OVERLAY_LABEL_ID as usize && kind == PASS_KIND_RASTER {
+            OVERLAY_LABEL
+        } else {
+            pass_name.as_str()
+        };
         let pass_kind = if kind == PASS_KIND_COMPUTE {
             "compute"
         } else {

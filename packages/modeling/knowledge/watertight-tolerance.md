@@ -68,7 +68,7 @@ trim tag, an `open` selector, a gap row), so the check passes for the right reas
 | Closed loop with nothing opposite | `fillHoles(edges, { material? })` | caps each boundary loop with one face |
 | Coplanar fragments, collinear points | `cleanup.planar(faces?)` | merges into hole-free n-gons, drops collinear vertices |
 | Needles and slivers | `cleanup.slivers(faces?, { width })` | keep widths at or below 2 mm |
-| Voxel-level healing | `voxel.fillHoles`, `lowpoly` voxel union | rebuilds surface and loses labels and materials |
+| Voxel-level healing | `voxel.fillHoles`, `buildLowpoly` voxel union | rebuilds surface and loses labels and materials |
 
 Sewing adds topology only; repair moves geometry; checking is a separate gate, so run
 `validate` after each change rather than trusting the operation. A `weld` that finds nothing

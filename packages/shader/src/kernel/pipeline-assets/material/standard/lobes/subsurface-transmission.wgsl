@@ -1,0 +1,23 @@
+
+  let trans_tex_r = __FX_TPL_0__.r;
+  let thick_tex_g = __FX_TPL_1__.g;
+  var transmission_factor = saturate(u_mat.physical1.w * trans_tex_r);
+  let thickness_val = max(u_mat.transmission0.x * thick_tex_g, 0.0);
+  let diff_trans_a = __FX_TPL_2__.a;
+  let diff_trans_col_tex = __FX_TPL_3__.rgb;
+  let diff_trans_factor = saturate(__FX_TPL_4__ * diff_trans_a);
+  let diff_trans_color = saturate(__FX_TPL_5__ * diff_trans_col_tex);
+  let scatter_mask_tex = __FX_TPL_6__.r;
+  var sss_scatter_weight = saturate(u_mat.subsurface.a * scatter_mask_tex);
+  var sss_color = __FX_TPL_7__;
+  var sss_opacity = saturate(__FX_TPL_8__ * scatter_mask_tex);
+  var thin_tint = __FX_TPL_9__;
+  var thin_coverage = __FX_TPL_10__;
+  let thin_coating = __FX_TPL_11__;
+  var eye_iris = vec4<f32>(geom_n, __FX_TPL_12__);
+  let eye_caustic_depth = __FX_TPL_13__;
+  var hair_tangent_ws = in.world_t.xyz;
+  let hair_backlit = __FX_TPL_14__;
+  let cloth_weight = __FX_TPL_15__;
+  let phong_shininess = __FX_TPL_16__;
+  let light_map_intensity = __FX_TPL_17__;

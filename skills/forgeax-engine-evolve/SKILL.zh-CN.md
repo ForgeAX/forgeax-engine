@@ -43,6 +43,8 @@ overview 中让能力可发现，专题技能放首条可用路线与限制，�
 | 无声 | trusted activation、Context state、近输出 signal energy、pause/reload control、playback errors；区分 graph output、设备可听性、HRTF 质量。 |
 | 输入或效果似乎冻结 | 输入 activation/focus、已确认命令、completed-frame progress、首个 runtime failure；捕获前等待创作的 onset。 |
 | 轻微视觉穿插 | 先比 visible mesh/collider geometry/contact tolerance，再归因 physics tunnelling。 |
+| 明显卡顿或帧率失真 | 分别剖析 Engine Worker 与 Render Worker CPU（核查每帧 `inspect()` 轮询与未去重的每实体资产 `snapshot`/`read` 深拷贝），区分真实呈现 `Render FPS` 与 ECS `Update` 频率（双 Worker 下 `render:false` 仍会继续步进逻辑），并在交付构建上用最小 A/B 对照验证。 |
+| 本地正常但 Worker 模式静止 | 核查对应组件（尤其定义在 `packages/render` 之外的组件）是否已注册进 `RENDER_WORLD_COMPONENTS` 并跨 Engine/Render Worker 复制。 |
 
 除崩溃外，不可达支持能力、误导 help/state、丢结构化错误、不必要全局扫描/构建、重复 setup、旧身份、执行目标不清、依赖内部知识的恢复都可能属于 Engine 责任。将绕过归因模型前先查支持路径为何难发现。
 
@@ -50,7 +52,7 @@ Engine 默认值/adapter 使普通消费者代码可预测失败时，同样以�
 
 ## 定位责任
 
-读包 README 与实现契约，从失败公开入口追 owner；历史 revision 对照当前行为，旧 trace 不证明当前缺陷。同失败入口建最小 fixture，只改一个相关条件作 control，或同输入直调底层 owner，区分 adapter 遗漏与能力缺失。隔离无关输入仍保留 identity/collision/revision/artifact-integrity gates。
+读包 README 与实现契约，从失败公开入口追 owner；历史 revision 对照当前行为，旧 trace 不证明当前缺陷。同失败入口建最小 fixture，只改一个相关条件作 control，或同输入直调底层 owner，区分 adapter 遗漏与能力缺失。同时核查能力门控失配与偶发回退绕过（例如某准入条件或过严设备门控在特定 Demo 里掩盖缺陷，却在普通场景中失效）。隔离无关输入仍保留 identity/collision/revision/artifact-integrity gates。
 
 有效需求未满足时，主责任分三类：Engine（owner 契约缺陷或有证据默认值/adapter 可用性缺陷）、usage（消费者遗漏/误用支持路径）、guidance（错误示例、误导边界、支持入口不可发现）。integration、external limitation、unresolved evidence 明确作限定，不强行归 Engine。混合失败拆为分别有证据的原因。正确拒绝仍可能暴露差诊断/低效恢复。普通 autoplay 策略、创作 lifetime、无效 asset data、缺 native carrier，未复现 owner 义务前不能定 runtime bug。
 
@@ -62,7 +64,7 @@ Engine 默认值/adapter 使普通消费者代码可预测失败时，同样以�
 
 跨边界保留结构化失败：原 code、相关字段、可执行恢复。inspection 限于声明输入，整体项目验收独立保留。unknown/unavailable 如实报告，不编造健康/不健康默认值。
 
-发现路径导致失败时改 owning README/routed skill，放通用契约和最短恢复。case history/raw trace/measurement 放 owner report，不把单游戏细节塞进所有消费者指令。
+发现路径导致失败时改 owning README/routed skill。改任何文档前先核查交付对话日志中实际被读到过的文档，避免修改从未被读取的文档；只放通用引擎契约与最短恢复，不把具体业务/用例细节塞进共享 Skill，case history/raw trace/measurement 留 owner report。因提示词模糊或与验收错配而拒绝用例时，简明说明已验证的引擎能力，并附精炼的优化提示词示例。
 
 ## 与其他 Engine 对比
 
@@ -89,7 +91,7 @@ Engine 默认值/adapter 使普通消费者代码可预测失败时，同样以�
 
 ## 对比 Engine 并运行改进轮次
 
-目标为对比 Agent 制作效率/正确性或从多次运行决定改进项时，遵循 Engine comparison rounds：对象、公平性、任务、指标统计、盲评、归因、改进闭环、提交、发布。制作效率与成品帧性能分开，小样本不声称显著。
+目标为对比 Agent 制作效率/正确性或从多次运行决定改进项时，按公平的多轮对比实验执行：对齐比较对象、任务提示词、指标与统计、盲评、轨迹归因、改进闭环、提交和发布。制作效率与成品帧性能分开，小样本不声称显著。
 
 ### 把轮次作为实验
 

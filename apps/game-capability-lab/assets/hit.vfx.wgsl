@@ -15,7 +15,7 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   let drag = max(0.0, 1.0 - 0.22 * ctx.delta);
   (*particle).velocity = vec3<f32>((*particle).velocity.x * drag, ((*particle).velocity.y - 2.8 * ctx.delta) * drag, (*particle).velocity.z * drag);
   vfx_integrate(ctx, particle);
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   let size = mix(0.28, 0.02, life);
   let rotation = (*particle).sprite_rotation + ctx.delta * 3.0;
   (*particle).sprite_size = vec2<f32>(size, size);

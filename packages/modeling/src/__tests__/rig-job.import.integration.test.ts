@@ -5,7 +5,8 @@ import {
   buildScriptablePack,
   createStandardAssetOutputProducerRegistry,
 } from '@forgeax/engine-import';
-import { createMeshJobCooker, model, type RigJob, rig, sel } from '@forgeax/engine-modeling';
+import { model, rig, sel } from '@forgeax/engine-modeling';
+import { createMeshJobCooker, type RigJob } from '@forgeax/engine-modeling/tools';
 import { projectScriptablePackSceneComponents } from '@forgeax/engine-pack';
 import { AssetGuid } from '@forgeax/engine-pack/source';
 import { loadScriptablePack } from '@forgeax/engine-pack/source-node';
@@ -55,7 +56,7 @@ const ARM: RigJob<{ readonly length: number }> = {
 
 // The Pack builds the job's sources only: the job itself is registered with the cooker.
 const PACK = `import { AnimationPlayer, AnimationTargetId } from '@forgeax/engine-animation';
-import { rigJobSources } from '@forgeax/engine-modeling';
+import { rigJobSources } from '@forgeax/engine-modeling/tools';
 import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { ChildOf, Name, Transform } from '@forgeax/engine-scene';

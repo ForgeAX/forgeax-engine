@@ -188,6 +188,37 @@ export async function engineApiTiers(repositoryRoot, members) {
   return tiers;
 }
 
+/** Embedded SDK subpaths owned directly by `@forgeax/engine` (D42). */
+export const SDK_OWNED_FACADES = Object.freeze([
+  Object.freeze({
+    subpath: 'content',
+    source: 'src/content/index.ts',
+    facadeTarget: '../content/index.js',
+    tier: 'game',
+  }),
+  Object.freeze({
+    subpath: 'content/ids',
+    source: 'src/content/ids.ts',
+    facadeTarget: '../../content/ids.js',
+    tier: 'game',
+  }),
+  Object.freeze({
+    subpath: 'content/manifest',
+    source: 'src/content/manifest.ts',
+    facadeTarget: '../../content/manifest.js',
+    tier: 'game',
+  }),
+  Object.freeze({
+    subpath: 'content/full',
+    source: 'src/content/full.ts',
+    facadeTarget: '../../content/full.js',
+    tier: 'addon',
+  }),
+]);
+
 export function publicEngineFacadeSubpaths(members) {
-  return new Set(publicEngineFacades(members).map(({ subpath }) => subpath));
+  return new Set([
+    ...publicEngineFacades(members).map(({ subpath }) => subpath),
+    ...SDK_OWNED_FACADES.map(({ subpath }) => subpath),
+  ]);
 }

@@ -11,12 +11,7 @@ export type TemplateAssetRootGroup = {
   readonly roots: readonly string[];
 };
 
-const CANONICAL_TEMPLATE_SMOKE_SLUGS = [
-  'empty',
-  'game-3d',
-  'game-capability-lab',
-  'brotato-3d',
-] as const;
+const CANONICAL_TEMPLATE_SMOKE_SLUGS = ['empty', 'game-3d', 'game-capability-lab'] as const;
 
 /**
  * Parse the optional template smoke selection once at the asset-root owner.

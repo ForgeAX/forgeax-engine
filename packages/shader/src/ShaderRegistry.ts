@@ -114,6 +114,14 @@ import {
   type MaterialShaderManifestVariant,
   sealMaterialShaderVariants,
 } from './types.js';
+import {
+  buildComposedVariantFeatureKey,
+  type ComposedVariantCacheInspection,
+  type ComposedVariantCacheKey,
+  computeMaterialTemplateContentHash,
+  RuntimeComposedVariantCache,
+  type RuntimeComposedVariantCacheOptions,
+} from './variant-cache.js';
 
 export type { MaterialShaderVariantReference } from './material/variant-family.js';
 
@@ -419,6 +427,8 @@ export interface ShaderRegistryOptions {
   readonly manifestUrl: string | undefined;
   /** Read published manifest text from this host. Reject failed reads without returning partial bytes. */
   readonly readText?: (url: string) => Promise<string>;
+  /** Persistent + in-memory composed material variant cache (enabled by default). */
+  readonly variantCache?: RuntimeComposedVariantCache | RuntimeComposedVariantCacheOptions | false;
 }
 
 type ShaderManifestDiagnostic = {
@@ -527,6 +537,7 @@ export class ShaderRegistry {
   readonly #materialVariantFamilies = new Map<string, MaterialShaderManifestEntry>();
   #manifestLoaded = false;
   #sourceBytes = 0;
+  readonly #variantCache: RuntimeComposedVariantCache | undefined;
 
   constructor(opts: ShaderRegistryOptions) {
     this.#device = opts.device;
@@ -534,6 +545,28 @@ export class ShaderRegistry {
     this.#prepareProgramCompiler = opts.prepareProgramCompiler;
     this.#manifestUrl = opts.manifestUrl;
     this.#readText = opts.readText;
+    if (opts.variantCache === false || opts.programCompiler?.sourceOnly === true) {
+      this.#variantCache = undefined;
+    } else if (opts.variantCache instanceof RuntimeComposedVariantCache) {
+      this.#variantCache = opts.variantCache;
+    } else {
+      this.#variantCache = new RuntimeComposedVariantCache(opts.variantCache);
+    }
+    if (this.#programCompiler !== undefined && !this.#programCompiler.sourceOnly) {
+      void this.#variantCache?.hydrate();
+    }
+  }
+
+  get isSourceOnlyProgramCompiler(): boolean {
+    return this.#programCompiler?.sourceOnly === true;
+  }
+
+  hydrateVariantCache(): Promise<void> {
+    return this.#variantCache === undefined ? Promise.resolve() : this.#variantCache.hydrate();
+  }
+
+  flushVariantCache(): Promise<void> {
+    return this.#variantCache === undefined ? Promise.resolve() : this.#variantCache.flush();
   }
 
   /** Retain validated CPU inputs for a replacement device with an empty GPU cache. */
@@ -546,6 +579,7 @@ export class ShaderRegistry {
         : { prepareProgramCompiler: this.#prepareProgramCompiler }),
       manifestUrl: this.#manifestUrl,
       ...(this.#readText === undefined ? {} : { readText: this.#readText }),
+      variantCache: this.#variantCache ?? false,
     });
     candidate.#templatePrograms = this.#templatePrograms;
     candidate.#templatePreparations = this.#templatePreparations;
@@ -644,8 +678,13 @@ export class ShaderRegistry {
       );
     const work = Promise.resolve()
       .then(initialize)
-      .then((result) => {
-        if (result.ok) this.#programCompiler ??= result.value;
+      .then(async (result) => {
+        if (result.ok) {
+          this.#programCompiler ??= result.value;
+          if (!result.value.sourceOnly && this.#variantCache !== undefined) {
+            await this.#variantCache.hydrate();
+          }
+        }
         return result;
       })
       .catch((cause: unknown) =>
@@ -719,6 +758,14 @@ export class ShaderRegistry {
     }
     if (!prepared.ok || prepared.value.selectAddress === undefined) return prepared;
     const selectAddress = prepared.value.selectAddress.bind(prepared.value);
+    const cache = this.#programCompiler.sourceOnly === true ? undefined : this.#variantCache;
+    const cacheMeta =
+      cache === undefined
+        ? undefined
+        : {
+            engineShaderCacheVersion: cache.cacheVersionFor(this.#programCompiler.profile),
+            templateContentHash: computeMaterialTemplateContentHash(template),
+          };
     return ok({
       select: prepared.value.select.bind(prepared.value),
       selectAddress: (request, address) => {
@@ -731,6 +778,45 @@ export class ShaderRegistry {
         };
         const counts = this.#sourceMaterialCompiles[address];
         counts.requests++;
+        if (cache !== undefined && cacheMeta !== undefined) {
+          const { backend, variantFeatureKey } = buildComposedVariantFeatureKey(request, address);
+          const cacheKey = { ...cacheMeta, backend, variantFeatureKey };
+          const hit = cache.get(cacheKey);
+          if (hit !== undefined) {
+            if (!hit.available || hit.program === undefined) {
+              counts.unavailable++;
+              return ok(undefined);
+            }
+            counts.completed++;
+            return ok({
+              program: hit.program,
+              ...(hit.rasterCoverage === undefined ? {} : { rasterCoverage: hit.rasterCoverage }),
+              ...(hit.inlineReflection ? { inlineReflection: true as const } : {}),
+            });
+          }
+          const started = nowMs();
+          const selected = selectAddress(request, address);
+          counts.compileMs += nowMs() - started;
+          if (!selected.ok) {
+            counts.failures++;
+            return selected;
+          }
+          if (selected.value === undefined) {
+            counts.unavailable++;
+            cache.set(cacheKey, { available: false });
+            return selected;
+          }
+          counts.completed++;
+          cache.set(cacheKey, {
+            available: true,
+            program: selected.value.program,
+            ...(selected.value.rasterCoverage === undefined
+              ? {}
+              : { rasterCoverage: selected.value.rasterCoverage }),
+            ...(selected.value.inlineReflection ? { inlineReflection: true as const } : {}),
+          });
+          return selected;
+        }
         const started = nowMs();
         const selected = selectAddress(request, address);
         counts.compileMs += nowMs() - started;
@@ -1198,11 +1284,22 @@ export class ShaderRegistry {
     const { admitted, compiler, selected, key } = request.value;
     const compile = compiler.compileAsync;
     if (
-      compile === undefined ||
       this.#templatePrograms.has(key) ||
       this.#admitted?.template?.preparedPrograms.has(key) === true
     )
       return ok(true);
+    const cacheKey = this.#programTemplateVariantCacheKey(
+      admitted,
+      compiler,
+      selected.defines,
+      key,
+    );
+    const persisted = cacheKey === undefined ? undefined : this.#variantCache?.get(cacheKey);
+    if (persisted?.programCompilation !== undefined) {
+      this.#storeTemplateProgram(key, persisted.programCompilation);
+      return ok(true);
+    }
+    if (compile === undefined) return ok(true);
     const existing = this.#templatePreparations.get(key);
     if (existing !== undefined) {
       if (existing.error !== undefined) return err(existing.error);
@@ -1218,6 +1315,12 @@ export class ShaderRegistry {
           if (!result.ok) {
             preparation.error = result.error;
             return result;
+          }
+          if (cacheKey !== undefined) {
+            this.#variantCache?.set(cacheKey, {
+              available: true,
+              programCompilation: result.value,
+            });
           }
           this.#storeTemplateProgram(key, result.value);
           this.#templatePreparations.delete(key);
@@ -1286,10 +1389,44 @@ export class ShaderRegistry {
     const prepared = this.#admitted?.template?.preparedPrograms.get(key);
     if (prepared !== undefined)
       return ok(this.#storeTemplateProgram(key, prepared.artifact, prepared.source));
+    const cacheKey = this.#programTemplateVariantCacheKey(
+      admitted,
+      compiler,
+      selected.defines,
+      key,
+    );
+    const persisted = cacheKey === undefined ? undefined : this.#variantCache?.get(cacheKey);
+    if (persisted?.programCompilation !== undefined) {
+      this.#templateCacheHits++;
+      return ok(this.#storeTemplateProgram(key, persisted.programCompilation));
+    }
     const started = nowMs();
     const compiled = compiler.compile(admitted.template, selected.defines);
     this.#templateCompileMs += nowMs() - started;
-    return compiled.ok ? ok(this.#storeTemplateProgram(key, compiled.value)) : compiled;
+    if (!compiled.ok) return compiled;
+    if (cacheKey !== undefined) {
+      this.#variantCache?.set(cacheKey, {
+        available: true,
+        programCompilation: compiled.value,
+      });
+    }
+    return ok(this.#storeTemplateProgram(key, compiled.value));
+  }
+
+  #programTemplateVariantCacheKey(
+    admitted: AdmittedShaderProgramTemplate,
+    compiler: ShaderProgramCompiler,
+    defines: Readonly<Record<string, boolean>>,
+    key: string,
+  ): ComposedVariantCacheKey | undefined {
+    const cache = compiler.sourceOnly === true ? undefined : this.#variantCache;
+    if (cache === undefined) return undefined;
+    return {
+      engineShaderCacheVersion: cache.cacheVersionFor(compiler.profile),
+      backend: defines.STORAGE_BUFFER_AVAILABLE === false ? 'webgl2' : 'webgpu',
+      templateContentHash: admitted.identity,
+      variantFeatureKey: `program-template:${key.slice(admitted.identity.length + 1)}`,
+    };
   }
 
   /** Project one used stock Surface contract through the already admitted program template. */
@@ -1397,6 +1534,7 @@ export class ShaderRegistry {
         >
       >
     >;
+    readonly variantCache?: ComposedVariantCacheInspection;
     readonly programs?: readonly { readonly identifier: string; readonly definesKey: string }[];
   } {
     const names = options?.includePrograms
@@ -1416,6 +1554,7 @@ export class ShaderRegistry {
           { ...counts },
         ]),
       ),
+      ...(this.#variantCache === undefined ? {} : { variantCache: this.#variantCache.inspect() }),
       ...(names === undefined
         ? {}
         : {

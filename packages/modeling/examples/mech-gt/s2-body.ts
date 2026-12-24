@@ -1,12 +1,6 @@
-import {
-  type Drawing,
-  type DrawingItem,
-  type FaceSelector,
-  type Model,
-  model,
-  sel,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import type { Drawing, DrawingItem } from '@forgeax/engine-modeling/recipes';
+import { type FaceSelector, type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { attachDrawing, extrudeDrawingContour, intersectThreeView, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { CAR, CAR_STATIONS, FRONT_TIRE_DIAMETER, fitX, fitY, fitZ, REAR_TIRE_DIAMETER } from './proportions.ts';
 import { featureLines, planHalfWidth, sectionHalfWidth, sideOutline } from './reference.ts';
@@ -184,8 +178,8 @@ export const BODY_PARTS = [
 /** A cylinder along X: built along +Y, turned onto X, moved to `center`. */
 function axleCylinder(m: Model, tag: string, radius: number, length: number, center: readonly [number, number, number], options: { readonly label?: string; readonly material?: string }): void {
   m.cylinder({ radiusTop: radius, radiusBottom: radius, height: length, radialSegments: 32, tag, ...options });
-  m.rotate(sel.tag(tag), 'z', 90);
-  m.translate(sel.tag(tag), [center[0], center[1], center[2]]);
+  m.transform(sel.tag(tag), rotateMatrix('z', 90));
+  m.transform(sel.tag(tag), [1, 0, 0, center[0], 0, 1, 0, center[1], 0, 0, 1, center[2]]);
 }
 
 function partSelectors(): Record<(typeof BODY_PARTS)[number], FaceSelector> {
@@ -255,16 +249,16 @@ function bentFaces(m: Model, deviation: number): Tuple3[] {
 
 export function buildS2Body(session: SessionFactory = () => model()): Model {
   const m = session('body');
-  m.drawing(BOARD);
+  attachDrawing(m, BOARD);
   // 2 mm clearance: the dense blueprint outlines meet at shared extremes; 0.5 mm leaves slivers the baseline boolean rejects.
-  m.threeView(BOARD, ['profile', 'plan outline', 'section'], { clearance: 0.002, label: 'hull', material: 'paint' });
+  intersectThreeView(m, BOARD, ['profile', 'plan outline', 'section'], { clearance: 0.002, label: 'hull', material: 'paint' });
   m.checkpoint('hull');
 
   // Large faces: cut the hull at the part boundaries and the beltline.
   for (const z of [SPLITS.bumper, SPLITS.cowl, SPLITS.doorFront, SPLITS.doorRear, SPLITS.deck, SPLITS.intakeRear, SPLITS.tail]) {
-    m.bisect({ point: [0, 0, z], normal: [0, 0, 1] });
+    m.cutPlane({ point: [0, 0, z], normal: [0, 0, 1], keep: 'both' });
   }
-  m.bisect({ point: [0, SPLITS.belt, 0], normal: [0, 1, 0] });
+  m.cutPlane({ point: [0, SPLITS.belt, 0], normal: [0, 1, 0], keep: 'both' });
   m.checkpoint('panels');
 
   // Wheel arches: a cylinder per wheel from inside the track out through the side.
@@ -272,19 +266,19 @@ export function buildS2Body(session: SessionFactory = () => model()): Model {
     const inner = Math.abs(wheel.x) - wheel.w / 2 - ARCH_GAP;
     const length = W / 2 + 0.1 - inner;
     axleCylinder(m, `arch-${wheel.name}`, wheel.d / 2 + ARCH_GAP, length, [Math.sign(wheel.x) * (inner + length / 2), wheel.d / 2, wheel.z], { material: 'trim' });
-    m.difference(sel.tag(`arch-${wheel.name}`), { label: `arch-${wheel.name}`, material: 'trim' });
+    m.boolean('difference', sel.tag(`arch-${wheel.name}`), { label: `arch-${wheel.name}`, material: 'trim' });
   }
   m.checkpoint('arches');
 
   // Side intakes: a wedge in the flank between the door and the rear arch, 0.14 m deep.
   for (const label of ['intake-l', 'intake-r'] as const) {
-    m.extrudeContour(BOARD, label, { depth: [W / 2 - 0.14, W / 2 + 0.15], label: `${label}-tool` });
-    m.difference(sel.createdBy(`${label}-tool`), { label, material: 'intake' });
+    extrudeDrawingContour(m, BOARD, label, { depth: [W / 2 - 0.14, W / 2 + 0.15], label: `${label}-tool` });
+    m.boolean('difference', sel.createdBy(`${label}-tool`), { label, material: 'intake' });
   }
   // Front intakes: two openings in the bumper corners.
   for (const label of ['front-intake-l', 'front-intake-r'] as const) {
-    m.extrudeContour(BOARD, label, { depth: [NOSE - 0.22, NOSE + 0.1], label: `${label}-tool` });
-    m.difference(sel.createdBy(`${label}-tool`), { label, material: 'intake' });
+    extrudeDrawingContour(m, BOARD, label, { depth: [NOSE - 0.22, NOSE + 0.1], label: `${label}-tool` });
+    m.boolean('difference', sel.createdBy(`${label}-tool`), { label, material: 'intake' });
   }
   m.checkpoint('intakes');
 
@@ -293,11 +287,11 @@ export function buildS2Body(session: SessionFactory = () => model()): Model {
   let taken: FaceSelector | undefined;
   for (const part of BODY_PARTS) {
     const free = taken === undefined ? parts[part] : parts[part].minus(taken);
-    m.tag(free, part);
+    m.attributes(free, { tag: part });
     taken = taken === undefined ? sel.tag(part) : taken.or(sel.tag(part));
   }
-  m.assign(sel.tag('windshield'), 'glass');
-  m.assign(sideGlass(), 'glass');
+  m.attributes(sel.tag('windshield'), { material: 'glass' });
+  m.attributes(sideGlass(), { material: 'glass' });
   m.checkpoint('parts');
   // The arch and intake cuts can cross an outline edge next to its vertex; the millimeter
   // edges they leave would cap the wall thickness the body takes. Welding them bends the
@@ -313,9 +307,9 @@ export function buildS2Body(session: SessionFactory = () => model()): Model {
 
   for (const wheel of WHEELS) {
     axleCylinder(m, `wheel-${wheel.name}`, wheel.d / 2, wheel.w, [wheel.x, wheel.d / 2, wheel.z], { label: `wheel-${wheel.name}`, material: 'tire' });
-    m.assign(sel.createdBy(`wheel-${wheel.name}`, 'top').or(sel.createdBy(`wheel-${wheel.name}`, 'bottom')), 'rim');
+    m.attributes(sel.createdBy(`wheel-${wheel.name}`, 'top').or(sel.createdBy(`wheel-${wheel.name}`, 'bottom')), { material: 'rim' });
   }
-  m.markSharp(sel.edges.dihedral('>', 50));
+  m.attributes(sel.edges.dihedral('>', 50), { sharp: true });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
 }

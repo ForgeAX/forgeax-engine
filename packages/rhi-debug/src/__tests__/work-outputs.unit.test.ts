@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { layoutEntryAccess, wgslBindingAccess } from '../binding-access';
-import type { WorkEntry } from '../frame-model';
+import { buildFrameModel, type WorkEntry } from '../frame-model';
 import { depthImage, toRgba8 } from '../image';
 import type { Tape } from '../protocol/types';
 import { validateTape } from '../protocol/validation';
@@ -139,14 +139,15 @@ describe('seed scope validation', () => {
   };
   const tape = (bootstrap: object): Tape =>
     ({
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
       bootstrap: [bootstrap],
       events: [],
       blobs: [],
     }) as unknown as Tape;
 
-  it('accepts an omitted seed and rejects other markers or omitted seeds with bytes', () => {
+  it('accepts omitted and written seeds and rejects other markers or seed tags with bytes', () => {
     expect(validateTape(tape({ ...resource, seed: 'omitted' })).ok).toBe(true);
+    expect(validateTape(tape({ ...resource, seed: 'written' })).ok).toBe(true);
     expect(validateTape(tape({ ...resource, seed: 'partial' })).ok).toBe(false);
     expect(
       validateTape(
@@ -157,5 +158,15 @@ describe('seed scope validation', () => {
         }),
       ).ok,
     ).toBe(false);
+    expect(
+      validateTape(
+        tape({
+          ...resource,
+          seed: 'written',
+          initialData: [{ hash: 'sha256:00', byteOffset: 0, byteLength: 4 }],
+        }),
+      ).ok,
+    ).toBe(false);
+    expect(buildFrameModel(tape({ ...resource, seed: 'written' })).unseededResources).toEqual([]);
   });
 });

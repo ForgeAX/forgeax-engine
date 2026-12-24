@@ -831,21 +831,39 @@ export function packVertexAttributes(
       const expectedLength = vertexCount * components;
       if (source.length !== expectedLength)
         return cardinalityErr(entry.key, components, source.length);
-      if (entry.key === 'color') {
-        const colorFailure = nonFiniteColor(source);
-        if (colorFailure !== undefined) return invalid(colorFailure);
-      }
       const target = ArrayType === Float32Array ? outputFloats : new ArrayType(output);
       const targetStride = stream.arrayStride / bytesPerComponent;
       const first = (origin + entry.offset) / bytesPerComponent;
       if (targetStride === components) {
+        if (entry.key === 'color') {
+          const colorFailure = nonFiniteColor(source);
+          if (colorFailure !== undefined) return invalid(colorFailure);
+        }
         target.set(source, first);
         continue;
       }
       let sourceIndex = 0;
-      for (let base = first; sourceIndex < expectedLength; base += targetStride) {
-        for (let component = 0; component < components; component += 1)
-          target[base + component] = Number(source[sourceIndex++] ?? 0);
+      if (entry.key === 'color') {
+        for (let base = first; sourceIndex < expectedLength; base += targetStride) {
+          for (let component = 0; component < components; component += 1) {
+            const value = source[sourceIndex] as number;
+            if (!Number.isFinite(value)) {
+              return invalid({
+                field: 'color',
+                reason: 'attribute-non-finite',
+                elementIndex: sourceIndex,
+                actual: nonFiniteKind(value),
+              });
+            }
+            target[base + component] = value;
+            sourceIndex += 1;
+          }
+        }
+      } else {
+        for (let base = first; sourceIndex < expectedLength; base += targetStride) {
+          for (let component = 0; component < components; component += 1)
+            target[base + component] = source[sourceIndex++] as number;
+        }
       }
     }
   }

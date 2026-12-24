@@ -18,20 +18,10 @@ pub mod analysis;
 pub mod bake_jobs;
 #[cfg(feature = "runtime-poly")]
 pub mod boolean_full_ops;
-#[cfg(feature = "brep")]
-pub mod brep;
-#[cfg(feature = "brep")]
-pub mod brep_ops;
-#[cfg(all(feature = "brep", feature = "quad"))]
-pub mod brep_quad;
-#[cfg(feature = "brep")]
-pub mod brep_query;
 #[cfg(feature = "rpc-mesh")]
 pub mod compute_jobs;
 #[cfg(feature = "rpc-mesh")]
 pub mod drawing_bvh_ops;
-#[cfg(feature = "font")]
-pub mod font;
 #[cfg(feature = "freeform")]
 pub mod freeform_blend;
 #[cfg(feature = "freeform")]
@@ -71,16 +61,6 @@ pub fn pack_rpc_reply(status: i32, blob: Vec<u8>) -> Vec<u8> {
 
 type RpcHandler = fn(&mut ProtocolRuntime, &str, &[u8]) -> Result<Vec<u8>, KernelError>;
 
-#[cfg(feature = "font")]
-#[inline(never)]
-fn dispatch_font(
-    _rt: &mut ProtocolRuntime,
-    sub: &str,
-    payload: &[u8],
-) -> Result<Vec<u8>, KernelError> {
-    font::dispatch(sub, payload)
-}
-
 #[cfg(feature = "freeform")]
 #[inline(never)]
 fn dispatch_freeform_eval(
@@ -105,8 +85,6 @@ fn dispatch_freeform_blend(
 // fuses all 24 domain dispatchers into a single monolithic WASM function (which would cause V8
 // Liftoff to eagerly compile ~800 KB of bytecode on the first RPC call).
 static RPC_ROUTES: &[(&str, RpcHandler)] = &[
-    #[cfg(feature = "font")]
-    ("rpc.font.", dispatch_font),
     #[cfg(feature = "freeform")]
     ("rpc.ff.", dispatch_freeform_eval),
     #[cfg(feature = "freeform")]
@@ -115,14 +93,6 @@ static RPC_ROUTES: &[(&str, RpcHandler)] = &[
     ("rpc.ff_tess.", freeform_tess::dispatch),
     #[cfg(feature = "nurbs")]
     ("rpc.nurbs.", nurbs::dispatch),
-    #[cfg(feature = "brep")]
-    ("rpc.brep.", brep::dispatch),
-    #[cfg(feature = "brep")]
-    ("rpc.brep_q.", brep_query::dispatch),
-    #[cfg(feature = "brep")]
-    ("rpc.brep_op.", brep_ops::dispatch),
-    #[cfg(all(feature = "brep", feature = "quad"))]
-    ("rpc.brep_quad.", brep_quad::dispatch),
     #[cfg(feature = "quad")]
     ("rpc.quad.", quad::dispatch),
     #[cfg(feature = "bake")]
@@ -155,6 +125,11 @@ static RPC_ROUTES: &[(&str, RpcHandler)] = &[
     ("rpc.analysis.", analysis::dispatch),
 ];
 
+/// Compiled RPC route prefixes derived directly from the active feature gates.
+pub fn compiled_rpc_routes() -> Vec<&'static str> {
+    RPC_ROUTES.iter().map(|&(prefix, _)| prefix).collect()
+}
+
 #[inline(never)]
 pub fn dispatch_rpc(
     rt: &mut ProtocolRuntime,
@@ -168,9 +143,44 @@ pub fn dispatch_rpc(
     }
 
     let _ = (rt, payload);
+    let required = if method.starts_with("rpc.ff.")
+        || method.starts_with("rpc.ff_bl.")
+        || method.starts_with("rpc.ff_tess.")
+    {
+        Some("freeform")
+    } else if method.starts_with("rpc.nurbs.") {
+        Some("nurbs")
+    } else if method.starts_with("rpc.quad.") {
+        Some("quad")
+    } else if method.starts_with("rpc.bake.") {
+        Some("bake")
+    } else if method.starts_with("rpc.compute.")
+        || method.starts_with("rpc.ops_job.")
+        || method.starts_with("rpc.intersect.")
+        || method.starts_with("rpc.mesh_ops.")
+        || method.starts_with("rpc.uv_trim.")
+        || method.starts_with("rpc.uv_job.")
+        || method.starts_with("rpc.bvh_draw.")
+        || method.starts_with("rpc.sweep_draw.")
+        || method.starts_with("rpc.interf.")
+        || method.starts_with("rpc.analysis.")
+    {
+        Some("rpc-mesh")
+    } else {
+        None
+    };
+    let active = crate::compiled_features().join(", ");
+    let message = match required {
+        Some(feat) => format!(
+            "RPC method '{method}' requires kernel feature '{feat}' (active features: [{active}]); load the full modeling kernel with loadModelingKernel()"
+        ),
+        None => format!(
+            "RPC method '{method}' is unknown or disabled by kernel features (active features: [{active}])"
+        ),
+    };
     Err(KernelError::new(
         KernelErrorCode::CapabilityUnavailable,
         "method",
-        format!("RPC method '{method}' is unknown or disabled by kernel features"),
+        message,
     ))
 }

@@ -1,361 +1,101 @@
-import '@forgeax/modeling-kernel/wasm';
+import '@forgeax/modeling-kernel/wasm/auto';
 
-export { loadModelingKernel } from '@forgeax/modeling-kernel';
-export type {
-  Affine,
-  Angles,
-} from './affine';
-export type { ArrayOptions } from './array';
+export { loadModelingKernel } from '@forgeax/modeling-kernel/wasm';
+export { loadModelingKernelPoly } from '@forgeax/modeling-kernel/wasm/poly';
+export type { Affine, Angles } from './affine';
 export {
-  ASSET_OUTPUT_PROFILES,
-  type AssetBudgetCode,
   type AssetMaterialUv,
-  type AssetOutputProfile,
-  type AssetOutputProfileId,
   type AssetPart,
   type AssetStats,
   type AssetStatsOptions,
   assetStats,
-  checkAssetBudget,
+  textureBytes,
 } from './asset-budget';
-export {
-  type AnalyticOptions,
-  type AtlasBleedReport,
-  type AtlasGrid,
-  atlasBleedReport,
-  BAKE_COOK_KIND,
-  type BakeCageGroupPlan,
-  type BakeCageOptions,
-  type BakeCagePlan,
-  type BakeCageStrayPart,
-  type BakeCookInput,
-  type BakeCookSource,
-  type BakeCorrespondence,
-  type BakeCorrespondOptions,
-  type BakeEvalOptions,
-  type BakeExecutor,
-  type BakeFailure,
-  type BakeLowpolyOptions,
-  type BakeLowpolyResult,
-  type BakeOptions,
-  type BakeResult,
-  type BakeSettings,
-  type BakeSourceOptions,
-  type BakeTarget,
-  bakeCorrespond,
-  bakeCorrespondWithGpu,
-  bakeLowpoly,
-  bakeLowpolyWithGpu,
-  bakeMaps,
-  bakeMapsParallel,
-  bakeMapsWithGpu,
-  bakeSources,
-  createBakeCooker,
-  type DilateAtlasOptions,
-  type DilateAtlasResult,
-  dilateAtlas,
-  dilateAtlasWithGpu,
-  evaluateBakeMaps,
-  evaluateBakeMapsWithGpu,
-  resolveBakeCages,
-} from './bake';
-export {
-  BAKE_CHECKS,
-  type BakeCheck,
-  type BakeValidateOptions,
-} from './bake-checks';
+export type { BakeCheck, BakeValidateOptions } from './bake-checks';
 export type { BevelOptions } from './bevel';
-export {
-  type BlendOptions,
-  type BlendResult,
-  blendSurfaces,
-  type SurfaceBlend,
-  type SurfaceCorner,
-} from './blend';
 export type { BooleanOptions } from './boolean';
-export {
-  type CaptureOptions,
-  captureModels,
-  MAX_CHECKPOINTS,
-  MAX_STEP_BYTES,
-  type SourceSite,
-} from './capture';
+export type { SourceSite } from './capture';
 export type {
-  Beat,
-  Choreography,
-  ChoreographyOptions,
-  ChoreographyPhase,
-  ReadPoint,
-} from './choreograph';
-export {
-  BAKE_MAP_KINDS,
-  BAKE_TILE,
-  type BakeRows,
-  type BakeSurface,
-  bakePhases,
-  bakeSurface,
-  MATERIAL_ID_PALETTE,
-  type PreparedBake,
-  tsBakeBackend,
-} from './compute/bake-ts';
-export {
-  jobTriangles,
-  TS_BACKEND_IDENTITY,
-  tsBackend,
-} from './compute/boolean-ts';
-export {
-  type NearestPoint,
-  type RayHit,
-  TriangleBvh,
-} from './compute/bvh';
-export type {
-  AnalyticFallback,
-  AnalyticMap,
-  AnalyticPatch,
-  AnalyticVerify,
-  BakeAnalyticParams,
-  BakeAnalyticReport,
-  BakeBounds,
-  BakeCage,
-  BakeClipCluster,
-  BakeDirection,
-  BakeGroupReport,
-  BakeGroupSettings,
-  BakeJobNormals,
-  BakeJobParams,
-  BakeMapKind,
-  BakeMissCluster,
-  BakeProvenance,
-  BakeSlot,
-  BakeStrayCluster,
+  BooleanOperation,
+  ComputeBackend,
+  ComputeBackendName,
+  ComputeJobKind,
+  ComputeJobParams,
+  ComputeJobProvenance,
+  ComputeJobReport,
+  ComputeJobRequest,
+  ComputeJobResult,
+  ComputeLocation,
+  ComputeLocationReason,
+  ComputeOptions,
+  ComputePolicy,
+  ComputeQuality,
+  ConstraintLevel,
+  EdgeProvenance,
+  FaceProvenance,
+  QuadricKind,
+  RegionJobParams,
+  RegionOperation,
+  RemeshConstraints,
+  RemeshJobParams,
+  RemeshOperation,
+  SkinBindJobParams,
+  SkinBone,
+  SolveMethod,
+  SolveSparseParams,
+  SourceFaceProvenance,
+  SubdivideJobParams,
+  SubdivisionBoundary,
+  SubdivisionScheme,
+  UnwrapMethod,
   UvChartJobParams,
   UvChartMetrics,
   UvChartProvenance,
+  UvIslandMetrics,
+  UvIslandProvenance,
+  UvPackJobParams,
+  UvPackProvenance,
+  UvPinRule,
+  UvPlacement,
+  UvRefineStatus,
+  UvStraightenIsland,
+  UvStraightenJobParams,
+  UvStraightenProvenance,
+  UvStraightenStatus,
+  UvUnwrapJobParams,
+  VoxelJobParams,
+  VoxelOperation,
+  VoxelSign,
 } from './compute/job';
+export type { Flow, FlowGuide } from './compute/line-field';
 export {
-  type BackendOutput,
-  type BooleanJobParams,
-  type BooleanOperation,
-  COMPUTE_JOB_KINDS,
-  type ComputeBackend,
-  type ComputeBackendName,
-  type ComputeJobKind,
-  type ComputeJobParams,
-  type ComputeJobProvenance,
-  type ComputeJobReport,
-  type ComputeJobRequest,
-  type ComputeJobResult,
-  type ComputeLocation,
-  type ComputeLocationReason,
-  type ComputeOptions,
-  type ComputePolicy,
-  type ComputeQuality,
-  type ConstraintLevel,
-  computeCacheKey,
-  DEFAULT_WORK_BUDGET,
-  type EdgeProvenance,
-  type FaceProvenance,
-  type QuadricKind,
-  type RegionJobParams,
-  type RegionOperation,
-  type RemeshConstraints,
-  type RemeshJobParams,
-  type RemeshOperation,
-  resolveBackend,
-  runComputeJob,
-  type SkinBindJobParams,
-  type SkinBone,
-  type SolveMethod,
-  type SolveSparseParams,
-  type SourceFaceProvenance,
-  type SubdivideJobParams,
-  type SubdivisionBoundary,
-  type SubdivisionScheme,
-  type UnwrapMethod,
-  type UvIslandMetrics,
-  type UvIslandProvenance,
-  type UvPackJobParams,
-  type UvPackProvenance,
-  type UvPinRule,
-  type UvPlacement,
-  type UvRefineStatus,
-  type UvStraightenIsland,
-  type UvStraightenJobParams,
-  type UvStraightenProvenance,
-  type UvStraightenStatus,
-  type UvUnwrapJobParams,
-  type VoxelJobParams,
-  type VoxelOperation,
-  type VoxelSign,
-  WorkMeter,
-} from './compute/job';
-export type {
-  Flow,
-  FlowGuide,
-} from './compute/line-field';
-export { tsProcessBackend } from './compute/process-backend';
-export {
-  SKIN_INFLUENCES,
-  tsSkinBackend,
-} from './compute/skin-ts';
-export {
-  type CsrMatrix,
-  decodeVector,
-  encodeCsr,
-  encodeVector,
-  solveSparse,
-  TripletList,
-} from './compute/sparse';
-export { tsSubdivideBackend } from './compute/subdivide-ts';
-export {
-  mipChainWithGpu,
-  packTextureWithGpuMips,
-} from './compute/texture-webgpu';
-export { tsUvBackend } from './compute/uv-backend';
-export {
-  measureUv,
-  type UvMeasurement,
-} from './compute/uv-ts';
-export {
-  decodeSdf,
-  encodeSdf,
-  type SdfData,
-} from './compute/voxel-ts';
-export {
-  growOutline,
-  outlineDeviation,
-} from './contour';
-export {
-  CREASE_INFINITE,
-  CREASE_STEPS,
-  edgeSharpness,
-  flagSharpness,
-} from './crease';
-export {
+  type Frame,
+  type FrameAtOptions,
   type FrameMode,
+  type ParametricCurveOptions,
   type PathBend,
   type PathInput,
+  type PathSampleOptions,
   type PathSpec,
+  type PathStationsOptions,
   path,
+  type SampledPath,
 } from './curve';
 export {
-  DELIVERY_ERROR_HINTS,
-  type DeliverBake,
-  type DeliveredAsset,
-  type DeliverOptions,
-  type DeliveryAttempt,
-  type DeliveryBakeReport,
-  type DeliveryError,
-  type DeliveryErrorCode,
-  type DeliveryPart,
-  type DeliveryReport,
-  type DeliverySource,
-  type DeliveryStep,
-  type DeliveryStepReport,
-  deliverAsset,
-} from './deliver';
-export * from './diagnostics';
-export * from './diff';
-export {
-  type BaseView,
-  type Contour,
-  type CurveSpec,
-  type DetailView,
-  DRAWING_ROLES,
-  type Drawing,
-  type DrawingCurve3Options,
-  type DrawingItem,
-  type DrawingRole,
-  type DrawingSource,
-  type DrawingView,
-  type DrawnDimension,
-  type DrawnLine,
-  type DrawnNote,
-  type DrawnPoint,
-  type DrawnTable,
-  drawingBaseView,
-  drawingCurve3,
-  drawingViewFrame,
-  type ExplodedPart,
-  type ExplodeGrouping,
-  type ExplodeOptions,
-  type ExplodeView,
-  evenOddFill,
-  evenOddHatch,
-  explodeMesh,
-  FILL_WORK_LIMIT,
-  fromPlane,
-  hatchSpacing,
-  planeFrame,
-  type ResolvedCurve,
-  type ResolvedDrawing,
-  resolveCurveSpec,
-  resolveDrawing,
-  type Segment2,
-  sectionSegments,
-  TABLE_CELL_LIMIT,
-} from './drawing';
-export {
-  type DrawingCheck,
-  type DrawingCheckOptions,
-  type DrawingFinding,
-  type MaskIoU,
-  maskIoU,
-  silhouetteIoU,
-} from './drawing-check';
-export * from './drawing-export';
-export {
-  drawingPng,
-  drawingRaster,
-  type FontErrorReason,
-  type FontRegionOptions,
-  type FontRegionResult,
-  fontRegion,
-  type GlyphInfo,
-  parseTrueTypeFont,
-  RASTER_PIXEL_LIMIT,
-  type RasterImage,
-  type RasterOptions,
-  type TrueTypeFont,
-} from './drawing-raster';
-export {
-  checkEdgeFlow,
-  type Distribution,
-  type EdgeFlowCode,
-  type EdgeFlowOptions,
-  type EdgeFlowReport,
-  type FeatureLoop,
-  faceAspect,
-} from './edge-flow';
-export {
-  MODELING_ERROR_HINTS,
   ModelingError,
   type ModelingErrorCode,
   type ModelingErrorDetail,
   type ModelingSite,
 } from './errors';
-export {
-  type ClipReport,
-  EDGE_KIND,
-  type ExportOptions,
-  type ExportReport,
-  type ExportResult,
-  type ExportSidecar,
-  edgeKinds,
-  exportMesh,
-  type NormalMode,
+export type {
+  ClipReport,
+  ExportOptions,
+  ExportReport,
+  ExportResult,
+  ExportSidecar,
+  NormalMode,
 } from './finish';
-export {
-  decodeSnapshot,
-  encodeSnapshot,
-  FXEM_VERSION,
-} from './fxem';
-export {
-  type Axis,
-  meshVolume,
-  type SignedAxis,
-  type Tuple3,
-} from './geom';
+export type { Axis, SignedAxis, Tuple3 } from './geom';
 export type {
   ConnectivityOptions,
   ConnectivityPose,
@@ -375,130 +115,48 @@ export type {
   ScanSample,
   ScanStatus,
 } from './interference';
+export type { PatchLayoutSpec } from './layout';
+export type { CornerChannelName, PartRole } from './mesh';
 export {
-  checkInvariants,
-  debugValidate,
-  type Generations,
-  generationsOf,
-  type InvariantCode,
-  type InvariantViolation,
-} from './invariants';
-export {
-  checkLayout,
-  type LayoutCheckOptions,
-  type LayoutCode,
-  type LayoutEdge,
-  type LayoutFit,
-  type LayoutPatch,
-  type LayoutSide,
-  type LayoutState,
-  type PatchLayoutSpec,
-  type PatchRole,
-  type ResolvedLayout,
-  resolveLayout,
-  type SideRef,
-} from './layout';
-export {
-  type LodTopology,
-  lodTopologyReport,
-} from './lod-topology';
-export type {
-  LowpolyIssueCode,
-  LowpolyLost,
-  LowpolyOptions,
-  LowpolySlivers,
-} from './lowpoly';
-export {
-  type MassProperties,
-  massProperties,
-} from './mass';
-export {
-  type CarbonFiberOptions,
-  type CarPaintOptions,
-  type EmissiveOptions,
-  type GlassOptions,
-  type MetalOptions,
-  proceduralMaterials,
-  type StandardMaterialOptions,
-  type TexturePlacement,
-  type TextureReference,
-  type TextureSink,
-  type TireOptions,
-  type WovenClothOptions,
-} from './materials';
-export {
-  CORNER_CHANNEL_DIMENSIONS,
-  type CornerChannelName,
-  EDGE_SEAM,
-  EDGE_SHARP,
-  EditMesh,
-  FACE_EDGE_ROUND,
-  FACE_FLOAT,
-  FACE_MIRRORED,
-  FACE_SURFACE_TRIM,
-  NONE,
-  PART_ROLES,
-  type PartRole,
-  partRole,
-} from './mesh';
-export {
-  type AssetsJob,
-  type AssetsJobError,
-  assetsJobOutputs,
-  assetsJobSources,
-  buildMeshJobSet,
-  createMeshJobCooker,
-  type JsonValue as MeshJobFingerprint,
-  MESH_JOB_COOK_KIND,
-  type MeshJob,
-  type MeshJobCookInput,
-  type MeshJobCookSource,
-  type MeshJobExecutor,
-  type MeshJobRequest,
-  type MeshJobSetResult,
-  meshJobSources,
-  type RigJob,
-  rigJobOutputs,
-  rigJobSources,
-} from './mesh-job';
-export {
-  MESH_QUALITY_LIMITS,
-  type MeshQualityLimits,
-  type MeshQualityReport,
-  meshQuality,
-} from './mesh-quality';
+  type BatchedMeshDelivery,
+  batchMeshDeliveryParts,
+  type MeshBatchRangeMapping,
+  type MeshDeliveryPartInput,
+  type MeshPartRange,
+} from './mesh-delivery';
+export type { MeshQualityLimits, MeshQualityReport } from './mesh-quality';
 export type {
   CornerChannelView,
   EditMeshSoaViews,
   EditMeshStore,
-  KernelPolicy,
   MeshSnapshotToken,
-} from './mesh-store-rust';
-export {
-  createEditMeshStore,
-  kernelErrorToModelingError,
-  RustEditMeshStore,
-  syncRustToTs,
-  syncTsToRust,
 } from './mesh-store-rust';
 export type { ExportTopology } from './mesh-topology';
 export {
+  type AffineMatrix,
+  type AttributeChanges,
   type Checkpoint,
-  type ExtrudeContourOptions,
+  type CutPlaneKeepBoth,
+  type CutPlaneKeepSide,
+  type CutPlaneOptions,
+  type EdgeAttributeChanges,
+  type FaceAttributeChanges,
   type FinishOptions,
-  InvariantError,
   type JournalEntry,
   type MaterialFinishOptions,
-  Model,
+  type Model,
+  type ModelBoundSelection,
   type ModelDiagnostics,
   type ModelInspection,
   type ModelOptions,
+  type ModelSnapshot,
   model,
   type OpReport,
   type OpStatus,
   type SmoothOperation,
+  type SnapshotReadOptions,
   type StepSnapshot,
-  type ThreeViewOptions,
+  type TransformOptions,
 } from './model';
 export type {
   ArapHandle,
@@ -523,9 +181,6 @@ export type {
   LoopCutOptions,
   PathExtrudeOptions,
   PinRule,
-  PipeBendOptions,
-  PipeNetworkOptions,
-  PipeWeldOptions,
   PlaneCutOptions,
   PreserveLevel,
   PreserveOptions,
@@ -534,8 +189,6 @@ export type {
   SmoothOptions,
   SoftOptions,
   SpherizeOptions,
-  StrandsOptions,
-  SupportLoopOptions,
   TaperOptions,
   TilingOptions,
   TwistOptions,
@@ -548,48 +201,13 @@ export type {
   CoverageReport,
   CrossPart,
   DesignedBoundary,
+  ValidateOptions,
+  ValidationCode,
+  ValidationReport,
   WatertightOptions,
   WatertightPart,
   WatertightReport,
 } from './model-validation';
-export {
-  type ValidateOptions,
-  type ValidationCode,
-  type ValidationReport,
-  validateMesh,
-} from './model-validation';
-export {
-  type SweepOverlap,
-  SweptVolume,
-  sweepOverlap,
-} from './motion-space';
-export type {
-  BirailOptions,
-  BirailResult,
-  ExtendOptions,
-  FairSurfaceOptions,
-  FillBoundary,
-  FillResidual,
-  FitSurfaceOptions,
-  FitSurfaceResult,
-  MatchLevel,
-  MatchOptions,
-  MatchResult,
-  OffsetSurfaceOptions,
-  OffsetSurfaceResult,
-  RailSweepOptions,
-  RailSweepResult,
-  SurfaceDirection,
-} from './nurbs';
-export {
-  type InterpolateOptions,
-  type NetworkOptions,
-  type NurbsCurve,
-  type NurbsSurface,
-  nurbs,
-  type Parametrization,
-  type SurfaceCurvature,
-} from './nurbs';
 export type {
   OpDiagnostic,
   ProjectionMode,
@@ -599,24 +217,9 @@ export type {
   RepairSite,
   RoleCounts,
 } from './ops';
-export { REGION_MODES } from './ops';
-export {
-  type BakeGroupsOptions,
-  type IdMap,
-  type IdMapGroup,
-  type IdMapOptions,
-  idMap,
-  type PartGroup,
-} from './part-groups';
-export type {
-  QuadMetrics,
-  QuadOptions,
-} from './planar';
-export type {
-  PoseCode,
-  PoseReport,
-  PoseReportOptions,
-} from './pose-report';
+export type { BakeGroupsOptions, PartGroup } from './part-groups';
+export type { QuadMetrics, QuadOptions } from './planar';
+export type { PoseReport, PoseReportOptions } from './pose-report';
 export type {
   BoxOptions,
   ConeOptions,
@@ -629,13 +232,16 @@ export type {
   SphereOptions,
   TorusOptions,
 } from './primitives';
-export * from './recipes';
-export * from './regen';
-export * from './region2d';
-export type {
-  Issue,
-  Severity,
-} from './report';
+export {
+  type OffsetOptions,
+  type Region2,
+  type RegionInput,
+  type RegionOptions,
+  type RegionResult,
+  region2d,
+  type Shape2,
+} from './region2d';
+export type { Issue, Severity } from './report';
 export {
   type AutoWeightOptions,
   type BindReport,
@@ -650,7 +256,6 @@ export {
   type LimitMode,
   type LoopSolution,
   type MobilityReport,
-  type MotionCode,
   type MotionReport,
   type MotionReportOptions,
   type PathInterpolation,
@@ -667,7 +272,7 @@ export {
   type ReleaseFace,
   type ReleaseOptions,
   type ReleaseReport,
-  Rig,
+  type Rig,
   type RigClipSpec,
   type RigExportForm,
   type RigFinishOptions,
@@ -676,94 +281,33 @@ export {
   type RigSweepOptions,
   rig,
   type SkinWeights,
-  STEEL_DENSITY,
   type StopCheck,
   type StopFinding,
   type StopReport,
   type StopReportOptions,
 } from './rig';
-export type {
-  HardwareElement,
-  MountedJoint,
-  MountHardwareOptions,
-  MountHardwareReport,
-  UnroutableMount,
-} from './rig-hardware';
-export type {
-  LoopClosure,
-  LoopSpec,
-} from './rig-loops';
-export type {
-  RigLeader,
-  RigManifest,
-  RigManifestIssue,
-  RigManifestIssueCode,
-  RigManifestJoint,
-  RigManifestPart,
-  RigPose,
-  RigPoseClamp,
-  RigPoseError,
-  RigPoseErrorCode,
-  RigPoseOptions,
-  RigPoseValue,
-  RigQuat,
-  RigRange,
-  RigSphericalLimits,
-  RigStopEnd,
-  RigTransform,
-} from './rig-manifest';
-export {
-  poseRigManifest,
-  RIG_MANIFEST_HINT,
-  RIG_MANIFEST_SCHEMA,
-  RIG_POSE_ERROR_HINTS,
-  readRigManifest,
-  rigManifestJson,
-} from './rig-manifest';
-export * from './scene-manifest';
-export * from './seam-visibility';
+export type { LoopClosure, LoopSpec } from './rig-loops';
+export type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
 export {
   type Cardinality,
   type Domain,
   type EdgeSelector,
-  edgeSel,
-  encodeSelectorAst,
-  evaluateSelectorAst,
   type FaceSelector,
-  faceSel,
   type HitRule,
   type Inclusion,
-  isPureSelectorAst,
-  Selector,
+  type Selector,
   type SelectorAst,
   type SelectorUse,
   sel,
   type VertSelector,
 } from './selectors';
-export {
-  type SheetBend,
-  type SheetMetalSpec,
-  sheet,
-} from './sheet';
 export type {
-  PanelLineOptions,
-  PanelProfile,
+  ApplyDraftOptions,
   ShellDirection,
   ShellFlange,
   ShellOptions,
-} from './shell';
-export {
-  type ApplyDraftOptions,
-  type DraftClass,
-  type DraftFace,
-  type DraftOptions,
-  type DraftReport,
-  draft,
-  SHELL_WALL_ROLES,
-  type ShrinkwrapMode,
-  type ShrinkwrapOptions,
-  type SurfacePoint,
-  SurfaceQuery,
+  ShrinkwrapMode,
+  ShrinkwrapOptions,
 } from './shell';
 export type {
   PartVisibility,
@@ -773,178 +317,58 @@ export type {
   VisibilityOptions,
 } from './shut-lines';
 export {
-  DTS_ZONES,
-  type DtsRow,
-  measureShutLines,
-  type ShutLineCheck,
-  type ShutLineException,
-  type ShutLineLimits,
-  type ShutLineOptions,
-  type ShutLineReport,
-  type ShutLineRow,
-  type ShutLineStats,
-  type ShutLineStatus,
-  type ShutLineZone,
-} from './shut-lines';
-export * from './sketch';
-export type {
-  LimitKind,
-  LimitOptions,
-  LimitSurface,
-} from './subd-limit';
-export { subdivisionLimit } from './subd-limit';
+  type SketchConstraint,
+  type SketchCurve,
+  type SketchOptions,
+  type SketchSolution,
+  type SketchSpec,
+  sketch,
+} from './sketch';
+export type { LimitKind, LimitOptions, LimitSurface } from './subd-limit';
 export type { SubdivideOptions } from './subdivide';
-export {
-  type DomainRegion,
-  type SplitAlongOptions,
-  type SplitAlongResult,
-  type SplitCut,
-  type SurfaceImprint,
-  type SurfaceOptions,
-  type SurfacePatch,
-  splitAlong,
+export type {
+  DomainRegion,
+  SurfaceImprint,
+  SurfaceOptions,
+  SurfacePatch,
 } from './surface';
-export {
-  type ColoredTriangles,
-  type CombOptions,
-  type Continuity,
-  type ContinuityEdge,
-  type CurvatureComb,
-  type CurvatureKind,
-  type CurvatureShadingOptions,
-  type CurveFairness,
-  type CurvePlace,
-  checkSurfaceQuality,
-  coloredMesh,
-  curvatureComb,
-  curvatureShading,
-  curveFairness,
-  D09_CLASSES,
-  divergingColor,
-  type EdgeClass,
-  type EdgeLimits,
-  type EdgeResidual,
-  type FairnessOptions,
-  type FeatureLine,
-  type HighlightLine,
-  type HighlightOptions,
-  highlightLines,
-  isoparm,
-  measureEdge,
-  type NamedSurface,
-  type PatchSide,
-  type PatchTransition,
-  type SurfaceDensity,
-  type SurfaceField,
-  type SurfaceFieldOptions,
-  type SurfaceQualityCode,
-  type SurfaceQualityInput,
-  type SurfaceQualityOptions,
-  type SurfaceQualityReport,
-  type SurfaceSeam,
-  surfaceField,
-  type Worst,
-  type ZebraOptions,
-  zebraStripes,
-} from './surface-analysis';
-export {
-  SURFACE_CHECKS,
-  type SurfaceChannel,
-  type SurfaceCheck,
-  type SurfaceContract,
-} from './surface-contract';
-export * from './surface-kernel';
+export type { FeatureLine, NamedSurface, SurfaceSeam } from './surface-analysis';
+export type { SurfaceChannel, SurfaceCheck, SurfaceContract } from './surface-contract';
+export type { LoftMatch, LoftOptions, SweepOptions } from './sweep';
 export type {
-  LoftMatch,
-  LoftOptions,
-  SweepOptions,
-} from './sweep';
-export * from './synthesize';
-export {
-  TEXT_CHARACTERS,
-  type TextOptions,
-  textRegion,
-  textStrokes,
-} from './text';
-export {
-  coverage,
-  type DecalLayer,
-  type DecalTextureOptions,
-  type DeliveryLayout,
-  decalTexture,
-  fractalNoise,
-  hash2,
-  type MipChain,
-  type MipChainOptions,
-  mipChain,
-  normalFromHeight,
-  normalTexture,
-  packFloat32Texture,
-  type Rgba,
-  type StudioEnvironmentOptions,
-  studioEnvironment,
-  type TextureOptions,
-  textureFrom,
-  valueNoise,
-} from './texture';
+  DomainAttachmentMatch,
+  ParametricSurfaceFn,
+  ParametricSurfacePoint,
+  SurfaceSample,
+  TessellateOptions,
+  TessellateShellOffset,
+} from './tessellate';
+export type { ThreadSpec } from './threads';
 export type {
-  ThinHoleOptions,
-  ThinHolePlan,
-  ThinHoleReport,
-} from './threads';
-export {
-  type ThreadDesignation,
-  type ThreadFamily,
-  type ThreadSpec,
-  thinHole,
-  thinHoleCheck,
-  threads,
-} from './threads';
-export {
-  type AutoUvOptions,
-  CHANNEL_OPS,
-  type ChannelOp,
-  type ChannelOptions,
-  type FromPatchOptions,
-  type LightmapOptions,
-  PATCH_UV_MODES,
-  type PackOptions,
-  type PatchUvMode,
-  paddingTexels,
-  type SeamSource,
-  type StraightenOptions,
-  type SwatchUvOptions,
-  type TrimFit,
-  type TrimRegion,
-  type TrimTiling,
-  type TrimUvOptions,
-  type TrimVariation,
-  type UnwrapOptions,
-  type UvChannel,
-  type UvCheckerOptions,
-  type UvHeatmapOptions,
-  type UvPadding,
-  uvCheckerTexture,
-  uvHeatmapTexture,
+  AutoUvOptions,
+  ChannelOp,
+  ChannelOptions,
+  FromPatchOptions,
+  LightmapOptions,
+  PackOptions,
+  PatchUvMode,
+  SeamSource,
+  StraightenOptions,
+  SwatchUvOptions,
+  TrimFit,
+  TrimRegion,
+  TrimTiling,
+  TrimUvOptions,
+  TrimVariation,
+  UnwrapOptions,
+  UvChannel,
+  UvPadding,
 } from './uv';
-export { uvOverlapPairs } from './uv-overlap';
-export {
-  fromView,
-  isOrthoView,
-  lookFrame,
-  ORTHO_VIEW_NAMES,
-  ORTHO_VIEWS,
-  type OrthoView,
-  type PerspectiveView,
-  toView,
-  type ViewFrame,
-} from './views';
-export {
-  SdfGrid,
-  type VoxelFillOptions,
-  type VoxelizeOptions,
-  type VoxelMeshOptions,
-  type VoxelOffsetOptions,
-  type VoxelSurfaceOptions,
-  type VoxelUnionOptions,
+export type {
+  VoxelFillOptions,
+  VoxelizeOptions,
+  VoxelMeshOptions,
+  VoxelOffsetOptions,
+  VoxelSurfaceOptions,
+  VoxelUnionOptions,
 } from './voxel';

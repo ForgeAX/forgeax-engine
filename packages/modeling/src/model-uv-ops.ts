@@ -38,7 +38,7 @@ import {
 } from './errors';
 import { isRespectSharp, type NormalMode } from './finish';
 import { dot, newell, normalize, type Tuple3, triangulateLoop } from './geom';
-import { type CornerChannelName, EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, NONE } from './mesh';
+import { EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, NONE } from './mesh';
 import type { EditMeshSoaViews } from './mesh-store-rust';
 import {
   kernelErrorToModelingError,
@@ -70,11 +70,9 @@ import { type PlanSeamsOptions, planSeamsOnRustStore } from './seams';
 import type { FaceSelector } from './selectors';
 import {
   type AutoUvOptions,
-  type Carrier,
   type ChannelOptions,
   channelOpOnRustStore,
   checkWrittenOnRustStore,
-  collectPatchTagIdsOnStore,
   type FromPatchOptions,
   type LightmapOptions,
   lightmapOnRustStore,
@@ -96,10 +94,6 @@ import {
 export interface ModelUvHost {
   getTolerance(): number;
   liveRustStore(): RustEditMeshStore | undefined;
-  hasSurfaces(): boolean;
-  domainChannel(): CornerChannelName;
-  setDomainChannel(channel: CornerChannelName): void;
-  carrier(): Carrier;
   uvContext(): UvContext;
   runRust(
     op: string,
@@ -117,6 +111,24 @@ function recordArgs(faces: FaceSelector | undefined, args: object): object {
   return faces === undefined ? args : { selector: faces.description, ...args };
 }
 
+function requireNonEmptySubset(
+  selector: FaceSelector,
+  ids: number[],
+): Result<number[], ModelingError> {
+  if (ids.length > 0) return ok(ids);
+  return modelingFailure(
+    'model-selection-empty',
+    `localized UV modification requires a non-empty face selection (${selector.description})`,
+    {
+      selector: selector.description,
+      domain: selector.domain,
+      expectedCardinality: selector.cardinality,
+      matched: 0,
+      reason: 'empty-local-selection',
+    },
+  );
+}
+
 function resolveTargetFaces(
   store: RustEditMeshStore,
   faces: FaceSelector | undefined,
@@ -124,7 +136,9 @@ function resolveTargetFaces(
   if (faces === undefined) return ok({ ids: liveFaceIds(store), subset: false });
   const resolved = resolveStoreSelector(store, faces);
   if (!resolved.ok) return resolved;
-  return ok({ ids: resolved.value, subset: true });
+  const nonEmpty = requireNonEmptySubset(faces, resolved.value);
+  if (!nonEmpty.ok) return nonEmpty;
+  return ok({ ids: nonEmpty.value, subset: true });
 }
 
 /** Construct the `model.uv` operator facade bound to a `Model` session host. */
@@ -144,22 +158,13 @@ function checkUvBackendPolicy(
 export function createModelUvOps(host: ModelUvHost) {
   return {
     project: (options: ProjectOptions & { readonly faces?: FaceSelector }): OpReport => {
-      return host.runRust('uv.project', options, {}, (store, _attr, diagnostics) => {
-        let selected: ReadonlySet<number> | undefined;
-        if (options.faces !== undefined && host.hasSurfaces()) {
-          const ids = resolveStoreSelector(store, options.faces);
-          if (ids.ok) selected = new Set(ids.value);
-        }
-        noteCarrierWriteOnRustStore(
-          'uv.project',
-          store,
-          options.channel,
-          host.carrier(),
-          diagnostics,
-          selected,
-        );
-        return rustUvProject(store, options, host.getTolerance(), diagnostics);
-      });
+      return host.runRust(
+        'uv.project',
+        recordArgs(options.faces, options),
+        {},
+        (store, _attr, diagnostics) =>
+          rustUvProject(store, options, host.getTolerance(), diagnostics),
+      );
     },
     unwrap: (options: UnwrapOptions & { readonly faces?: FaceSelector } = {}): OpReport => {
       const args =
@@ -177,7 +182,6 @@ export function createModelUvOps(host: ModelUvHost) {
           target.value.subset,
           options,
           host.uvContext(),
-          host.carrier(),
           diagnostics,
         );
       });
@@ -190,7 +194,9 @@ export function createModelUvOps(host: ModelUvHost) {
         if (faces !== undefined) {
           const resolved = resolveStoreSelector(store, faces);
           if (!resolved.ok) return resolved;
-          ids = resolved.value;
+          const nonEmpty = requireNonEmptySubset(faces, resolved.value);
+          if (!nonEmpty.ok) return nonEmpty;
+          ids = nonEmpty.value;
         }
         return planSeamsOnRustStore(store, ids, options, host.uvContext(), diagnostics);
       });
@@ -204,13 +210,7 @@ export function createModelUvOps(host: ModelUvHost) {
         (store, _attr, diagnostics) => {
           const target = resolveTargetFaces(store, faces);
           if (!target.ok) return target;
-          return uvFromPatchOnRustStore(
-            store,
-            target.value.ids,
-            options,
-            diagnostics,
-            host.domainChannel(),
-          );
+          return uvFromPatchOnRustStore(store, target.value.ids, options, diagnostics);
         },
       );
     },
@@ -219,7 +219,7 @@ export function createModelUvOps(host: ModelUvHost) {
       return host.runRust('uv.channel', recordArgs(faces, options), {}, (store) => {
         const target = resolveTargetFaces(store, faces);
         if (!target.ok) return target;
-        return channelOpOnRustStore(store, target.value.ids, options, host.carrier());
+        return channelOpOnRustStore(store, target.value.ids, options);
       });
     },
     lightmap: (options: LightmapOptions): OpReport => {
@@ -228,23 +228,11 @@ export function createModelUvOps(host: ModelUvHost) {
         if (!policyOk.ok) return policyOk;
 
         const all = liveFaceIds(store);
-        const carrier = host.carrier();
         return lightmapOnRustStore(
           store,
           all,
           options,
-          carrier,
-          (channel) => host.setDomainChannel(channel),
-          (packOpts) =>
-            packOnRustStore(
-              store,
-              all,
-              false,
-              packOpts,
-              host.uvContext(),
-              { channel: carrier.channel, surfaces: [] },
-              diagnostics,
-            ),
+          (packOpts) => packOnRustStore(store, all, false, packOpts, host.uvContext(), diagnostics),
           diagnostics,
         );
       });
@@ -269,7 +257,6 @@ export function createModelUvOps(host: ModelUvHost) {
             target.value.subset,
             options,
             host.uvContext(),
-            host.carrier(),
             diagnostics,
           );
         },
@@ -293,7 +280,6 @@ export function createModelUvOps(host: ModelUvHost) {
             target.value.subset,
             options,
             host.uvContext(),
-            host.carrier(),
             diagnostics,
           );
         },
@@ -317,7 +303,6 @@ export function createModelUvOps(host: ModelUvHost) {
             target.value.subset,
             options,
             host.uvContext(),
-            host.carrier(),
             diagnostics,
           );
         },
@@ -331,15 +316,9 @@ export function createModelUvOps(host: ModelUvHost) {
         (store, _attr, diagnostics) => {
           const resolved = resolveStoreSelector(store, options.faces);
           if (!resolved.ok) return resolved;
-          noteCarrierWriteOnRustStore(
-            'uv.trim',
-            store,
-            options.channel,
-            host.carrier(),
-            diagnostics,
-            new Set(resolved.value),
-          );
-          return trimUvOnRustStore(store, resolved.value, options, diagnostics);
+          const nonEmpty = requireNonEmptySubset(options.faces, resolved.value);
+          if (!nonEmpty.ok) return nonEmpty;
+          return trimUvOnRustStore(store, nonEmpty.value, options, diagnostics);
         },
       );
     },
@@ -351,15 +330,9 @@ export function createModelUvOps(host: ModelUvHost) {
         (store, _attr, diagnostics) => {
           const resolved = resolveStoreSelector(store, options.faces);
           if (!resolved.ok) return resolved;
-          noteCarrierWriteOnRustStore(
-            'uv.swatch',
-            store,
-            options.channel,
-            host.carrier(),
-            diagnostics,
-            new Set(resolved.value),
-          );
-          return swatchUvOnRustStore(store, resolved.value, options, diagnostics);
+          const nonEmpty = requireNonEmptySubset(options.faces, resolved.value);
+          if (!nonEmpty.ok) return nonEmpty;
+          return swatchUvOnRustStore(store, nonEmpty.value, options, diagnostics);
         },
       );
     },
@@ -370,7 +343,6 @@ export function createModelUvOps(host: ModelUvHost) {
 // Handle-Resident UV Operations (Zero FXEM Round-Trip)
 // =========================================================================
 
-const ALIVE = 0x80000000;
 const UV_CHANNEL_IDS: Readonly<Record<UvChannel, 0 | 1>> = { uv0: 0, uv1: 1 };
 const ISLAND_DETAIL_LIMIT = 32;
 const DISTORTION_WARN = 4;
@@ -385,46 +357,6 @@ interface UnwrapIslandSummary {
   readonly stretchLinf: number;
   readonly areaDistortion: number;
   readonly overlaps?: number;
-}
-
-function faceHasSetChannel(v: EditMeshSoaViews, chSet: Uint8Array, face: number): boolean {
-  const start = v.fHalf[face] ?? NONE;
-  if (start === NONE) return false;
-  let h = start;
-  do {
-    if ((chSet[h] ?? 0) !== 0) return true;
-    h = v.hNext[h] ?? NONE;
-  } while (h !== start && h !== NONE);
-  return false;
-}
-
-function noteCarrierWriteOnRustStore(
-  op: string,
-  store: RustEditMeshStore,
-  channel: CornerChannelName | undefined,
-  carrier: Carrier,
-  diagnostics: OpDiagnostic[],
-  selected?: ReadonlySet<number>,
-): void {
-  const target = channel ?? 'uv0';
-  if (target !== carrier.channel || carrier.surfaces.length === 0) return;
-  const ch = store.channelViews(target);
-  if (ch === undefined) return;
-  const tagIds = collectPatchTagIdsOnStore(store, carrier.surfaces);
-  if (tagIds.length === 0) return;
-  const v = store.views();
-  for (let f = 0; f < v.faceHighWater; f++) {
-    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
-    if (selected !== undefined && !selected.has(f)) continue;
-    if (!tagIds.some((t) => storeHasTag(v, f, t))) continue;
-    if (!faceHasSetChannel(v, ch.set, f)) continue;
-    diagnostics.push({
-      severity: 'warn',
-      message: `${op} overwrites the patch domain held in ${target}; the exact surface normals of those faces are lost; write another channel, or move the domain first with uv.lightmap copyTo-uv2`,
-      detail: { code: 'domain-overwritten', channel: target },
-    });
-    return;
-  }
 }
 
 function hasMirroredFacesOnStore(store: RustEditMeshStore, faces: readonly number[]): boolean {
@@ -670,19 +602,10 @@ function unwrapOnRustStore(
   isSubset: boolean,
   options: UnwrapOptions,
   context: UvContext,
-  carrier: Carrier,
   diagnostics: OpDiagnostic[],
   extraSeams: readonly number[] = [],
   start?: 'expmap',
 ): Result<RoleCounts, ModelingError> {
-  noteCarrierWriteOnRustStore(
-    'uv.unwrap',
-    store,
-    options.channel,
-    carrier,
-    diagnostics,
-    isSubset ? new Set(targetFaces) : undefined,
-  );
   const seamEdges = resolveSeamSelectionOnStore(store, options.seams);
   if (!seamEdges.ok) return seamEdges;
   const validated = validateUnwrapStoreOptions(options);
@@ -1333,17 +1256,8 @@ function packOnRustStore(
   isSubset: boolean,
   options: PackOptions,
   context: UvContext,
-  carrier: Carrier,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  noteCarrierWriteOnRustStore(
-    'uv.pack',
-    store,
-    options.channel,
-    carrier,
-    diagnostics,
-    isSubset ? new Set(targetFaces) : undefined,
-  );
   const passes = options.resolveOverlaps ?? 0;
   if (!Number.isInteger(passes) || passes < 0 || passes > MAX_OVERLAP_PASSES) {
     return invalidArgument(`resolveOverlaps is an integer in [0, ${MAX_OVERLAP_PASSES}]`, {
@@ -1378,7 +1292,6 @@ function packOnRustStore(
       true,
       { method: 'lscm', seams: 'marked', ...pickDefined(options, UV_FORWARD_KEYS) },
       context,
-      { channel: carrier.channel, surfaces: [] },
       [],
       [...cuts].sort((a, b) => a - b),
     );
@@ -1513,17 +1426,8 @@ function autoUvOnRustStore(
   isSubset: boolean,
   options: AutoUvOptions,
   context: UvContext,
-  carrier: Carrier,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  noteCarrierWriteOnRustStore(
-    'uv.auto',
-    store,
-    options.channel,
-    carrier,
-    diagnostics,
-    isSubset ? new Set(targetFaces) : undefined,
-  );
   const validated = validateAutoUvStoreOptions(options);
   if (!validated.ok) return validated;
   const { respectSharp, maxCharts, maxDistortion, maxNormalDeviation } = validated.value;
@@ -1565,7 +1469,6 @@ function autoUvOnRustStore(
         ...pickDefined(options, UV_FORWARD_KEYS),
       }),
       context,
-      { channel: carrier.channel, surfaces: [] },
       diagnostics,
       extraHard,
       'expmap',
@@ -1587,7 +1490,6 @@ function autoUvOnRustStore(
       ...pickDefined(options, UV_FORWARD_KEYS),
     },
     context,
-    { channel: carrier.channel, surfaces: [] },
     diagnostics,
   );
   if (!packed.ok) return packed;
@@ -1639,19 +1541,10 @@ function straightenOnRustStore(
   isSubset: boolean,
   options: StraightenOptions,
   context: UvContext,
-  carrier: Carrier,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
   const channel = options.channel ?? 'uv0';
   const channelId = UV_CHANNEL_IDS[channel];
-  noteCarrierWriteOnRustStore(
-    'uv.straighten',
-    store,
-    options.channel,
-    carrier,
-    diagnostics,
-    isSubset ? new Set(targetFaces) : undefined,
-  );
   const hasUvs = requireStoreFaceUvs(
     store,
     targetFaces,

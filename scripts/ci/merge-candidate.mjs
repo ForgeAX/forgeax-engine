@@ -46,7 +46,7 @@ export function checkState(required, runs) {
   return { pending: pending.sort(), failed: failed.sort() };
 }
 
-/** Top-level owner of a path: `packages/net`, `apps/hello`, `scripts/ci`, or the file itself. */
+/** Top-level owner of a path: `packages/ecs`, `apps/hello`, `scripts/ci`, or the file itself. */
 export function pathOwner(path) {
   const parts = path.split('/');
   return parts.length > 2 ? `${parts[0]}/${parts[1]}` : (parts[0] ?? path);

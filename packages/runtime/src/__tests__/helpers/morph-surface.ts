@@ -14,7 +14,7 @@ import {
 import type {
   RendererHostAssembly,
   RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
+} from '@forgeax/engine-render/internal/host-contract';
 import { MorphWeights, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';

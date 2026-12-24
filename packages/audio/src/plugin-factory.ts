@@ -12,7 +12,6 @@ import { createStateProjection } from '@forgeax/engine-ecs/projection';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { GlobalTransform, PropagateTransforms } from '@forgeax/engine-scene';
 import { AudioError } from '@forgeax/engine-types';
-import { AcousticRegion, createAcousticRegionSystem } from './acoustic-regions';
 import {
   AUDIO_ENGINE_RESOURCE_KEY,
   type AudioBackend,
@@ -77,7 +76,7 @@ interface SourceState {
   paused: boolean;
 }
 
-type TickBackend = Omit<AudioBackend, 'music'>;
+type TickBackend = AudioBackend;
 
 function createTickState(world: World) {
   const query = world.query({ read: [AudioSource], optional: [GlobalTransform] });
@@ -289,7 +288,7 @@ export function acquireAudioPlaybackRate(backend: AudioBackend, scale = 1): Audi
   };
 }
 
-export const AudioTickOrder = defineSystemSet({ name: 'audio-tick' });
+export const AudioTickOrder = /* @__PURE__ */ defineSystemSet({ name: 'audio-tick' });
 
 export function audioBackendPlugin(backend: AudioBackend): Plugin {
   return {
@@ -301,7 +300,7 @@ export function audioBackendPlugin(backend: AudioBackend): Plugin {
   };
 }
 
-const AUDIO_COMPONENTS: readonly Component[] = [AudioSource, AudioListener, AcousticRegion];
+const AUDIO_COMPONENTS: readonly Component[] = [AudioSource, AudioListener];
 
 function registerAudioComponents(world: World): () => void {
   const leases = AUDIO_COMPONENTS.map((component) => world.components.register(component).unwrap());
@@ -318,7 +317,6 @@ export function audioPlugin(): Plugin {
       const world = ctx.world;
       const backend = ctx.audio;
       if (backend === undefined) throw new Error('Cordis activated audio without its provider');
-      const acoustics = createAcousticRegionSystem();
       ctx.effect(() => registerAudioComponents(world), 'audio/components');
       ctx.effect(() => {
         world.insertResource(AUDIO_ENGINE_RESOURCE_KEY, backend);
@@ -334,14 +332,11 @@ export function audioPlugin(): Plugin {
           queries: [],
           fn: () => {
             audioTickSystem(world, backend);
-            const result = acoustics.update(world, backend);
-            if (!result.ok) backend.reportError(result.error);
           },
         });
         world.addSystem(Update, systemToken1).unwrap();
         return () => {
           world.removeSystem(Update, systemToken1);
-          acoustics.reset(backend);
         };
       }, 'audio/tick');
       ctx.effect(() => {

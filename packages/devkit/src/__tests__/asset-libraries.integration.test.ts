@@ -1,6 +1,6 @@
 import { mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { EngineContent } from '@forgeax/engine-content';
+import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import { createServer, type ViteDevServer } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -12,7 +12,7 @@ import { materializeViteDevPort } from '../loopback.js';
 import { readProjectFacts } from '../project.js';
 
 const engineRoot = resolve(import.meta.dirname, '../../../engine');
-const contentAssets = resolve(import.meta.dirname, '../../../content/assets');
+const contentAssets = resolve(engineRoot, 'content/assets');
 const roots: string[] = [];
 
 afterEach(async () => {
@@ -94,11 +94,30 @@ async function catalogRows(
   }
 }
 
+const parsePackageId = (id: string) => {
+  const parsed = PackageId.parse(id);
+  if (!parsed.ok) throw new Error(parsed.error.message);
+  return parsed.value;
+};
+const meshPkg = parsePackageId('019fc0e7-1000-7000-8000-000000000001');
+const texPkg = parsePackageId('019fc0e7-1000-7000-8000-000000000002');
+const matPkg = parsePackageId('019fc0e7-1000-7000-8000-000000000003');
 const contentGuids = [
-  ...Object.values(EngineContent.meshes),
-  EngineContent.textures.checker,
-  EngineContent.samplers.checker,
-  EngineContent.materials.default,
+  ...[
+    'cube',
+    'sphere',
+    'cylinder',
+    'cone',
+    'torus',
+    'capsule',
+    'plane',
+    'quad',
+    'nine-slice-quad',
+    'triangle',
+  ].map((name) => AssetGuid.format(AssetGuid.derive(meshPkg, `mesh/${name}`))),
+  AssetGuid.format(AssetGuid.derive(texPkg, 'texture/checker')),
+  AssetGuid.format(AssetGuid.derive(texPkg, 'sampler/checker')),
+  AssetGuid.format(AssetGuid.derive(matPkg, 'material/default')),
 ];
 
 describe('forge.json assetLibraries', () => {

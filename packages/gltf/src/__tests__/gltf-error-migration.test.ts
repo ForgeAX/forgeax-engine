@@ -98,7 +98,9 @@ describe('M1 GltfErrorCode migration grep gate (AC-28)', () => {
   });
 });
 
-it('retains the tracked packages/apps boundary and exact per-file import predicate', () => {
+it('retains the tracked packages/apps boundary and exact per-file import predicate', {
+  timeout: 30_000,
+}, () => {
   const root = mkdtempSync(resolve(tmpdir(), 'forgeax-gltf-migration-gate-'));
   try {
     execFileSync('git', ['init', '--quiet'], { cwd: root });

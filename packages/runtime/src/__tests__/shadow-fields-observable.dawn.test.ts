@@ -27,11 +27,11 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { validateDirectionalLightData } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { afterAll, describe, expect, it } from 'vitest';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { validateDirectionalLightData } from '../../../render/src/components/light-helpers';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { drawPublished } from './draw-published';
 
@@ -58,9 +58,7 @@ afterAll(() => URL.revokeObjectURL(ENGINE_MANIFEST_URL));
 
 describe('M3 Dawn candidate admission', () => {
   it('requires accepted production candidate to preserve the requested PCSS profile', async () => {
-    const module = (await import(
-      '../../../render/src/assembly/directional-shadow-inspection'
-    )) as Record<string, unknown>;
+    const module = (await import('../directional-shadow-inspection')) as Record<string, unknown>;
     const resolver = module.resolveDirectionalShadowBackendAdmission;
     expect(typeof resolver).toBe('function');
     const result = (
@@ -78,9 +76,7 @@ describe('M3 Dawn candidate admission', () => {
   });
 
   it('requires the same bounded Directional inspection projection used by Dawn', async () => {
-    const module = (await import(
-      '../../../render/src/assembly/directional-shadow-inspection'
-    )) as Record<string, unknown>;
+    const module = (await import('../directional-shadow-inspection')) as Record<string, unknown>;
     const project = module.projectDirectionalShadowInspection;
     expect(typeof project).toBe('function');
     const result = (project as (input: Record<string, unknown>) => Record<string, unknown>)({

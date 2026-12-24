@@ -1,7 +1,10 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, model, regen, Selector, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { regen } from '@forgeax/engine-modeling/recipes';
+import { customSelector } from '@forgeax/engine-modeling/recipes';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
@@ -38,13 +41,13 @@ const RED_FACE = 20;
 function turned(m: Model): Model {
   const copy = model();
   copy.append(m.snapshot());
-  copy.rotate(sel.all(), 'y', 180);
+  copy.transform(sel.all(), rotateMatrix('y', 180));
   return copy;
 }
 
 function withIndexPick(p: FeatureBracketParameters): Model {
   const m = buildFeatureBracket(p);
-  const byIndex = new Selector('face', `faceId(${RED_FACE})`, (mesh) =>
+  const byIndex = customSelector('face', `faceId(${RED_FACE})`, (mesh) =>
     mesh.faces().filter((f) => f === RED_FACE),
   );
   m.extrude(byIndex.one(), { distance: 0.001, region: 'merged', label: 'by-index' });
@@ -54,7 +57,7 @@ function withIndexPick(p: FeatureBracketParameters): Model {
 function withFacingSwap(p: FeatureBracketParameters): Model {
   const m = buildFeatureBracket(p);
   const flip = p === FEATURE_BRACKET_SETS[1];
-  const wall = new Selector('face', 'pocket-wall', (mesh) =>
+  const wall = customSelector('face', 'pocket-wall', (mesh) =>
     sel
       .createdBy('pocket-cut', 'side')
       .and(sel.facing(flip ? '-x' : '+x'))

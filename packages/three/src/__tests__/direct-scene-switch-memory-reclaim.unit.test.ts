@@ -211,7 +211,7 @@ describe('Direct-kernel scene-switch memory & VRAM reclamation', () => {
       expect(lastIdle).toBeLessThanOrEqual(firstIdle + 64 * 1024);
       expect(lastIdle).toBeLessThan(peakGpuBytes * 0.35);
     } finally {
-      renderer.dispose();
+      await renderer.dispose();
       kernel.dispose();
     }
   });
@@ -260,29 +260,10 @@ describe('Direct-kernel scene-switch memory & VRAM reclamation', () => {
 
       // Exercise uploadExternalTexturePixels + dispose reclamation
       const extTex = new DataTexture(new Uint8Array(4 * 4 * 4), 4, 4, RGBAFormat, UnsignedByteType);
-      const host = (
-        renderer as unknown as {
-          directHost?: {
-            assetCache?: {
-              uploadExternalTexturePixels(
-                t: DataTexture,
-                w: number,
-                h: number,
-                bytes: Uint8Array,
-                srgb: boolean,
-              ): void;
-            };
-          };
-        }
-      ).directHost;
+      const host = renderer.directHost;
+      if (!host) throw new Error('Missing direct renderer');
       const texBefore = renderer.info.memory.textures;
-      host?.assetCache?.uploadExternalTexturePixels(
-        extTex,
-        64,
-        64,
-        new Uint8Array(64 * 64 * 4),
-        true,
-      );
+      host.assets.uploadExternalTexturePixels(extTex, 64, 64, new Uint8Array(64 * 64 * 4), true);
       expect(renderer.info.memory.textures).toBe(texBefore + 1);
       extTex.dispose();
       expect(renderer.info.memory.textures).toBe(texBefore);
@@ -293,7 +274,7 @@ describe('Direct-kernel scene-switch memory & VRAM reclamation', () => {
       geoB.dispose();
       matB.dispose();
     } finally {
-      renderer.dispose();
+      await renderer.dispose();
       kernel.dispose();
     }
   });
@@ -332,7 +313,7 @@ describe('Direct-kernel scene-switch memory & VRAM reclamation', () => {
       geo.dispose();
       mat.dispose();
     } finally {
-      renderer.dispose();
+      await renderer.dispose();
       kernel.dispose();
     }
   });
@@ -382,7 +363,7 @@ describe('Direct-kernel scene-switch memory & VRAM reclamation', () => {
       geoB.dispose();
       matB.dispose();
     } finally {
-      renderer.dispose();
+      await renderer.dispose();
       kernel.dispose();
     }
   });
@@ -451,7 +432,7 @@ describe('Direct-kernel scene-switch memory & VRAM reclamation', () => {
       geo.dispose();
       mat.dispose();
     } finally {
-      renderer.dispose();
+      await renderer.dispose();
       // Calling kernel.trimPoolTextures() after renderer.dispose() must not touch disposed renderer.
       expect(kernel.trimPoolTextures().ok).toBe(true);
       kernel.dispose();

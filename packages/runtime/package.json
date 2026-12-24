@@ -39,14 +39,17 @@
     "./picking": {
       "types": "./dist/picking/index.d.ts",
       "import": "./dist/picking/index.mjs"
+    },
+    "./internal/publication": {
+      "types": "./dist/publication/index.d.ts",
+      "import": "./dist/publication/index.mjs"
     }
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],
@@ -66,7 +69,6 @@
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
-    "@forgeax/engine-navigation": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-pack": "workspace:^",

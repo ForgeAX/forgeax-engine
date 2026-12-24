@@ -51,30 +51,41 @@ export async function decodeImageInBrowser(
   // ubiquitous and avoids the WebGPU readback round-trip during disk-side
   // decode (charter P5 producer / consumer split: GPU upload happens inside
   // @forgeax/engine-runtime AssetRegistry.uploadTexture, not here).
-  const canvas =
-    typeof OffscreenCanvas !== 'undefined'
-      ? new OffscreenCanvas(bitmap.width, bitmap.height)
-      : (() => {
-          const c = document.createElement('canvas');
-          c.width = bitmap.width;
-          c.height = bitmap.height;
-          return c;
-        })();
-  const ctx = canvas.getContext('2d') as
-    | OffscreenCanvasRenderingContext2D
-    | CanvasRenderingContext2D
-    | null;
-  if (ctx === null) {
+  let data: ImageData;
+  try {
+    const canvas =
+      typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(bitmap.width, bitmap.height)
+        : (() => {
+            const c = document.createElement('canvas');
+            c.width = bitmap.width;
+            c.height = bitmap.height;
+            return c;
+          })();
+    const ctx = canvas.getContext('2d') as
+      | OffscreenCanvasRenderingContext2D
+      | CanvasRenderingContext2D
+      | null;
+    if (ctx === null) {
+      return err(
+        imageError({
+          code: 'image-decode-failed',
+          reason: 'failed to acquire 2d canvas context for pixel readback',
+        }),
+      );
+    }
+    ctx.drawImage(bitmap, 0, 0);
+    data = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+  } catch (e) {
     return err(
       imageError({
         code: 'image-decode-failed',
-        reason: 'failed to acquire 2d canvas context for pixel readback',
+        reason: e instanceof Error ? e.message : String(e),
       }),
     );
+  } finally {
+    bitmap.close();
   }
-  ctx.drawImage(bitmap, 0, 0);
-  const data = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-  bitmap.close();
 
   return ok({
     bytes: new Uint8Array(data.data.buffer.slice(0)),

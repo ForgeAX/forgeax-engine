@@ -13,7 +13,8 @@ use crate::pso::{
     unpack_render_state_stencil_ref, PsoKey, PsoStatus, PsoTable, BGL_SLOT_MATERIAL, BGL_SLOT_VIEW,
     LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_SHADOW_DEPTH, RENDER_STATE_DEPTH_COMPARE_MASK,
     RENDER_STATE_DEPTH_EQUAL, RENDER_STATE_DEPTH_GREATER_EQUAL, RENDER_STATE_DEPTH_WRITE,
-    RENDER_STATE_PLANNER_METADATA_MASK, RENDER_STATE_SEEDED_EQUAL,
+    RENDER_STATE_PLANNER_METADATA_MASK, RENDER_STATE_SEEDED_EQUAL, RENDER_STATE_PASS_VARIANT,
+    PASS_TAG_FORWARD_OPAQUE, PSO_PASS_VARIANT_SHIFT, PSO_PASS_VARIANT_MASK,
 };
 use crate::scene::{
     RetainedRenderScene, BATCH_INSTANCE_BIT, OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_GPU_DRIVEN,
@@ -113,6 +114,8 @@ pub const DRAW_FLAG_OCCLUSION_INDIRECT: u16 = 1 << 7;
 /// promotes EZPMM (`RENDER_STATE_SEEDED_EQUAL`) materials to `RENDER_STATE_DEPTH_EQUAL`, and
 /// preserves non-`Always` compare modes.
 pub const DRAW_FLAG_SEEDED_DEPTH: u16 = 1 << 8;
+/// Bits 9..15 of an opaque draw, with zero selecting the shader default.
+pub const DRAW_PASS_VARIANT_SHIFT: u32 = 9;
 
 /// Computes the effective PSO `render_state_bits` for a material in a draw list.
 /// Always strips planner-only metadata (`RENDER_STATE_SEEDED_EQUAL`, stencil reference bits)
@@ -139,6 +142,10 @@ pub const fn resolve_effective_render_state_bits(
                 }
             }
         }
+    }
+    if bits & RENDER_STATE_PASS_VARIANT != 0 && pass_tag == PASS_TAG_FORWARD_OPAQUE {
+        bits |= (((draw_flags >> DRAW_PASS_VARIANT_SHIFT) as u32) << PSO_PASS_VARIANT_SHIFT)
+            & PSO_PASS_VARIANT_MASK;
     }
     bits & !RENDER_STATE_PLANNER_METADATA_MASK
 }
@@ -464,8 +471,14 @@ pub(crate) fn emit_draw_renderers(
             let variant_flags = mat.variant_flags | gpu_driven_bit;
             let stencil_ref = unpack_render_state_stencil_ref(mat.render_state_bits)
                 .map_or(u16::MAX, u16::from);
+            // A pass override owns its shader interface, independently of the material.
+            let material_state = if args.override_shader == INVALID_HANDLE {
+                mat.render_state_bits
+            } else {
+                mat.render_state_bits & !RENDER_STATE_PASS_VARIANT
+            };
             let effective_render_state_bits = resolve_effective_render_state_bits(
-                mat.render_state_bits,
+                material_state,
                 args.draw_flags,
                 args.pass_tag,
             );
@@ -938,6 +951,33 @@ mod tests {
             &mut stats,
         );
         (instance_rows, stats)
+    }
+
+    #[test]
+    fn forward_pass_constant_is_per_draw_and_only_splits_opted_in_programs() {
+        use crate::pso::RENDER_STATE_CULL_BACK;
+        let state = RENDER_STATE_DEPTH_WRITE | RENDER_STATE_CULL_BACK;
+        // Reserved planner input bit 14 and draw bits 9..15. No material identity in the key.
+        let render = |bits, variant: u16, pass, shader| {
+            let draw = DRAW_FLAG_INSTANCING | (variant << DRAW_PASS_VARIANT_SHIFT);
+            let bits = resolve_effective_render_state_bits(bits, draw, pass);
+            PsoKey::pack(shader, 1, 1, pass, LAYOUT_FAMILY_SCENE_4BGL, bits, 1)
+        };
+        let opted = state | RENDER_STATE_PASS_VARIANT;
+        let plain = render(state, 0, PASS_TAG_FORWARD_OPAQUE, 10);
+        assert_eq!(render(opted, 0, PASS_TAG_FORWARD_OPAQUE, 10), plain);
+        for variant in 1..=127 {
+            let key = render(opted, variant, PASS_TAG_FORWARD_OPAQUE, 10);
+            assert_eq!(
+                PsoKey::render_state_bits(key.to_u32x4()),
+                state | (u32::from(variant) << PSO_PASS_VARIANT_SHIFT)
+            );
+            assert_eq!(render(state, variant, PASS_TAG_FORWARD_OPAQUE, 10), plain);
+            assert_eq!(
+                render(opted, variant, PASS_TAG_SHADOW_DEPTH, 5),
+                render(state, 0, PASS_TAG_SHADOW_DEPTH, 5)
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
+import type { PointsLinesAdmission } from '@forgeax/engine-render-kernel';
 import { expectTypeOf } from 'vitest';
-import type { PointsLinesAdmission } from '../admission';
 
 declare const admitted: PointsLinesAdmission;
 if (admitted.component === 'Points') {

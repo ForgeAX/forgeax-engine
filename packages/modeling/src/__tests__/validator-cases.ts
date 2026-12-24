@@ -158,7 +158,7 @@ function doubleSided(segments: number, welded: boolean): Model {
 function mirroredHalf(): Model {
   const m = model();
   m.cylinder({ radiusTop: 0.5, radiusBottom: 0.5, height: 1, radialSegments: 12 });
-  m.planeCut({ point: [0, 0, 0], normal: [1, 0, 0], keep: 'positive' });
+  m.cutPlane({ point: [0, 0, 0], normal: [1, 0, 0], keep: 'positive' });
   m.mirror({ axis: 'x' });
   return m;
 }
@@ -225,7 +225,7 @@ function splitPlate(): Model {
   m.box({ size: [0.28, 0.012, 0.2], center: [0, 0.006, 0], label: 'plate' });
   const cutter = model();
   cutter.box({ size: [0.056, 0.036, 0.02], center: [0.0725, 0.006, 0.06] });
-  m.splitBy(cutter, { label: 'cover' });
+  m.boolean('split', cutter, { label: 'cover' });
   return m;
 }
 
@@ -289,7 +289,7 @@ export const VALIDATOR_CASES: readonly ValidatorCase[] = [
     defect: 'self-intersection',
     build: () => {
       const m = splitPlate();
-      m.translate(sel.createdBy('cover', 'piece'), [0.005, 0, 0]);
+      m.transform(sel.createdBy('cover', 'piece'), [1, 0, 0, 0.005, 0, 1, 0, 0, 0, 0, 1, 0]);
       return m;
     },
   },
@@ -415,7 +415,7 @@ export const VALIDATOR_CASES: readonly ValidatorCase[] = [
     name: 'splitBy cover lifted 4 mm, walls flush with the hole an ulp out of plane (audit N4)',
     build: () => {
       const m = splitPlate();
-      m.translate(sel.createdBy('cover', 'piece'), [0, 0.004, 0]);
+      m.transform(sel.createdBy('cover', 'piece'), [1, 0, 0, 0, 0, 1, 0, 0.004, 0, 0, 1, 0]);
       return m;
     },
   },

@@ -79,6 +79,70 @@ fn run_pass(
     ran
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn vello_chunk_budget_tracks_pending_ui_across_frames() {
+    // Batches retain the same encoder boundaries without timing a device wait.
+    fn command_buffers(exec: &mut WgpuKernelExecutor, passes: u32) -> usize {
+        let mut commands = Vec::new();
+        for label in 1..=passes {
+            commands.extend([
+                (2 << 16) | u32::from(PHYS_BEGIN_COMPUTE_PASS),
+                label,
+                (1 << 16) | u32::from(PHYS_END_COMPUTE_PASS),
+            ]);
+        }
+        exec.begin_frame_batch();
+        assert_eq!(exec.execute_physical_stream(&commands, &[]).unwrap(), passes);
+        let count = exec.frame_batch.command_buffers.len();
+        exec.end_frame_batch();
+        count
+    }
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    for (passes, expected) in [(95, 1), (96, 1), (127, 1), (128, 2)] {
+        assert_eq!(command_buffers(&mut exec, passes), expected, "{passes} passes");
+    }
+
+    let tex_id = 1;
+    exec.create_dynamic_texture(tex_id, 16, 16, 0);
+    let (mut scene, resources) = exec.init_vello_gpu_pool(16, 16, 1).pop().unwrap();
+    scene.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 0, 0, 255));
+    scene.fill_rect(&Rect::new(0.0, 0.0, 16.0, 16.0));
+    let (recycle_tx, recycled) = std::sync::mpsc::channel();
+    let queue = |exec: &mut WgpuKernelExecutor, scene, resources| {
+        exec.queue_vello_gpu_ui(PendingVelloGpuUi {
+            tex_id,
+            width: 16,
+            height: 16,
+            reallocated: false,
+            scene,
+            resources,
+            ext_images: Vec::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            recycle_tx: recycle_tx.clone(),
+        });
+    };
+    queue(&mut exec, scene, resources);
+    assert_eq!(command_buffers(&mut exec, 96), 2);
+    let (mut scene, resources) = recycled.try_recv().unwrap();
+    assert_eq!(command_buffers(&mut exec, 96), 1);
+    assert_eq!(exec.vello_ui_raster_count(), 1);
+    let pixels = readback_rgba8_tex(&exec, &exec.dynamic_textures[&tex_id].texture, 16, 16);
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+
+    // A queued scene with no shapes still clears the previous contents.
+    scene.reset();
+    queue(&mut exec, scene, resources);
+    assert_eq!(command_buffers(&mut exec, 96), 2);
+    assert_eq!(exec.vello_ui_raster_count(), 2);
+    let pixels = readback_rgba8_tex(&exec, &exec.dynamic_textures[&tex_id].texture, 16, 16);
+    assert!(pixels.iter().all(|&byte| byte == 0));
+}
+
 #[test]
 fn native_ui_pass_always_rasterizes_when_ui_is_dirty() {
     let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {

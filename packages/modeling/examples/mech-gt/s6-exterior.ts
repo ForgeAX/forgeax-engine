@@ -1,4 +1,7 @@
-import { type BakeSettings, type DomainRegion, type Model, model, nurbs, type Point2, proceduralMaterials, sel, type StandardMaterialOptions, type SurfacePatch, type TextureSink, type Tuple3 } from '@forgeax/engine-modeling';
+import { type BakeSettings, proceduralMaterials, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
+import { type DomainRegion, type Model, model, type Point2, sel, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import { nurbs } from '@forgeax/engine-modeling/surface';
+import { cutPanelLine, rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { MeshLodLevel } from '@forgeax/engine-types';
 import * as engineTypes from '@forgeax/engine-types';
 import { PAINT, panelMaterials } from '../body-panels/panels.ts';
@@ -96,7 +99,7 @@ function waistLine(m: Model, wanted: ReadonlySet<string>): void {
     const band = (z0: number, z1: number) => sel.inBox([-2, 0, z0 + WAIST.margin], [2, 2, z1 - WAIST.margin], { by: 'all' });
     const spans: Record<string, readonly [number, number]> = { [`door-${side}-outer`]: [Math.max(WAIST.from, SPLITS.doorRear), SPLITS.doorFront], [`front-fender-${side}`]: [SPLITS.doorFront, WAIST.to] };
     const faces = parts.map((p) => sel.tag(`part:${p}`).and(skin).and(band(...(spans[p] as readonly [number, number])))).reduce((a, b) => a.or(b));
-    m.panelLine({ faces, ...plane }, { width: WAIST.width, depth: WAIST.depth, profile: 'v', label: `waist-${side}` });
+    cutPanelLine(m, { faces, ...plane }, { width: WAIST.width, depth: WAIST.depth, profile: 'v', label: `waist-${side}` });
   }
 }
 
@@ -106,7 +109,7 @@ function closedInto(m: Model, part: Model, wall: number): void {
   part.cleanup.slivers(undefined, { width: 0.0002, quiet: true });
   part.shell(sel.all(), { thickness: wall, label: 'wall' });
   // The rim keeps the panel's finish, so a shut line shows the panel's return edge, not a void.
-  part.assign(sel.createdBy('wall', 'inner'), 'underside');
+  part.attributes(sel.createdBy('wall', 'inner'), { material: 'underside' });
   if (part.poisoned !== undefined) throw part.poisoned;
   m.append(part.snapshot());
 }
@@ -131,7 +134,7 @@ function panelGroup(m: Model, group: Exclude<S6Group, 'wheels'>): void {
   }
   if (wanted.has('side-intake-l')) cutIntakes(panels);
   const glass = sel.tag('part:windshield').minus(sel.tag('a-pillar-l')).minus(sel.tag('a-pillar-r')).minus(sel.tag('a-pillar-l-foot')).minus(sel.tag('a-pillar-r-foot')).or(sel.tag('part:door-l-inner')).or(sel.tag('part:door-r-inner'));
-  if (panels.count(glass) > 0) panels.assign(glass, 'glass');
+  if (panels.count(glass) > 0) panels.attributes(glass, { material: 'glass' });
   closedInto(m, panels, WALL);
   // The arch liners of the final car are S6c's ribbed recipe (s6c-wheels).
   for (const c of closures()) if (wanted.has(c.part) && c.kind !== 'arch-liner') m.append(c.build().snapshot());
@@ -165,8 +168,8 @@ function wheelGroup(m: Model): void {
     const part = `${w.z > 0 ? 'front' : 'rear'}-wheel-${w.x > 0 ? 'l' : 'r'}`;
     const one = model();
     tire(one, part, w);
-    one.rotate(sel.all(), 'z', 90);
-    one.translate(sel.all(), [w.x, w.d / 2, w.z]);
+    one.transform(sel.all(), rotateMatrix('z', 90));
+    one.transform(sel.all(), [1, 0, 0, w.x, 0, 1, 0, w.d / 2, 0, 0, 1, w.z]);
     m.append(one);
   }
   m.checkpoint('wheels');
@@ -222,7 +225,7 @@ export function texelDensity(m: Model, resolution: number): number {
 }
 
 function atlas(m: Model, group: S6Group): void {
-  m.markSharp(sel.edges.dihedral('>', S6_NORMALS.angle));
+  m.attributes(sel.edges.dihedral('>', S6_NORMALS.angle), { sharp: true });
   m.uv.auto({ resolution: ATLAS.resolution[group], padding: ATLAS.padding, budget: ATLAS.budget });
 }
 

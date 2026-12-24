@@ -112,13 +112,19 @@ describe('surfaceDeviation', () => {
       [0, 0.3, 0.7, 1].map((v) => surfacePoint(curved, u, v)),
     );
     const report = unwrap(surfaceDeviation([curved], { points }));
-    expect(report.pass).toBe(true);
+    expect(report.pass).toBeUndefined();
+    expect(report.tolerance).toBeUndefined();
     expect(report.toSurfaces.count).toBe(points.length);
     expect(report.toSurfaces.max).toBeLessThan(1e-9);
     expect(Math.abs(report.toSurfaces.signed[0])).toBeLessThan(1e-15);
     expect(Math.abs(report.toSurfaces.signed[1])).toBeLessThan(1e-15);
     expect(report.toSurfaces.bands.map((band) => band.limit)).toEqual([2.5e-5, 5e-5, 1e-4, 2e-4]);
     expect(report.issues).toEqual([]);
+
+    const gated = unwrap(surfaceDeviation([curved], { points }, { tolerance: 1e-4 }));
+    expect(gated.pass).toBe(true);
+    expect(gated.tolerance).toBe(1e-4);
+    expect(gated.issues).toEqual([]);
   });
 
   it('keeps signed normal offsets and the original curved-surface foot point', () => {
@@ -178,11 +184,22 @@ describe('surfaceDeviation', () => {
         ],
       ],
     };
-    const halfReport = unwrap(surfaceDeviation([plane], { surfaces: [half] }, { samples: 5 }));
+    const halfMeasured = unwrap(surfaceDeviation([plane], { surfaces: [half] }, { samples: 5 }));
+    // Without explicit tolerance, both directions are measured with no pass/warning verdict.
+    expect(halfMeasured.toSurfaces.max).toBeLessThan(1e-9);
+    expect(halfMeasured.toTarget?.max).toBeCloseTo(0.5, 10);
+    expect(halfMeasured.pass).toBeUndefined();
+    expect(halfMeasured.tolerance).toBeUndefined();
+    expect(halfMeasured.issues).toEqual([]);
+
+    const halfReport = unwrap(
+      surfaceDeviation([plane], { surfaces: [half] }, { samples: 5, tolerance: 1e-4 }),
+    );
     // Target-to-source samples are all covered; only source-to-target sees the missing half.
     expect(halfReport.toSurfaces.max).toBeLessThan(1e-9);
     expect(halfReport.toTarget?.max).toBeCloseTo(0.5, 10);
     expect(halfReport.pass).toBe(false);
+    expect(halfReport.tolerance).toBe(1e-4);
     expect(halfReport.issues.map((issue) => issue.detail.side)).toContain('toTarget');
   });
 
@@ -225,8 +242,21 @@ describe('surfaceDeviation', () => {
     expect(report.toSurfaces.max).toBeLessThan(radius);
     expect(Math.abs(report.toSurfaces.max - expected) / expected).toBeLessThan(0.02);
     expect(report.toTarget?.max).toBe(0);
+    const bandsOnly = unwrap(
+      surfaceDeviation(
+        [surface],
+        { mesh: { positions, indices } },
+        { samples: 2, bands: [0.001, 0.05, 0.2] },
+      ),
+    );
+    expect(bandsOnly.pass).toBeUndefined();
+    expect(bandsOnly.tolerance).toBeUndefined();
+    expect(bandsOnly.issues).toEqual([]);
+    expect(bandsOnly.toSurfaces.bands).toEqual(report.toSurfaces.bands);
+
     const verticesOnly = unwrap(surfaceDeviation([surface], { points: vertices }));
     expect(verticesOnly.toSurfaces.max).toBeLessThan(1e-9);
+    expect(verticesOnly.pass).toBeUndefined();
   });
 
   it('finds a local half-millimetre bump and reports monotone bands', () => {

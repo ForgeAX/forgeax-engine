@@ -1,5 +1,8 @@
-import type { BakeSlot, Model, NormalMode, OpReport } from '@forgeax/engine-modeling';
-import { model, Selector, sel } from '@forgeax/engine-modeling';
+import { customSelector } from '@forgeax/engine-modeling/recipes';
+import type { BakeSlot } from '@forgeax/engine-modeling/bake';
+import type { Model, NormalMode, OpReport } from '@forgeax/engine-modeling';
+import { buildLowpoly } from '@forgeax/engine-modeling/recipes';
+import { model, sel } from '@forgeax/engine-modeling';
 import { check } from './kit.ts';
 import { BARREL_X } from './proportions.ts';
 import { buildTurret, TURRET_DEFAULTS } from './turret.ts';
@@ -85,7 +88,7 @@ export const SLOTS: Record<string, BakeSlot & { readonly baseColor: readonly [nu
 function fold(m: Model): void {
   for (const slot of m.inspect().materials) {
     const to = FOLD[slot];
-    if (to !== undefined && m.count(sel.material(slot)) > 0) check(m.assign(sel.material(slot), to), `fold ${slot}`);
+    if (to !== undefined && m.count(sel.material(slot)) > 0) check(m.attributes(sel.material(slot), { material: to }), `fold ${slot}`);
   }
 }
 
@@ -152,7 +155,7 @@ export function buildTurretAsset(): TurretAsset {
     const part = model(WORK);
     check(part.append(source[tag] as Uint8Array), `append ${tag}`);
     check(part.uv.plan(SEAM_PLAN), `uv.plan form ${tag}`);
-    const r = check(part.lowpoly(undefined, { targetFaces: LOW_BUDGET[tag] as number, quads: false, ...(LOW_SLIVERS[tag] === undefined ? {} : { slivers: LOW_SLIVERS[tag] }) }), `lowpoly ${tag}`);
+    const r = check(buildLowpoly(part, undefined, { targetFaces: LOW_BUDGET[tag] as number, quads: false, ...(LOW_SLIVERS[tag] === undefined ? {} : { slivers: LOW_SLIVERS[tag] }) }), `lowpoly ${tag}`);
     const info = r.diagnostics?.find((d) => d.message.startsWith('lowpoly'))?.detail;
     const crossings = part.validate({}).issues.find((i) => i.code === 'self-intersection');
     if (crossings !== undefined) throw new Error(`low part ${tag} self-intersects after lowpoly at budget ${LOW_BUDGET[tag]}: ${JSON.stringify(crossings.detail).slice(0, 200)}`);
@@ -173,9 +176,9 @@ export function buildTurretAsset(): TurretAsset {
   }
   for (const tag of LOW_TAGS) if (low.count(tag === 'barrel-port' ? sel.tag(tag).minus(sel.tag('barrel-starboard')) : sel.tag(tag)) === 0) throw new Error(`low part ${tag} is empty`);
   if (low.count(sel.tag('house').and(ROOF_TRIM)) === 0) throw new Error('low roof trim is empty');
-  check(low.bakeGroups({ parts: BAKE_PARTS }), 'bake groups low');
-  check(turret.bakeGroups({ parts: BAKE_PARTS }), 'bake groups high');
-  check(low.markSharp(sel.edges.dihedral('>', 45)), 'markSharp');
+  check(low.attributes(sel.all(), { bakeGroups: { parts: BAKE_PARTS } }), 'bake groups low');
+  check(turret.attributes(sel.all(), { bakeGroups: { parts: BAKE_PARTS } }), 'bake groups high');
+  check(low.attributes(sel.edges.dihedral('>', 45), { sharp: true }), 'markSharp');
   return { high: turret, low, reports };
 }
 
@@ -242,7 +245,7 @@ export function unwrapLow(low: Model): Unwrap {
   const overlapPairs = [pairs.length];
   for (let pass = 1; pass <= MAX_SEAM_PASSES && pairs.length > 0; pass++) {
     const ids = [...new Set(pairs.flat())];
-    check(low.markSeam(new Selector('face', 'uv-overlap faces', () => ids).toEdges('touching')), 'markSeam overlap');
+    check(low.attributes(customSelector('face', 'uv-overlap faces', () => ids).toEdges('touching'), { seam: true }), 'markSeam overlap');
     ({ plan, report } = run());
     pairs = overlapFaces(low);
     overlapPairs.push(pairs.length);

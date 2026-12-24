@@ -23,7 +23,7 @@ const STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_MASK : u32 = 0xff000000u;
 // Tint RGB use the reflectance square-root code; alpha carries the factor in
 // the compact custom data and stays zero in the full layout.
 fn encodeStandardDiffuseTransmission(transmission : vec4<f32>, factorByte : bool) -> u32 {
-  let value = clamp(transmission, vec4<f32>(0.0), vec4<f32>(1.0));
+  let value = saturate(transmission);
   return pack4x8unorm(vec4<f32>(sqrt(value.rgb), select(0.0, value.a, factorByte)));
 }
 
@@ -44,8 +44,8 @@ fn decodeCompactDiffuseTransmission(material : u32, customData : u32) -> vec4<f3
 }
 
 fn encodeStandardGBufferNormal(normal : vec3<f32>, roughness : f32, occlusion : f32, directDfg : bool) -> vec2<u32> {
-  let xyz = vec3<u32>(round(clamp(normalize(normal) * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0));
-  let scalars = vec2<u32>(round(clamp(vec2<f32>(roughness, occlusion), vec2<f32>(0.0), vec2<f32>(1.0)) * 255.0));
+  let xyz = vec3<u32>(round(saturate(normalize(normal) * 0.5 + 0.5) * 1023.0));
+  let scalars = vec2<u32>(round(saturate(vec2<f32>(roughness, occlusion)) * 255.0));
   return vec2<u32>(xyz.x | (xyz.y << 10u) | (xyz.z << 20u) | STANDARD_GBUFFER_VALID_BIT |
     select(0u, STANDARD_GBUFFER_V2_DIRECT_DFG_BIT, directDfg), scalars.x | (scalars.y << 8u));
 }
@@ -91,8 +91,8 @@ fn encodeStandardNormalRoughness(normal : vec3<f32>, roughness : f32) -> u32 {
   if (n.z < 0.0) {
     oct = (1.0 - abs(oct.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), oct >= vec2<f32>(0.0));
   }
-  let uv = vec2<u32>(round(clamp(oct * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)) * 4095.0));
-  return uv.x | (uv.y << 12u) | (u32(round(clamp(roughness, 0.0, 1.0) * 255.0)) << 24u);
+  let uv = vec2<u32>(round(saturate(oct * 0.5 + 0.5) * 4095.0));
+  return uv.x | (uv.y << 12u) | (u32(round(saturate(roughness) * 255.0)) << 24u);
 }
 
 // Normal and roughness are decoded together, never filtered as packed bits.
@@ -129,7 +129,7 @@ fn encodeStandardReceiverNormal(normal : vec3<f32>) -> u32 {
   if (n.z < 0.0) {
     oct = (1.0 - abs(oct.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), oct >= vec2<f32>(0.0));
   }
-  let uv = vec2<u32>(round(clamp(oct * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(4095.0, 2047.0)));
+  let uv = vec2<u32>(round(saturate(oct * 0.5 + 0.5) * vec2<f32>(4095.0, 2047.0)));
   return uv.x | (uv.y << 12u);
 }
 
@@ -144,7 +144,7 @@ fn decodeStandardReceiverNormal(packed : u32) -> vec3<f32> {
 // Allocate more UNORM codes to dark reflectance, as with UE's encoded base
 // color. Alpha is an independent linear material scalar.
 fn encodeStandardReflectance(rgb : vec3<f32>, alpha : f32) -> u32 {
-  return pack4x8unorm(vec4<f32>(sqrt(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), alpha));
+  return pack4x8unorm(vec4<f32>(sqrt(saturate(rgb)), alpha));
 }
 
 fn decodeStandardReflectance(packed : u32) -> vec4<f32> {
@@ -190,6 +190,10 @@ const COMPACT_WATER_FLAG_SSR : u32 = 2u;
 const STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT : u32 = 1u << 20u;
 const STANDARD_GBUFFER_WATER_REFLECTIONS_BIT : u32 = 1u << 21u;
 const STANDARD_GBUFFER_WATER_SSR_BIT : u32 = 1u << 22u;
+// Bit 23 distinguishes UE 5.9 Two-Sided Foliage (full front DiffuseColor + TwoSidedBxDF wrap/scatter)
+// from glTF KHR_materials_diffuse_transmission (energy-conserving (1 - dt) front diffuse + Lambert BTDF).
+const STANDARD_GBUFFER_TWO_SIDED_FOLIAGE_BIT : u32 = 1u << 23u;
+const COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT : u32 = 16u;
 const COMPACT_SKIP_PRECOMPUTED_SHADOW : u32 = 32u;
 const COMPACT_SKIP_VELOCITY : u32 = 128u;
 
@@ -208,9 +212,9 @@ fn encodeCompactWaterGBuffer(normal : vec3<f32>, coverage : f32, dielectricF0 : 
   let a = (encodeStandardGBufferNormal(normal, 0.0, 0.0, false).x & 0x3fffffffu) | ((waterFlags & 3u) << 30u);
   let modelAndMask = COMPACT_SINGLE_LAYER_WATER | COMPACT_SKIP_PRECOMPUTED_SHADOW | COMPACT_SKIP_VELOCITY;
   let b = pack4x8unorm(vec4<f32>(
-    clamp(coverage, 0.0, 1.0),
-    clamp(dielectricF0 / 0.08, 0.0, 1.0),
-    clamp(roughness, 0.0, 1.0),
+    saturate(coverage),
+    saturate(dielectricF0 / 0.08),
+    saturate(roughness),
     f32(modelAndMask) / 255.0,
   ));
   return vec2<u32>(a, b);
@@ -229,7 +233,7 @@ fn encodeFullWaterGBufferNormal(normal : vec3<f32>, roughness : f32, coverage : 
 }
 
 fn encodeFullWaterGBufferSpecular(dielectricF0 : f32, coverage : f32) -> u32 {
-  return pack4x8unorm(vec4<f32>(clamp(dielectricF0 / 0.08, 0.0, 1.0), 0.0, 0.0, clamp(coverage, 0.0, 1.0)));
+  return pack4x8unorm(vec4<f32>(saturate(dielectricF0 / 0.08), 0.0, 0.0, saturate(coverage)));
 }
 
 fn fullGBufferSingleLayerWater(packed : vec2<u32>) -> bool {
@@ -237,7 +241,7 @@ fn fullGBufferSingleLayerWater(packed : vec2<u32>) -> bool {
 }
 
 fn encodeCompactBaseColor(baseColor : vec3<f32>, ao : f32) -> u32 {
-  let linear = clamp(baseColor, vec3<f32>(0.0), vec3<f32>(1.0));
+  let linear = saturate(baseColor);
   let srgb = select(1.055 * pow(linear, vec3<f32>(1.0 / 2.4)) - 0.055,
     linear * 12.92, linear <= vec3<f32>(0.0031308));
   return pack4x8unorm(vec4<f32>(srgb, ao));

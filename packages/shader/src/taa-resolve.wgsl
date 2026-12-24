@@ -37,8 +37,8 @@ struct TaaResolveParams {
   flickerInvThreshold : f32,
   // 1 / (RefreshRateToFrameRateCap * MaxParallaxVelocity * width / 1920).
   flickerInvMaxParallax : f32,
-  // WebGL2 uniform bindings must span a 16-byte multiple.
-  _pad1 : u32,
+  // PrevSceneColorPreExposureCorrection (P_N / P_{N-1}, <= 0 defaults to 1.0).
+  prevPreExposureCorrection : f32,
 };
 
 struct TaaResolveOutput {
@@ -67,7 +67,7 @@ struct TaaResolveOutput {
 fn secondaryReactivityTap(pixel : vec2<i32>) -> f32 {
   let value = textureLoad(secondaryReactivity, pixel, 0).r;
   if (value != value || abs(value) > 3.402823e+38) { return 1.0; }
-  return clamp(value, 0.0, 1.0);
+  return saturate(value);
 }
 
 // Row half of the separable 7x7 footprint max. Equal physical and declared
@@ -108,7 +108,7 @@ fn sampleSecondaryReactivity(uv : vec2<f32>) -> f32 {
       for (var x = -3; x <= 3; x++) {
         let pixel = clamp(sourceCenter + vec2<i32>(x, y), vec2<i32>(0), sourceSize - vec2<i32>(1));
         let value = textureLoad(secondaryReactivitySource, pixel, 0).r;
-        let finiteValue = select(1.0, clamp(value, 0.0, 1.0), value == value && abs(value) <= 3.402823e+38);
+        let finiteValue = select(1.0, saturate(value), value == value && abs(value) <= 3.402823e+38);
         reactive = max(reactive, finiteValue);
       }
     }
@@ -125,7 +125,7 @@ const TAA_HISTORY_SETTLE_FRAMES : f32 = 128.0;
 
 fn taaStableAge(previous : f32, accepted : bool, temporal : vec4<f32>, priorMotion : vec2<f32>) -> f32 {
   let stationary = max(length(temporal.xy), length(priorMotion)) < 1e-5;
-  let count = min(floor(clamp(previous, 0.0, 1.0) * 255.0 + 0.5), TAA_HISTORY_SETTLE_FRAMES);
+  let count = min(floor(saturate(previous) * 255.0 + 0.5), TAA_HISTORY_SETTLE_FRAMES);
   return select(0.0, min(count + 1.0, TAA_HISTORY_SETTLE_FRAMES), accepted && temporal.w == 0.0 && stationary);
 }
 
@@ -159,11 +159,11 @@ fn taaAccumulationWeight(frameIndex : u32, steadyWeight : f32) -> f32 {
 // TRAA raises the current weight for subpixel motion; TAAU starts at 0.025.
 fn taaMotionCurrentWeight(velocityUv: vec2<f32>, inputSize: vec2<f32>, upscale: bool) -> f32 {
   let velocityPixels = velocityUv * inputSize;
-  let motion = clamp(length(velocityPixels) / 128.0, 0.0, 1.0);
+  let motion = saturate(length(velocityPixels) / 128.0);
   let phase = abs(fract(velocityPixels));
   let phaseWeight = max(phase, vec2<f32>(1.0) - phase);
   let subpixel = (1.0 - phaseWeight.x * phaseWeight.y) / 0.75;
-  return clamp(select(0.05 + 0.25 * subpixel, 0.025, upscale) + motion, 0.0, 1.0);
+  return saturate(select(0.05 + 0.25 * subpixel, 0.025, upscale) + motion);
 }
 
 fn blendTaaHistory(current : vec3<f32>, history : vec3<f32>, historyWeight : f32) -> vec3<f32> {
@@ -339,6 +339,7 @@ fn taaFlickerAnalysis(
   current : vec3<f32>,
   previous : vec4<f32>,
   isStatic : f32,
+  preExpCorr : f32,
 ) -> TaaFlicker {
   let inputLuma = flickerSmcsLuma(current);
   var lumaMin = inputLuma;
@@ -351,9 +352,12 @@ fn taaFlickerAnalysis(
       lumaMax = max(lumaMax, luma);
     }
   }
-  // Unpack history (GCS luma, gradient, total variation, count); the last two
-  // decay by (1 - MinBlendFinal) per frame and are dropped on moving pixels.
-  let prevLuma = previous.r * previous.r;
+  // Unpack history (GCS luma, gradient, total variation, count) and rescale
+  // GCS luma into the current PreExposure domain (UE TSRColorSpace.ush PreExposureCorrectGCS).
+  let gOld = clamp(max(previous.r, 0.0), 0.0, 1.0);
+  let gScaled = gOld * preExpCorr;
+  let gCorr = clamp(gScaled / max(gScaled + (1.0 - gOld), 1e-6), 0.0, 1.0);
+  let prevLuma = gCorr * gCorr;
   let prevGradient = previous.g * (255.0 / 127.0) - 1.0;
   let prevVariation = previous.b * (1.0 - FLICKER_MIN_BLEND) * isStatic;
   let prevCount = previous.a * FLICKER_MAX_COUNT * (1.0 - FLICKER_MIN_BLEND) * isStatic;
@@ -460,7 +464,7 @@ fn resolveTaaClipping(clipped : vec3<f32>, history : vec3<f32>, previous : f32, 
     return TaaClipDecision(history, TAA_HISTORY_SETTLE_FRAMES / 255.0);
   }
   let direction = axis * 2u + select(0u, 1u, delta[axis] > 0.0);
-  let code = u32(floor(clamp(previous, 0.0, 1.0) * 255.0 + 0.5));
+  let code = u32(floor(saturate(previous) * 255.0 + 0.5));
   var streak = 1u;
   if (code >= 129u && code <= 170u) {
     let prior = code - 129u;
@@ -478,11 +482,16 @@ fn vs_main(@builtin(vertex_index) vertexIndex : u32) -> FullscreenOutput {
 // Repeated bilinear reprojection broadens moving subpixel surfaces each frame.
 // Catmull-Rom reconstructs the retained output lattice with nine bilinear taps;
 // the current neighborhood still bounds accepted history below.
-fn sampleTaaHistory(uv : vec2<f32>) -> vec4<f32> {
-  let size = vec2<f32>(textureDimensions(historyColor));
-  let position = uv * size - 0.5;
+fn filterTaaHistory(center : vec2<f32>, size : vec2<f32>) -> vec4<f32> {
+  let position = center - 0.5;
   let base = floor(position);
   let f = position - base;
+  // At a texel center the Catmull-Rom weights are exactly (0, 1, 0, 0).
+  // A normalized linear lookup can still mix in a bright neighbor when the
+  // sampler converts back to texels. Preserve the exact tap on every backend.
+  if (all(f == vec2<f32>(0.0))) {
+    return textureLoad(historyColor, vec2<i32>(base), 0);
+  }
   let f2 = f * f;
   let f3 = f2 * f;
   let w0 = -0.5 * f + f2 - 0.5 * f3;
@@ -503,12 +512,22 @@ fn sampleTaaHistory(uv : vec2<f32>) -> vec4<f32> {
         vec2<f32>(positions[x].x, positions[y].y), 0.0) * weights[x].x * weights[y].y;
     }
   }
-  return max(color, vec4<f32>(0.0));
+  return color;
+}
+
+fn sampleTaaHistory(center : vec2<f32>, size : vec2<f32>) -> vec4<f32> {
+  let sampled = max(filterTaaHistory(center, size), vec4<f32>(0.0));
+  let preExpCorr = select(1.0, params.prevPreExposureCorrection, params.prevPreExposureCorrection > 0.0);
+  return vec4<f32>(min(sampled.rgb * preExpCorr, vec3<f32>(65504.0)), sampled.a);
 }
 
 fn fs_taa_resolve(in : FullscreenOutput) -> TaaResolveOutput {
   let dimensions = vec2<i32>(textureDimensions(currentColor, 0));
-  let currentUv = in.uv + params.currentJitterUv;
+  // The history read and write targets share the output lattice, also for TAAU.
+  // Start at the raster pixel center. A UV interpolation error of 1/32768 px
+  // gives the Catmull-Rom side lobes visible weight next to an HDR emitter.
+  let outputSize = vec2<f32>(textureDimensions(historyColor));
+  let currentUv = in.position.xy / outputSize + params.currentJitterUv;
   // Integrate the actual jittered sample at every scale. Filtering current
   // again before history accumulation adds a second tent footprint, blurring
   // textured detail and broadening thin HDR surfaces.
@@ -523,7 +542,8 @@ fn fs_taa_resolve(in : FullscreenOutput) -> TaaResolveOutput {
   let sceneTemporal = currentSample.temporal;
   let temporal = vec4<f32>(sceneTemporal.xyz,
     max(sceneTemporal.w, sampleSecondaryReactivity(currentUv)));
-  let historyUv = in.uv - temporal.xy;
+  let historyCenter = in.position.xy - temporal.xy * outputSize;
+  let historyUv = historyCenter / outputSize;
   let historyInBounds = all(historyUv >= vec2<f32>(0.0)) && all(historyUv <= vec2<f32>(1.0));
   let previousTemporal = textureSampleLevel(historyTemporal, temporalSampler, historyUv, 0.0);
   let depthDelta = abs(previousTemporal.z - temporal.z);
@@ -543,7 +563,7 @@ fn fs_taa_resolve(in : FullscreenOutput) -> TaaResolveOutput {
       taaFlickerReset(current.rgb),
     );
   }
-  let history = sampleTaaHistory(historyUv);
+  let history = sampleTaaHistory(historyCenter, outputSize);
   let historyDimensions = vec2<i32>(textureDimensions(historyStability));
   let historyPixel = clamp(vec2<i32>(historyUv * vec2<f32>(historyDimensions)), vec2<i32>(0), historyDimensions - vec2<i32>(1));
   let priorStability = textureLoad(historyStability, historyPixel, 0).r;
@@ -552,9 +572,10 @@ fn fs_taa_resolve(in : FullscreenOutput) -> TaaResolveOutput {
   var flickerError = 0.0;
   if (params.flickerEnabled != 0u) {
     let isStatic = taaFlickerIsStatic(length(temporal.xy * vec2<f32>(dimensions)), temporal.w);
+    let preExpCorr = select(1.0, params.prevPreExposureCorrection, params.prevPreExposureCorrection > 0.0);
     let analysis = taaFlickerAnalysis(
       sourcePixel, dimensions, current.rgb,
-      textureLoad(historyFlicker, historyPixel, 0), isStatic);
+      textureLoad(historyFlicker, historyPixel, 0), isStatic, preExpCorr);
     flickerHistory = analysis.history;
     flickerError = analysis.error;
   }
@@ -563,7 +584,7 @@ fn fs_taa_resolve(in : FullscreenOutput) -> TaaResolveOutput {
   let clipped = clipTaaHistory(bounds, history.rgb);
   let clipping = resolveTaaClipping(clipped, history.rgb, priorStability, stableAge);
   let clippedHistoryRgb = clipping.history;
-  let reactiveFactor = 1.0 - clamp(temporal.w, 0.0, 1.0);
+  let reactiveFactor = 1.0 - saturate(temporal.w);
   let upscale = params.hasOutputTemporal != 0u;
   let movingWeight = 1.0 - taaMotionCurrentWeight(temporal.xy, vec2<f32>(dimensions), upscale);
   // Motion ending is not the same as settled radiance. Keep fast recovery

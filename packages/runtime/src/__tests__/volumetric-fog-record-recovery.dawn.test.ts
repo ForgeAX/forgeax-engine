@@ -1,7 +1,6 @@
 // @perf-budget-skip: intentional full Renderer submit-failure and LKG recovery integration gate.
 import { World } from '@forgeax/engine-ecs';
 import {
-  BarrelDistortion,
   Camera,
   DepthOfField,
   DirectionalLight,
@@ -105,7 +104,9 @@ function expectedVolumeResourceFacts(densityAsset: TextureAsset) {
     Math.ceil(VOLUME_FIXTURE_SURFACE.height / VOLUME_RESOLVED_XY_PACKING);
   const scratchBytes = froxelWidth * froxelHeight * froxelDepth * VOLUME_FROXEL_BYTES_PER_TEXEL;
   const currentBytes = resolvedPixelCount * VOLUME_RESOLVED_BYTES_PER_PIXEL;
-  const historyBytes = currentBytes * VOLUME_HISTORY_SLOT_COUNT;
+  const historyBytes =
+    (currentBytes + resolvedPixelCount * Float32Array.BYTES_PER_ELEMENT) *
+    VOLUME_HISTORY_SLOT_COUNT;
   const bufferBytes =
     VOLUME_PARAMETER_BLOCK_COUNT * VOLUME_PARAMETER_VEC4_COUNT * VOLUME_PARAMETER_VEC4_BYTES;
   return {
@@ -248,7 +249,7 @@ describe('volumetric fog record recovery projection', () => {
   });
 });
 
-it('rolls back a shared volume, DoF and barrel resize after a submit failure, then accepts the retry', async () => {
+it('rolls back a shared volume and DoF resize after a submit failure, then accepts the retry', async () => {
   const surface = canvas();
   const controller = { failNext: false };
   const renderer = (
@@ -265,7 +266,6 @@ it('rolls back a shared volume, DoF and barrel resize after a submit failure, th
           data: { ...perspective({ fov: Math.PI / 4, aspect: 1 }), tonemap: TONEMAP_ACES_FILMIC },
         },
         { component: DepthOfField, data: { focusDistance: 3, maxRadiusPixels: 4 } },
-        { component: BarrelDistortion, data: { strength: 0.2 } },
       )
       .unwrap();
     const light = world
@@ -298,12 +298,10 @@ it('rolls back a shared volume, DoF and barrel resize after a submit failure, th
       renderer.inspect().perFramePassNames,
       JSON.stringify(renderer.inspect().perFramePassNames),
     ).toEqual(expect.arrayContaining(['volume-composite', 'dof-composite']));
-    expect(first?.barrelDistortion?.strength).toBeCloseTo(0.2);
     const previousPasses = [...renderer.inspect().perFramePassNames];
     surface.width = 96;
     world.removeComponent(camera, DepthOfField).unwrap();
     world.removeComponent(fog, VolumetricFog).unwrap();
-    world.set(camera, BarrelDistortion, { strength: 0.3 }).unwrap();
     world.update(1 / 60).unwrap();
     controller.failNext = true;
     expect(renderer.draw(request).ok).toBe(false);
@@ -314,8 +312,7 @@ it('rolls back a shared volume, DoF and barrel resize after a submit failure, th
       JSON.stringify(renderer.inspect().perFramePassNames),
     ).toEqual(previousPasses);
     const retry = await drawReadyFrame(renderer, request);
-    expect(retry?.barrelDistortion?.strength).toBeCloseTo(0.3);
-    expect(retry?.barrelDistortion?.width).toBe(96);
+    expect(retry).toBeDefined();
     expect(renderer.inspect().perFramePassNames).not.toContain('volume-composite');
     expect(renderer.inspect().perFramePassNames).not.toContain('dof-composite');
     expect(required(renderer.draw(request))).toBeDefined();

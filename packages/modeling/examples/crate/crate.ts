@@ -1,5 +1,6 @@
 import type { MeshAsset } from '@forgeax/engine-types';
-import { type Model, model, sel } from '@forgeax/engine-modeling/poly';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -39,16 +40,16 @@ export function buildCrate(
   // Handles: a half-torus arch whose open tube ends sit on the side face, mirrored to -X.
   const handle = session('handle');
   handle.torus({ radius: 0.06, tube: 0.01, radialSegments: 12, tubularSegments: 8, angle: 180, tag: 'metal' });
-  handle.rotate(sel.all(), 'z', -90);
-  handle.rotate(sel.all(), 'x', 90);
-  handle.translate(sel.all(), [w, h * 0.6, 0]);
+  handle.transform(sel.all(), rotateMatrix('z', -90));
+  handle.transform(sel.all(), rotateMatrix('x', 90));
+  handle.transform(sel.all(), [1, 0, 0, w, 0, 1, 0, h * 0.6, 0, 0, 1, 0]);
   handle.mirror({ axis: 'x' });
 
   // Rivets: a sphere cut into an open dome, placed at one lid corner, mirrored to four.
   const rivet = session('rivet');
   rivet.sphere({ radius: 0.012, widthSegments: 12, heightSegments: 6 });
-  rivet.planeCut({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
-  rivet.translate(sel.all(), [w - 0.025, 0, d - 0.025]);
+  rivet.cutPlane({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
+  rivet.transform(sel.all(), [1, 0, 0, w - 0.025, 0, 1, 0, 0, 0, 0, 1, d - 0.025]);
   rivet.mirror({ axis: 'x' });
   rivet.mirror({ axis: 'z' });
   rivet.uv.project({ mode: 'box', scale: 0.5 });
@@ -56,8 +57,8 @@ export function buildCrate(
   // Lid plate: built as its own part, turned to face +Y and placed on the top opening.
   const lidPlate = session('lidPlate');
   lidPlate.plane({ width: p.width, height: p.depth });
-  lidPlate.rotate(sel.all(), 'x', -90);
-  lidPlate.translate(sel.all(), [0, h, 0]);
+  lidPlate.transform(sel.all(), rotateMatrix('x', -90));
+  lidPlate.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, h, 0, 0, 1, 0]);
 
   // Hinge: a tube with its middle knuckle removed and re-bridged into one pin.
   const hinge = session('hinge');
@@ -65,8 +66,8 @@ export function buildCrate(
   hinge.cylinder({ radiusTop: 0.012, radiusBottom: 0.012, height: span, radialSegments: 12, heightSegments: 3, tag: 'metal' });
   hinge.delete(sel.inBox([-1, -span / 6 - 1e-6, -1], [1, span / 6 + 1e-6, 1]));
   hinge.bridge(sel.edges.meshBoundary(), { segments: 3, label: 'pin' });
-  hinge.rotate(sel.all(), 'z', 90);
-  hinge.translate(sel.all(), [0, h + 0.012, -d - 0.012]);
+  hinge.transform(sel.all(), rotateMatrix('z', 90));
+  hinge.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, h + 0.012, 0, 0, 1, -d - 0.012]);
 
   // Body.
   const m = session('crate');
@@ -88,14 +89,14 @@ export function buildCrate(
   m.append(handle, { label: 'handles' });
   m.append(hinge, { label: 'hinge' });
   m.lift(exported(rivet), { label: 'rivets', tag: 'metal' });
-  m.translate(sel.createdBy('rivets', 'face'), [0, h, 0]);
+  m.transform(sel.createdBy('rivets', 'face'), [1, 0, 0, 0, 0, 1, 0, h, 0, 0, 1, 0]);
   m.dissolve(sel.createdBy('rivets', 'face').toEdges('contained').and(sel.edges.dihedral('<', 1)));
   m.orient(sel.all());
   m.checkpoint('assembled');
-  m.markSharp(sel.edges.dihedral('>', 35));
-  m.assign(sel.tag('metal'), 'metal');
-  m.assign(sel.createdBy('recess', 'top'), 'panel');
-  m.assign(sel.createdBy('lid-boss', 'top'), 'trim');
+  m.attributes(sel.edges.dihedral('>', 35), { sharp: true });
+  m.attributes(sel.tag('metal'), { material: 'metal' });
+  m.attributes(sel.createdBy('recess', 'top'), { material: 'panel' });
+  m.attributes(sel.createdBy('lid-boss', 'top'), { material: 'trim' });
   m.uv.project({ mode: 'box', scale: 0.5 });
   return m;
 }

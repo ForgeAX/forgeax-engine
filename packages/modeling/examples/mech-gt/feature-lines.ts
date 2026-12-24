@@ -1,4 +1,5 @@
-import { curveFairness, nurbs, type NurbsCurve, type Tuple3 } from '@forgeax/engine-modeling';
+import { curveFairness, nurbs, type NurbsCurve } from '@forgeax/engine-modeling/surface';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { featureLines, planHalfWidth, sectionHalfWidth, sideOutline, type View } from './reference.ts';
 import { FLOOR, ON_CAR, WHEELS } from './s2-body.ts';
 
@@ -322,13 +323,16 @@ function fitSpan(points: readonly P2[], tolerance: number): { curve: NurbsCurve;
     for (const curve of [r.value, unhooked(r.value)]) {
       const e = curve === r.value ? error : fitError(curve, points);
       if (e.max > tolerance) continue;
-      const fair = curveFairness({ name: 'span', curve });
-      if (fair.ok && fair.value.pass) return { curve, error: e };
+      const fair = curveFairness({ name: 'span', curve }, SPAN_FAIRNESS);
+      if (fair.ok && fair.value.pass === true) return { curve, error: e };
     }
     within ??= { curve: r.value, error };
   }
   return within;
 }
+
+/** Vehicle-owned feature-span fairness criteria shared by fit selection and split lookup. */
+const SPAN_FAIRNESS = { maxInflections: 0, spike: 0.5, maxRateRatio: 15 } as const;
 
 /** The fit tolerance of a line (meters). */
 export function toleranceOf(line: Pick<FeatureLine, 'lock' | 'tolerance'>): number {
@@ -364,8 +368,8 @@ function nearestIndex(points: readonly P2[], p: Tuple3): number {
  * an end.
  */
 function unfairAt(curve: NurbsCurve, points: readonly P2[]): number | undefined {
-  const fair = curveFairness({ name: 'span', curve });
-  if (!fair.ok || fair.value.pass) return undefined;
+  const fair = curveFairness({ name: 'span', curve }, SPAN_FAIRNESS);
+  if (!fair.ok || fair.value.pass !== false) return undefined;
   const place = fair.value.inflections[0] ?? fair.value.spikes[0] ?? fair.value.rateAt;
   const i = nearestIndex(points, place.point);
   return i >= 1 && i <= points.length - 2 ? i : undefined;

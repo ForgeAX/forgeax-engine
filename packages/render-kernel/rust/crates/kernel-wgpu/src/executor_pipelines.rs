@@ -15,7 +15,8 @@ use forgeax_render_kernel_core::pso::{
     PASS_TAG_FORWARD_TRANSPARENT, PASS_TAG_SHADOW_DEPTH, RENDER_STATE_ADDITIVE_BLEND,
     RENDER_STATE_ALPHA_BLEND, RENDER_STATE_ALPHA_TO_COVERAGE, RENDER_STATE_DEPTH_WRITE,
     RENDER_STATE_FRONT_FACE_CW, RENDER_STATE_MULTIPLICATIVE_BLEND,
-    RENDER_STATE_PLANNER_METADATA_MASK, RENDER_STATE_PREMULTIPLIED_BLEND,
+    RENDER_STATE_PLANNER_METADATA_MASK, RENDER_STATE_PREMULTIPLIED_BLEND, RENDER_STATE_PASS_VARIANT,
+    PSO_PASS_VARIANT_MASK, PSO_PASS_VARIANT_SHIFT,
 };
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
 
@@ -24,6 +25,7 @@ use forgeax_render_kernel_core::scene::RetainedRenderScene;
 /// Example: `SPLIT_STREAM_MASK_TAG_BIT | 0b101` binds mesh streams 0 and 2 while skipping stream 1.
 struct PreparedRenderPso {
     shader_id: u32,
+    pass_variant: u32,
     is_4bgl: bool,
     is_depth_only: bool,
     has_custom_mat_layout: bool,
@@ -62,6 +64,8 @@ impl PreparedRenderPso {
                 })
             })
             .collect();
+        let pass_constant = [("fx_pass_variant", f64::from(self.pass_variant))];
+        let constants = if self.pass_variant == 0 { &[][..] } else { &pass_constant[..] };
         super::apple_autoreleasepool(|| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(&self.pso_label),
@@ -85,7 +89,10 @@ impl PreparedRenderPso {
                     Some(wgpu::FragmentState {
                         module: &self.fragment_module,
                         entry_point: Some(self.fragment_entry.as_deref().unwrap_or("fs_main")),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants,
+                            ..Default::default()
+                        },
                         targets: &self.color_targets,
                     })
                 },
@@ -107,6 +114,7 @@ struct PreparedFullscreenPso {
     fmt_key: Option<FullscreenPsoFormat>,
     label: String,
     module: wgpu::ShaderModule,
+    fragment_module: wgpu::ShaderModule,
     layout: Option<wgpu::PipelineLayout>,
     vertex_entry: String,
     fragment_entry: String,
@@ -132,7 +140,7 @@ impl PreparedFullscreenPso {
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &self.module,
+                    module: &self.fragment_module,
                     entry_point: Some(&self.fragment_entry),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &self.color_targets,
@@ -1146,7 +1154,9 @@ impl WgpuKernelExecutor {
         // The key word holds the whole handle; the shader map is keyed by `shader_map_key`.
         let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
         let layout_family_id = ((w3 >> 16) & 0xFFFF) as u16;
-        let render_state_bits = (w2 >> 16) | ((w3 & 0xFFFF) << 16);
+        let bits = PsoKey::render_state_bits(key);
+        let pass_variant = (bits & PSO_PASS_VARIANT_MASK) >> PSO_PASS_VARIANT_SHIFT;
+        let render_state_bits = bits & !PSO_PASS_VARIANT_MASK;
 
         let default_color_fmt = self.swapchain_format();
 
@@ -1285,12 +1295,13 @@ impl WgpuKernelExecutor {
             } else {
                 &shader_default_formats
             };
-            let has_frag_location1 = shader
-                .desc
-                .code
-                .find("@fragment")
-                .map(|idx| shader.desc.code[idx..].contains("@location(1)"))
-                .unwrap_or(false);
+            let has_frag_location1 = shader_default_formats.len() > 1
+                || shader
+                    .desc
+                    .code
+                    .find("@fragment")
+                    .map(|idx| shader.desc.code[idx..].contains("@location(1)"))
+                    .unwrap_or(false);
             effective_formats
                 .iter()
                 .enumerate()
@@ -1475,6 +1486,7 @@ impl WgpuKernelExecutor {
             );
         Some(PreparedRenderPso {
             shader_id,
+            pass_variant,
             is_4bgl,
             is_depth_only,
             has_custom_mat_layout,
@@ -1650,7 +1662,12 @@ impl WgpuKernelExecutor {
             if !is_4bgl {
                 continue;
             }
-            let is_transparent = scene.queues[row] > 2500;
+            let is_transparent = scene.queues[row] > 2500 && scene.queues[row] <= 5000;
+            // This speculative scan has no view. The recorded command batch already
+            // prewarms the actual key, including the pass constant when requested.
+            if !is_transparent && mat.render_state_bits & RENDER_STATE_PASS_VARIANT != 0 {
+                continue;
+            }
             let (pass_tag, sig_opt) = if is_transparent {
                 (
                     PASS_TAG_FORWARD_TRANSPARENT,
@@ -2060,6 +2077,11 @@ impl WgpuKernelExecutor {
             .map(|l| format!("{l}.fullscreen"))
             .unwrap_or_else(|| format!("kernel.fs.{shader_id}"));
         let module = shader.module.as_ref()?.clone();
+        let fragment_module = shader
+            .fragment_module
+            .as_ref()
+            .unwrap_or(&module)
+            .clone();
         let layout = declared_pipeline_layout(
             &self.device,
             &shader.desc,
@@ -2072,6 +2094,7 @@ impl WgpuKernelExecutor {
             fmt_key,
             label,
             module,
+            fragment_module,
             layout,
             vertex_entry: shader
                 .desc
@@ -2266,12 +2289,16 @@ impl WgpuKernelExecutor {
                 self.defer_or_destroy_buffer(old);
             }
             let cap = needed.next_power_of_two().max(4096);
+            let mut usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+            if self.device.limits().max_storage_buffers_per_shader_stage > 0 {
+                usage |= wgpu::BufferUsages::STORAGE;
+            }
             self.frame_uniform_buffer = Some(crate::executor::create_traceable_buffer(
                 &self.device,
                 &wgpu::BufferDescriptor {
                     label: Some("kernel.frame-uniform-ring"),
                     size: cap,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    usage,
                     mapped_at_creation: false,
                 },
             ));
@@ -2441,6 +2468,7 @@ fn declared_layout_entry(
             access: match storage.access.as_deref() {
                 Some("read-only") => wgpu::StorageTextureAccess::ReadOnly,
                 Some("read-write") => wgpu::StorageTextureAccess::ReadWrite,
+                Some("atomic") => wgpu::StorageTextureAccess::Atomic,
                 _ => wgpu::StorageTextureAccess::WriteOnly,
             },
             format: crate::types::parse_texture_format(&storage.format),
@@ -2521,6 +2549,40 @@ fn can_override_render_color_formats(
 mod tests {
     use super::*;
     use crate::types::NativeShaderProgramDesc;
+
+    #[test]
+    fn atomic_visibility_uses_a_typed_storage_texture_in_both_stages() {
+        use crate::types::{bytes_per_pixel, decode_format_code, format_to_webgpu_str};
+        let format = decode_format_code(43);
+        assert_eq!(format, wgpu::TextureFormat::R64Uint);
+        assert_eq!(format_to_webgpu_str(format), "r64uint");
+        assert_eq!(bytes_per_pixel(format), 8);
+        assert_eq!(decode_format_code(41), wgpu::TextureFormat::Rg32Uint);
+        let entry = crate::types::NativeBindGroupLayoutEntry {
+            binding: 0,
+            visibility: None,
+            buffer: None,
+            texture: None,
+            sampler: None,
+            storage_texture: Some(crate::types::NativeLayoutStorageTexture {
+                access: Some("atomic".into()),
+                format: "r64uint".into(),
+                view_dimension: None,
+            }),
+        };
+        for stage in [wgpu::ShaderStages::COMPUTE, wgpu::ShaderStages::FRAGMENT] {
+            let layout = declared_layout_entry(&entry, stage);
+            assert_eq!(layout.visibility, stage);
+            assert_eq!(
+                layout.ty,
+                wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::Atomic,
+                    format,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                }
+            );
+        }
+    }
 
     #[test]
     fn explicit_empty_color_formats_with_fragment_entry_is_depth_only() {

@@ -1,9 +1,9 @@
-import { Context, type Plugin } from '@forgeax/engine-plugin';
+import { Context, type Plugin } from '@forgeax/engine-plugin/core';
 
 import type { World } from './world';
 
-declare module '@forgeax/engine-plugin' {
-  interface EngineContextServices {
+declare module '@forgeax/engine-plugin/core' {
+  interface CoreContextServices {
     world: World;
   }
 }

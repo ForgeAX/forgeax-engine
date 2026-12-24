@@ -1,15 +1,15 @@
-import { decodeTape, type RhiDebugError, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { decodeTape, type RhiDebugError, type Tape } from '@forgeax/engine-rhi-debug';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { ViewerArtifactRef } from './viewer-model';
 
 export interface LoadedTape {
-  readonly tape: V7Tape;
+  readonly tape: Tape;
   readonly artifactRef: ViewerArtifactRef;
 }
 
 export type TapeLoadError = RhiDebugError;
 
-export function loadTapeFromBytes(bytes: Uint8Array): Result<V7Tape, TapeLoadError> {
+export function loadTapeFromBytes(bytes: Uint8Array): Result<Tape, TapeLoadError> {
   return decodeTape(bytes);
 }
 

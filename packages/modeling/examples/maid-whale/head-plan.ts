@@ -1,4 +1,5 @@
-import { type Drawing, type DrawingItem, type Tuple3, toView } from '@forgeax/engine-modeling';
+import { type Drawing, type DrawingItem, toView } from '@forgeax/engine-modeling/recipes';
+import type { Tuple3 } from '@forgeax/engine-modeling';
 import { headRings } from './body.ts';
 
 /**

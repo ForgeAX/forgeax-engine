@@ -62,7 +62,7 @@ fn generateRipple(@builtin(global_invocation_id) gid : vec3<u32>) {
   let goldNeedle = vec3<f32>(1.0, 0.88, 0.45) * radarEdge * smoothstep(0.03, 0.42, r);
   let rim = vec3<f32>(0.18, 0.72, 1.0) * outerRing;
   let core = vec3<f32>(0.88, 0.98, 1.0) * coreGlow;
-  let color = clamp((aqua + cyanSweep + goldNeedle + rim + core) * outerMask, vec3<f32>(0.0), vec3<f32>(1.0));
+  let color = saturate((aqua + cyanSweep + goldNeedle + rim + core) * outerMask);
 
   textureStore(outTex, vec2<i32>(gid.xy), vec4<f32>(color, 1.0));
 }

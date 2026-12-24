@@ -21,8 +21,10 @@ describe('render schema parity', () => {
       pcssHigh: 5,
       pcfVogel: 6,
       pcfSoft: 7,
+      pcfMobile3: 8,
+      auto: 255,
     });
-    expect(DirectionalLight.fields.shadowFilter.default).toBe(6);
+    expect(DirectionalLight.fields.shadowFilter.default).toBe(255);
     expect('pcfKernelSize' in DirectionalLight.fields).toBe(false);
     expect(MeshRenderer.fields.materials.type).toBe('array<asset<material>>');
   });

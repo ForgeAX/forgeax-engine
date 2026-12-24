@@ -5,6 +5,187 @@ import { type EngineCapabilityMeta, engineCapabilityMeta } from './execution-wor
 import { projectModuleSpecifiers, readModuleSpecifiers } from './module-specifiers.js';
 import { packProgramImportIdentities } from './pack-program-imports.js';
 
+interface CapabilityNodeRecord {
+  readonly id: string;
+  readonly normalizedId: string;
+  readonly specifiers: readonly string[];
+  readonly immutable: boolean;
+}
+
+interface CapabilityGraphCache {
+  readonly closures: Map<string, ReadonlySet<string>>;
+  readonly nodes: Map<string, CapabilityNodeRecord>;
+}
+
+const capabilityGraphCaches = new WeakMap<ViteDevServer, CapabilityGraphCache>();
+const CAPABILITY_PROTECT_CONCURRENCY = 16;
+
+function getCapabilityGraphCache(server: ViteDevServer): CapabilityGraphCache {
+  let cache = capabilityGraphCaches.get(server);
+  if (cache === undefined) {
+    cache = { closures: new Map(), nodes: new Map() };
+    capabilityGraphCaches.set(server, cache);
+  }
+  return cache;
+}
+
+function isImmutableCapabilityModuleId(id: string): boolean {
+  const normalized = id.replaceAll('\\', '/').split('?')[0] ?? id;
+  return (
+    normalized.includes('/node_modules/') ||
+    /\/packages\/[^/]+\/dist\//.test(normalized) ||
+    normalized.includes('/.forgeax/dev/vite/deps/')
+  );
+}
+
+async function loadCapabilityNode(
+  environment: NonNullable<ViteDevServer['environments']['client']>,
+  local: (url: string) => string,
+  cache: CapabilityGraphCache,
+  incoming: string,
+): Promise<CapabilityNodeRecord | undefined> {
+  const cached = cache.nodes.get(incoming);
+  if (cached !== undefined) return cached;
+  const node = await environment.moduleGraph.ensureEntryFromUrl(incoming);
+  if (!node.id) return undefined;
+  const normalizedId = withDevProgramSession(node.id, null);
+  const transformed = await environment.transformRequest(node.url);
+  if (!transformed) throw new TypeError(`Engine capability module unavailable: ${node.url}`);
+  // Vite's graph also records new URL() assets. Those bytes belong to their
+  // runtime loader, not the ESM graph, and must never be transformed as JS.
+  // Follow actual module edges while retaining shared-dependency protection.
+  const specifiers: string[] = [];
+  for (const { specifier } of readModuleSpecifiers(transformed.code, node.url)) {
+    const normalized = normalizeDevProgramUrl(local(specifier));
+    if (!normalized.startsWith('/@vite/')) specifiers.push(normalized);
+  }
+  const record: CapabilityNodeRecord = {
+    id: node.id,
+    normalizedId,
+    specifiers,
+    immutable: isImmutableCapabilityModuleId(normalizedId),
+  };
+  if (record.immutable) cache.nodes.set(incoming, record);
+  return record;
+}
+
+async function loadCapabilityGraph(
+  environment: NonNullable<ViteDevServer['environments']['client']>,
+  local: (url: string) => string,
+  cache: CapabilityGraphCache,
+  uncachedRoots: readonly string[],
+): Promise<Map<string, CapabilityNodeRecord | undefined>> {
+  const resolvedNodes = new Map<string, CapabilityNodeRecord | undefined>();
+  const queued = new Set<string>();
+  const queue: string[] = [];
+  const enqueue = (incoming: string): void => {
+    if (incoming.startsWith('/@vite/') || queued.has(incoming)) return;
+    queued.add(incoming);
+    queue.push(incoming);
+  };
+  for (const root of uncachedRoots) enqueue(root);
+
+  let cursor = 0;
+  let active = 0;
+  let firstError: unknown;
+  await new Promise<void>((resolveAll, rejectAll) => {
+    const pump = (): void => {
+      if (firstError !== undefined) {
+        if (active === 0) rejectAll(firstError);
+        return;
+      }
+      while (active < CAPABILITY_PROTECT_CONCURRENCY && cursor < queue.length) {
+        const incoming = queue[cursor++];
+        if (incoming === undefined) break;
+        active += 1;
+        void loadCapabilityNode(environment, local, cache, incoming).then(
+          (record) => {
+            resolvedNodes.set(incoming, record);
+            if (record !== undefined && firstError === undefined) {
+              for (const specifier of record.specifiers) enqueue(specifier);
+            }
+            active -= 1;
+            pump();
+          },
+          (cause) => {
+            firstError ??= cause;
+            active -= 1;
+            pump();
+          },
+        );
+      }
+      if (active === 0) resolveAll();
+    };
+    pump();
+  });
+  return resolvedNodes;
+}
+
+function checkCapabilityClosure(
+  root: string,
+  resolvedNodes: ReadonlyMap<string, CapabilityNodeRecord | undefined>,
+  moduleIds: ReadonlySet<string>,
+  cache: CapabilityGraphCache,
+): string | undefined {
+  const closure = new Set<string>();
+  const visitedUrls = new Set<string>();
+  let allImmutable = true;
+  let unsupported: string | undefined;
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined || visitedUrls.has(current)) continue;
+    visitedUrls.add(current);
+    const record = resolvedNodes.get(current);
+    if (record === undefined) continue;
+    if (!record.immutable) allImmutable = false;
+    if (!closure.has(record.normalizedId)) {
+      closure.add(record.normalizedId);
+      if (moduleIds.has(record.normalizedId))
+        unsupported ??= `plugin program shares an undeclared Engine dependency: ${record.id}`;
+    }
+    for (let i = record.specifiers.length - 1; i >= 0; i -= 1) {
+      const nextSpecifier = record.specifiers[i];
+      if (nextSpecifier !== undefined) stack.push(nextSpecifier);
+    }
+  }
+  if (allImmutable) cache.closures.set(root, closure);
+  return unsupported;
+}
+
+async function verifyCapabilityProtection(
+  server: ViteDevServer,
+  environment: NonNullable<ViteDevServer['environments']['client']>,
+  local: (url: string) => string,
+  capabilities: ReadonlySet<string>,
+  moduleIds: ReadonlySet<string>,
+): Promise<string | undefined> {
+  const cache = getCapabilityGraphCache(server);
+  let unsupported: string | undefined;
+  const uncachedRoots: string[] = [];
+  for (const url of capabilities) {
+    const incoming = normalizeDevProgramUrl(local(url));
+    if (incoming.startsWith('/@vite/')) continue;
+    const cachedClosure = cache.closures.get(incoming);
+    if (cachedClosure !== undefined) {
+      for (const id of cachedClosure) {
+        if (moduleIds.has(id)) {
+          unsupported ??= `plugin program shares an undeclared Engine dependency: ${id}`;
+          break;
+        }
+      }
+      continue;
+    }
+    uncachedRoots.push(incoming);
+  }
+  if (uncachedRoots.length === 0) return unsupported;
+  const resolvedNodes = await loadCapabilityGraph(environment, local, cache, uncachedRoots);
+  for (const root of uncachedRoots) {
+    unsupported ??= checkCapabilityClosure(root, resolvedNodes, moduleIds, cache);
+  }
+  return unsupported;
+}
+
 /** Freeze the same final Vite modules consumed by page and plugin imports. */
 export async function captureDevPluginPrograms(
   server: ViteDevServer,
@@ -94,26 +275,13 @@ export async function captureDevPluginPrograms(
   };
   const entries = new Map<string, string>();
   for (const [key, url] of selections) entries.set(key, await visit(url));
-  const protectedIds = new Set<string>();
-  const protect = async (url: string): Promise<void> => {
-    const incoming = normalizeDevProgramUrl(local(url));
-    // Vite's injected client belongs to the Host transport. The authoring
-    // visitor above still rejects it as a portable program dependency.
-    if (incoming.startsWith('/@vite/')) return;
-    const node = await environment.moduleGraph.ensureEntryFromUrl(incoming);
-    if (!node.id || protectedIds.has(node.id)) return;
-    protectedIds.add(node.id);
-    if (moduleIds.has(withDevProgramSession(node.id, null)))
-      unsupported ??= `plugin program shares an undeclared Engine dependency: ${node.id}`;
-    const transformed = await environment.transformRequest(node.url);
-    if (!transformed) throw new TypeError(`Engine capability module unavailable: ${node.url}`);
-    // Vite's graph also records new URL() assets. Those bytes belong to their
-    // runtime loader, not the ESM graph, and must never be transformed as JS.
-    // Follow actual module edges while retaining shared-dependency protection.
-    for (const { specifier } of readModuleSpecifiers(transformed.code, node.url))
-      await protect(specifier);
-  };
-  for (const url of capabilities) await protect(url);
+  unsupported ??= await verifyCapabilityProtection(
+    server,
+    environment,
+    local,
+    capabilities,
+    moduleIds,
+  );
   const sealed = unsupported
     ? undefined
     : preparePackProgramSelections(

@@ -9,7 +9,7 @@ import { createPrimitiveMesh } from '@forgeax/engine/geometry';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
 import { defineFeature, type FeatureCheck } from '../../lab/feature';
-import { spawnOrthoCamera } from './_shared/sprite';
+import { spawnOrthoCamera } from './_shared/ortho-view';
 
 export default defineFeature({
   title: 'Video Texture',

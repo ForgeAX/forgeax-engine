@@ -27,9 +27,24 @@ fn ${TEXTURE_GENERATOR_VOLUME_ENTRY}(@builtin(global_invocation_id) id: vec3<u32
   for (var lane = 0u; lane < 4u; lane += 1u) {
     if (x + lane < extent.x) {
       let p = vec3<u32>(x + lane, id.y, id.z);
-      let value = u32(floor(clamp(volumeValue(p, extent), 0.0, 1.0) * 255.0 + 0.5));
+      let value = u32(floor(saturate(volumeValue(p, extent)) * 255.0 + 0.5));
       texels |= value << (8u * lane);
     }
   }
   generatorVolume[(id.z * extent.y + id.y) * generatorExtent.w + id.x] = texels;
+}`;
+
+/** One RGBA8 texel per invocation, packed into a u32 for a portable buffer-to-volume copy. */
+export const TEXTURE_GENERATOR_VOLUME_RGBA8_SOURCE = `
+@group(0) @binding(0) var<storage, read_write> generatorVolume: array<u32>;
+@group(0) @binding(1) var<uniform> generatorExtent: vec4<u32>;
+
+@compute @workgroup_size(${TEXTURE_GENERATOR_VOLUME_GROUP}, ${TEXTURE_GENERATOR_VOLUME_GROUP}, ${TEXTURE_GENERATOR_VOLUME_GROUP})
+fn ${TEXTURE_GENERATOR_VOLUME_ENTRY}(@builtin(global_invocation_id) id: vec3<u32>) {
+  let extent = generatorExtent.xyz;
+  if (id.x >= extent.x || id.y >= extent.y || id.z >= extent.z) { return; }
+  let value = saturate(volumeValue(id, extent));
+  let q = vec4<u32>(floor(value * 255.0 + 0.5));
+  let packed = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+  generatorVolume[(id.z * extent.y + id.y) * generatorExtent.w + id.x] = packed;
 }`;

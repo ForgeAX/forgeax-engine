@@ -6,12 +6,9 @@ import { Skin } from '@forgeax/engine-geometry/skinning';
 import { mat4 } from '@forgeax/engine-math';
 import type { Context } from '@forgeax/engine-plugin';
 import {
-  attachBarrelDistortionCameraFrame,
   Camera,
-  createBarrelDistortionMapping,
   MeshFilter,
   MeshRenderer,
-  Outline,
   readEditorAssistance,
   setActiveCamera,
   type ViewportHitResult,
@@ -160,18 +157,13 @@ describe('workspace target tools plugin', () => {
     expect(inspect).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps editor selection separate from authored outlines on clear and disposal', async () => {
+  it('clears editor selection cleanly on reset and disposal without mutating authored hierarchy', async () => {
     const world = new World();
     const camera = world
       .spawn({ component: Camera, data: {} }, { component: Transform, data: {} })
       .unwrap();
-    const authored = world.spawn().unwrap();
     const secondCamera = world
-      .spawn(
-        { component: Camera, data: {} },
-        { component: Transform, data: {} },
-        { component: Outline, data: { entities: [authored], visibleColor: [0, 1, 0] } },
-      )
+      .spawn({ component: Camera, data: {} }, { component: Transform, data: {} })
       .unwrap();
     const parent = world.spawn({ component: Name, data: { value: 'Group' } }).unwrap();
     const child = world.spawn({ component: ChildOf, data: { parent } }).unwrap();
@@ -190,27 +182,13 @@ describe('workspace target tools plugin', () => {
     const assistance = readEditorAssistance(world);
     assert(assistance);
     expect(assistance.snapshot()?.selected).toEqual([parent]);
-    expect(world.get(camera, Outline).ok).toBe(false);
     setActiveCamera(world, secondCamera);
     world.update().unwrap();
-    expect(world.get(camera, Outline).ok).toBe(false);
-    expect(Array.from(world.get(secondCamera, Outline).unwrap().entities)).toEqual([authored]);
-    const gameAdded = world.spawn().unwrap();
-    world.set(secondCamera, Outline, { entities: [authored, gameAdded] }).unwrap();
     tools.highlight({});
     expect(assistance.snapshot()?.selected).toEqual([]);
-    expect(Array.from(world.get(secondCamera, Outline).unwrap().entities)).toEqual([
-      authored,
-      gameAdded,
-    ]);
-    expect(Array.from(world.get(secondCamera, Outline).unwrap().visibleColor)).toEqual([0, 1, 0]);
     tools.highlight({ entityId: `target:${world.identity}:${parent}` });
     await fiber.dispose();
     expect(assistance.snapshot()?.selected).toEqual([]);
-    expect(Array.from(world.get(secondCamera, Outline).unwrap().entities)).toEqual([
-      authored,
-      gameAdded,
-    ]);
     expect(world.componentsOf(child).ok).toBe(true);
     expect(world.get(parent, Name).unwrap().value).toBe('Group');
   });
@@ -222,7 +200,8 @@ describe('workspace target tools plugin', () => {
       height: 100,
     }) as HTMLCanvasElement;
     const mapping = {
-      ...createBarrelDistortionMapping(100, 100, { strength: 0 }).unwrap(),
+      width: 100,
+      height: 100,
       camera: {
         projection: 'perspective' as const,
         far: 100,
@@ -235,7 +214,7 @@ describe('workspace target tools plugin', () => {
         frameId: 1,
         deviceGeneration,
         worldIdentity,
-        barrelDistortion: mapping,
+        displayMapping: mapping,
       });
     publish();
     const context = await createWorldContext(world);
@@ -327,20 +306,21 @@ describe('workspace target tools plugin', () => {
     }) as HTMLCanvasElement;
     const viewMatrix = mat4.identity(mat4.create());
     viewMatrix[14] = -5;
-    const mapping = attachBarrelDistortionCameraFrame(
-      createBarrelDistortionMapping(100, 100, { strength: 0 }).unwrap(),
-      {
+    const mapping = {
+      width: 100,
+      height: 100,
+      camera: {
         projection: 'perspective' as const,
         far: 100,
         viewMatrix,
         projectionMatrix: mat4.perspectiveReverseZ(mat4.create(), Math.PI / 4, 1, 0.1, 100),
       },
-    );
+    };
     publishBrowserFrameSubmitted(canvas, {
       frameId: 7,
       deviceGeneration: 3,
       worldIdentity: world.identity,
-      barrelDistortion: mapping,
+      displayMapping: mapping,
     });
 
     const context = await createWorldContext(world);
@@ -479,5 +459,152 @@ describe('workspace target tools plugin', () => {
       expect(world.get(entity, Name).unwrap().value).toBe('Persistent game entity');
     }
     await context.fiber.dispose();
+  });
+
+  it('distinguishes two visually identical entities, preserves coordinate mapping, and refuses reused-slot generation aliasing', async () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const treeMesh = assets.create(createBoxGeometry(0.8, 1.4, 0.8).unwrap()).unwrap();
+    const leftTree = world
+      .spawn(
+        { component: Name, data: { value: 'PineTree' } },
+        { component: Transform, data: { pos: [-1.2, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: treeMesh } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+    const rightTree = world
+      .spawn(
+        { component: Name, data: { value: 'PineTree' } },
+        { component: Transform, data: { pos: [1.2, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: treeMesh } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+    propagateTransforms(world);
+
+    const canvas = Object.assign(new EventTarget(), {
+      width: 200,
+      height: 100,
+    }) as HTMLCanvasElement;
+    const viewMatrix = mat4.identity(mat4.create());
+    viewMatrix[14] = -5;
+    const projectionMatrix = mat4.perspectiveReverseZ(mat4.create(), Math.PI / 3, 2, 0.1, 100);
+    const mapping = {
+      width: 200,
+      height: 100,
+      camera: {
+        projection: 'perspective' as const,
+        far: 100,
+        viewMatrix,
+        projectionMatrix,
+      },
+      mapDisplayToScene(out: { x: number; y: number }, displayX: number, displayY: number) {
+        out.x = displayX;
+        out.y = displayY;
+        return true;
+      },
+    };
+    publishBrowserFrameSubmitted(canvas, {
+      frameId: 14,
+      deviceGeneration: 2,
+      worldIdentity: world.identity,
+      configurationRevision: 5,
+      displayMapping: mapping,
+    });
+
+    const context = await createWorldContext(world);
+    contexts.push(context);
+    await context.plugin(engineWorkspaceTargetToolsPlugin, {
+      targetId: 'scene-target',
+      display: { canvas, app: {} as never },
+    });
+    const tools = context.engineWorkspaceTargetTools;
+    assert(tools?.pick);
+
+    const pickedLeft = (await tools.pick({
+      x: 79,
+      y: 50,
+      granularity: 'triangle',
+      viewIdentity: 'main-view',
+    })) as import('../workspace-target-tools').EngineWorkspacePickResult;
+    const pickedRight = (await tools.pick({
+      x: 121,
+      y: 50,
+      granularity: 'triangle',
+      viewIdentity: 'main-view',
+    })) as import('../workspace-target-tools').EngineWorkspacePickResult;
+
+    expect(pickedLeft.entityId).toBe(`scene-target:${world.identity}:${leftTree}`);
+    expect(pickedRight.entityId).toBe(`scene-target:${world.identity}:${rightTree}`);
+    expect(pickedLeft.entityId).not.toBe(pickedRight.entityId);
+    expect(pickedLeft.objectIdentityAvailable).toBe(true);
+    expect(pickedLeft.worldId).toBe(world.identity);
+    expect(pickedLeft.frameId).toBe(14);
+    expect(pickedLeft.deviceGeneration).toBe(2);
+    expect(pickedLeft.viewIdentity).toBe('main-view');
+    expect(pickedLeft.configurationRevision).toBe(5);
+    expect(pickedLeft.viewport).toEqual({
+      width: 200,
+      height: 100,
+      canvasWidth: 200,
+      canvasHeight: 100,
+    });
+    expect(pickedLeft.coordinates).toEqual({
+      display: { x: 79, y: 50 },
+      scene: { x: 79, y: 50 },
+      normalized: { u: 79 / 200, v: 0.5 },
+      customDisplayMapping: true,
+    });
+    expect(pickedLeft.entity?.name).toBe('PineTree');
+    expect(pickedRight.entity?.name).toBe('PineTree');
+    expect(pickedLeft.entity?.index).not.toBe(pickedRight.entity?.index);
+    expect(pickedLeft.camera?.projection).toBe('perspective');
+    expect(pickedLeft.camera?.viewMatrix).toHaveLength(16);
+
+    // Dispose leftTree and spawn a replacement that reuses the exact same slot index.
+    const oldLeftId = pickedLeft.entityId;
+    assert(oldLeftId);
+    const oldIndex = pickedLeft.entity?.index;
+    const oldGen = pickedLeft.entity?.generation;
+    world.despawn(leftTree).unwrap();
+    const replacementTree = world
+      .spawn(
+        { component: Name, data: { value: 'PineTree' } },
+        { component: Transform, data: { pos: [-1.2, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: treeMesh } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+    propagateTransforms(world);
+
+    // Old reference must NEVER jump to replacementTree even though index matches.
+    let staleError: unknown;
+    try {
+      await tools.inspect({ entityId: oldLeftId });
+    } catch (error) {
+      staleError = error;
+    }
+    expect(staleError).toMatchObject({
+      code: 'engine-workspace-reference-stale',
+      detail: {
+        reason: 'reused-slot-generation-mismatch',
+        entityIndex: oldIndex,
+        requestedGeneration: oldGen,
+        liveGeneration: (oldGen ?? 0) + 1,
+      },
+    });
+    expect(() => tools.highlight?.({ entityId: oldLeftId })).toThrow(/stale/);
+
+    // Re-picking the same pixel now returns the replacement entity with bumped generation.
+    const pickedReplacement = (await tools.pick({
+      x: 79,
+      y: 50,
+      granularity: 'triangle',
+    })) as import('../workspace-target-tools').EngineWorkspacePickResult;
+    expect(pickedReplacement.entityId).toBe(`scene-target:${world.identity}:${replacementTree}`);
+    expect(pickedReplacement.entity?.index).toBe(oldIndex);
+    expect(pickedReplacement.entity?.generation).toBe((oldGen ?? 0) + 1);
+    assets.dispose();
   });
 });

@@ -13,7 +13,7 @@ import {
 import { createMaterialPackCooker } from '../../packages/shader-compiler/src/material/pack-cooker';
 
 const rootGuid = '4846fa5b-8f80-57c0-9cdc-e345102fdb6b';
-const childGuid = '4846fa5b-8f80-57c0-9cdc-e345102fdb6c';
+const variantGuid = 'e2d16443-ee80-589a-8f3b-30187d0a0e55';
 
 /** Serve a real cooked publication through JSON for the consumer regression. */
 export function weaponSpiritMaterialFixture(engineShadow = false): Plugin {
@@ -30,7 +30,6 @@ export function weaponSpiritMaterialFixture(engineShadow = false): Plugin {
         );
         let material = JSON.parse(await readFile(`${root}/material.json`, 'utf8')) as MaterialAsset;
         if (engineShadow) {
-          if (material.parent !== undefined) throw new Error('frozen material must be a root');
           const forward = material.passes?.find((pass) => pass.name === 'Forward');
           if (forward === undefined) throw new Error('frozen Forward pass missing');
           material = {
@@ -45,20 +44,31 @@ export function weaponSpiritMaterialFixture(engineShadow = false): Plugin {
             ],
           };
         }
+        const variant: MaterialAsset = {
+          ...material,
+          values: {
+            ...material.values,
+            emissionStrength: 0,
+            pigmentStrength: 0,
+            surfaceMetallic: 0,
+            sideShade: 0.84,
+          },
+        };
         const product = (
           await buildScriptablePack({
             definition: {
               schemaVersion: '2.0.0',
               packageId: definePackageId('60c43972-662b-509e-ac19-14dbe6445339'),
-              build: () => ok({ material }),
+              build: () => ok({ material, variant }),
             },
             sourcePath: `${root}/material.pack.ts`,
             outputs: createStandardAssetOutputProducerRegistry(),
             cookers: [createMaterialPackCooker([root])],
           })
         ).unwrap();
-        const cooked = product.product.assets[0];
-        if (cooked?.guid !== rootGuid) throw new Error('frozen Toon source identity changed');
+        const cookedGuids = new Set(product.product.assets.map((asset) => asset.guid));
+        if (!cookedGuids.has(rootGuid) || !cookedGuids.has(variantGuid))
+          throw new Error('frozen Toon source identity changed');
         const artifacts = new Map<string, Uint8Array>();
         const finalized = await finalizePackageTransportSource(
           projectImportProductForBuild(product.product),
@@ -75,25 +85,7 @@ export function weaponSpiritMaterialFixture(engineShadow = false): Plugin {
           {
             schemaVersion: '2.0.0',
             kind: 'internal-text-package',
-            assets: [
-              ...finalized.pack.assets,
-              {
-                guid: childGuid,
-                kind: 'material',
-                payload: {
-                  kind: 'material',
-                  parent: 0,
-                  values: {
-                    emissionStrength: 0,
-                    pigmentStrength: 0,
-                    surfaceMetallic: 0,
-                    sideShade: 0.84,
-                  },
-                },
-                refs: [rootGuid],
-                artifacts: {},
-              },
-            ],
+            assets: finalized.pack.assets,
           },
           (_key, value) => (value instanceof Uint8Array ? [...value] : value),
         );
@@ -120,7 +112,7 @@ export function weaponSpiritMaterialFixture(engineShadow = false): Plugin {
             const published = await publication;
             response.end(
               JSON.stringify(
-                [rootGuid, childGuid].map((guid) => ({
+                [rootGuid, variantGuid].map((guid) => ({
                   guid,
                   kind: 'material',
                   packageUrl: `${prefix}materials.pack.json`,

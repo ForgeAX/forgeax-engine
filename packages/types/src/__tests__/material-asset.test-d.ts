@@ -70,8 +70,7 @@ describe('PassSelector - type-level smoke tests (w8)', () => {
 });
 
 describe('MaterialAsset authoring vocabulary', () => {
-  it('discovers root contract and derived values from a real authored literal', () => {
-    const parentGuid = new Uint8Array(16) as AssetGuid;
+  it('discovers explicit flat material contract from a real authored literal', () => {
     const material = {
       kind: 'material',
       passes: [
@@ -83,54 +82,29 @@ describe('MaterialAsset authoring vocabulary', () => {
       parameters: [{ name: 'baseColor', type: 'color', default: [1, 1, 1, 1] }],
       values: { baseColor: [0.2, 0.3, 0.4, 1] },
     } satisfies MaterialAsset;
-    const derived = {
-      kind: 'material',
-      parent: parentGuid,
-      values: { baseColor: [0.9, 0.1, 0.1, 1] },
-    } satisfies MaterialAsset;
 
     expectTypeOf(material.values?.baseColor).toMatchTypeOf<MaterialValue>();
-    expectTypeOf(derived.parent).toEqualTypeOf<AssetGuid>();
   });
 
-  it('does not accept the retired authored fields', () => {
+  it('does not accept retired authored fields or parent inheritance', () => {
+    const parentGuid = new Uint8Array(16) as AssetGuid;
     const retiredField = ['param', 'Values'].join('') as `param${'Values'}`;
     // @ts-expect-error - the authoring contract does not accept the retired field.
     const legacy: MaterialAsset = { kind: 'material', [retiredField]: {} };
     void legacy;
 
-    const legacyPass: MaterialAsset = {
+    const legacyParent: MaterialAsset = {
+      kind: 'material',
+      // @ts-expect-error - parent inheritance is removed; materials are flat explicit definitions.
+      parent: parentGuid,
+    };
+    void legacyParent;
+
+    const flatPass: MaterialAsset = {
       kind: 'material',
       passes: [{ name: 'forward', program: { module: 'forgeax::standard' } }],
     };
-    void legacyPass;
-  });
-
-  it('does not let a parent-bearing child redeclare root-owned fields', () => {
-    const parentGuid = new Uint8Array(16) as AssetGuid;
-    const colorSpace: MaterialAsset = {
-      kind: 'material',
-      parent: parentGuid,
-      // @ts-expect-error - a child inherits colorSpace from its root.
-      colorSpace: 'linear',
-    };
-    void colorSpace;
-
-    const passes: MaterialAsset = {
-      kind: 'material',
-      parent: parentGuid,
-      // @ts-expect-error - a child inherits passes from its root.
-      passes: [{ name: 'forward', program: { module: 'project::root' } }],
-    };
-    void passes;
-
-    const parameters: MaterialAsset = {
-      kind: 'material',
-      parent: parentGuid,
-      // @ts-expect-error - a child inherits parameters from its root.
-      parameters: [{ name: 'roughness', type: 'f32' }],
-    };
-    void parameters;
+    void flatPass;
   });
 });
 

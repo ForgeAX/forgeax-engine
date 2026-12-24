@@ -15,102 +15,64 @@ interface DracoTaskConfig {
   readonly useUniqueIDs?: boolean;
   readonly vertexColorSpace?: string;
 }
-
-function sliceTypedArray(
-  arrayType: string,
-  data: Uint8Array,
-  byteOffset: number,
-  byteLength: number,
-): TypedArray {
-  const copy = data.slice(byteOffset, byteOffset + byteLength);
-  const buf = copy.buffer;
-  switch (arrayType) {
-    case 'Float32Array':
-      return new Float32Array(buf, 0, byteLength / 4);
-    case 'Int8Array':
-      return new Int8Array(buf, 0, byteLength);
-    case 'Uint8Array':
-      return new Uint8Array(buf, 0, byteLength);
-    case 'Int16Array':
-      return new Int16Array(buf, 0, byteLength / 2);
-    case 'Uint16Array':
-      return new Uint16Array(buf, 0, byteLength / 2);
-    case 'Int32Array':
-      return new Int32Array(buf, 0, byteLength / 4);
-    case 'Uint32Array':
-      return new Uint32Array(buf, 0, byteLength / 4);
-    default:
-      return new Float32Array(buf, 0, byteLength / 4);
-  }
-}
-
-function applyVertexColorSpace(attribute: BufferAttribute, inputColorSpace?: string): void {
-  if (inputColorSpace !== SRGBColorSpace) return;
-  const color = new Color();
-  for (let i = 0; i < attribute.count; i++) {
-    color.fromBufferAttribute(attribute, i);
-    ColorManagement.colorSpaceToWorking(color, SRGBColorSpace);
-    attribute.setXYZ(i, color.r, color.g, color.b);
-  }
-}
-
-function buildGeometryFromNativeDraco(
-  decoded: NativeDracoDecodeResult,
-  vertexColorSpace?: string,
-): BufferGeometry {
-  const geometry = new BufferGeometry();
-  if (decoded.index && decoded.index.count > 0) {
-    const idxArr = sliceTypedArray(
-      decoded.index.arrayType,
-      decoded.data,
-      decoded.index.byteOffset,
-      decoded.index.byteLength,
+const CTORS: Record<
+  string,
+  { new (b: ArrayBuffer, o: number, l: number): TypedArray; BYTES_PER_ELEMENT: number }
+> = {
+  Float32Array,
+  Int8Array,
+  Uint8Array,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+};
+const sliceArr = (tp: string, d: Uint8Array, off: number, len: number): TypedArray => {
+  const C = CTORS[tp] ?? Float32Array;
+  return new C(d.slice(off, off + len).buffer, 0, len / C.BYTES_PER_ELEMENT);
+};
+function buildGeo(dec: NativeDracoDecodeResult, vcs?: string): BufferGeometry {
+  const g = new BufferGeometry();
+  if (dec.index && dec.index.count > 0)
+    g.setIndex(
+      new BufferAttribute(
+        sliceArr(dec.index.arrayType, dec.data, dec.index.byteOffset, dec.index.byteLength),
+        1,
+      ),
     );
-    geometry.setIndex(new BufferAttribute(idxArr, 1));
-  }
-  for (const attr of decoded.attributes) {
-    const arr = sliceTypedArray(attr.arrayType, decoded.data, attr.byteOffset, attr.byteLength);
-    const attribute = new BufferAttribute(arr, attr.itemSize, attr.normalized);
-    if (attr.name === 'color') {
-      applyVertexColorSpace(attribute, vertexColorSpace);
-      attribute.normalized = !(arr instanceof Float32Array);
+  const col = new Color();
+  for (const a of dec.attributes) {
+    const arr = sliceArr(a.arrayType, dec.data, a.byteOffset, a.byteLength);
+    const attr = new BufferAttribute(arr, a.itemSize, a.normalized);
+    if (a.name === 'color') {
+      if (vcs === SRGBColorSpace)
+        for (let i = 0; i < attr.count; i++) {
+          ColorManagement.colorSpaceToWorking(col.fromBufferAttribute(attr, i), SRGBColorSpace);
+          attr.setXYZ(i, col.r, col.g, col.b);
+        }
+      attr.normalized = !(arr instanceof Float32Array);
     }
-    geometry.setAttribute(attr.name, attribute);
+    g.setAttribute(a.name, attr);
   }
-  return geometry;
+  return g;
 }
-
-/**
- * Three.js DRACOLoader with transparent NativeCodecHost auto-detection.
- * - On Native (Layer 2 V8 Host / Phase 1 N-API): decodes on OS threadpool with Zero-WASM and Zero-Worker.
- * - On Web: delegates 100% unchanged to upstream Three.js DRACOLoader WASM + Web Worker path.
- */
 export class DRACOLoader extends UpstreamDRACOLoader {
   override preload(): this {
-    if (getNativeCodecHost()?.decodeDracoAsync) {
-      return this;
-    }
-    return super.preload();
+    return getNativeCodecHost()?.decodeDracoAsync ? this : super.preload();
   }
-
-  decodeGeometry(buffer: ArrayBuffer, taskConfig: DracoTaskConfig): Promise<BufferGeometry> {
-    const decodeDracoAsync = getNativeCodecHost()?.decodeDracoAsync;
-    if (!decodeDracoAsync) {
-      const upstreamDecode = (
+  decodeGeometry(buf: ArrayBuffer, cfg: DracoTaskConfig): Promise<BufferGeometry> {
+    const fn = getNativeCodecHost()?.decodeDracoAsync;
+    if (!fn)
+      return (
         UpstreamDRACOLoader.prototype as unknown as {
-          decodeGeometry(buf: ArrayBuffer, cfg: DracoTaskConfig): Promise<BufferGeometry>;
+          decodeGeometry(b: ArrayBuffer, c: DracoTaskConfig): Promise<BufferGeometry>;
         }
-      ).decodeGeometry;
-      return upstreamDecode.call(this, buffer, taskConfig);
-    }
-    const configJson = JSON.stringify({
-      attributeIDs: taskConfig.attributeIDs,
-      attributeTypes: taskConfig.attributeTypes,
-      useUniqueIDs: Boolean(taskConfig.useUniqueIDs),
+      ).decodeGeometry.call(this, buf, cfg);
+    const json = JSON.stringify({
+      attributeIDs: cfg.attributeIDs,
+      attributeTypes: cfg.attributeTypes,
+      useUniqueIDs: Boolean(cfg.useUniqueIDs),
     });
-    const bytes = new Uint8Array(buffer);
-    return decodeDracoAsync(bytes, configJson).then((decoded) =>
-      buildGeometryFromNativeDraco(decoded, taskConfig.vertexColorSpace),
-    );
+    return fn(new Uint8Array(buf), json).then((d) => buildGeo(d, cfg.vertexColorSpace));
   }
 }

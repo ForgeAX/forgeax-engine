@@ -17,7 +17,7 @@ import { defineConfig } from 'vite';
 const require = createRequire(import.meta.url);
 const causticsShaders = resolve(
   dirname(require.resolve('@forgeax/engine-water/package.json')),
-  'src/caustics/shaders',
+  'dist/caustics/shaders',
 );
 
 const here = fileURLToPath(new URL('.', import.meta.url));

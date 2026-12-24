@@ -58,7 +58,7 @@ const engineDocuments = [
     ],
   ],
   [
-    'skills/forgeax-engine-assets/SKILL.md',
+    'packages/assets-runtime/features/asset-registry.md',
     [
       'CatalogSource',
       'CatalogDelta',
@@ -117,9 +117,9 @@ const materialDocuments = [
   ['packages/assets-runtime/README.md', 'MaterialAsset runtime recovery'],
   ['packages/gltf/README.md', 'glTF material output'],
   ['packages/render/README.md', 'MaterialAsset render contract'],
-  ['skills/forgeax-engine-material/SKILL.md', 'Mental model'],
-  ['skills/forgeax-engine-shader/SKILL.md', 'Route'],
-  ['skills/forgeax-engine-assets/SKILL.md', 'Material assets follow'],
+  ['packages/render/features/pbr-materials.md', 'Mental model'],
+  ['packages/shader/features/custom-surface-shaders.md', 'Route'],
+  ['packages/assets-runtime/features/asset-registry.md', 'Material assets follow'],
   ['rules/forgeax-engine-usage.md', 'MaterialAsset route'],
 ];
 
@@ -467,7 +467,7 @@ failures.push(...(await checkStandardLightingDocuments(engineRoot)));
 for (const [relativePath, term] of [
   ['packages/assets-runtime/README.md', 'forgeax:asset-changed'],
   ['packages/vite-plugin-pack/README.md', 'forgeax:asset-changed'],
-  ['skills/forgeax-engine-assets/SKILL.md', 'suppressFullReload'],
+  ['packages/assets-runtime/features/asset-registry.md', 'suppressFullReload'],
 ]) {
   const source = await readFile(resolve(engineRoot, relativePath), 'utf8');
   if (source.includes(term))

@@ -71,12 +71,18 @@ pub const RENDER_STATE_SEEDED_EQUAL: u32 = 1 << 11;
 pub const RENDER_STATE_FRONT_FACE_CW: u32 = 1 << 12;
 /// Planner metadata flag indicating bits `16..=23` carry a per-material stencil reference (`0..=255`).
 pub const RENDER_STATE_HAS_STENCIL_REF: u32 = 1 << 13;
+/// The material's fragment module accepts the forward pass's pipeline constant.
+/// The opt-in is stripped by the planner. Only the resolved value reaches the PSO.
+pub const RENDER_STATE_PASS_VARIANT: u32 = 1 << 14;
+pub const PSO_PASS_VARIANT_SHIFT: u32 = 24;
+pub const PSO_PASS_VARIANT_MASK: u32 = 127 << PSO_PASS_VARIANT_SHIFT;
 pub const RENDER_STATE_STENCIL_REF_SHIFT: u32 = 16;
 pub const RENDER_STATE_STENCIL_REF_MASK: u32 = 0xFF << 16;
 /// Bitmask of all planner-only metadata bits in `MaterialMeta::render_state_bits` that must be
 /// stripped before packing into `PsoKey` so pipeline cache slots never split on planner state.
 pub const RENDER_STATE_PLANNER_METADATA_MASK: u32 =
-    RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK;
+    RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK
+        | RENDER_STATE_PASS_VARIANT;
 /// Bitmask covering the 3-bit depth-compare encoding (bits 1..=2 and bit 7).
 pub const RENDER_STATE_DEPTH_COMPARE_MASK: u32 = (0x3 << 1) | RENDER_STATE_DEPTH_COMPARE_HI;
 

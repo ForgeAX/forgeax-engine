@@ -45,9 +45,8 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "!dist/**/*.map",
     "schema",
-    "src",
-    "!src/**/__tests__/**",
     "README.md",
     "LICENSE"
   ],
@@ -67,7 +66,6 @@
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
-    "@forgeax/engine-physics-rapier2d": "workspace:*",
     "@forgeax/engine-physics-rapier3d": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",

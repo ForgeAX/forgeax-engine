@@ -67,7 +67,7 @@ it('runs independent architecture and build lanes with every consumer required',
     assert.doesNotMatch(lane, /@forgeax\/engine-(?:wgpu|render)-wasm fetch-wasm/);
   }
   assert.match(build, /run: pnpm build:engine && pnpm build:tools/);
-  assert.match(build, /shards\.length !== 4/);
+  assert.match(build, /shards\.length === 0/);
   assert.match(build, /new Set\(shards\)\.size !== shards\.length/);
   assert.match(browser, /^ {2}browser:\n {4}needs: \[context, build\]/m);
   assert.match(browser, /fail-fast: false/);
@@ -82,16 +82,15 @@ it('runs independent architecture and build lanes with every consumer required',
   }
 });
 
-it('hydrates both Rapier payloads with Engine release access before the verified fallback', () => {
+it('hydrates the Rapier 3D payload with Engine release access before the verified fallback', () => {
   const release = 'uses: ./tools/view/.github/actions/prepare-engine-wasm';
   const fallback = 'uses: ./.github/actions/prepare-rapier-wasm';
   const buildStart = workflow.indexOf('  build:');
   const browserStart = workflow.indexOf('  browser:');
   const build = workflow.slice(buildStart, browserStart);
   const browser = workflow.slice(browserStart, workflow.indexOf('  bootstrap:'));
-  for (const dimension of ['2d', '3d']) {
-    assert.ok(build.includes(`packages/physics-rapier${dimension}/pkg`));
-  }
+  assert.ok(build.includes('packages/physics-rapier3d/pkg'));
+  assert.ok(!build.includes('packages/physics-rapier2d/pkg'));
   const restoreStart = browser.indexOf('uses: actions/download-artifact@v4');
   assert.ok(restoreStart >= 0 && restoreStart < browser.indexOf(release));
   for (const lane of [build, browser]) {
@@ -105,8 +104,7 @@ it('hydrates both Rapier payloads with Engine release access before the verified
     new URL('../.github/actions/prepare-engine-wasm/action.yml', import.meta.url),
     'utf8',
   );
-  assert.match(action, /for dimension in 2d 3d; do/);
-  assert.match(action, /if ! node scripts\/ci\/rapier-release-payload\.mjs --hydrate "\$dimension"; then/);
+  assert.match(action, /if ! node scripts\/ci\/rapier-release-payload\.mjs --hydrate 3d; then/);
 });
 
 it('the actual aggregate command rejects every failed, skipped, cancelled or absent lane', () => {

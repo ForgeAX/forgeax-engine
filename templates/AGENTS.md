@@ -6,16 +6,16 @@ TypeScript game on `@forgeax/engine`. This project pins its `@forgeax/engine` ve
 
 ## Quick references (on demand)
 
-Look up only what the current task needs — no upfront plan or full read is required before writing code:
+Start from the **Feature Tree** to build a quick mental map, then open only the 1–3 focused feature docs your task needs — no upfront plan or full read is required before writing code:
 
+- **Feature Tree & per-feature docs (start here)**: [Feature catalog](skills/forgeax-engine-authoring/references/feature-catalog.md) (hierarchical capability tree linking directly to per-feature contracts under `skills/forgeax-engine-authoring/references/features/`)
 - **Engine map & defaults**: [Engine overview](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
 - **Imports & signatures**: [API index](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI commands & flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`
-- **Topic guides** (open only when needed): `forgeax-engine-app` (loop/input), `forgeax-engine-ecs`, `forgeax-engine-render-pipeline` (camera/lights/sky/post), `forgeax-engine-material` / `forgeax-engine-shader`, `forgeax-engine-modeling`, `forgeax-engine-physics`, `forgeax-engine-ui`, `forgeax-engine-vfx`, `forgeax-engine-water`, `forgeax-engine-audio`, `forgeax-engine-assets`, `forgeax-engine-cli`.
 
 ## Engine contracts
 
-- **Roots & realms**: `forge.json#roots` selects plugin roots (`engine` runs game logic in the Engine Worker; `frontend` owns DOM/UI and Web Audio). Stable GUIDs own asset identity.
+- **Roots & realms**: `forge.json#roots` selects plugin roots (`engine` runs game logic in the Engine Worker; `frontend` owns DOM/UI and Web Audio). Stable GUIDs own asset identity. In split-worker mode, measure presented 3D FPS via `subscribeBrowserFrameCompleted(gameHost.canvas, ...)` from `@forgeax/engine/app` (`event.presentation === 'ready'`), not main-thread `requestAnimationFrame` or ECS `Update` ticks.
 - **Assets**: Author source under `assets/` (`*.pack.ts`, `*.pack.json`, `<file>.meta.json`); `dist/`, `pack-index.json`, DDC and `.forgeax/` are generated outputs. Bind runtime-created assets with `ctx.assets.create(...)` and release them in `ctx.effect()`.
 - **Plugins**: Game logic is a native Cordis `Plugin`; register cleanup via `ctx.effect()`.
 - **Imports**: Import only `@forgeax/engine` or `@forgeax/engine/<package-directory>`.

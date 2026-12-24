@@ -1,0 +1,33 @@
+{
+  "load": {
+    "Engine": "启动 ForgeAX 渲染器",
+    "Railway": "布置车站、桥梁和林地",
+    "Landscape": "加载山谷几何",
+    "Pipeline": "准备引擎着色与绘制"
+  },
+  "failed": "画面未能正常提交。请使用支持 WebGPU 的浏览器。",
+  "noSelection": "引擎未启用簇选级",
+  "noVB": "可见性缓冲未启用",
+  "wrongMode": "引擎视图与请求不符",
+  "resident": "已驻留网格",
+  "fullLabel": "全精度",
+  "wipeResident": "拖动已驻留网格与自动选级的分界线",
+  "wipeFull": "拖动全精度与自动选级的分界线",
+  "reference": "全精度参考帧不可用",
+  "count": "簇网格估算面数",
+  "full": "整件网格 · 最高精度",
+  "legend": {
+    "lit": "",
+    "visibility-triangles": "全场景三角形 · 相邻色块区分三角面",
+    "cluster-lod-levels": "精细<i></i>粗略　深色为非簇区域",
+    "cluster-lod-clusters": "每个色块代表一个簇 · 深色为非簇区域",
+    "geometry-routing": "天青/翠绿=簇网格 · 琥珀金=普通网格 · 品红斜纹=回退 · 石板蓝=天空"
+  },
+  "play": "播放",
+  "pause": "暂停",
+  "vb": "可见性缓冲",
+  "deferred": "标准延迟渲染",
+  "ssr": "屏幕空间反射",
+  "environment": "环境反射",
+  "driveHint": "自由漫游 · WASD/方向键移动 · Q/E升降 · 拖拽转向"
+}

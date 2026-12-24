@@ -10,19 +10,6 @@ import {
 } from '@forgeax/engine-devkit/host/transport';
 import { defineSystem, type EntityHandle, Time, Update, type World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import {
-  createReplicaCoordinator,
-  createSessionId,
-  defineReplicaInterpolation,
-  type NetEndpoint,
-  type NetEndpointConnector,
-  type NetRecoverySnapshot,
-  type NetSession,
-  NetSessionResource,
-  netPlugin,
-  type SessionId,
-} from '@forgeax/engine-net';
-import { createWebSocketConnector } from '@forgeax/engine-net/websocket';
 import type { Plugin } from '@forgeax/engine-plugin';
 import {
   Camera,
@@ -35,29 +22,100 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import { SNAKE_HOST_VERSION, snakeHostRoot } from './host';
 import { type Direction, encodeCommand, encodeDirectionCommand } from './shared/commands';
-import {
-  Food,
-  GridPosition,
-  Snake,
-  SnakeBody,
-  SnakeSegment,
-  SnakeSession,
-  snakeProfile,
-} from './shared/components';
+import type { SnakeSessionSnapshot, SnakeSessionView } from './shared/protocol';
 import { SNAKE_MOVE_INTERVAL_SECONDS } from './shared/rules';
+import { SnakeClientResource, SnakeClientSession } from './shared/session';
+import {
+  createWebSocketSnakeConnector,
+  type SnakeSocket,
+  type SnakeSocketConnector,
+} from './shared/transport';
+
+interface GridGlideTrack {
+  incarnation: number;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  elapsedSeconds: number;
+}
 
 /**
- * Heads and body cells glide to each accepted cell over one move interval.
- * The replicated cell stays the game state; a respawn is shown at once.
+ * Game-owned grid glide for snake heads and body cells.
+ * Consumes accepted authoritative coordinates and generation facts directly.
  */
-export const snakeGlide = defineReplicaInterpolation(snakeProfile, [
-  {
-    component: GridPosition,
-    fields: { x: 'linear', y: 'linear' },
-    seconds: SNAKE_MOVE_INTERVAL_SECONDS,
-    snapDistance: 1,
-  },
-]).unwrap();
+class SnakeGridPresentation {
+  readonly #tracks = new Map<number, GridGlideTrack>();
+  #generation = -1;
+
+  syncGeneration(epoch: number, generation: number): void {
+    if (epoch < 0 || generation !== this.#generation) {
+      this.#tracks.clear();
+      this.#generation = epoch < 0 ? -1 : generation;
+    }
+  }
+
+  accept(id: number, incarnation: number, x: number, y: number): void {
+    const track = this.#tracks.get(id);
+    if (track === undefined || track.incarnation !== incarnation) {
+      this.#tracks.set(id, {
+        incarnation,
+        fromX: x,
+        fromY: y,
+        toX: x,
+        toY: y,
+        elapsedSeconds: SNAKE_MOVE_INTERVAL_SECONDS,
+      });
+      return;
+    }
+    if (track.toX === x && track.toY === y) return;
+    const shown = this.#evaluate(track);
+    const snap = Math.abs(x - track.toX) > 1 || Math.abs(y - track.toY) > 1;
+    track.fromX = snap ? x : shown.x;
+    track.fromY = snap ? y : shown.y;
+    track.toX = x;
+    track.toY = y;
+    track.elapsedSeconds = snap ? SNAKE_MOVE_INTERVAL_SECONDS : 0;
+  }
+
+  advance(deltaSeconds: number): void {
+    if (!(deltaSeconds > 0)) return;
+    for (const track of this.#tracks.values()) {
+      track.elapsedSeconds = Math.min(
+        SNAKE_MOVE_INTERVAL_SECONDS,
+        track.elapsedSeconds + deltaSeconds,
+      );
+    }
+  }
+
+  position(
+    id: number,
+    fallbackX: number,
+    fallbackY: number,
+  ): { readonly x: number; readonly y: number } {
+    const track = this.#tracks.get(id);
+    return track === undefined ? { x: fallbackX, y: fallbackY } : this.#evaluate(track);
+  }
+
+  prune(liveIds: ReadonlySet<number>): void {
+    for (const id of this.#tracks.keys()) {
+      if (!liveIds.has(id)) this.#tracks.delete(id);
+    }
+  }
+
+  clear(): void {
+    this.#tracks.clear();
+    this.#generation = -1;
+  }
+
+  #evaluate(track: GridGlideTrack): { readonly x: number; readonly y: number } {
+    const t = Math.min(1, track.elapsedSeconds / SNAKE_MOVE_INTERVAL_SECONDS);
+    return {
+      x: track.fromX + (track.toX - track.fromX) * t,
+      y: track.fromY + (track.toY - track.fromY) * t,
+    };
+  }
+}
 
 export interface ReplicaRenderSinks {
   readonly stateTarget?: HTMLElement;
@@ -76,22 +134,7 @@ export interface ReplicatedSnake {
   readonly color: number;
 }
 
-export interface SnakeSessionView {
-  readonly started: boolean;
-  readonly gameplayTick: number;
-  readonly startedAtGameplayTick: number;
-  readonly lastDirectionCommandPlayerNetworkId: number;
-  readonly lastDirectionCommandGameplayTick: number;
-}
-
-/** One frame's replica projection, accumulated across the head and body row passes. */
-interface ReplicaFrame {
-  readonly liveIds: Set<number>;
-  readonly snakes: ReplicatedSnake[];
-  readonly playerColors: Map<number, number>;
-  food?: { x: number; y: number };
-  gameSession?: SnakeSessionView;
-}
+export type { SnakeSessionView };
 
 export interface RenderSnake {
   readonly id: number;
@@ -105,16 +148,18 @@ export interface DirectionCommandEvidence {
   lastSendResult?: 'sent' | 'rejected';
 }
 
-type SnakeCommandSession = Pick<NetSession, 'getRecoverySnapshot' | 'sendToAuthority'>;
+export type SnakeCommandSession = Pick<
+  SnakeClientSession,
+  'getRecoverySnapshot' | 'sendToAuthority'
+>;
 
 interface SnakeClientPluginState {
   app?: App;
   world?: World;
   renderer?: Renderer;
   dispose?: () => void;
-  session?: NetSession;
-  replica?: ReturnType<typeof createReplicaCoordinator>;
-  sessionId?: SessionId;
+  session?: SnakeClientSession;
+  sessionId?: number;
   directionCommandEvidence?: DirectionCommandEvidence;
 }
 
@@ -128,9 +173,6 @@ function snakeAppPlugin(canvas: HTMLCanvasElement, state: SnakeClientPluginState
       state.app = created.value;
       state.world = created.value.world;
       state.renderer = created.value.renderer;
-      // createApp installs the World service on the shared Host context. Do
-      // not register a second provider on this startup Fiber: the Catalog
-      // loader's `snake:client` entry resolves the same root service.
       ctx.effect(
         () => () => {
           void created.value.dispose();
@@ -142,8 +184,8 @@ function snakeAppPlugin(canvas: HTMLCanvasElement, state: SnakeClientPluginState
 }
 
 interface SnakeClientPluginOptions {
-  readonly endpoint: NetEndpoint;
-  readonly connector?: NetEndpointConnector;
+  readonly socket: SnakeSocket;
+  readonly connector?: SnakeSocketConnector;
   readonly hostTransport?: HostTransportClient;
   readonly state: SnakeClientPluginState;
   readonly stateTarget?: HTMLElement;
@@ -152,46 +194,35 @@ interface SnakeClientPluginOptions {
 
 let nextSnakeSessionId = 1;
 
-function allocateSnakeSessionId(): SessionId {
+function allocateSnakeSessionId(): number {
   const random = globalThis.crypto;
   const candidate =
     random === undefined
       ? nextSnakeSessionId
       : 1 + ((random.getRandomValues(new Uint32Array(1))[0] ?? 0) % 0x7fffffff);
-  nextSnakeSessionId = candidate >= Number.MAX_SAFE_INTEGER ? 1 : candidate + 1;
-  const created = createSessionId(candidate);
-  if (!created.ok) throw created.error;
-  return created.value;
+  nextSnakeSessionId = candidate >= 0x7fffffff ? 1 : candidate + 1;
+  return candidate;
 }
 
-/** Own the browser game capability and its Net/App-facing effects as one Fiber. */
+/** Own the browser game capability and its WebSocket/App effects as one Fiber. */
 function snakeClientPlugin(options: SnakeClientPluginOptions): Plugin {
   return {
     name: 'snake:client',
     inject: ['world'],
     async apply(ctx) {
-      await ctx.plugin(
-        netPlugin({
-          endpoint: options.endpoint,
-          ...(options.connector === undefined ? {} : { connector: options.connector }),
-          sessionId: allocateSnakeSessionId(),
-        }),
-      );
       const world = ctx.world;
-      const session = world.getResource(NetSessionResource);
-      const replica = createReplicaCoordinator(world, snakeProfile, snakeGlide);
-      session.attachReplica(replica, snakeProfile.limits);
-      // The World receive system announces this session after Host activation.
-      // Polling here starts the authority's ACK budget before App can advance.
-      const sessionId = session.getRecoverySnapshot().sessionId;
+      const sessionId = allocateSnakeSessionId();
+      const session = new SnakeClientSession({
+        socket: options.socket,
+        ...(options.connector === undefined ? {} : { connector: options.connector }),
+        sessionId,
+      });
+      world.insertResource(SnakeClientResource, session);
       const lifecycleTarget = options.stateTarget;
       if (lifecycleTarget !== undefined) {
         lifecycleTarget.dataset.lifecycle = 'renderer-ready';
         lifecycleTarget.dataset.rendererReady = 'true';
       }
-      // Initial join is sent by the same per-epoch World system as rejoin.
-      // A socket can close while App/renderer assembly is still pending; the
-      // NetSession must be allowed to recover before a command is admitted.
       world
         .spawn(
           { component: Transform, data: { pos: [0, 0, 20] } },
@@ -203,19 +234,17 @@ function snakeClientPlugin(options: SnakeClientPluginOptions): Plugin {
         .unwrap();
       const stateTarget =
         globalThis.document?.querySelector<HTMLElement>('[data-testid="snake-state"]') ?? undefined;
-      const sinks: ReplicaRenderSinks = {};
-      if (stateTarget !== undefined)
-        (sinks as { stateTarget: HTMLElement }).stateTarget = stateTarget;
-      (sinks as { directionCommandEvidence: DirectionCommandEvidence }).directionCommandEvidence =
-        options.directionCommandEvidence;
-      registerReplicaDerivation(world, replica, sinks, session);
+      const sinks: ReplicaRenderSinks = {
+        ...(stateTarget === undefined ? {} : { stateTarget }),
+        directionCommandEvidence: options.directionCommandEvidence,
+      };
+      registerSnakePresentation(world, session, sinks);
       const disposeKeyboard = installKeyboardInput(
         session,
         undefined,
         options.directionCommandEvidence,
       );
       options.state.session = session;
-      options.state.replica = replica;
       options.state.sessionId = sessionId;
       options.state.directionCommandEvidence = options.directionCommandEvidence;
       ctx.effect(() => () => disposeKeyboard(), 'snake/client-input');
@@ -232,7 +261,7 @@ function snakeClientPlugin(options: SnakeClientPluginOptions): Plugin {
   };
 }
 
-function syncSessionSnapshot(target: HTMLElement, snapshot: NetRecoverySnapshot): void {
+function syncSessionSnapshot(target: HTMLElement, snapshot: SnakeSessionSnapshot): void {
   target.dataset.sessionId = String(snapshot.sessionId);
   target.dataset.pendingPackets = String(snapshot.pendingPackets);
   target.dataset.ownedResources = JSON.stringify(snapshot.ownedResources);
@@ -272,11 +301,6 @@ function syncSessionSnapshot(target: HTMLElement, snapshot: NetRecoverySnapshot)
 /** The simulation grid grows downward; the orthographic world grows upward. */
 export function gridToWorldPosition(x: number, y: number): [number, number, number] {
   return [x - 12, 8 - y, 0];
-}
-
-function replicaEntityReferences(value: unknown): number[] {
-  if (value === null || typeof value !== 'object') return [];
-  return Object.values(value).map(Number).filter(Number.isFinite);
 }
 
 export function deriveReplicaRenderState(snakes: readonly ReplicatedSnake[]): RenderSnake[] {
@@ -348,22 +372,21 @@ export function renderSnakeState(
   }
 }
 
-export function registerReplicaDerivation(
+export function registerSnakePresentation(
   world: World,
-  replica: ReturnType<typeof createReplicaCoordinator>,
+  session: SnakeClientSession,
   sinks: ReplicaRenderSinks = {},
-  session?: SnakeCommandSession,
 ): Map<number, EntityHandle> {
   const sceneAssets = world.assets;
   if (!(sceneAssets instanceof AssetRegistry))
     throw new Error('Scene requires its runtime asset owner');
 
   const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
-
   const hasBrowserVisuals = sinks.stateTarget !== undefined && globalThis.document !== undefined;
   const hideBodyForVisualFalsification =
     globalThis.location?.search.includes('visual-sabotage=hide-body') ?? false;
   const renderEntities = new Map<number, EntityHandle>();
+  const presentation = new SnakeGridPresentation();
   let localPlayerNetworkId: number | undefined;
   const snakeMaterials = [
     sceneAssets.create(Materials.unlit([0.13, 0.83, 0.93, 1])).unwrap(),
@@ -376,8 +399,9 @@ export function registerReplicaDerivation(
   const foodMaterial = sceneAssets.create(Materials.unlit([0.96, 0.23, 0.38, 1])).unwrap();
   const boundaryMaterial = sceneAssets.create(Materials.unlit([0.2, 0.27, 0.38, 1])).unwrap();
   let foodEntity: EntityHandle | undefined;
-  let joinedEpoch: number | undefined;
-  let readyEpoch: number | undefined;
+  let joinedConnectionOrdinal = -1;
+  let readyConnectionOrdinal = -1;
+
   if (hasBrowserVisuals) {
     foodEntity = world
       .spawn(
@@ -403,7 +427,7 @@ export function registerReplicaDerivation(
         [12.5, 0, 0],
         [0.2, 17, 0.2],
       ],
-    ] as const)
+    ] as const) {
       world
         .spawn(
           { component: Transform, data: { pos, scale } },
@@ -411,146 +435,22 @@ export function registerReplicaDerivation(
           { component: MeshRenderer, data: { materials: [boundaryMaterial] } },
         )
         .unwrap();
-  }
-
-  function readSessionView(rowId: number): SnakeSessionView | undefined {
-    const sessionComponent = replica.readComponent(rowId, SnakeSession);
-    if (sessionComponent === undefined) return undefined;
-    return {
-      started: Boolean(sessionComponent.started),
-      gameplayTick: Number(sessionComponent.gameplayTick ?? 0),
-      startedAtGameplayTick: Number(sessionComponent.startedAtGameplayTick ?? 0),
-      lastDirectionCommandPlayerNetworkId: Number(
-        sessionComponent.lastDirectionCommandPlayerNetworkId ?? 0,
-      ),
-      lastDirectionCommandGameplayTick: Number(
-        sessionComponent.lastDirectionCommandGameplayTick ?? 0,
-      ),
-    };
-  }
-
-  function readFoodPosition(rowId: number): { x: number; y: number } | undefined {
-    const foodComponent = replica.readComponent(rowId, Food);
-    const foodPosition = replica.readComponent(rowId, GridPosition);
-    if (foodComponent === undefined || foodPosition === undefined) return undefined;
-    return { x: Number(foodPosition.x ?? 0), y: Number(foodPosition.y ?? 0) };
-  }
-
-  function collectSnakeHead(
-    frameWorld: World,
-    cube: typeof primitiveCube,
-    rowId: number,
-    frame: ReplicaFrame,
-  ): void {
-    const position = replica.readComponent(rowId, GridPosition);
-    const snake = replica.readComponent(rowId, Snake);
-    if (position === undefined || snake === undefined) return;
-    const body = replica.readComponent(rowId, SnakeBody);
-    const bodySegments = replicaEntityReferences(body?.segments);
-    const x = Number(position.x ?? 0);
-    const y = Number(position.y ?? 0);
-    const shown = replica.present(rowId, GridPosition) ?? position;
-    const playerNetworkId = Number(snake.playerNetworkId ?? 0);
-    const color = playerNetworkId % 2;
-    frame.liveIds.add(rowId);
-    frame.snakes.push({
-      id: rowId,
-      x,
-      y,
-      score: Number(snake.score ?? 0),
-      bodyLength: bodySegments.length + 1,
-      direction: (['up', 'right', 'down', 'left'][Number(snake.direction ?? 0)] ??
-        'right') as ReplicatedSnake['direction'],
-      networkEntityId: rowId,
-      playerNetworkId,
-      color,
-    });
-    frame.playerColors.set(playerNetworkId, color);
-    let entity = renderEntities.get(rowId);
-    if (entity === undefined) {
-      entity = frameWorld
-        .spawn(
-          { component: Transform, data: { pos: [0, 0, 0] } },
-          { component: MeshFilter, data: { assetHandle: cube } },
-          {
-            component: MeshRenderer,
-            data: { materials: [snakeMaterials[color] ?? snakeMaterials[0]] },
-          },
-        )
-        .unwrap();
-      renderEntities.set(rowId, entity);
     }
-    frameWorld.set(entity, Transform, {
-      pos: gridToWorldPosition(Number(shown.x), Number(shown.y)),
-    });
   }
 
-  function collectReplicaRow(
-    frameWorld: World,
-    cube: typeof primitiveCube,
-    rowId: number,
-    frame: ReplicaFrame,
-  ): void {
-    const sessionView = readSessionView(rowId);
-    if (sessionView !== undefined) {
-      frame.gameSession = sessionView;
-      return;
-    }
-    const foodPosition = readFoodPosition(rowId);
-    if (foodPosition !== undefined) {
-      frame.food = foodPosition;
-      return;
-    }
-    collectSnakeHead(frameWorld, cube, rowId, frame);
-  }
-
-  function collectBodySegment(
-    frameWorld: World,
-    cube: typeof primitiveCube,
-    rowId: number,
-    frame: ReplicaFrame,
-  ): void {
-    const segment = replica.readComponent(rowId, SnakeSegment);
-    const position = replica.readComponent(rowId, GridPosition);
-    if (segment === undefined || position === undefined) return;
-    const color = frame.playerColors.get(Number(segment.playerNetworkId ?? 0));
-    if (color === undefined) return;
-    if (hideBodyForVisualFalsification) return;
-    frame.liveIds.add(rowId);
-    let entity = renderEntities.get(rowId);
-    if (entity === undefined) {
-      entity = frameWorld
-        .spawn(
-          { component: Transform, data: { pos: [0, 0, 0], scale: [0.9, 0.9, 0.9] } },
-          { component: MeshFilter, data: { assetHandle: cube } },
-          {
-            component: MeshRenderer,
-            data: { materials: [snakeBodyMaterials[color] ?? snakeBodyMaterials[0]] },
-          },
-        )
-        .unwrap();
-      renderEntities.set(rowId, entity);
-    }
-    const shown = replica.present(rowId, GridPosition) ?? position;
-    frameWorld.set(entity, Transform, {
-      pos: gridToWorldPosition(Number(shown.x ?? 0), Number(shown.y ?? 0)),
-      scale: [0.9, 0.9, 0.9],
-    });
-  }
-
-  /** Joins once per recovered epoch and reports readiness while the session waits. */
   function announceToAuthority(
-    recovery: NetRecoverySnapshot | undefined,
+    recovery: SnakeSessionSnapshot,
     gameSession: SnakeSessionView | undefined,
   ): void {
-    if (session === undefined || recovery?.state.kind !== 'active') return;
-    if (joinedEpoch !== recovery.state.epoch) {
+    if (recovery.state.kind !== 'active') return;
+    const ordinal = session.connectionOrdinal;
+    if (joinedConnectionOrdinal !== ordinal) {
       const join = encodeCommand({ kind: 'join' });
       if (!join.ok) throw join.error;
       const sent = session.sendToAuthority(recovery.sessionId, join.value);
       if (sent.ok) {
-        joinedEpoch = recovery.state.epoch;
-        readyEpoch = undefined;
+        joinedConnectionOrdinal = ordinal;
+        readyConnectionOrdinal = -1;
         if (sinks.stateTarget !== undefined) {
           sinks.stateTarget.dataset.lifecycle = 'join-sent';
           sinks.stateTarget.dataset.joinSent = 'true';
@@ -558,112 +458,193 @@ export function registerReplicaDerivation(
         }
       }
     }
-    if (gameSession?.started === false && readyEpoch !== recovery.state.epoch) {
+    if (gameSession?.started === false && readyConnectionOrdinal !== ordinal) {
       const ready = encodeCommand({ kind: 'ready' });
       if (!ready.ok) throw ready.error;
       const sent = session.sendToAuthority(recovery.sessionId, ready.value);
-      if (sent.ok) readyEpoch = recovery.state.epoch;
+      if (sent.ok) readyConnectionOrdinal = ordinal;
     }
   }
 
-  function showWaitingRoom(frameWorld: World, frame: ReplicaFrame): void {
+  function clearRenderEntities(frameWorld: World): void {
     for (const [, entity] of renderEntities) frameWorld.despawn(entity).unwrap();
     renderEntities.clear();
-    if (sinks.stateTarget !== undefined)
-      renderSnakeState(
-        sinks.stateTarget,
-        replica.tick,
-        [],
-        frame.food,
-        frame.gameSession,
-        localPlayerNetworkId,
-      );
-    if (sinks.stateTarget !== undefined) sinks.stateTarget.dataset.renderEntityCount = '0';
+    presentation.clear();
   }
 
-  function adoptLocalPlayer(gameSession: SnakeSessionView | undefined): void {
-    if (
-      localPlayerNetworkId === undefined &&
-      sinks.directionCommandEvidence?.lastSendResult === 'sent' &&
-      (gameSession?.lastDirectionCommandPlayerNetworkId ?? 0) > 0
-    )
-      localPlayerNetworkId = gameSession?.lastDirectionCommandPlayerNetworkId;
-  }
-
-  function publishFrame(frameWorld: World, frame: ReplicaFrame): void {
-    const { food } = frame;
-    if (food !== undefined && foodEntity !== undefined)
-      frameWorld
-        .set(foodEntity, Transform, {
-          pos: gridToWorldPosition(food.x, food.y),
-          scale: [0.55, 0.55, 0.55],
-        })
-        .unwrap();
-    for (const [id, entity] of renderEntities) {
-      if (!frame.liveIds.has(id)) {
-        frameWorld.despawn(entity).unwrap();
-        renderEntities.delete(id);
-      }
-    }
-    if (sinks.stateTarget !== undefined)
-      renderSnakeState(
-        sinks.stateTarget,
-        replica.tick,
-        frame.snakes,
-        food,
-        frame.gameSession,
-        localPlayerNetworkId,
-      );
-    if (sinks.stateTarget !== undefined)
-      sinks.stateTarget.dataset.renderEntityCount = String(renderEntities.size);
-  }
-
-  const systemToken1 = defineSystem({
-    name: 'snake-replica-derivation',
+  const presentationSystem = defineSystem({
+    name: 'snake-state-presentation',
     queries: [],
     fn: (world) => {
-      const sceneAssets = world.assets;
-      if (!(sceneAssets instanceof AssetRegistry))
-        throw new Error('Scene requires its runtime asset owner');
+      session.receiveEvents();
+      const recovery = session.getRecoverySnapshot();
+      if (sinks.stateTarget !== undefined) syncSessionSnapshot(sinks.stateTarget, recovery);
+      const latest = session.latestState;
+      announceToAuthority(recovery, latest?.session);
 
-      const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
-
-      const frame: ReplicaFrame = { liveIds: new Set(), snakes: [], playerColors: new Map() };
-      replica.advance(world.getResource(Time).delta);
-      const rows = replica.snapshot();
-      for (const row of rows) collectReplicaRow(world, primitiveCube, row.id, frame);
-      const recovery = session?.getRecoverySnapshot();
-      if (sinks.stateTarget !== undefined && recovery !== undefined)
-        syncSessionSnapshot(sinks.stateTarget, recovery);
-      announceToAuthority(recovery, frame.gameSession);
-      if (hasBrowserVisuals && frame.gameSession?.started === false) {
-        showWaitingRoom(world, frame);
+      if (latest === undefined) {
+        clearRenderEntities(world);
+        if (sinks.stateTarget !== undefined) {
+          renderSnakeState(sinks.stateTarget, 0, [], undefined, undefined, localPlayerNetworkId);
+          sinks.stateTarget.dataset.renderEntityCount = '0';
+        }
         return;
       }
-      for (const row of rows) collectBodySegment(world, primitiveCube, row.id, frame);
-      adoptLocalPlayer(frame.gameSession);
-      publishFrame(world, frame);
+
+      if (hasBrowserVisuals && latest.session.started === false) {
+        clearRenderEntities(world);
+        if (sinks.stateTarget !== undefined) {
+          renderSnakeState(
+            sinks.stateTarget,
+            latest.tick,
+            [],
+            latest.food,
+            latest.session,
+            localPlayerNetworkId,
+          );
+          sinks.stateTarget.dataset.renderEntityCount = '0';
+        }
+        return;
+      }
+
+      presentation.syncGeneration(session.epoch, session.generation);
+      const liveIds = new Set<number>();
+      const snakes: ReplicatedSnake[] = [];
+
+      for (const snake of latest.snakes) {
+        const head = snake.cells[0];
+        if (head === undefined) continue;
+        const headKey = snake.incarnationId * 1024;
+        presentation.accept(headKey, snake.incarnationId, head.x, head.y);
+        for (let i = 1; i < snake.cells.length; i++) {
+          const cell = snake.cells[i];
+          if (cell !== undefined) {
+            presentation.accept(headKey + i, snake.incarnationId, cell.x, cell.y);
+          }
+        }
+      }
+      presentation.advance(world.getResource(Time).delta);
+
+      for (const snake of latest.snakes) {
+        const head = snake.cells[0];
+        if (head === undefined) continue;
+        const color = snake.playerNetworkId % 2;
+        const headKey = snake.incarnationId * 1024;
+        liveIds.add(headKey);
+        snakes.push({
+          id: snake.incarnationId,
+          networkEntityId: snake.incarnationId,
+          playerNetworkId: snake.playerNetworkId,
+          x: head.x,
+          y: head.y,
+          score: snake.score,
+          bodyLength: snake.cells.length,
+          direction: snake.direction,
+          color,
+        });
+        let headEntity = renderEntities.get(headKey);
+        if (headEntity === undefined) {
+          headEntity = world
+            .spawn(
+              { component: Transform, data: { pos: [0, 0, 0] } },
+              { component: MeshFilter, data: { assetHandle: primitiveCube } },
+              {
+                component: MeshRenderer,
+                data: { materials: [snakeMaterials[color] ?? snakeMaterials[0]] },
+              },
+            )
+            .unwrap();
+          renderEntities.set(headKey, headEntity);
+        }
+        const shownHead = presentation.position(headKey, head.x, head.y);
+        world.set(headEntity, Transform, {
+          pos: gridToWorldPosition(shownHead.x, shownHead.y),
+        });
+
+        if (!hideBodyForVisualFalsification) {
+          for (let i = 1; i < snake.cells.length; i++) {
+            const cell = snake.cells[i];
+            if (cell === undefined) continue;
+            const segKey = headKey + i;
+            liveIds.add(segKey);
+            let segEntity = renderEntities.get(segKey);
+            if (segEntity === undefined) {
+              segEntity = world
+                .spawn(
+                  { component: Transform, data: { pos: [0, 0, 0], scale: [0.9, 0.9, 0.9] } },
+                  { component: MeshFilter, data: { assetHandle: primitiveCube } },
+                  {
+                    component: MeshRenderer,
+                    data: { materials: [snakeBodyMaterials[color] ?? snakeBodyMaterials[0]] },
+                  },
+                )
+                .unwrap();
+              renderEntities.set(segKey, segEntity);
+            }
+            const shownSeg = presentation.position(segKey, cell.x, cell.y);
+            world.set(segEntity, Transform, {
+              pos: gridToWorldPosition(shownSeg.x, shownSeg.y),
+              scale: [0.9, 0.9, 0.9],
+            });
+          }
+        }
+      }
+
+      presentation.prune(liveIds);
+      for (const [id, entity] of renderEntities) {
+        if (!liveIds.has(id)) {
+          world.despawn(entity).unwrap();
+          renderEntities.delete(id);
+        }
+      }
+      if (foodEntity !== undefined) {
+        world
+          .set(foodEntity, Transform, {
+            pos: gridToWorldPosition(latest.food.x, latest.food.y),
+            scale: [0.55, 0.55, 0.55],
+          })
+          .unwrap();
+      }
+      if (
+        localPlayerNetworkId === undefined &&
+        sinks.directionCommandEvidence?.lastSendResult === 'sent' &&
+        latest.session.lastDirectionCommandPlayerNetworkId > 0
+      ) {
+        localPlayerNetworkId = latest.session.lastDirectionCommandPlayerNetworkId;
+      }
+      if (sinks.stateTarget !== undefined) {
+        renderSnakeState(
+          sinks.stateTarget,
+          latest.tick,
+          snakes,
+          latest.food,
+          latest.session,
+          localPlayerNetworkId,
+        );
+        sinks.stateTarget.dataset.renderEntityCount = String(renderEntities.size);
+      }
     },
   });
-  world.addSystem(Update, systemToken1);
+
+  world.addSystem(Update, presentationSystem);
   return renderEntities;
 }
 
-/** Assemble the browser-side replica. Replicated components are read-only here. */
+/** Assemble the browser-side Snake client over ordinary WebSocket. */
 export async function createClient(canvas: HTMLCanvasElement, url: string, hostUrl: string) {
-  const connector = createWebSocketConnector(url);
+  const connector = createWebSocketSnakeConnector(url);
   const connected = await connector.connect(new AbortController().signal);
   if (!connected.ok) throw connected.error;
   const hostTransport = await connectHostWebSocket(hostUrl);
-  return createClientWithEndpoint(canvas, connected.value, connector, {
+  return createClientWithSocket(canvas, connected.value, connector, {
     hostTransport,
   });
 }
 
-export async function createClientWithEndpoint(
+export async function createClientWithSocket(
   canvas: HTMLCanvasElement,
-  endpoint: NetEndpoint,
-  connector?: NetEndpointConnector,
+  socket: SnakeSocket,
+  connector?: SnakeSocketConnector,
   options: {
     readonly hostTransport?: HostTransportClient;
   } = {},
@@ -685,7 +666,7 @@ export async function createClientWithEndpoint(
       if (root.program !== 'snake:client' || root.codeRevision !== SNAKE_HOST_VERSION)
         throw new Error('snake frontend program/version mismatch');
       return snakeClientPlugin({
-        endpoint,
+        socket,
         ...(connector === undefined ? {} : { connector }),
         ...(options.hostTransport === undefined ? {} : { hostTransport: options.hostTransport }),
         state: pluginState,
@@ -697,7 +678,6 @@ export async function createClientWithEndpoint(
     ...(options.hostTransport === undefined ? {} : { transport: options.hostTransport }),
   });
   const session = pluginState.session;
-  const replica = pluginState.replica;
   const sessionId = pluginState.sessionId;
   const app = pluginState.app;
   const world = pluginState.world;
@@ -707,12 +687,9 @@ export async function createClientWithEndpoint(
     world === undefined ||
     renderer === undefined ||
     session === undefined ||
-    replica === undefined ||
     sessionId === undefined
   )
-    throw new Error(
-      'snake: frontend host did not publish its App, World, renderer, session, and replica',
-    );
+    throw new Error('snake: frontend host did not publish its App, World, renderer, and session');
   let disposed = false;
   const dispose = (): void => {
     if (disposed) return;
@@ -724,7 +701,6 @@ export async function createClientWithEndpoint(
     app,
     world,
     renderer,
-    replica,
     session,
     sessionId,
     getRecoverySnapshot: () => session.getRecoverySnapshot(),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { faceArea, meshVolume } from '../geom';
 import { model } from '../model';
+import { rotateMatrix, scaleMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 describe('region operators', () => {
@@ -150,14 +151,18 @@ describe('region operators', () => {
     expect(m.journal[m.journal.length - 1]?.repair).toEqual(repair);
   });
 
-  it('translate, scale and rotate move only the selected faces and reject reflection by scale', () => {
+  it('transform moves selected faces, flips orientation on negative determinant, and rejects singular matrices', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.translate(sel.all(), [0, 1, 0]);
-    m.scale(sel.all(), [2, 1, 1]);
-    m.rotate(sel.all(), 'y', 90);
+    m.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0]);
+    m.transform(sel.all(), scaleMatrix([2, 1, 1]));
+    m.transform(sel.all(), rotateMatrix('y', 90));
     expect(m.validate().volume).toBeCloseTo(2, 12);
-    const bad = m.scale(sel.all(), [-1, 1, 1]);
-    expect(bad.error?.code).toBe('model-invalid-argument');
+    const reflected = m.transform(sel.all(), scaleMatrix([-1, 1, 1]));
+    expect(reflected.status).toBe('ok');
+    expect(m.validate().closed).toBe(true);
+    expect(m.validate().volume).toBeCloseTo(2, 12);
+    const singular = m.transform(sel.all(), scaleMatrix([0, 1, 1]));
+    expect(singular.error?.code).toBe('model-invalid-argument');
   });
 });

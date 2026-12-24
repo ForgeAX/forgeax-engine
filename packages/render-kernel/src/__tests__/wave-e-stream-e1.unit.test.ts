@@ -1,3 +1,4 @@
+import { packStandardViewTailUniforms } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
 import {
@@ -35,7 +36,6 @@ import {
   VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET,
 } from '../index.js';
 import { KernelViewUniform } from '../pipeline/shared-shaders.js';
-import { packStandardViewTailUniforms } from '../pipeline/standard-renderer-helpers.js';
 
 describe('Wave E Step 0 & Stream E1 contracts', () => {
   it('verifies Contract A 26+4 texture slots, standardReusesOcclusionFromMR, Tier-0/Tier-1 resolution, and 48B UV tail', () => {
@@ -301,4 +301,14 @@ describe('Wave E Step 0 & Stream E1 contracts', () => {
     expect(vsOutWgsl).toContain('world_t: vec4<f32>,');
     expect(vsOutWgsl).not.toContain('world_b');
   });
+});
+
+it('packs active typed cascade scales from the current VP without changing legacy atlas cells', () => {
+  const view = new KernelViewUniform();
+  const vp = new Float32Array([3, 0, 0, 0, 4, 0, 0, 0, 0, 7, 2, 0, 12, 30, 90, 1]);
+  view.cascade(0, vp);
+  view.atlasGrid(2, 2, 1 / 2048, 1 / 2048, 1);
+  expect([...view.f32.subarray(84, 92)]).toEqual([5, 7, 2, -0.5, 0.5, 0, 0.5, 0.5]);
+  view.atlasGrid(2, 2, 1 / 2048, 1 / 2048);
+  expect([...view.f32.subarray(84, 88)]).toEqual([0, 0, 0.5, 0.5]);
 });

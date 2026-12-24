@@ -1,5 +1,4 @@
 import { PackageId } from '@forgeax/engine-pack/guid';
-import { type AssetStats, assetStats, checkAssetBudget } from '../../asset-budget';
 import type { Tuple3 } from '../../geom';
 import { checkLayout, type PatchLayoutSpec, resolveLayout } from '../../layout';
 import { model } from '../../model';
@@ -9,6 +8,7 @@ import { type PosePath, rig } from '../../rig';
 import { measureSeamVisibility } from '../../seam-visibility';
 import { sel } from '../../selectors';
 import { measureShutLines } from '../../shut-lines';
+import { seamPanels } from '../fixtures/seam-panels';
 import type { FalsifierRow, PendingCheck, Verdict } from './registry';
 
 const must = <T>(
@@ -22,22 +22,6 @@ const must = <T>(
 const refusal = (
   r: { readonly ok: true } | { readonly ok: false; readonly error: { readonly code: string } },
 ): Verdict => (r.ok ? { pass: true, codes: [] } : { pass: false, codes: [r.error.code] });
-
-/** An asset-budget verdict: the mobile-prop profile passes or lists every violated limit. */
-const budget = (stats: AssetStats): Verdict => {
-  const r = checkAssetBudget(stats, 'mobile-prop');
-  return { pass: r.ok, codes: r.issues.map((issue) => issue.code) };
-};
-
-/** Measured stats of one unit box cut into `segments` cells per axis, UV-unwrapped and exported. */
-const boxStats = (segments: number): AssetStats => {
-  const m = model();
-  m.box({ size: [1, 1, 1], segments: [segments, segments, segments] });
-  m.uv.auto({ resolution: 256, padding: 2 });
-  const built = m.toMesh({ normals: { mode: 'smooth' } });
-  if (!built.ok) throw new Error(built.error.message);
-  return must(assetStats([{ id: 'box', mesh: built.value.mesh }]));
-};
 
 // ---- layouts: two quintic patches, a roof and a side, joined by a G1 or G2 edge ----
 
@@ -191,19 +175,6 @@ function arm() {
   return r;
 }
 
-const raise = (span: readonly [number, number]) => ({
-  id: 'raise',
-  from: { shoulder: 0 },
-  to: { shoulder: 90 },
-  beat: { span, anticipate: 0.1 },
-});
-const bend = (span: readonly [number, number]) => ({
-  id: 'bend',
-  from: { elbow: 0 },
-  to: { elbow: 60 },
-  beat: { span, overshoot: 0.05 },
-});
-
 /** A hinged arm beside a wall, with a UV projection so it can export a clip. */
 function hinged() {
   const m = model();
@@ -301,25 +272,16 @@ function claimVerdict(joints: readonly string[], plateZ: number): Verdict {
   };
 }
 
-// ---- shut lines: two panels in z = 0 meeting on a seam; a 1 mm step on b fails flush ----
-
-function seam(step = 0, gapAt: (y: number) => number = () => 0.0035): ReturnType<typeof model> {
-  const m = model();
-  const ys = Array.from({ length: 9 }, (_, k) => -0.2 + (0.4 * k) / 8);
-  for (const [side, name, z] of [
-    [-1, 'a', 0],
-    [1, 'b', step],
-  ] as const) {
-    const near = ys.map((y): Tuple3 => [(side * gapAt(y)) / 2, y, z]);
-    const bottom: Tuple3 = [side * 0.3, -0.2, z];
-    const top: Tuple3 = [side * 0.3, 0.2, z];
-    const ring = side === -1 ? [bottom, ...near, top] : [bottom, top, ...[...near].reverse()];
-    m.polygon({ points: ring, tag: name, label: name });
-    m.shell(sel.tag(name), { thickness: 0.003, label: `${name}-wall` });
+function probeSeam(step: number): Verdict {
+  const m = seamPanels();
+  try {
+    const result = measureShutLines(m, { table: [{ id: 'D', parts: ['a', 'b'] }], step });
+    if (result.ok && !result.value.rows[0]?.measured) throw new Error('Missing seam measurement');
+    return refusal(result);
+  } finally {
+    m.dispose();
   }
-  return m;
 }
-const seamRow = { id: 'D', parts: ['a', 'b'] as [string, string], zone: 'A' as const };
 
 export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
   {
@@ -330,57 +292,10 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     expect: 'unclaimed:follower',
   },
   {
-    // A 13 mm slot over the last 30% of the seam leaves tail stations out of reach. The chain
-    // extent must surface as an uncovered stretch (`unmeasured`), not vanish from the measurement.
-    // Flush is proven by the `Model.shutLines` row below, which shares this measurement path.
     check: 'measureShutLines',
-    expect: 'shut-line-unmeasured',
-    pass: () => {
-      const r = must(measureShutLines(seam().editMesh, { table: [seamRow] }));
-      return {
-        pass: r.pass,
-        codes: r.rows.filter((x) => x.status !== 'pass').map((x) => x.status),
-      };
-    },
-    fail: () => {
-      const r = must(
-        measureShutLines(seam(0, (y) => (y > 0.05 ? 0.013 : 0.0035)).editMesh, {
-          table: [seamRow],
-        }),
-      );
-      return {
-        pass: r.pass,
-        codes: r.rows.flatMap((x) => x.failures.map((f) => `shut-line-${f}`)),
-      };
-    },
-  },
-  {
-    check: 'Model.shutLines',
-    expect: 'shut-line-flush',
-    pass: () => {
-      const r = must(seam().shutLines({ table: [seamRow] }));
-      return { pass: r.pass, codes: [] };
-    },
-    fail: () => {
-      const r = must(seam(0.001).shutLines({ table: [seamRow] }));
-      return {
-        pass: r.pass,
-        codes: r.rows.flatMap((x) => x.failures.map((f) => `shut-line-${f}`)),
-      };
-    },
-  },
-  {
-    check: 'Model.validate',
-    variant: 'shutLines',
-    expect: 'shut-line',
-    pass: () => {
-      const v = seam().validate({ shutLines: { table: [seamRow] } });
-      return { pass: v.pass, codes: v.issues.map((i) => i.code) };
-    },
-    fail: () => {
-      const v = seam(0.001).validate({ shutLines: { table: [seamRow] } });
-      return { pass: v.pass, codes: v.issues.map((i) => i.code) };
-    },
+    pass: () => probeSeam(0.01),
+    fail: () => probeSeam(0),
+    expect: 'model-invalid-argument',
   },
   {
     check: 'checkLayout',
@@ -440,20 +355,17 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     expect: 'model-invalid-argument',
   },
   {
+    // Refusal row: Rig.poseReport returns objective pose measurements; failing input names an unknown foot part.
     check: 'Rig.poseReport',
-    pass: () => {
-      const report = must(
-        figure({ arms: true }).poseReport({ pelvis: 6, chest: -12 }, POSE_OPTIONS),
-      );
-      return { pass: report.pass, codes: report.issues.map((i) => i.code) };
-    },
-    fail: () => {
-      const report = must(
-        figure({ stilts: true }).poseReport({ pelvis: 6, chest: -12 }, POSE_OPTIONS),
-      );
-      return { pass: report.pass, codes: report.issues.map((i) => i.code) };
-    },
-    expect: 'no-negative-space',
+    pass: () => refusal(figure({ arms: true }).poseReport({ pelvis: 6, chest: -12 }, POSE_OPTIONS)),
+    fail: () =>
+      refusal(
+        figure({ arms: true }).poseReport(
+          { pelvis: 6, chest: -12 },
+          { ...POSE_OPTIONS, feet: ['missing-foot'] },
+        ),
+      ),
+    expect: 'model-invalid-argument',
   },
   {
     check: 'Rig.stopReport',
@@ -468,28 +380,36 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     expect: 'through',
   },
   {
+    // Refusal row: Rig.motionReport returns objective motion intervals; failing input passes a non-positive duration.
     check: 'Rig.motionReport',
     pass: () => {
       const r = arm();
-      const c = must(r.choreograph({ phases: [raise([0, 1]), bend([1.5, 2.5])], duration: 3 }));
-      const m = must(
-        r.motionReport(c.path, {
+      const path = {
+        keys: [
+          { u: 0, pose: { shoulder: 0, elbow: 0 } },
+          { u: 1, pose: { shoulder: 60, elbow: 45 } },
+        ],
+      };
+      return refusal(
+        r.motionReport(path, {
           groups: { arm: ['shoulder'], hand: ['elbow'] },
           duration: 3,
-          readPoints: c.readPoints,
         }),
       );
-      return { pass: m.issues.length === 0, codes: m.issues.map((i) => i.code) };
     },
     fail: () => {
       const r = arm();
-      const c = must(r.choreograph({ phases: [raise([0, 1]), bend([0.5, 2])], duration: 3 }));
-      const m = must(
-        r.motionReport(c.path, { groups: { arm: ['shoulder'], hand: ['elbow'] }, duration: 3 }),
+      const path = {
+        keys: [
+          { u: 0, pose: { shoulder: 0, elbow: 0 } },
+          { u: 1, pose: { shoulder: 60, elbow: 45 } },
+        ],
+      };
+      return refusal(
+        r.motionReport(path, { groups: { arm: ['shoulder'], hand: ['elbow'] }, duration: 0 }),
       );
-      return { pass: m.issues.length === 0, codes: m.issues.map((i) => i.code) };
     },
-    expect: 'concurrent',
+    expect: 'model-invalid-argument',
   },
   {
     // checkClips is private and runs through finish(); its failing input is a duplicate clip name.
@@ -514,7 +434,7 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     pass: () => {
       const m = model();
       m.box({ size: [2, 1, 1], center: [0, 0.5, 0], label: 'block' });
-      m.markSharp(sel.edges.dihedral('>', 30));
+      m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
       m.uv.unwrap({ seams: 'sharp' });
       m.uv.pack({ resolution: 256, padding: 2, method: 'raster' });
       return refusal(measureSeamVisibility(m.editMesh, {}));
@@ -522,7 +442,7 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     fail: () => {
       const m = model();
       m.box({ size: [2, 1, 1], center: [0, 0.5, 0], label: 'block' });
-      m.markSharp(sel.edges.dihedral('>', 30));
+      m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
       m.uv.unwrap({ seams: 'sharp' });
       m.uv.pack({ resolution: 256, padding: 2, method: 'raster' });
       return refusal(measureSeamVisibility(m.editMesh, { views: 3 }));
@@ -535,7 +455,7 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     pass: () => {
       const m = model();
       m.box({ size: [2, 1, 1], center: [0, 0.5, 0], label: 'block' });
-      m.markSharp(sel.edges.dihedral('>', 30));
+      m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
       m.uv.unwrap({ seams: 'sharp' });
       m.uv.pack({ resolution: 256, padding: 2, method: 'raster' });
       return refusal(m.seamVisibility({}));
@@ -543,19 +463,12 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     fail: () => {
       const m = model();
       m.box({ size: [2, 1, 1], center: [0, 0.5, 0], label: 'block' });
-      m.markSharp(sel.edges.dihedral('>', 30));
+      m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
       m.uv.unwrap({ seams: 'sharp' });
       m.uv.pack({ resolution: 256, padding: 2, method: 'raster' });
       return refusal(m.seamVisibility({ minHidden: 2 }));
     },
     expect: 'model-invalid-argument',
-  },
-  {
-    // Budget row: a coarse box passes mobile-prop; a 40-cell box exceeds its triangle limit.
-    check: 'checkAssetBudget',
-    pass: () => budget(boxStats(2)),
-    fail: () => budget(boxStats(40)),
-    expect: 'budget-triangles',
   },
 ];
 

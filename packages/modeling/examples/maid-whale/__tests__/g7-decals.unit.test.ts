@@ -1,4 +1,5 @@
-import { decalTexture, model, sel } from '@forgeax/engine-modeling';
+import { decalTexture } from '@forgeax/engine-modeling/bake';
+import { model, sel } from '@forgeax/engine-modeling';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -131,13 +132,13 @@ describe('C-200 G7 decals', () => {
   it('moves the face and apron front into their slots and gives every face uv1', () => {
     const m = model();
     m.box({ size: [0.2, 0.14, 0.1], center: [0, 0.69, 0.06], label: 'head-face' });
-    m.tag(sel.createdBy('head-face'), 'face-plane');
+    m.attributes(sel.createdBy('head-face'), { tag: 'face-plane' });
     m.box({ size: [0.2, 0.04, 0.06], center: [0, 0.77, 0.03], label: 'head-skin' });
-    m.assign(sel.createdBy('head-face').or(sel.createdBy('head-skin')), 'skin');
+    m.attributes(sel.createdBy('head-face').or(sel.createdBy('head-skin')), { material: 'skin' });
     m.box({ size: [0.18, 0.17, 0.01], center: [0, 0.33, 0.1], label: 'apron' });
-    m.assign(sel.createdBy('apron'), 'white');
+    m.attributes(sel.createdBy('apron'), { material: 'white' });
     m.box({ size: [0.2, 0.2, 0.2], center: [0, 0.4, -0.1], label: 'torso' });
-    m.assign(sel.createdBy('torso'), 'navy');
+    m.attributes(sel.createdBy('torso'), { material: 'navy' });
     m.uv.project({ mode: 'box', scale: 0.5 });
     const face = applyFaceDecal(m);
     const apron = applyEmblem(m);

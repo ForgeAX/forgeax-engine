@@ -37,9 +37,9 @@ sufficient: after every gate that passes, look at the render it scored. See
 | Level | Decides (and then freezes) | Kernel carrier | What fails when it is violated |
 |:--|:--|:--|:--|
 | L0 intent | purpose, scale, the few numbers that define the object (overall size, wheelbase, reach, stroke) | `package` items and `dimension` items with `basis` | a `dimension` finding of `validate({ drawing })` |
-| L1 overall form | silhouette in each main view, mass distribution, stance, the dominant lines | closed `silhouette` curves, `feature` lines | `silhouette` finding (IoU below 0.93), `feature` finding |
+| L1 overall form | silhouette in each main view, mass distribution, stance, the dominant lines | closed `silhouette` curves, `feature` lines | `silhouette` finding (IoU below a specified `minIoU`), `feature` finding |
 | L2 regions | where the form splits into panels, sub-assemblies, openings; sections at stations | `section` curves, patch layout, shut-line table, joint table | `section` finding, `patch-layout` warnings, `shut-line` errors |
-| L3 detail and parts | bevels, grooves, fasteners, fits, mechanism pivots | `pivot` and `linkage` items, recipes, `panelLine`, designed contacts | interference scan, `designed-contact`, `mesh-quality` |
+| L3 detail and parts | bevels, grooves, fasteners, fits, mechanism pivots | `pivot` and `linkage` items, recipes, `cutPanelLine`, designed contacts | interference scan, `designed-contact`, `mesh-quality` |
 | L4 production | triangle budget, UV, bake, export | `meshQuality`, `validate` options, `finish` | `mesh-quality`, `uv-*`, `bake` warnings |
 
 A level may only add information, never silently contradict the one above. When a lower
@@ -59,7 +59,7 @@ record rather than a sketch:
 - `basis`: `public` (a published dimension), `blueprint` (traced from a plan),
   `estimate` (your judgement) or `derived` (computed from others). Be honest: an
   `estimate` is allowed to change, a `public` fact is not.
-- `tolerance`: the allowed deviation in meters; the checks use it per item (default 2 mm).
+- `tolerance`: the optional per-item deviation limit in meters.
 - `link`: items in different views with the same `link` are one 3D element, so a roof
   line drawn in side and plan is one thing, not two.
 
@@ -71,7 +71,8 @@ when a part was built from stale numbers. Example:
 and drawing move together).
 
 ```ts
-import { model, type Drawing } from '@forgeax/engine/modeling';
+import { model } from '@forgeax/engine/modeling';
+import { attachDrawing, type Drawing } from '@forgeax/engine/modeling/recipes';
 
 export const BRIEF: Drawing = {
   name: 'cart',
@@ -85,7 +86,7 @@ export const BRIEF: Drawing = {
 };
 
 const m = model();
-m.drawing(BRIEF);               // attaches the drawing; the mesh is unchanged
+attachDrawing(m, BRIEF);               // attaches the drawing; the mesh is unchanged
 // ... build geometry from the same constants ...
 const report = m.validate({ drawing: true });
 ```
@@ -110,7 +111,7 @@ Considerations, not a recipe:
    `validate({ drawing })` section check cuts the built model at the same station and
    compares both ways.
 4. **Big masses before small ones.** Blockout the whole at L1 and check it against the
-   references before any L3 feature: `threeView` gives a hull from three outlines in a
+   references before any L3 feature: `intersectThreeView` gives a hull from three outlines in a
    few operations.
 5. **Detail on a frozen host.** Bevels, grooves and fasteners are placed on geometry whose
    shape is final. If the host changes, the detail is rebuilt, which is cheap only when
@@ -129,7 +130,7 @@ Considerations, not a recipe:
 | Question | Tool | Notes |
 |:--|:--|:--|
 | Do the key dimensions hold? | `validate({ drawing })`, `dimension` items | refs give the drawn span; `value` and `tolerance` are meters |
-| Does the silhouette match? | `silhouetteIoU(model, view, reference)`, the `silhouette` check | threshold 0.93; `onlyA` / `onlyB` tell where it is missing or extra |
+| Does the silhouette match? | `silhouetteIoU(model, view, reference)`, the `silhouette` check | set `minIoU` in the project. `onlyA` / `onlyB` tell where it is missing or extra |
 | Does a station match? | `section` check, `sectionSegments` | `reach` (default 0.05 m) bounds how far a cut may lie from a drawn piece |
 | Does a 3D line match its drawing? | `feature` check with a `link` to a session `featureLine` | compared both ways over the shared span |
 | Is the surface fair? | `validate({ surfaceQuality })` | density, continuity, inflection, spike, curvature rate, fairness |
@@ -150,14 +151,10 @@ decide these before detailing either form; all of them are ordinary drawing data
 - **Form mapping.** Give the same `link` (or the same part tag) to the same element in
   both forms, so "where does the door go when it unfolds" is a row you can read, not a
   memory. Parts that exist in only one form should be a deliberate list.
-- **Ordered parts.** Name the parts and their disassembly order; `explodeMesh(mesh, { by:
-  'tag', distance, order })` and an `explode` view show the assembly order and
-  `explodeDrawing` derives the matching part table.
-- **Joint table.** `drawingTable(id, view, { kind: 'joints', joints })` prints kind, axis
-  and limits per joint; keep it identical to the `rig(m, { joints })` spec by building both
-  from the same array.
-- **Bill of parts.** `{ kind: 'bom', parts }` from an explode view; budgets (triangle
-  count per part, material slots) are manual judgement, checked with `meshQuality`.
+- **Ordered parts.** Use `explodeMesh` from `/tools` to separate parts by tag for
+  inspection. Reuse the joint array passed to `rig(m, { joints })` when labeling axes
+  and limits. Read triangle and material counts from `assetStats` on the exported parts.
+
 - **Mechanism gate.** Before detailing, prove the chain moves: `rig(...).scan(path)`
   with `clearance` over the whole path, `mobility(pose, { drivers })` for closed loops,
   and `solve(pose)` conditioning and `branchRisk` for fold points. A mechanism that fails

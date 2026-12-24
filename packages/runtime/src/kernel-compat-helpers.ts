@@ -13,6 +13,7 @@ import {
   type FrameReceipt,
   type FrameReceiptObservation,
   type OutputColorSpace,
+  PointLight,
   parseRenderAblation,
   perspective,
   type RenderAblation,
@@ -24,12 +25,18 @@ import {
   type RenderTargetReadbackTicket,
   renderAblation,
   Skylight,
+  SpotLight,
   setRenderAblation,
   TONEMAP_NONE,
   validateDynamicGeometryMeshBudget,
 } from '@forgeax/engine-render';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
-import type { KernelGraphResourceOrigin } from '@forgeax/engine-render-kernel';
+import type {
+  KernelGraphResourceOrigin,
+  PendingFrameSubmission,
+} from '@forgeax/engine-render-kernel';
+import { decodeGeometryRoutingPixelReadback } from '@forgeax/engine-render-kernel';
+import { Transform } from '@forgeax/engine-scene';
 
 type CompatBufferHandle = object;
 type CompatTextureHandle = GPUTexture;
@@ -1176,6 +1183,41 @@ export function checkFeatureTextureReadbackBudget(
   return undefined;
 }
 
+export function countTicketSetEntries(ticketSet: ReceiptReadbackTicketSet): number {
+  let count = 0;
+  if (ticketSet.displayTicketId !== undefined) count += 1;
+  for (const [, key] of LINEAR_READBACK_TICKETS) {
+    if (ticketSet[key] !== undefined) count += 1;
+  }
+  if (ticketSet.visibleSurfaceTicketId !== undefined) count += 1;
+  if (ticketSet.geometryRoutingTicketId !== undefined) count += 1;
+  return count;
+}
+
+export function estimateTicketSetBytes(
+  ticketSet: ReceiptReadbackTicketSet,
+  w: number,
+  h: number,
+): number {
+  const align256 = (n: number) => (n + 255) & ~255;
+  const width = Math.max(1, w);
+  const height = Math.max(1, h);
+  let bytes = 0;
+  if (ticketSet.displayTicketId !== undefined) bytes += align256(width * 4) * height;
+  for (const [domain, key] of LINEAR_READBACK_TICKETS) {
+    if (ticketSet[key] === undefined) continue;
+    const bpp = domain === 'linear-hdr' ? 8 : 4;
+    bytes += align256(width * bpp) * height;
+  }
+  if (ticketSet.visibleSurfaceTicketId !== undefined) {
+    bytes += ticketSet.visibleSurfaceByteLength ?? align256(width * 16) * height;
+  }
+  if (ticketSet.geometryRoutingTicketId !== undefined) {
+    bytes += align256(width * 16) * height;
+  }
+  return bytes;
+}
+
 export function pruneEmptyReceiptTicketSet(
   map: Map<number, ReceiptReadbackTicketSet>,
   frameId: number,
@@ -1186,7 +1228,8 @@ export function pruneEmptyReceiptTicketSet(
     ticketSet.displayTicketId === undefined &&
     ticketSet.hdrTicketId === undefined &&
     ticketSet.ldrTicketId === undefined &&
-    ticketSet.visibleSurfaceTicketId === undefined
+    ticketSet.visibleSurfaceTicketId === undefined &&
+    ticketSet.geometryRoutingTicketId === undefined
   ) {
     map.delete(frameId);
   }
@@ -1236,7 +1279,7 @@ export function createDebugLineSync() {
   return {
     /** Returns the device failure, if any; the same layers are then retried next frame. */
     sync(world: World | undefined, host: KernelRenderHost): RenderError | undefined {
-      // A frame drawn from a publication has no local World and so no debug layers.
+      // Reads either the local World or the received replica World's DebugLines layers.
       const layers = world?.hasResource(DebugLines)
         ? world.getResource<DebugLineLayers>(DebugLines)
         : undefined;
@@ -1344,6 +1387,7 @@ export interface ReceiptReadbackTicketSet {
   visibleSurfaceTicketId?: number | undefined;
   visibleSurfaceRecords?: Uint32Array | undefined;
   visibleSurfaceByteLength?: number | undefined;
+  geometryRoutingTicketId?: number | undefined;
 }
 
 export const MAX_UNREAD_VISIBLE_SURFACE_OBSERVATIONS = 4;
@@ -1364,15 +1408,23 @@ export function allocateReadbackTicketSet(
   const hdrTicketId = domains.includes('linear-hdr') ? allocTicket() : undefined;
   const ldrTicketId = domains.includes('linear-ldr') ? allocTicket() : undefined;
   const visibleSurfaceTicketId = domains.includes('visible-surface') ? allocTicket() : undefined;
+  const geometryRoutingTicketId = domains.includes('geometry-routing') ? allocTicket() : undefined;
   if (
     displayTicketId === undefined &&
     hdrTicketId === undefined &&
     ldrTicketId === undefined &&
-    visibleSurfaceTicketId === undefined
+    visibleSurfaceTicketId === undefined &&
+    geometryRoutingTicketId === undefined
   ) {
     return undefined;
   }
-  return { displayTicketId, hdrTicketId, ldrTicketId, visibleSurfaceTicketId };
+  return {
+    displayTicketId,
+    hdrTicketId,
+    ldrTicketId,
+    visibleSurfaceTicketId,
+    geometryRoutingTicketId,
+  };
 }
 
 function buildObservationMetadata(
@@ -1397,7 +1449,7 @@ function buildObservationMetadata(
   readonly format: GPUTextureFormat;
 } {
   const fallbackBpp =
-    rb.format === 'rgba16float'
+    rb.format === 'rgba16float' || rb.format === 'rg32uint'
       ? 8
       : rb.format === 'rgba32float' || rb.format === 'rgba32uint'
         ? 16
@@ -1423,6 +1475,102 @@ export const LINEAR_READBACK_TICKETS = [
   ['linear-hdr', 'hdrTicketId'],
   ['linear-ldr', 'ldrTicketId'],
 ] as const;
+
+async function appendVisibleSurfaceObservation(
+  host: KernelRenderHost,
+  frameId: number,
+  deviceGeneration: number,
+  graphGeneration: number,
+  tickets: ReceiptReadbackTicketSet,
+  include: readonly CompatObservationInclude[],
+  observations: FrameDomainObservation[],
+  observationStats?: {
+    liveByteLength: number;
+    liveCount: number;
+    readbackCount: number;
+    mapCount: number;
+  },
+): Promise<Result<void, RenderError>> {
+  if (!include.includes('visible-surface') || tickets.visibleSurfaceTicketId === undefined) {
+    return ok(undefined);
+  }
+  const tid = tickets.visibleSurfaceTicketId;
+  const records = tickets.visibleSurfaceRecords ?? new Uint32Array(0);
+  const byteLength = tickets.visibleSurfaceByteLength ?? 0;
+  tickets.visibleSurfaceTicketId = undefined;
+  tickets.visibleSurfaceRecords = undefined;
+  tickets.visibleSurfaceByteLength = undefined;
+  const readback = await host.readbackTicket(tid);
+  if (observationStats !== undefined) {
+    observationStats.liveCount = Math.max(0, observationStats.liveCount - 1);
+    observationStats.liveByteLength = Math.max(0, observationStats.liveByteLength - byteLength);
+    if (readback.ok) {
+      observationStats.readbackCount += 1;
+      observationStats.mapCount += 1;
+    }
+  }
+  if (!readback.ok) return err(makeKernelCompatError(readback.error.message));
+  observations.push({
+    domain: 'visible-surface',
+    bytes: readback.value.pixels,
+    records,
+    metadata: buildObservationMetadata(frameId, deviceGeneration, graphGeneration, readback.value),
+  } as unknown as FrameDomainObservation);
+  return ok(undefined);
+}
+
+async function appendGeometryRoutingObservation(
+  host: KernelRenderHost,
+  frameId: number,
+  deviceGeneration: number,
+  graphGeneration: number,
+  tickets: ReceiptReadbackTicketSet,
+  include: readonly CompatObservationInclude[],
+  observations: FrameDomainObservation[],
+  observationStats?: {
+    readbackCount: number;
+    mapCount: number;
+  },
+): Promise<Result<void, RenderError>> {
+  if (!include.includes('geometry-routing') || tickets.geometryRoutingTicketId === undefined) {
+    return ok(undefined);
+  }
+  const tid = tickets.geometryRoutingTicketId;
+  tickets.geometryRoutingTicketId = undefined;
+  const readback = await host.readbackTicket(tid);
+  if (observationStats !== undefined && readback.ok) {
+    observationStats.readbackCount += 1;
+    observationStats.mapCount += 1;
+  }
+  if (!readback.ok) return err(makeKernelCompatError(readback.error.message));
+  const meta = buildObservationMetadata(frameId, deviceGeneration, graphGeneration, readback.value);
+  const decodedRouting = decodeGeometryRoutingPixelReadback(
+    readback.value.pixels,
+    meta.width,
+    meta.height,
+    meta.bytesPerRow,
+  );
+  const boundOk = await host.resolveReceiptGeometryRoutingObservation?.({
+    frameId,
+    deviceGeneration,
+    graphGeneration,
+    routingPixels: decodedRouting,
+  });
+  if (boundOk === false) {
+    return err(
+      makeKernelCompatError(
+        `Frame receipt ${frameId} geometry-routing readback mismatched active graph/device generation`,
+        'frame-receipt-stale',
+      ),
+    );
+  }
+  observations.push({
+    domain: 'geometry-routing',
+    bytes: readback.value.pixels,
+    metadata: meta,
+  } as unknown as FrameDomainObservation);
+  return ok(undefined);
+}
 
 export async function resolveObservedDomainBuffers(
   host: KernelRenderHost,
@@ -1487,36 +1635,67 @@ export async function resolveObservedDomainBuffers(
       metadata: buildObservationMetadata(frameId, deviceGeneration, graphGeneration, pixels),
     } as unknown as FrameDomainObservation);
   }
-  if (include.includes('visible-surface') && tickets.visibleSurfaceTicketId !== undefined) {
-    const tid = tickets.visibleSurfaceTicketId;
-    const records = tickets.visibleSurfaceRecords ?? new Uint32Array(0);
-    const byteLength = tickets.visibleSurfaceByteLength ?? 0;
-    tickets.visibleSurfaceTicketId = undefined;
-    tickets.visibleSurfaceRecords = undefined;
-    tickets.visibleSurfaceByteLength = undefined;
-    const readback = await host.readbackTicket(tid);
-    if (observationStats !== undefined) {
-      observationStats.liveCount = Math.max(0, observationStats.liveCount - 1);
-      observationStats.liveByteLength = Math.max(0, observationStats.liveByteLength - byteLength);
-      if (readback.ok) {
-        observationStats.readbackCount += 1;
-        observationStats.mapCount += 1;
-      }
-    }
-    if (!readback.ok) return err(makeKernelCompatError(readback.error.message));
-    observations.push({
-      domain: 'visible-surface',
-      bytes: readback.value.pixels,
-      records,
-      metadata: buildObservationMetadata(
-        frameId,
-        deviceGeneration,
-        graphGeneration,
-        readback.value,
-      ),
-    } as unknown as FrameDomainObservation);
-  }
+  const vsRes = await appendVisibleSurfaceObservation(
+    host,
+    frameId,
+    deviceGeneration,
+    graphGeneration,
+    tickets,
+    include,
+    observations,
+    observationStats,
+  );
+  if (!vsRes.ok) return vsRes;
+  const grRes = await appendGeometryRoutingObservation(
+    host,
+    frameId,
+    deviceGeneration,
+    graphGeneration,
+    tickets,
+    include,
+    observations,
+    observationStats,
+  );
+  if (!grRes.ok) return grRes;
   return ok(observations);
+}
+
+/** One native display frame may run concurrently with the next game update.
+ * The next draw joins before touching shared frame state. The timer covers a
+ * last frame with no successor (idle, paused, or a one-shot draw). */
+export function trackDisplaySubmission(
+  submission: PendingFrameSubmission,
+  onFailure?: (error: RenderError) => void,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let result: Result<void, RenderError> | undefined;
+  let settle!: (r: Result<void, RenderError>) => void;
+  const completed = new Promise<Result<void, RenderError>>((resolve) => {
+    settle = resolve;
+  });
+  const finish = (wait: boolean): Result<void, RenderError> | undefined => {
+    if (result !== undefined) return result;
+    try {
+      const frame = submission.finish(wait);
+      if (frame === undefined) {
+        if (!wait) return undefined;
+        throw new Error('The native render thread did not return a frame receipt');
+      }
+      result = frame.ok ? ok(undefined) : err(makeKernelCompatError(frame.error.message));
+    } catch (cause) {
+      result = err(makeKernelCompatError(cause instanceof Error ? cause.message : String(cause)));
+    }
+    if (timer !== undefined) clearTimeout(timer);
+    settle(result);
+    if (!result.ok) onFailure?.(result.error);
+    return result;
+  };
+  const poll = () => {
+    timer = undefined;
+    if (!finish(false)) timer = setTimeout(poll, 4);
+  };
+  timer = setTimeout(poll, 8);
+  return { completed, drain: () => finish(true) };
 }
 
 export function createSubmissionCompletion(
@@ -1748,8 +1927,9 @@ export function submitKernelWorldChecked(
   host: KernelRenderHost,
   world: World,
   renderOpts: Parameters<KernelRenderHost['renderWorld']>[1],
+  allowQueue = false,
 ):
-  | { readonly ok: true }
+  | { readonly ok: true; readonly submission?: PendingFrameSubmission }
   | {
       readonly ok: false;
       readonly error: RenderError;
@@ -1759,13 +1939,18 @@ export function submitKernelWorldChecked(
     // Bind EcsAssetSync.currentWorld before the first full sync so video textures
     // resolve VIDEO_SOURCE_PROVIDER_KEY on frame 1 instead of firing a spurious miss.
     host.ecsSource.resolveTextureAssetId(world, host.renderer, 0 as never);
-    const res = host.renderWorld(world, renderOpts);
+    const res = allowQueue
+      ? host.renderWorld(world, renderOpts, true)
+      : host.renderWorld(world, renderOpts);
     if (!res.ok) {
       return {
         ok: false,
         error: makeKernelCompatError(res.error.message),
         failureStage: 'submit-failed',
       };
+    }
+    if (allowQueue && res.value && 'finish' in res.value) {
+      return { ok: true, submission: res.value };
     }
     return { ok: true };
   } catch (cause) {
@@ -1953,4 +2138,146 @@ export function updateExplicitProfileAoState(
     return;
   }
   gtaoState.explicitProfileAo = true;
+}
+
+function collectClusterWorkLights(renderTargetWorld: World | undefined): {
+  readonly localLightCount: number;
+  readonly lightFingerprint: string;
+} {
+  let localLightCount = 0;
+  const lightParts: string[] = [];
+  if (renderTargetWorld !== undefined) {
+    const pq = renderTargetWorld.query({ read: [PointLight], optional: [Transform] });
+    if (pq.ok) {
+      pq.value.forEach((row) => {
+        const p = row.get(PointLight);
+        const t = row.get(Transform);
+        if ((p.intensity ?? 0) <= 0 || (p.range ?? 0) <= 0) return;
+        localLightCount += 1;
+        lightParts.push(
+          `p:${t?.pos?.[0] ?? 0},${t?.pos?.[1] ?? 0},${t?.pos?.[2] ?? 0}:${p.intensity}:${p.range}:${p.color?.[0] ?? 1},${p.color?.[1] ?? 1},${p.color?.[2] ?? 1}`,
+        );
+      });
+    }
+    const sq = renderTargetWorld.query({ read: [SpotLight], optional: [Transform] });
+    if (sq.ok) {
+      sq.value.forEach((row) => {
+        const s = row.get(SpotLight);
+        const t = row.get(Transform);
+        if ((s.intensity ?? 0) <= 0 || (s.range ?? 0) <= 0) return;
+        localLightCount += 1;
+        lightParts.push(
+          `s:${t?.pos?.[0] ?? 0},${t?.pos?.[1] ?? 0},${t?.pos?.[2] ?? 0}:${s.intensity}:${s.range}`,
+        );
+      });
+    }
+  }
+  return { localLightCount, lightFingerprint: `${localLightCount}|${lightParts.join(';')}` };
+}
+
+function resolveClusterWorkMetrics(
+  localLightCount: number,
+  changed: boolean,
+  isWebGl2Transport: boolean,
+  lastClusterTransportGen: number,
+  fallbackUpload: ReturnType<KernelRenderHost['getLastClusterFallbackUpload']> | undefined,
+) {
+  const acceptedWriteBytes = changed && localLightCount > 0 ? localLightCount * 64 : 0;
+  const clusterTransportGen =
+    fallbackUpload !== undefined && fallbackUpload.generation > 0
+      ? fallbackUpload.generation
+      : Math.max(1, lastClusterTransportGen);
+  const clusterUsedRows =
+    fallbackUpload !== undefined
+      ? fallbackUpload.rows
+      : localLightCount > 0
+        ? Math.max(1, localLightCount)
+        : 0;
+  const clusterRowBytes =
+    fallbackUpload !== undefined ? fallbackUpload.rowBytes : isWebGl2Transport ? 1024 * 16 : 0;
+  const effectiveWriteBytes =
+    fallbackUpload !== undefined ? fallbackUpload.writeBytes : acceptedWriteBytes;
+  const effectivePackedSlots =
+    fallbackUpload !== undefined
+      ? fallbackUpload.writeBytes > 0
+        ? localLightCount
+        : 0
+      : changed
+        ? localLightCount
+        : 0;
+  return {
+    clusterTransportGen,
+    clusterUsedRows,
+    clusterRowBytes,
+    effectiveWriteBytes,
+    effectivePackedSlots,
+  };
+}
+
+export function buildClusterWorkObservationTrace(params: {
+  readonly renderTargetWorld: World | undefined;
+  readonly receipt: FrameReceipt;
+  readonly cameraEntityKey: number | undefined;
+  readonly frameId: number;
+  readonly graphGeneration: number;
+  readonly isWebGl2Transport: boolean;
+  readonly host: KernelRenderHost;
+  readonly lastLocalLightFingerprint: string | undefined;
+  readonly lastClusterTransportGen: number;
+  readonly lastGraphTargetCopy: Record<string, unknown> | undefined;
+}) {
+  const { localLightCount, lightFingerprint } = collectClusterWorkLights(params.renderTargetWorld);
+  const changed = lightFingerprint !== params.lastLocalLightFingerprint;
+  const nextLocalLightFingerprint = changed ? lightFingerprint : params.lastLocalLightFingerprint;
+  const nextClusterTransportGen = changed
+    ? params.lastClusterTransportGen + 1
+    : params.lastClusterTransportGen;
+  const fallbackUpload = params.isWebGl2Transport
+    ? params.host.getLastClusterFallbackUpload()
+    : undefined;
+  const metrics = resolveClusterWorkMetrics(
+    localLightCount,
+    changed,
+    params.isWebGl2Transport,
+    nextClusterTransportGen,
+    fallbackUpload,
+  );
+  const trace = Object.freeze({
+    recordFrameNumber: Math.max(0, params.frameId - 1),
+    recordStatus: 'submitted',
+    observationFrameId: params.receipt.frameId,
+    deviceGeneration: params.receipt.deviceGeneration,
+    graphGeneration: params.graphGeneration,
+    viewEntityKey: params.cameraEntityKey ?? 0,
+    clusterTransportGeneration: metrics.clusterTransportGen,
+    clusterWork: Object.freeze({
+      status: 'captured' as const,
+      frameNumber: Math.max(0, params.frameId - 1),
+      deviceGeneration: params.receipt.deviceGeneration,
+      graphGeneration: params.graphGeneration,
+      viewEntityKey: params.cameraEntityKey ?? 0,
+      clusterTransportGeneration: metrics.clusterTransportGen,
+      ...(params.isWebGl2Transport
+        ? { clusterUsedRows: metrics.clusterUsedRows, clusterRowBytes: metrics.clusterRowBytes }
+        : {}),
+      transport: params.isWebGl2Transport ? ('cpu-texture' as const) : ('storage-buffer' as const),
+      scope: params.isWebGl2Transport
+        ? ('cluster-texture-host-regions' as const)
+        : ('light-data-buffer' as const),
+      invocations: 1,
+      packedLightSlots: metrics.effectivePackedSlots,
+      acceptedWriteBytes: metrics.effectiveWriteBytes,
+      writeSucceeded: true,
+    }),
+    receipt: Object.freeze({
+      publicReceiptFrameId: params.receipt.frameId,
+      deviceGeneration: params.receipt.deviceGeneration,
+      presentation: params.receipt.presentation,
+      completion: 'completed',
+    }),
+    ...(params.lastGraphTargetCopy === undefined
+      ? {}
+      : { graphTargetCopy: params.lastGraphTargetCopy }),
+  });
+  return { trace, nextLocalLightFingerprint, nextClusterTransportGen };
 }

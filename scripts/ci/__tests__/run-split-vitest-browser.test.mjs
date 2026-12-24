@@ -1233,24 +1233,17 @@ test('the complete TSR renderer journey gets its own browser process', () => {
   );
 });
 
-test('TSR feedback keeps an exclusive software GPU slot for its motion-sign control', () => {
-  const file = 'packages/render/src/__tests__/tsr-feedback.browser.test.ts';
-  assert.deepEqual(
-    dryRunGroups().filter((group) => group.includes(file)),
-    [[file]],
-  );
-  assert.equal(browserGroupRequiresExclusiveRunner([file]), true);
-});
-
-test('Render Worker recovery and pressure keep separate complete owners', () => {
+test('Render Worker recovery, pressure and TSR each get a fresh exclusive process', () => {
   const groups = dryRunGroups();
   for (const target of [
     'packages/app/__tests__/render-worker.browser.test.ts',
     'packages/app/__tests__/render-worker-pressure.browser.test.ts',
+    'packages/app/__tests__/render-worker-tsr.browser.test.ts',
   ]) {
     const owners = groups.filter((group) => group.includes(target));
     assert.deepEqual(owners, [[target]], `${target} keeps its own process deadline`);
     assert.equal(browserGroupRequiresExclusiveRunner(owners[0]), true, target);
+    assert.equal(canReuseBrowserProcess(owners[0]), false, target);
   }
 });
 

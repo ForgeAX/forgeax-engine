@@ -22,6 +22,44 @@ use super::resolve_calc_value;
 use crate::layout::LayoutPassState;
 use crate::stylo_to_parley;
 
+/// Discriminates `parley::InlineBox::id` between real atomic inline DOM nodes
+/// and synthetic zero-height inline-start / inline-end edge spacers for
+/// non-atomic inline elements (`<span>`, `<code>`, `<kbd>`, etc.) carrying
+/// horizontal `margin`, `border`, or `padding` (CSS 2.1 §9.4.2 / §10.6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineBoxItem {
+    Node(NodeId),
+    InlineStartEdge(NodeId),
+    InlineEndEdge(NodeId),
+}
+
+impl InlineBoxItem {
+    const TAG_SHIFT: u32 = 62;
+    const TAG_MASK: u64 = 0b11 << Self::TAG_SHIFT;
+    const PAYLOAD_MASK: u64 = !Self::TAG_MASK;
+    const TAG_START_EDGE: u64 = 1 << Self::TAG_SHIFT;
+    const TAG_END_EDGE: u64 = 2 << Self::TAG_SHIFT;
+
+    #[inline]
+    pub(crate) fn to_u64(self) -> u64 {
+        match self {
+            Self::Node(id) => id.as_u64(),
+            Self::InlineStartEdge(id) => Self::TAG_START_EDGE | (id.as_u64() & Self::PAYLOAD_MASK),
+            Self::InlineEndEdge(id) => Self::TAG_END_EDGE | (id.as_u64() & Self::PAYLOAD_MASK),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_u64(raw: u64) -> Self {
+        let id = NodeId::from_u64(raw & Self::PAYLOAD_MASK);
+        match raw & Self::TAG_MASK {
+            Self::TAG_START_EDGE => Self::InlineStartEdge(id),
+            Self::TAG_END_EDGE => Self::InlineEndEdge(id),
+            _ => Self::Node(id),
+        }
+    }
+}
+
 /// Subtract a child's margins from the definite axes of the available space it is laid out in.
 /// Taffy's convention is that the parent subtracts a child's margins from the available space
 /// before passing it to the child, and that the child does not subtract them again.
@@ -31,6 +69,66 @@ fn subtract_margins(mut child_inputs: LayoutInput, margin: taffy::Rect<f32>) -> 
         .maybe_sub(margin.sum_axes())
         .maybe_max(Size::ZERO);
     child_inputs
+}
+
+/// Resolve CSS Sizing Level 3 width keywords (`min-content`, `max-content`, `fit-content`,
+/// `fit-content(<length-percentage>)`, `stretch`) for an inline formatting context container
+/// when `SizingMode::InherentSize` is active and `known_dimensions.width` is not already set.
+///
+/// Matches Taffy's `resolve_sizing_keyword` semantics so vertical / flex-base-size passes
+/// wrap lines to the element's declared intrinsic width rather than the parent's full width.
+fn resolve_inline_container_width_keyword(
+    width_style: taffy::Dimension,
+    parent_width: Option<f32>,
+    available_width: AvailableSpace,
+    box_sizing: BoxSizing,
+    pb_width: f32,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
+) -> (Option<f32>, AvailableSpace) {
+    let to_content_limit = |outer_or_content: f32| -> f32 {
+        if box_sizing == BoxSizing::BorderBox {
+            (outer_or_content - pb_width).max(0.0)
+        } else {
+            outer_or_content.max(0.0)
+        }
+    };
+    match width_style.tag() {
+        CompactLength::MIN_CONTENT_TAG => (None, AvailableSpace::MinContent),
+        CompactLength::MAX_CONTENT_TAG => (None, AvailableSpace::MaxContent),
+        CompactLength::FIT_CONTENT_PX_TAG => (
+            None,
+            AvailableSpace::Definite(to_content_limit(width_style.value())),
+        ),
+        CompactLength::FIT_CONTENT_PERCENT_TAG => {
+            if let Some(basis) = parent_width {
+                (
+                    None,
+                    AvailableSpace::Definite(to_content_limit(basis * width_style.value())),
+                )
+            } else {
+                (None, available_width)
+            }
+        }
+        CompactLength::FIT_CONTENT_KEYWORD_TAG => (None, available_width),
+        _ if width_style.is_fit_content_calc() => {
+            if let Some(basis) = parent_width {
+                let raw = resolve_calc_value(width_style.calc_value(), basis);
+                (None, AvailableSpace::Definite(to_content_limit(raw)))
+            } else {
+                (None, available_width)
+            }
+        }
+        CompactLength::STRETCH_TAG => {
+            if let Some(w) = available_width.into_option() {
+                let resolved = w.maybe_clamp(min_width, max_width).max(pb_width);
+                (Some(resolved), AvailableSpace::Definite(resolved))
+            } else {
+                (None, available_width)
+            }
+        }
+        _ => (None, available_width),
+    }
 }
 
 /// Layout inputs for an atomic inline box, with any sizing keyword on its `width` style
@@ -148,10 +246,29 @@ impl LayoutPassState<'_> {
             _ => None,
         });
 
-        let styled_based_known_dimensions = known_dimensions
+        let mut styled_based_known_dimensions = known_dimensions
             .or(min_max_definite_size)
             .or(clamped_style_size)
             .maybe_max(padding_border_size);
+
+        let mut resolved_available_space = inputs.available_space;
+        if inputs.sizing_mode == SizingMode::InherentSize
+            && styled_based_known_dimensions.width.is_none()
+        {
+            let (kw_known_width, kw_avail_width) = resolve_inline_container_width_keyword(
+                style.size().width,
+                parent_size.width,
+                inputs.available_space.width,
+                style.box_sizing(),
+                padding_border_size.width,
+                min_size.width,
+                max_size.width,
+            );
+            if kw_known_width.is_some() {
+                styled_based_known_dimensions.width = kw_known_width;
+            }
+            resolved_available_space.width = kw_avail_width;
+        }
 
         // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
         // is ComputeSize (and thus the container's size is all that we're interested in)
@@ -173,6 +290,7 @@ impl LayoutPassState<'_> {
                 node_id,
                 LayoutInput {
                     known_dimensions: styled_based_known_dimensions,
+                    available_space: resolved_available_space,
                     ..inputs
                 },
                 inherited_bfc,
@@ -184,6 +302,7 @@ impl LayoutPassState<'_> {
                     node_id,
                     LayoutInput {
                         known_dimensions: styled_based_known_dimensions,
+                        available_space: resolved_available_space,
                         ..inputs
                     },
                     &mut root_ctx,
@@ -198,7 +317,6 @@ impl LayoutPassState<'_> {
         inputs: taffy::tree::LayoutInput,
         block_ctx: &mut BlockContext<'_>,
     ) -> taffy::LayoutOutput {
-        let scale = self.viewport.scale();
         let LayoutInput {
             known_dimensions,
             parent_size,
@@ -214,6 +332,7 @@ impl LayoutPassState<'_> {
             .unwrap()
             .take_inline_layout()
             .unwrap();
+        let scale = inline_layout.layout.scale();
 
         let style = self.nodes[node_id].layout_style();
 
@@ -364,7 +483,42 @@ impl LayoutPassState<'_> {
 
         // Update inline boxes
         for ibox in inline_layout.layout.inline_boxes_mut() {
-            let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
+            let dom_id = match InlineBoxItem::from_u64(ibox.id) {
+                InlineBoxItem::InlineStartEdge(edge_node_id) => {
+                    let style = self.child_layout_style(&self.nodes[edge_node_id]);
+                    let margin = style
+                        .margin()
+                        .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                    let border = style
+                        .border()
+                        .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                    let padding = style
+                        .padding()
+                        .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                    ibox.width = (margin.left + border.left + padding.left).max(0.0) * scale;
+                    ibox.height = 0.0;
+                    ibox.baseline = Some(0.0);
+                    continue;
+                }
+                InlineBoxItem::InlineEndEdge(edge_node_id) => {
+                    let style = self.child_layout_style(&self.nodes[edge_node_id]);
+                    let margin = style
+                        .margin()
+                        .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                    let border = style
+                        .border()
+                        .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                    let padding = style
+                        .padding()
+                        .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+                    ibox.width = (margin.right + border.right + padding.right).max(0.0) * scale;
+                    ibox.height = 0.0;
+                    ibox.baseline = Some(0.0);
+                    continue;
+                }
+                InlineBoxItem::Node(id) => id,
+            };
+            let style = self.child_layout_style(&self.nodes[dom_id]);
             let margin = style
                 .margin()
                 .resolve_or_zero(inputs.parent_size, resolve_calc_value);
@@ -474,9 +628,11 @@ impl LayoutPassState<'_> {
                     AvailableSpace::MinContent => {
                         let mut width: f32 = 0.0;
                         for ibox in inline_layout.layout.inline_boxes_mut() {
+                            let InlineBoxItem::Node(dom_id) = InlineBoxItem::from_u64(ibox.id) else {
+                                continue;
+                            };
                             let (is_floated, margin) = {
-                                let style =
-                                    self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
+                                let style = self.child_layout_style(&self.nodes[dom_id]);
                                 (
                                     style.float().is_floated(),
                                     style
@@ -509,9 +665,11 @@ impl LayoutPassState<'_> {
                         let mut right_band: f32 = 0.0;
                         let mut width: f32 = 0.0;
                         for ibox in inline_layout.layout.inline_boxes_mut() {
+                            let InlineBoxItem::Node(dom_id) = InlineBoxItem::from_u64(ibox.id) else {
+                                continue;
+                            };
                             let (float, clear, margin) = {
-                                let style =
-                                    self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
+                                let style = self.child_layout_style(&self.nodes[dom_id]);
                                 (
                                     style.float(),
                                     style.clear(),
@@ -801,10 +959,15 @@ impl LayoutPassState<'_> {
             0.0
         };
 
-        // A forced line break (e.g. `<br>` or a preserved newline) at the end of the inline
-        // content ends the final line box without starting a new one. Parley still emits an
-        // empty line after it (so that editors have a line to place the cursor on), so that
-        // line is excluded from the measured height (and from the last baseline).
+        // CSS 2.1 §9.4.2: a trailing empty line box with no text, preserved whitespace,
+        // or in-flow inline boxes does not exist. Parley emits such a phantom trailing
+        // line after a trailing forced break (`BreakReason::Explicit`, e.g. `<br>` or
+        // `\n`, for editor cursor placement) and after a trailing overflowing inline box
+        // (`BreakReason::Emergency`, when `break_next` starts a new line right at EOF).
+        // Sum only the preceding real lines directly rather than subtracting from
+        // `layout.height()`, because Parley's own `BreakLines::drop` already excludes
+        // `last_line` when its internal `item_range` is empty (e.g. box-only layouts)
+        // but retains it when an empty trailing text run slice is present.
         let line_count = inline_layout.layout.len();
         let mut trailing_empty_line = None;
         if line_count >= 2
@@ -812,12 +975,21 @@ impl LayoutPassState<'_> {
                 inline_layout.layout.get(line_count - 2),
                 inline_layout.layout.get(line_count - 1),
             )
-            && prev_line.break_reason() == BreakReason::Explicit
+            && matches!(
+                prev_line.break_reason(),
+                BreakReason::Explicit | BreakReason::Emergency
+            )
             && last_line.text_range().is_empty()
             && last_line.items().next().is_none()
         {
-            height -= last_line.metrics().line_height;
-            trailing_empty_line = Some(line_count - 1);
+            let last_idx = line_count - 1;
+            height = inline_layout
+                .layout
+                .lines()
+                .take(last_idx)
+                .map(|line| f64::from(line.metrics().line_height))
+                .sum::<f64>() as f32;
+            trailing_empty_line = Some(last_idx);
         }
 
         #[cfg(feature = "floats")]
@@ -878,9 +1050,12 @@ impl LayoutPassState<'_> {
         for line in inline_layout.layout.lines() {
             for item in line.items() {
                 if let parley::layout::PositionedLayoutItem::InlineBox(ibox) = item {
+                    let InlineBoxItem::Node(dom_id) = InlineBoxItem::from_u64(ibox.id) else {
+                        continue;
+                    };
                     let order = ibox_order;
                     ibox_order += 1;
-                    let node = &self.nodes[NodeId::from_u64(ibox.id)];
+                    let node = &self.nodes[dom_id];
                     let style = self.child_layout_style(node);
                     let padding = style
                         .padding()

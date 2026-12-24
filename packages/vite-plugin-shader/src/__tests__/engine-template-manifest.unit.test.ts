@@ -285,9 +285,6 @@ it('publishes Standard coverage reads independently from the motion and lighting
       {},
       { STORAGE_BUFFER_AVAILABLE: true },
       { STORAGE_BUFFER_AVAILABLE: true, GPU_DRIVEN_SCENE_INDEX_AVAILABLE: true },
-      ...(identifier === 'forgeax::default-standard-pbr'
-        ? [{ STORAGE_BUFFER_AVAILABLE: true, WATER_WAVES_AVAILABLE: true }]
-        : []),
     ]) {
       const compiled = registry.resolveProgramTemplate(family.program, { ...selection, ...lane });
       expect(compiled.ok, compiled.ok ? undefined : compiled.error.message).toBe(true);

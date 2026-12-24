@@ -1,5 +1,5 @@
 import type {} from '@forgeax/engine/devkit/plugin-build';
-import { createMeshJobCooker } from '@forgeax/engine/modeling';
+import { createMeshJobCooker } from '@forgeax/engine/modeling/tools';
 import type { Plugin } from '@forgeax/engine/plugin';
 import { S6_JOBS } from '../../../../packages/modeling/examples/mech-gt/s6-job.ts';
 

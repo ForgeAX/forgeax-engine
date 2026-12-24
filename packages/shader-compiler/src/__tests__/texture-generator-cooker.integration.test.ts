@@ -144,3 +144,70 @@ it('prepares a portable program closure with shader dependencies and no pixel ar
   first.wgsl += '\n// changed';
   expect(validateTextureGenerator(payload, true).ok).toBe(false);
 });
+
+it('cooks both r8unorm and rgba8unorm 3D compute-volume passes with format-specific harnesses', async () => {
+  const project = [
+    {
+      moduleId: 'test::vol-r8',
+      path: '/fixture/vol-r8.wgsl',
+      source: `#define_import_path test::vol-r8
+fn volumeValue(position: vec3<u32>, extent: vec3<u32>) -> f32 {
+  return f32(position.x + position.y + position.z) / f32(max(extent.x + extent.y + extent.z, 1u));
+}`,
+    },
+    {
+      moduleId: 'test::vol-rgba8',
+      path: '/fixture/vol-rgba8.wgsl',
+      source: `#define_import_path test::vol-rgba8
+fn volumeValue(position: vec3<u32>, extent: vec3<u32>) -> vec4<f32> {
+  let uvw = (vec3<f32>(position) + vec3<f32>(0.5)) / vec3<f32>(extent);
+  return vec4<f32>(uvw, 1.0);
+}`,
+    },
+  ];
+  const cooker = createTextureGeneratorPackCooker([], {
+    sourceSnapshot: { roots: [], engine: [], project, identity: 'fixture-volume' },
+  });
+  const shape = { viewDimension: '3d', extent: { width: 8, height: 8, depth: 8 } } as const;
+  const recipe = {
+    kind: 'texture-generator',
+    values: {},
+    inputs: {},
+    transient: {},
+    outputs: {
+      density: { shape, format: 'r8unorm', colorSpace: 'linear', mips: { kind: 'none' } },
+      'body-noise': { shape, format: 'rgba8unorm', colorSpace: 'linear', mips: { kind: 'none' } },
+    },
+    passes: [
+      {
+        kind: 'compute-volume',
+        program: { module: 'test::vol-r8' },
+        reads: {},
+        writes: ['density'],
+      },
+      {
+        kind: 'compute-volume',
+        program: { module: 'test::vol-rgba8' },
+        reads: {},
+        writes: ['body-noise'],
+      },
+    ],
+  };
+  const product = await cooker.cook(
+    { guid: 'db36d338-b320-5d2f-8472-4eb7aad98611', source: recipe },
+    {} as never,
+  );
+  expect(validateTextureGenerator(product.payload, true).ok).toBe(true);
+  const programs = (
+    product.payload as { programs: { entries: { identifier: string; wgsl: string }[] } }
+  ).programs.entries;
+  const r8Entry = programs.find((e) => e.identifier === 'test::vol-r8');
+  const rgbaEntry = programs.find((e) => e.identifier === 'test::vol-rgba8');
+  expect(r8Entry?.wgsl).toContain('cs_generator_volume');
+  expect(r8Entry?.wgsl).toContain('-> f32');
+  expect(r8Entry?.wgsl).toContain('loop {');
+  expect(rgbaEntry?.wgsl).toContain('cs_generator_volume');
+  expect(rgbaEntry?.wgsl).toContain('-> vec4<f32>');
+  expect(rgbaEntry?.wgsl).not.toContain('loop {');
+  expect(rgbaEntry?.wgsl).toContain('<< 24u');
+});

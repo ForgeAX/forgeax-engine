@@ -24,45 +24,47 @@ function heightfield(
   extra: number[][][] = [],
 ): Model {
   const m = model();
-  const mesh = m.editMesh;
-  const ids: number[] = [];
-  for (let j = 0; j <= n; j++) {
-    for (let i = 0; i <= n; i++) {
-      const x = -0.5 + i / n;
-      const y = -0.5 + j / n;
-      ids.push(mesh.addVertex(x, y, f(x, y)));
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const ids: number[] = [];
+    for (let j = 0; j <= n; j++) {
+      for (let i = 0; i <= n; i++) {
+        const x = -0.5 + i / n;
+        const y = -0.5 + j / n;
+        ids.push(mesh.addVertex(x, y, f(x, y)));
+      }
     }
-  }
-  for (let j = 0; j < n; j++) {
-    for (let i = 0; i < n; i++) {
-      const a = ids[j * (n + 1) + i] as number;
-      const b = ids[j * (n + 1) + i + 1] as number;
-      const c = ids[(j + 1) * (n + 1) + i + 1] as number;
-      const d = ids[(j + 1) * (n + 1) + i] as number;
-      mesh.addFace([a, b, c]);
-      mesh.addFace([a, c, d]);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        const a = ids[j * (n + 1) + i] as number;
+        const b = ids[j * (n + 1) + i + 1] as number;
+        const c = ids[(j + 1) * (n + 1) + i + 1] as number;
+        const d = ids[(j + 1) * (n + 1) + i] as number;
+        mesh.addFace([a, b, c]);
+        mesh.addFace([a, c, d]);
+      }
     }
-  }
-  for (const quad of extra) {
-    mesh.addFace(quad.map((p) => mesh.addVertex(p[0] as number, p[1] as number, p[2] as number)));
-  }
+    for (const quad of extra) {
+      mesh.addFace(quad.map((p) => mesh.addVertex(p[0] as number, p[1] as number, p[2] as number)));
+    }
+  });
   return m;
 }
 
 function plate(): Model {
   const m = model();
-  const mesh = m.editMesh;
-  const f = mesh.addFace([
-    mesh.addVertex(-0.5, -0.5, 0),
-    mesh.addVertex(0.5, -0.5, 0),
-    mesh.addVertex(0.5, 0.5, 0),
-    mesh.addVertex(-0.5, 0.5, 0),
-  ]);
-  if (!f.ok) throw f.error;
-  for (const h of mesh.faceHalves(f.value)) {
-    const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
-    mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
-  }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const f = mesh.addFace([
+      mesh.addVertex(-0.5, -0.5, 0),
+      mesh.addVertex(0.5, -0.5, 0),
+      mesh.addVertex(0.5, 0.5, 0),
+      mesh.addVertex(-0.5, 0.5, 0),
+    ]);
+    if (!f.ok) throw f.error;
+    for (const h of mesh.faceHalves(f.value)) {
+      const [x, y] = mesh.position(mesh.hVert[h] as number) as [number, number, number];
+      mesh.setCorner('uv0', h, [x + 0.5, y + 0.5]);
+    }
+  });
   return m;
 }
 

@@ -24,11 +24,11 @@ pub enum DeviationTarget<'a> {
 /// Sampling density, pass tolerance, and absolute-distance bands for a deviation report.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviationOptions {
-    /// Maximum permitted deviation in meters (default `1e-4`).
+    /// Optional explicit maximum permitted deviation in meters; omitted means measure-only (no pass verdict or deviation-exceeded warning).
     pub tolerance: Option<f64>,
     /// Samples per surface parameter direction (default `24`, integer `>= 2`).
     pub samples: Option<usize>,
-    /// Increasing non-negative absolute-distance limits in meters.
+    /// Increasing non-negative absolute-distance limits in meters for statistical banding only.
     pub bands: Option<Vec<f64>>,
 }
 
@@ -85,11 +85,11 @@ pub struct DeviationSide {
     pub bands: Vec<DeviationBand>,
 }
 
-/// Bidirectional sampled deviation and its tolerance findings.
+/// Bidirectional sampled deviation and optional caller-requested tolerance findings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviationReport {
-    pub pass: bool,
-    pub tolerance: f64,
+    pub pass: Option<bool>,
+    pub tolerance: Option<f64>,
     pub to_surfaces: DeviationSide,
     pub to_target: Option<DeviationSide>,
     pub issues: Vec<Issue<DeviationCode>>,
@@ -450,12 +450,13 @@ pub fn surface_deviation(
 ) -> Result<DeviationReport, BevelError> {
     check_surfaces(surfaces, "surfaces")?;
 
-    let tolerance = options.tolerance.unwrap_or(1e-4);
-    if !(tolerance.is_finite() && tolerance > 0.0) {
-        return Err(invalid_arg(
-            "tolerance is finite and positive",
-            format!("{{\"tolerance\":{}}}", fmt_json_f64(tolerance)),
-        ));
+    if let Some(tolerance) = options.tolerance {
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(invalid_arg(
+                "tolerance is finite and positive",
+                format!("{{\"tolerance\":{}}}", fmt_json_f64(tolerance)),
+            ));
+        }
     }
     let samples = options.samples.unwrap_or(24);
     if samples < 2 {
@@ -464,13 +465,14 @@ pub fn surface_deviation(
             format!("{{\"samples\":{samples}}}"),
         ));
     }
+    let band_ref = options.tolerance.unwrap_or(1e-4);
     let band_limits: Vec<f64> = match &options.bands {
         Some(b) => b.clone(),
         None => vec![
-            tolerance / 4.0,
-            tolerance / 2.0,
-            tolerance,
-            2.0 * tolerance,
+            band_ref / 4.0,
+            band_ref / 2.0,
+            band_ref,
+            2.0 * band_ref,
         ],
     };
     let bands_bad = band_limits.iter().any(|&b| !b.is_finite() || b < 0.0)
@@ -622,59 +624,58 @@ pub fn surface_deviation(
         .map(|m| side_of(m, &band_limits));
 
     let mut measured_count = 0usize;
-    let mut all_pass = true;
     if forward.count > 0 {
         measured_count += 1;
-        if forward.max > tolerance {
-            all_pass = false;
-        }
     }
     if let Some(ref rev) = reverse {
         if rev.count > 0 {
             measured_count += 1;
-            if rev.max > tolerance {
-                all_pass = false;
-            }
         }
     }
-    let pass = measured_count > 0 && all_pass;
 
     let mut issues: Vec<Issue<DeviationCode>> = Vec::new();
-    let mut add_exceeded = |side_name: &str, value: &DeviationSide| {
-        if value.count > 0 && value.max > tolerance {
-            let detail_json = format!(
-                "{{\"side\":{},\"max\":{},\"tolerance\":{},\"point\":{},\"patch\":{},\"u\":{},\"v\":{}}}",
-                fmt_json_str(side_name),
-                fmt_json_f64(value.max),
-                fmt_json_f64(tolerance),
-                fmt_json_slice(&value.worst.point),
-                value.worst.patch,
-                fmt_json_f64(value.worst.u),
-                fmt_json_f64(value.worst.v),
-            );
-            issues.push(Issue {
-                code: DeviationCode::DeviationExceeded,
-                severity: Severity::Warn,
-                detail_json,
-            });
-        }
-    };
-    add_exceeded("toSurfaces", &forward);
-    if let Some(ref rev) = reverse {
-        add_exceeded("toTarget", rev);
-    }
-    if measured_count == 0 {
+    let pass = if measured_count == 0 {
         issues.push(Issue {
             code: DeviationCode::NothingChecked,
             severity: Severity::Warn,
             detail_json: "{\"subject\":\"\",\"reason\":\"no NURBS patches or target samples to compare\"}"
                 .to_string(),
         });
-    }
+        Some(false)
+    } else if let Some(tolerance) = options.tolerance {
+        let mut all_pass = true;
+        let mut add_exceeded = |side_name: &str, value: &DeviationSide| {
+            if value.count > 0 && value.max > tolerance {
+                all_pass = false;
+                let detail_json = format!(
+                    "{{\"side\":{},\"max\":{},\"tolerance\":{},\"point\":{},\"patch\":{},\"u\":{},\"v\":{}}}",
+                    fmt_json_str(side_name),
+                    fmt_json_f64(value.max),
+                    fmt_json_f64(tolerance),
+                    fmt_json_slice(&value.worst.point),
+                    value.worst.patch,
+                    fmt_json_f64(value.worst.u),
+                    fmt_json_f64(value.worst.v),
+                );
+                issues.push(Issue {
+                    code: DeviationCode::DeviationExceeded,
+                    severity: Severity::Warn,
+                    detail_json,
+                });
+            }
+        };
+        add_exceeded("toSurfaces", &forward);
+        if let Some(ref rev) = reverse {
+            add_exceeded("toTarget", rev);
+        }
+        Some(all_pass)
+    } else {
+        None
+    };
 
     Ok(DeviationReport {
         pass,
-        tolerance,
+        tolerance: options.tolerance,
         to_surfaces: forward,
         to_target: reverse,
         issues,
@@ -773,7 +774,8 @@ mod tests {
             &DeviationOptions::default(),
         )
         .unwrap();
-        assert!(report.pass);
+        assert_eq!(report.pass, None);
+        assert_eq!(report.tolerance, None);
         assert_eq!(report.to_surfaces.count, pts.len());
         assert!(report.to_surfaces.max < 1e-9);
         assert!(report.to_surfaces.signed[0].abs() < 1e-14);
@@ -805,6 +807,21 @@ mod tests {
                 ]);
             }
         }
+        // Without tolerance (even with custom bands), no pass verdict or deviation-exceeded issue is emitted.
+        let unjudged_offset = surface_deviation(
+            &[curved.clone()],
+            DeviationTarget::Points(&offset_pts),
+            &DeviationOptions {
+                bands: Some(vec![1e-4, 1e-3, 1e-2]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unjudged_offset.pass, None);
+        assert_eq!(unjudged_offset.tolerance, None);
+        assert!(unjudged_offset.issues.is_empty());
+        assert!((unjudged_offset.to_surfaces.max - dist).abs() < 1e-8);
+
         let signed_report = surface_deviation(
             &[curved],
             DeviationTarget::Points(&offset_pts),
@@ -814,7 +831,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(signed_report.pass);
+        assert_eq!(signed_report.pass, Some(true));
+        assert_eq!(signed_report.tolerance, Some(0.01));
         assert!((signed_report.to_surfaces.signed[0] - (-dist)).abs() < 1e-8);
         assert!((signed_report.to_surfaces.signed[1] - dist).abs() < 1e-8);
         assert!((signed_report.to_surfaces.max - dist).abs() < 1e-8);
@@ -824,7 +842,7 @@ mod tests {
     #[test]
     fn nurbs_vs_nurbs_zero_offset_and_partial_coverage() {
         let plane = unit_plane();
-        // Zero deviation
+        // Zero deviation (measure-only when tolerance omitted)
         let zero = surface_deviation(
             &[plane.clone()],
             DeviationTarget::Surfaces(&[plane.clone()]),
@@ -834,23 +852,37 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(zero.pass);
+        assert_eq!(zero.pass, None);
         assert!(zero.to_surfaces.max < 1e-12);
         assert!(zero.to_target.as_ref().unwrap().max < 1e-12);
 
-        // Known Z offset
+        // Known Z offset: measure-only omits pass & issues; explicit tolerance flags both sides.
         let offset = 0.002;
         let shifted = translate(&plane, [0.0, 0.0, offset]);
-        let shifted_report = surface_deviation(
+        let shifted_unjudged = surface_deviation(
             &[plane.clone()],
-            DeviationTarget::Surfaces(&[shifted]),
+            DeviationTarget::Surfaces(&[shifted.clone()]),
             &DeviationOptions {
                 samples: Some(5),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert!(!shifted_report.pass);
+        assert_eq!(shifted_unjudged.pass, None);
+        assert!(shifted_unjudged.issues.is_empty());
+        assert!((shifted_unjudged.to_surfaces.max - offset).abs() < 1e-10);
+
+        let shifted_report = surface_deviation(
+            &[plane.clone()],
+            DeviationTarget::Surfaces(&[shifted]),
+            &DeviationOptions {
+                samples: Some(5),
+                tolerance: Some(1e-4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(shifted_report.pass, Some(false));
         assert!((shifted_report.to_surfaces.max - offset).abs() < 1e-10);
         assert!((shifted_report.to_target.as_ref().unwrap().max - offset).abs() < 1e-10);
         assert_eq!(shifted_report.issues.len(), 2);
@@ -868,13 +900,14 @@ mod tests {
             DeviationTarget::Surfaces(&[half]),
             &DeviationOptions {
                 samples: Some(5),
+                tolerance: Some(1e-4),
                 ..Default::default()
             },
         )
         .unwrap();
         assert!(half_report.to_surfaces.max < 1e-9);
         assert!((half_report.to_target.as_ref().unwrap().max - 0.5).abs() < 1e-10);
-        assert!(!half_report.pass);
+        assert_eq!(half_report.pass, Some(false));
         assert!(half_report
             .issues
             .iter()
@@ -901,7 +934,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(flat.pass);
+        assert_eq!(flat.pass, None);
         assert!(flat.to_surfaces.max < 1e-12);
         assert!(flat.to_target.as_ref().unwrap().max < 1e-12);
 
@@ -938,7 +971,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(report.pass);
+        assert_eq!(report.pass, Some(true));
         assert_eq!(report.to_surfaces.count, 6);
         assert!((report.to_surfaces.max - expected).abs() < 1e-12);
         assert!((report.to_surfaces.bands[0].share - 4.0 / 6.0).abs() < 1e-12);
@@ -956,7 +989,8 @@ mod tests {
             &DeviationOptions::default(),
         )
         .unwrap();
-        assert!(!empty.pass);
+        assert_eq!(empty.pass, Some(false));
+        assert_eq!(empty.tolerance, None);
         assert_eq!(empty.issues.len(), 1);
         assert_eq!(empty.issues[0].code, DeviationCode::NothingChecked);
 

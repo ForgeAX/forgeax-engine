@@ -108,6 +108,8 @@ export interface PreparedMaterialShaderTemplate {
 /** Initialized portable compiler. The Registry, rather than the compiler, owns reuse. */
 export interface ShaderProgramCompiler {
   readonly profile: ShaderCompilerProfile;
+  /** True when initialized for source-only catalog validation without WASM compilation. */
+  readonly sourceOnly?: boolean;
   compile(
     template: ShaderProgramTemplate,
     defines: Readonly<Record<string, boolean>>,

@@ -8,11 +8,11 @@ import {
   type PosePath,
   type Rig,
   type RigSpec,
-  recipes,
   rig,
   sel,
   type Tuple3,
 } from '@forgeax/engine-modeling';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { BOW1, BOW2, G1, G2, HOOD, M1, M2, SKIN, TARGET } from './hood-data.ts';
 
@@ -21,8 +21,8 @@ import { BOW1, BOW2, G1, G2, HOOD, M1, M2, SKIN, TARGET } from './hood-data.ts';
  * mechanism. The hood rides the coupler M1-M2 of two gooseneck links about the ground pivots
  * G1 and G2; a hydraulic cylinder pivoted on the bay at C0 pushes link 2 at K. The rig keys
  * only the cylinder's extension: `rig.solve` closes both loops (M2 and K) at every pose.
- * Every pivot is a `recipes.pinJoint` (H11/c11, double shear), its clevis turned so the lug
- * swings symmetrically about it. Model space: x along the car (car z), y up, z across (car x
+ * Every pivot is a local double-shear pin joint (clevis, lug, pin, washer, retaining ring),
+ * its clevis turned so the lug swings symmetrically about it. Model space: x along the car (car z), y up, z across (car x
  * minus 0.5), so the mechanism plane is z = 0 and the cylinder runs beside it at z = 0.06.
  */
 export interface HoodParameters {
@@ -246,6 +246,105 @@ export function hoodContacts(): DesignedContact[] {
   return out;
 }
 
+/** Local double-shear pin joint along local Y, with lug extending along +X and clevis base on -X. */
+export function buildPinJoint(d: number, name: string): Model {
+  const joint = model();
+  const r = d / 2;
+  const boreR = r * 1.03;
+  const lugT = d * 0.9;
+  const cheekT = d * 0.5;
+  const gap = d * 0.08;
+  const span = lugT + 2 * gap + 2 * cheekT;
+  const headR = d * 1.44;
+  const ring = (rad: number, n = 20): Point2[] =>
+    Array.from({ length: n }, (_, i) => {
+      const a = (2 * Math.PI * i) / n;
+      return [rad * Math.cos(a), rad * Math.sin(a)] as Point2;
+    });
+  // Clevis: two bored cheeks straddling the lug + base block on -X.
+  const clevisY0 = lugT / 2 + gap;
+  const cheekOutline: Point2[] = [
+    [-d * 1.55, -d * 0.9],
+    [d * 0.85, -d * 0.9],
+    [d * 1.05, -d * 0.45],
+    [d * 1.05, d * 0.45],
+    [d * 0.85, d * 0.9],
+    [-d * 1.55, d * 0.9],
+  ];
+  for (const [suffix, yStart] of [
+    ['pos', clevisY0],
+    ['neg', -(clevisY0 + cheekT)],
+  ] as const) {
+    const ch = model();
+    ch.extrudePolygon({
+      points: cheekOutline,
+      holes: [ring(boreR, 20).reverse()],
+      depth: cheekT,
+      label: `${name}-clevis`,
+      tag: `${name}-clevis`,
+      material: 'steel',
+    });
+    ch.transform(sel.all(), rotateMatrix('x', -90));
+    joint.append(ch, { translate: [0, yStart, 0] });
+    void suffix;
+  }
+  joint.box({
+    size: [d * 0.5, span, d * 1.8],
+    center: [-d * 1.8, 0, 0],
+    label: `${name}-clevis`,
+    tag: `${name}-clevis`,
+    material: 'steel',
+  });
+  // Lug: circular eye around origin (radius 1.5*d) + tongue extending along +X to 3.5*d.
+  const lug = model();
+  lug.extrudePolygon({
+    points: ring(headR, 20),
+    holes: [ring(boreR, 20).reverse()],
+    depth: lugT,
+    label: `${name}-lug`,
+    tag: `${name}-lug`,
+    material: 'steel',
+  });
+  lug.transform(sel.all(), rotateMatrix('x', -90));
+  lug.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, -lugT / 2, 0, 0, 1, 0]);
+  lug.box({
+    size: [d * 2.0, lugT, d * 1.4],
+    center: [d * 2.5, 0, 0],
+    label: `${name}-lug`,
+    tag: `${name}-lug`,
+    material: 'steel',
+  });
+  joint.append(lug);
+  // Pin along Y through both cheeks and the lug.
+  joint.cylinder({
+    radiusTop: r,
+    radiusBottom: r,
+    height: span + d * 0.7,
+    radialSegments: 20,
+    label: `${name}-pin`,
+    tag: `${name}-pin`,
+    material: 'pin',
+  });
+  // Bored washer and retaining ring on opposite ends of the pin.
+  for (const [piece, outerR, thick, yPos] of [
+    ['washer', d * 0.85, d * 0.16, span / 2 + gap * 0.5],
+    ['ring', d * 0.72, d * 0.12, -(span / 2 + gap * 0.5 + d * 0.12)],
+  ] as const) {
+    const ann = model();
+    ann.extrudePolygon({
+      points: ring(outerR, 20),
+      holes: [ring(boreR, 20).reverse()],
+      depth: thick,
+      label: `${name}-${piece}`,
+      tag: `${name}-${piece}`,
+      material: 'steel',
+    });
+    ann.transform(sel.all(), rotateMatrix('x', -90));
+    joint.append(ann, { translate: [0, yPos, 0] });
+  }
+  return joint;
+}
+
 /**
  * Build the mechanism at rest (car form): skin, hood, gooseneck links, cylinder and six pin
  * joints. Recorded steps are: skin and hood, links, cylinder, then one step per pin joint.
@@ -256,9 +355,9 @@ export function buildHood(parameters: HoodParameters = HOOD_DEFAULTS, session: S
   const skin: Point2[] = [...SKIN.map(([x, y]) => [x, y - 0.004] as Point2), ...[...SKIN].reverse()];
   // The roof and windshield run across the whole car, past the mechanism planes.
   m.extrudePolygon({ points: skin, depth: parameters.width + 0.2, label: 'skin' });
-  m.translate(sel.createdBy('skin'), [0, 0, Math.min(parameters.hoodEdge, -0.2)]);
+  m.transform(sel.createdBy('skin'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, Math.min(parameters.hoodEdge, -0.2)]);
   m.extrudePolygon({ points: [...HOOD].reverse(), depth: parameters.width, label: 'hood' });
-  m.translate(sel.createdBy('hood'), [0, 0, parameters.hoodEdge]);
+  m.transform(sel.createdBy('hood'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, parameters.hoodEdge]);
   const [w, t] = parameters.bar;
   const trim = 2.5 * parameters.pin;
   const section: Point2[] = [
@@ -305,20 +404,17 @@ export function buildHood(parameters: HoodParameters = HOOD_DEFAULTS, session: S
     segments: 32,
     label: 'rod',
   });
-  cylinder.rotate(sel.all(), 'z', turn);
+  cylinder.transform(sel.all(), rotateMatrix('z', turn));
   m.append(cylinder.snapshot(), { translate: [C0[0], C0[1], zc] });
   for (const p of hoodPivots(parameters)) {
-    const joint = recipes.pinJoint({ d: parameters.pin, name: p.name });
-    if (!joint.ok) throw joint.error;
-    const piece = model();
-    piece.append(joint.value.model.snapshot());
-    piece.rotate(sel.all(), 'x', 90);
+    const piece = buildPinJoint(parameters.pin, p.name);
+    piece.transform(sel.all(), rotateMatrix('x', 90));
     // The clevis points away from the middle of the lug's swing, so the lug turns symmetrically.
     const middle = (p.swing[0] + p.swing[1]) / 2;
     const lugTurn = (p.lugAngle * 180) / Math.PI;
     const host = sel.all().minus(sel.createdBy(`${p.name}-lug`));
-    piece.rotate(host, 'z', lugTurn + middle);
-    piece.rotate(sel.createdBy(`${p.name}-lug`), 'z', lugTurn);
+    piece.transform(host, rotateMatrix('z', lugTurn + middle));
+    piece.transform(sel.createdBy(`${p.name}-lug`), rotateMatrix('z', lugTurn));
     m.append(piece.snapshot(), { translate: [p.at[0], p.at[1], p.z] });
   }
   m.uv.project({ mode: 'box', scale: 0.5 });

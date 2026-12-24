@@ -70,10 +70,10 @@ describe("uv.unwrap { refine: 'slim' }", () => {
   it('respects seams: islands stay separate, none merge or split, and a seam never joins UV values', () => {
     const m = model();
     m.box({ size: [1, 1, 1], segments: [3, 3, 3] });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     const before = model();
     before.box({ size: [1, 1, 1], segments: [3, 3, 3] });
-    before.markSharp(sel.edges.dihedral('>', 40));
+    before.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     const a = infoOf(before.uv.unwrap({ seams: 'sharp' }));
     const b = infoOf(m.uv.unwrap({ seams: 'sharp', refine: 'slim' }));
     const ma = measureUv(before.editMesh);

@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { cross } from '../geom';
+import { model } from '../index';
 import {
   type CurveSpec,
   captureModels,
   type Drawing,
   decodeSnapshot,
   evenOddFill,
-  evenOddHatch,
-  explodeMesh,
+  extrudeDrawingContour,
   fromView,
+  intersectThreeView,
   meshVolume,
-  model,
   ORTHO_VIEW_NAMES,
   ORTHO_VIEWS,
   type OrthoView,
@@ -19,8 +20,8 @@ import {
   type Segment2,
   sectionSegments,
   toView,
-} from '..';
-import { cross } from '../geom';
+} from '../recipes/index';
+import { evenOddHatch, explodeMesh } from '../tools/drawing-explode';
 
 const circle = (r: number, n: number, cx = 0, cy = 0): [number, number][] =>
   Array.from({ length: n }, (_, i) => [
@@ -160,7 +161,7 @@ describe('contours', () => {
         },
       ],
     ]);
-    m.extrudeContour(side, 'right', { depth: [-0.5, 0.5], tag: 'side' });
+    extrudeDrawingContour(m, side, 'right', { depth: [-0.5, 0.5], tag: 'side' });
     expect(m.poisoned).toBeUndefined();
     const report = m.validate();
     expect(report.closed).toBe(true);
@@ -170,7 +171,7 @@ describe('contours', () => {
     expect(Math.min(...xs.map((p) => p[2]))).toBeCloseTo(-2, 12);
     expect(Math.max(...xs.map((p) => p[0]))).toBeCloseTo(0.5, 12);
     expect(m.diagnostics().contours).toHaveLength(1);
-    m.extrudeContour(sheet([['top', { kind: 'polyline', points: circle(1, 6) }]]), 'top', {
+    extrudeDrawingContour(m, sheet([['top', { kind: 'polyline', points: circle(1, 6) }]]), 'top', {
       depth: [1, 1],
     });
     expect(m.poisoned?.code).toBe('model-invalid-argument');
@@ -195,7 +196,7 @@ describe('contours', () => {
       [open, 'missing'],
     ] as const) {
       const m = model();
-      m.extrudeContour(d, id, { depth: [0, 1] });
+      extrudeDrawingContour(m, d, id, { depth: [0, 1] });
       expect(m.poisoned?.code).toBe('model-invalid-argument');
     }
   });
@@ -206,9 +207,14 @@ describe('captured steps', () => {
     const build = () => {
       const m = model();
       m.box({ size: [1, 1, 1] });
-      m.extrudeContour(sheet([['front', { kind: 'polyline', points: circle(0.2, 8) }]]), 'front', {
-        depth: [0.5, 0.8],
-      });
+      extrudeDrawingContour(
+        m,
+        sheet([['front', { kind: 'polyline', points: circle(0.2, 8) }]]),
+        'front',
+        {
+          depth: [0.5, 0.8],
+        },
+      );
       return m;
     };
     const plain = await captureModels(build);
@@ -256,7 +262,7 @@ describe('section and explode geometry', () => {
   it('outlines a plane cut with the boundary edges on the plane', () => {
     const m = model();
     m.box({ size: [2, 1, 1] });
-    m.planeCut({ point: [0.25, 0, 0], normal: [1, 0, 0], keep: 'negative' });
+    m.cutPlane({ point: [0.25, 0, 0], normal: [1, 0, 0], keep: 'negative' });
     const frame = planeFrame([0.25, 0, 0], [1, 0, 0]);
     const segments = sectionSegments(m.editMesh, frame, 1e-6);
     expect(segments).toHaveLength(4);
@@ -297,7 +303,8 @@ describe('three-view intersection', () => {
   it('intersects the view prisms: three circles give the tricylinder', () => {
     const m = model();
     const views = ['right', 'top', 'front'] as const;
-    m.threeView(
+    intersectThreeView(
+      m,
       sheet(views.map((view) => [view, { kind: 'polyline', points: circle(1, 48) }])),
       views,
       {
@@ -313,9 +320,9 @@ describe('three-view intersection', () => {
     expect(m.journal.map((e) => e.op)).toEqual([
       'extrudeContour',
       'extrudeContour',
-      'intersection',
+      'boolean',
       'extrudeContour',
-      'intersection',
+      'boolean',
     ]);
     expect(m.inspect().tags).toEqual(['view-right', 'view-top', 'view-front']);
   });
@@ -339,7 +346,8 @@ describe('three-view intersection', () => {
       [-0.5, 0.25],
     ];
     const m = model();
-    const report = m.threeView(
+    const report = intersectThreeView(
+      m,
       sheet([
         ['right', { kind: 'polyline', points: rect(0.8, 0.5) }],
         ['top', { kind: 'polyline', points: rect(1, 0.8) }],
@@ -359,7 +367,8 @@ describe('three-view intersection', () => {
       [1, 1],
       [-1, 1],
     ] as [number, number][];
-    m.threeView(
+    intersectThreeView(
+      m,
       sheet([
         ['front', { kind: 'polyline', points: square }],
         ['back', { kind: 'polyline', points: square }],
@@ -368,7 +377,8 @@ describe('three-view intersection', () => {
     );
     expect(m.poisoned?.code).toBe('model-invalid-argument');
     const two = model();
-    two.threeView(
+    intersectThreeView(
+      two,
       sheet([
         ['right', { kind: 'polyline', points: square }],
         ['top', { kind: 'polyline', points: circle(1, 24) }],

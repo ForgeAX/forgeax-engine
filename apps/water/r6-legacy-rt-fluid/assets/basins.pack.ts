@@ -1,7 +1,6 @@
-import { EngineContent } from '@forgeax/engine/content';
 import { createBoxGeometry, createSphereGeometry } from '@forgeax/engine/geometry';
 import { AssetGuid, definePack } from '@forgeax/engine/pack/source';
-import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
+import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import {
   Name,
   Transform,
@@ -15,6 +14,8 @@ import { buildTerrainAssets } from '@forgeax/engine/terrain/cook';
 import {
   type MaterialAsset,
   type MaterialRootAsset,
+  type MaterialStaticSwitches,
+  type MaterialValue,
   ok,
   type SceneAsset,
   type SceneEntity,
@@ -22,10 +23,13 @@ import {
   type WaterBodySource,
 } from '@forgeax/engine/types';
 import {
+  buildWaterMaterialFamily,
   buildWaterPackOutputs,
   cookWaterAsset,
+  type WaterMaterialFamilyKey,
   waterMaterialFamilySlots,
 } from '@forgeax/engine/water';
+import { WATER_CONTENT_PACKAGE_IDS, WaterContent } from '@forgeax/engine/water/content';
 import { presentationGuid } from '../../presentation-identity';
 import { terrainPresentation } from '../../terrain-presentation';
 import { BASIN_CENTERS, BASINS, fluidRecipe, WATER_R6_PACKAGE } from '../src/identity';
@@ -125,7 +129,7 @@ export default definePack({
         zoneGuid: guid('zone/basins'),
         baseHeightM: 0,
         overlapPriority: 1,
-        ...waterMaterialFamilySlots({ guids: EngineContent.water.materials }, 'lake'),
+        ...waterMaterialFamilySlots({ guids: WaterContent.materials }, 'lake'),
         surfaceMaterialGuid: guid('material/water'),
         lodMaterialGuid: guid('material/water-lod'),
         waveSetGuid: guid('waves/calm'),
@@ -284,30 +288,76 @@ export default definePack({
         },
       };
     }
-    const waterMaterial = (lod: boolean): MaterialAsset => ({
-      kind: 'material',
-      parent: EngineContent.water.materials[lod ? 'lake-lod' : 'lake'],
-      staticSwitches: {
-        waterFluidSimulation: true,
-        waterOceanFoam: true,
-        waterFoam: true,
-        waterWaves: true,
-        waterNormalTexture: false,
+    const stockWaterFamily = buildWaterMaterialFamily(
+      WATER_CONTENT_PACKAGE_IDS.water,
+      'material/water',
+      {
+        waterNormalTexture: {
+          texture: WaterContent.textures.normal,
+          sampler: WaterContent.sampler,
+        },
+        waterFlowTexture: {
+          texture: WaterContent.textures['river-diffuse'],
+          sampler: WaterContent.sampler,
+        },
+        waterFlowNormalTexture: {
+          texture: WaterContent.textures['river-normal'],
+          sampler: WaterContent.sampler,
+        },
+        waterFoamTexture: {
+          texture: WaterContent.textures.foam,
+          sampler: WaterContent.sampler,
+        },
+        waterFoamNormalTexture: {
+          texture: WaterContent.textures['foam-normal'],
+          sampler: WaterContent.sampler,
+        },
+        waterNoiseTexture: {
+          texture: WaterContent.textures.noise,
+          sampler: WaterContent.sampler,
+        },
+        waterVolumeNoiseTexture: {
+          texture: WaterContent.textures['volume-noise'],
+          sampler: WaterContent.sampler,
+        },
       },
-      values: {
-        absorptionPerM: [0.32, 0.09, 0.055],
-        scatteringPerM: [0.045, 0.075, 0.065],
-        roughness: 0.045,
-        fresnelRoughness: 0.08,
-        refractionPixelNormalStrength: 1.008,
-        distantRefractionPixelNormalStrength: 1.002,
-        fluidNormalStrength: 0.65,
-        foamRoughness: 0.8,
-        foamMaskNearFluid: 0,
-        foamScatteringPerM: [1.2, 1.3, 1.25],
-        waterAlbedo: [0.65, 0.8, 0.74],
-      },
-    });
+    );
+    const deriveStockWater = (
+      key: WaterMaterialFamilyKey,
+      values?: Readonly<Record<string, MaterialValue>>,
+      staticSwitches?: MaterialStaticSwitches,
+    ): MaterialAsset => {
+      const base = stockWaterFamily.outputs[`material/water/${key}`];
+      if (base === undefined) throw new Error(`Missing stock water material ${key}`);
+      return {
+        ...base,
+        ...(staticSwitches === undefined
+          ? {}
+          : { staticSwitches: { ...base.staticSwitches, ...staticSwitches } }),
+        ...(values === undefined ? {} : { values: { ...base.values, ...values } }),
+      };
+    };
+    const waterMaterial = (lod: boolean): MaterialAsset =>
+      deriveStockWater(
+        lod ? 'lake-lod' : 'lake',
+        {
+          absorptionPerM: [0.32, 0.09, 0.055],
+          scatteringPerM: [0.045, 0.075, 0.065],
+          roughness: 0.045,
+          fresnelRoughness: 0.08,
+          refractionPixelNormalStrength: 1.008,
+          distantRefractionPixelNormalStrength: 1.002,
+          fluidNormalStrength: 0.65,
+          foamRoughness: 0.8,
+          foamScatteringPerM: [1.2, 1.3, 1.25],
+          waterAlbedo: [0.65, 0.8, 0.74],
+        },
+        {
+          waterFluidSimulation: true,
+          waterWaves: true,
+          waterNormalTexture: false,
+        },
+      );
     return ok({
       ...water.value,
       ...terrainSurface.textures,
@@ -321,17 +371,21 @@ export default definePack({
       'material/water': waterMaterial(false),
       'material/water-lod': waterMaterial(true),
       'material/floor': floor,
-      'material/concrete': {
-        kind: 'material',
-        parent: presentationGuid('material/limestone'),
-        values: { baseColor: [0.71, 0.7, 0.62, 1] },
-      },
-      'material/wood': { kind: 'material', parent: presentationGuid('material/wood'), values: {} },
-      'material/brass': {
-        kind: 'material',
-        parent: presentationGuid('material/brass'),
-        values: {},
-      },
+      'material/concrete': Materials.standard({
+        baseColor: [0.71, 0.7, 0.62, 1],
+        roughness: 0.55,
+        baseColorTexture: presentationGuid('texture/limestone'),
+      }),
+      'material/wood': Materials.standard({
+        baseColor: [0.45, 0.26, 0.12, 1],
+        roughness: 0.78,
+        baseColorTexture: presentationGuid('texture/wood'),
+      }),
+      'material/brass': Materials.standard({
+        baseColor: [0.72, 0.49, 0.17, 1],
+        metallic: 0.68,
+        roughness: 0.3,
+      }),
       'material/white': material([0.87, 0.91, 0.86, 1]),
       'material/grid': material([0.055, 0.18, 0.2, 1]),
       'material/red': material([0.78, 0.035, 0.05, 1], 0.26),

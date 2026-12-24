@@ -1,127 +1,133 @@
-import type { Asset, AssetDecoderContribution, AssetKind } from '@forgeax/engine-types';
-import { AssetError, err, ok } from '@forgeax/engine-types';
-import { waterBodyReferences } from './asset-payload.js';
+import {
+  type Asset,
+  type AssetDecoderContribution,
+  AssetError,
+  type AssetKind,
+  err,
+  ok,
+  waterBodyReferenceLayout,
+} from '@forgeax/engine-types';
+import type { WaterBodyAsset } from './contracts.js';
 import { validateWaterRuntimeAsset } from './validate.js';
 
-type WaterKind = Extract<Asset['kind'], `water-${string}`>;
-type WaterPayload<K extends WaterKind> = Extract<Asset, { readonly kind: K }>;
+type WaterAssetKind = Extract<Asset['kind'], `water-${string}`>;
+type WaterAssetPayload<K extends WaterAssetKind> = Extract<Asset, { readonly kind: K }>;
 
-function waterReferences(
-  asset: WaterPayload<WaterKind>,
-): readonly { guid: string; kind: string }[] {
-  if (asset.kind === 'water-body') return waterBodyReferences(asset, 'registry');
-  const refs: { guid: string; kind: string }[] = [];
-  const append = (guids: readonly string[], kind: string) => {
-    for (const guid of guids) refs.push({ guid, kind });
-  };
-  switch (asset.kind) {
-    case 'water-zone':
-      if (asset.farMaterialGuid) refs.push({ guid: asset.farMaterialGuid, kind: 'material' });
-      break;
-    case 'water-simulation-recipe': {
-      const advanced = asset.system === 'water-advanced' ? asset : undefined;
-      append(asset.materialGuids, 'material');
-      if (advanced?.shallowStageConfig)
-        append(advanced.shallowStageConfig.materialGuids, 'material');
-      append(asset.textureGuids, 'texture');
-      if (advanced?.riverBakeConfig)
-        refs.push({ guid: advanced.riverBakeConfig.sourceBodyGuid, kind: 'water-body' });
-      const ocean = advanced?.oceanPatchConfig;
-      if (ocean) {
-        switch (ocean.algorithm) {
-          case 'ocean-spectrum-fft/2':
-            refs.push({ guid: ocean.noiseTextureGuid, kind: 'texture' });
-            break;
-          case 'mode-projected-gravity/1':
-            break;
-          default:
-            ocean satisfies never;
-        }
-      }
-      break;
+export function waterBodyReferences(
+  asset: WaterBodyAsset,
+  consumer: 'registry' | 'scene' = 'registry',
+) {
+  const references: { guid: string; kind: string; field: string }[] = [];
+  for (const [field, kind] of waterBodyReferenceLayout()[consumer]) {
+    if (field === 'riverSegmentMeshGuids') {
+      asset.riverSegmentMeshGuids?.forEach((guid, segmentIndex) => {
+        references.push({
+          guid,
+          kind,
+          field: consumer === 'scene' ? `riverSegmentMeshGuids[${segmentIndex}]` : field,
+        });
+      });
+    } else {
+      const guid = field === 'collision.meshGuid' ? asset.collision.meshGuid : asset[field];
+      if (guid) references.push({ guid, kind, field });
     }
-    case 'water-wave-set':
-      break;
-    default:
-      asset satisfies never;
   }
-  return refs;
+  return references;
 }
 
-function contribution<K extends WaterKind>(kind: K): AssetDecoderContribution<WaterPayload<K>, K> {
+function collectRuntimeReferences(
+  asset: WaterAssetPayload<WaterAssetKind>,
+): { guid: string; kind: string }[] {
+  if (asset.kind === 'water-body') return waterBodyReferences(asset, 'registry');
+  if (asset.kind === 'water-zone') {
+    return asset.farMaterialGuid ? [{ guid: asset.farMaterialGuid, kind: 'material' }] : [];
+  }
+  if (asset.kind !== 'water-simulation-recipe') return [];
+  const references = [
+    ...asset.materialGuids.map((guid) => ({ guid, kind: 'material' })),
+    ...asset.textureGuids.map((guid) => ({ guid, kind: 'texture' })),
+  ];
+  if (asset.system === 'water-advanced') {
+    if (asset.riverBakeConfig) {
+      references.push({ guid: asset.riverBakeConfig.sourceBodyGuid, kind: 'water-body' });
+    }
+    if (asset.oceanPatchConfig?.algorithm === 'ocean-spectrum-fft/2') {
+      references.push({ guid: asset.oceanPatchConfig.noiseTextureGuid, kind: 'texture' });
+    }
+  }
+  return references;
+}
+
+function createWaterDecoderContribution<K extends WaterAssetKind>(
+  kind: K,
+): AssetDecoderContribution<WaterAssetPayload<K>, K> {
+  const admitPayload = (input: unknown) => {
+    const validated = validateWaterRuntimeAsset(input);
+    return validated.ok && validated.value.kind === kind
+      ? ok(validated.value as WaterAssetPayload<K>)
+      : err(validated.ok ? { hint: 'repair water asset kind' } : validated.error);
+  };
+
   return {
-    kind: { kind } as AssetKind<WaterPayload<K>, K>,
+    kind: { kind } as AssetKind<WaterAssetPayload<K>, K>,
     consumer: 'Water',
     decoder: {
       ...(kind === 'water-body' || kind === 'water-zone'
         ? { references: 'deferred' as const }
         : {}),
       prepare(input, context) {
-        const value = validateWaterRuntimeAsset(input);
-        if (!value.ok || value.value.kind !== kind)
+        const admitted = admitPayload(input);
+        if (!admitted.ok) {
           return err(
             new AssetError({
               code: 'asset-invalid-value',
-              expected: value.ok ? `${kind} runtime payload` : value.error.expected,
-              hint: value.ok
-                ? 'repair the cooked water asset kind before publication'
-                : value.error.hint,
+              expected: `${kind} runtime payload`,
+              hint: admitted.error.hint,
             }),
           );
-        const admittedAsset = value.value;
-        const reference = (guid: string, targetKind: string) => context.reference(guid, targetKind);
-        for (const { guid, kind } of waterReferences(admittedAsset)) {
-          const resolved = reference(guid, kind);
+        }
+        const payload = admitted.value as WaterAssetPayload<WaterAssetKind>;
+        for (const reference of collectRuntimeReferences(payload)) {
+          const resolved = context.reference(reference.guid, reference.kind);
           if (!resolved.ok) return resolved;
         }
-        if (
-          admittedAsset.kind === 'water-simulation-recipe' &&
-          admittedAsset.system === 'fluid-simulation'
-        ) {
-          const guid = admittedAsset.impulseNoiseGuid;
-          const texture = reference(guid, 'texture');
-          if (!texture.ok) {
-            const generated = reference(guid, 'gpu-texture');
-            if (!generated.ok) return generated;
+        if (payload.kind === 'water-simulation-recipe' && payload.system === 'fluid-simulation') {
+          const textureRef = context.reference(payload.impulseNoiseGuid, 'texture');
+          if (!textureRef.ok) {
+            const gpuTextureRef = context.reference(payload.impulseNoiseGuid, 'gpu-texture');
+            if (!gpuTextureRef.ok) return gpuTextureRef;
           }
         }
-        return ok(value.value as WaterPayload<K>);
+        return admitted;
       },
       validate(input) {
-        const value = validateWaterRuntimeAsset(input);
-        if (!value.ok || value.value.kind !== kind)
-          return err(
-            new AssetError({
-              code: 'asset-parse-failed',
-              expected: value.ok ? `${kind} runtime payload` : value.error.expected,
-              hint: value.ok ? 'supply content matching its water asset kind' : value.error.hint,
-            }),
-          );
-        return ok(value.value as WaterPayload<K>);
+        const admitted = admitPayload(input);
+        if (admitted.ok) return admitted;
+        return err(
+          new AssetError({
+            code: 'asset-parse-failed',
+            expected: `${kind} runtime payload`,
+            hint: admitted.error.hint,
+          }),
+        );
       },
       async decode({ envelope }) {
-        const value = validateWaterRuntimeAsset(envelope.payload);
-        if (!value.ok || value.value.kind !== kind)
-          return err({
-            code: 'asset-package-invalid',
-            expected: value.ok ? `${kind} runtime payload` : value.error.expected,
-            hint: value.ok ? 'repair the water asset kind in its Pack envelope' : value.error.hint,
-            detail: { guid: envelope.guid, reason: 'invalid cooked water payload' },
-          });
-        return ok(value.value as WaterPayload<K>);
+        const admitted = admitPayload(envelope.payload);
+        if (admitted.ok) return admitted;
+        return err({
+          code: 'asset-package-invalid',
+          expected: `${kind} runtime payload`,
+          hint: admitted.error.hint,
+          detail: { guid: envelope.guid, reason: admitted.error.hint },
+        });
       },
     },
   };
 }
 
-const waterBodyContribution = contribution('water-body');
-const waterZoneContribution = contribution('water-zone');
-const waterWaveSetContribution = contribution('water-wave-set');
-const waterSimulationRecipeContribution = contribution('water-simulation-recipe');
-
 export const waterAssetDecoderContributions = Object.freeze([
-  waterBodyContribution,
-  waterZoneContribution,
-  waterWaveSetContribution,
-  waterSimulationRecipeContribution,
+  createWaterDecoderContribution('water-body'),
+  createWaterDecoderContribution('water-zone'),
+  createWaterDecoderContribution('water-wave-set'),
+  createWaterDecoderContribution('water-simulation-recipe'),
 ] as const);

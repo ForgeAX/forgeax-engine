@@ -1,4 +1,5 @@
-import { type Issue, measureEdge, type NurbsSurface, type ValidationCode } from '@forgeax/engine-modeling';
+import type { Issue, ValidationCode } from '@forgeax/engine-modeling';
+import { measureEdge, type NurbsSurface } from '@forgeax/engine-modeling/surface';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
@@ -15,11 +16,16 @@ const findings = (issues: readonly Issue<ValidationCode>[]) =>
     .filter((i) => ['patch-layout', 'surface-quality', 't-junction'].includes(i.code))
     .map((i) => `${i.code}:${i.detail.check ?? ''}@${i.detail.subject ?? ''}`);
 
+const SURFACE_SPEC = {
+  maxNet: [8, 6] as const,
+  fairness: { maxInflections: 0, spike: 0.5, maxRateRatio: 15 },
+} as const;
+
 describe('C-115 patch network, layout vs grid', () => {
   it('layout: 0 layout and surface-quality findings, no T-junctions', { timeout: 120_000 }, () => {
     const m = buildLayout();
     expect(m.poisoned).toBeUndefined();
-    expect(findings(m.validate({ layout: true, surfaceQuality: true }).issues)).toEqual([]);
+    expect(findings(m.validate({ layout: true, surfaceQuality: SURFACE_SPEC }).issues)).toEqual([]);
     // Nets of the layout: 7 x 6 everywhere, single span per direction.
     for (const p of layout().patches) expect([p.surface?.points.length, p.surface?.points[0]?.length]).toEqual([7, 6]);
   });
@@ -43,7 +49,7 @@ describe('C-115 patch network, layout vs grid', () => {
   it('grid (the old way): one dense traced patch fails density and fairness', { timeout: 120_000 }, () => {
     const m = buildGrid();
     expect(m.poisoned).toBeUndefined();
-    const checks = findings(m.validate({ surfaceQuality: true }).issues);
+    const checks = findings(m.validate({ surfaceQuality: SURFACE_SPEC }).issues);
     expect(checks).toContain('surface-quality:surface-density@side');
     expect(checks.some((c) => c.startsWith('surface-quality:surface-fairness@side'))).toBe(true);
   });

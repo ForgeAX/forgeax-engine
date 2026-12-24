@@ -1,11 +1,11 @@
-import type { MaterialAsset } from '@forgeax/engine-types';
-import { describe, expectTypeOf, it } from 'vitest';
 import {
   type CustomStandardSurfaceOptions,
   type DefaultStandardOptions,
   Materials,
   type StandardOptions,
-} from '../materials';
+} from '@forgeax/engine-render-kernel';
+import type { MaterialAsset } from '@forgeax/engine-types';
+import { describe, expectTypeOf, it } from 'vitest';
 
 const parameters = [{ name: 'ironColor', type: 'color' as const }];
 const values = { ironColor: [0.4, 0.45, 0.47, 1] as const };

@@ -33,13 +33,17 @@ mirror when `ENGINE_SOURCE_MIRROR_ENABLED` is enabled. RC Promotion uses
 Engine-only GitHub prerelease and advances the `rc` tag. RC sources are private
 to the test branch and skip the source mirror.
 
-Stable release requires the published RC's exact source at the `rc` tip and a
-fast-forward from the current `stable` tip. The workflow checks the RC tag and
-its Candidate receipt, then builds and seals the stable version from that source.
+Stable release requires the published RC's exact source at the `rc` tip, a
+fast-forward from the current `stable` tip, and a curated bilingual (EN + ZH)
+Release Log at `data/releases/<version>.md` in the website source repository
+(verified fail-fast before building the stable Candidate; dev and RC releases
+do not require a Release Log). The workflow checks the RC tag and
+its Candidate receipt, verifies the Release Log, then builds and seals the stable version from that source.
 Promotion advances `stable` by fast-forward and verifies the public source
 export before publishing the package. After a fresh npm install passes,
 Promotion advances `latest`, verifies and merges the public source snapshot,
-and copies the internal Engine Release assets to the public GitHub Release.
+copies the internal Engine Release assets to the public GitHub Release, and
+dispatches public bilingual Engine Docs and changelog publication.
 Local stable publication takes an explicit stable version and full RC tip SHA.
 
 ## Repairing publication after immutable bytes exist

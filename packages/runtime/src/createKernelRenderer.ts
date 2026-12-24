@@ -17,23 +17,24 @@ import {
 import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import {
   createKernelRenderHost,
-  createKernelRenderHostForCanvas,
   type KernelRenderHost,
   type KernelRenderHostOptions,
   type KernelRenderWorldOptions,
-  type OwnedKernelRenderHost,
 } from '@forgeax/engine-render/kernel';
-import type { TextureFormat } from '@forgeax/engine-types';
+import type { AssetDecoderContributionRef, TextureFormat } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { RhiCanvasTarget, RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { RhiError } from '@forgeax/engine-types/internal/rhi';
-import { installDefaultAssetDecoders } from './asset-contributions';
 import type { RendererBackendKind } from './backend-selection';
+import { installAssetDecoderContributions } from './install-asset-decoders';
+import { createKernelRenderHostForCanvas, type OwnedKernelRenderHost } from './kernel-canvas-host';
 import {
-  kernelReportsGpuDevice,
+  type KernelDeviceBackend,
+  type KernelRequestedBackend,
   loadKernelWasmModule,
   mayRetryKernelOnWebGl2,
-  selectKernelDeviceBackend,
+  resolveKernelDeviceBackend,
+  resolveWebGl2ObserverTwinAllowed,
 } from './kernel-device-backend';
 
 type KernelBackendKind =
@@ -107,6 +108,8 @@ export interface CreateKernelRendererOptions {
   readonly gpuPassTiming?: RendererOptions['gpuPassTiming'];
   /** Optional pre-created RenderKernel execution target (e.g. `NativeRenderKernel`). */
   readonly kernel?: Parameters<typeof createKernelRenderHost>[0] | undefined;
+  /** Optional explicit headless override for pre-created kernels (defaults to `canvas == null`). */
+  readonly headless?: boolean | undefined;
   /** Backend preference (`'auto'` default: WebGPU with WebGL2 WASM fallback). */
   readonly renderBackend?: RendererOptions['renderBackend'];
   /**
@@ -145,8 +148,10 @@ export interface CreateKernelRendererOptions {
    */
   readonly kernelJournalBudgetBytes?: number | undefined;
   readonly androidBackendPolicy?: RendererOptions['androidBackendPolicy'];
-  /** Optional pre-existing `AssetRegistry` (creates one with default decoders when omitted). */
+  /** Optional pre-existing `AssetRegistry` (creates one with selected/default decoders when omitted). */
   readonly assets?: AssetRegistry | undefined;
+  /** Explicit asset decoder subset used when `assets` is omitted (avoids importing full defaults). */
+  readonly assetDecoderContributions?: readonly AssetDecoderContributionRef[] | undefined;
   readonly width?: number | undefined;
   readonly height?: number | undefined;
   readonly alpha?: boolean | undefined;
@@ -170,15 +175,30 @@ export interface CreateKernelRendererOptions {
   readonly forwardPositionOnlyDepth?: boolean | undefined;
 }
 
+export type KernelBackendQualityLoss = 'compute' | 'storage-buffer' | 'rgba16float-renderable';
+
+/** Backend selection and fallback evidence derived from the created kernel host. */
+export interface KernelBackendSelectionReport {
+  readonly requested: KernelRequestedBackend;
+  readonly attempted: readonly KernelDeviceBackend[];
+  readonly selected: 'webgpu' | 'wgpu-webgl2' | 'native-kernel';
+  readonly reason: string;
+  readonly fallbackReason?: string | undefined;
+  readonly qualityLoss?: readonly KernelBackendQualityLoss[] | undefined;
+}
+
 export interface KernelRuntimeRenderer {
   readonly host: KernelRenderHost;
   readonly assets: AssetRegistry;
   readonly backendKind: RendererBackendKind | 'native-kernel';
   /** The executor that replays this renderer's physical command stream, as its kernel reports it. */
   readonly kernelBackendKind: KernelBackendKind;
+  /** Backend selection, retry attempts, and fallback evidence for the actually created host. */
+  readonly backendSelection?: KernelBackendSelectionReport | undefined;
   /** What a kernel that owns its device reports about it; absent for an explicit kernel. */
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
   readonly outputFormat: GPUTextureFormat;
+  readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
   readonly setOutputColorSpace?:
     | ((colorSpace: OutputColorSpace) => Result<OutputColorSpaceReport, RhiError>)
@@ -278,8 +298,10 @@ function wrapKernelRuntimeRenderer(params: {
   readonly assets: AssetRegistry;
   readonly backendKind: KernelRuntimeRenderer['backendKind'];
   readonly kernelBackendKind: KernelBackendKind;
+  readonly backendSelection?: KernelBackendSelectionReport | undefined;
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
   readonly outputFormat: GPUTextureFormat;
+  readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
   readonly reconfigureColorSpace?:
     | ((requested: OutputColorSpace) => Result<OutputColorSpaceReport, RhiError>)
@@ -308,8 +330,10 @@ function wrapKernelRuntimeRenderer(params: {
     assets: params.assets,
     backendKind: params.backendKind,
     kernelBackendKind: params.kernelBackendKind,
+    ...(params.backendSelection === undefined ? {} : { backendSelection: params.backendSelection }),
     ...(params.kernelDeviceCaps === undefined ? {} : { kernelDeviceCaps: params.kernelDeviceCaps }),
     outputFormat: params.outputFormat,
+    surfaceProfile: params.surfaceProfile,
     get outputColorSpaceReport() {
       return outputColorSpaceReport;
     },
@@ -379,6 +403,7 @@ function wrapKernelRuntimeRenderer(params: {
 }
 
 function createExplicitKernelRenderer(
+  canvas: RhiCanvasTarget | null | undefined,
   assets: AssetRegistry,
   dims: { readonly width: number; readonly height: number },
   options: CreateKernelRendererOptions & {
@@ -386,8 +411,9 @@ function createExplicitKernelRenderer(
   },
 ): Result<KernelRuntimeRenderer, EngineEnvironmentError> {
   const format: GPUTextureFormat = options.outputFormat ?? 'rgba8unorm';
+  const headless = options.headless ?? (canvas === null || canvas === undefined);
   const hostRes = createKernelRenderHost(options.kernel, {
-    headless: true,
+    headless,
     outputFormat: format,
     shadowMapSize: options.shadowMapSize,
     autoSyncAssets: options.autoSyncAssets,
@@ -412,8 +438,14 @@ function createExplicitKernelRenderer(
       assets,
       backendKind: 'native-kernel',
       kernelBackendKind: options.kernel.backendKind,
+      backendSelection: {
+        requested: options.renderBackend ?? 'auto',
+        attempted: [],
+        selected: 'native-kernel',
+        reason: 'explicit-kernel',
+      },
       outputFormat: format,
-      headless: true,
+      headless,
       initialWidth: dims.width,
       initialHeight: dims.height,
       onDispose: () => hostRes.value.dispose(),
@@ -431,6 +463,7 @@ function isBrowserCanvas(canvas: unknown): canvas is HTMLCanvasElement | Offscre
 /** A host target's WebGPU context, configured on the kernel's device. */
 interface HostTargetBinding {
   readonly hostSurface: (device: GPUDevice) => () => GPUTexture;
+  profile?: 'dual-view' | 'raw-only';
   /** Set once the target is configured: reconfigures it in a colour space. */
   configure:
     | ((colorSpace: OutputColorSpace) => GPUCanvasConfiguration | null | undefined)
@@ -470,6 +503,7 @@ function bindHostTarget(
         viewFormats: resolveSurfaceViewFormats(format, false) as GPUTextureFormat[],
       };
       context.configure(base);
+      binding.profile = base.viewFormats?.length ? 'dual-view' : 'raw-only';
       binding.configure = (colorSpace) => {
         context.configure(colorSpace === 'display-p3' ? { ...base, colorSpace } : base);
         return (
@@ -607,6 +641,16 @@ function enableKernelPassTiming(
   );
 }
 
+function deriveBackendQualityLoss(
+  caps: KernelDeviceCaps,
+): readonly KernelBackendQualityLoss[] | undefined {
+  const loss: KernelBackendQualityLoss[] = [];
+  if (!caps.compute) loss.push('compute');
+  if (!caps.storageBuffer) loss.push('storage-buffer');
+  if (caps.rgba16floatRenderable !== true) loss.push('rgba16float-renderable');
+  return loss.length === 0 ? undefined : loss;
+}
+
 /**
  * Assembles a renderer whose in-WASM kernel creates the device for `canvas` and presents to it.
  * WebGPU is probed before it is chosen, because a canvas that has produced a WebGPU context
@@ -634,10 +678,11 @@ async function createCanvasKernelRenderer(
   }
   const wgpuWasmModule = loadedKernelModule.module;
   let capturedOwnedGpuDevice: GPUDevice | undefined;
-  const createOwned = (backend: 'webgpu' | 'webgl2') => {
+  const createOwned = (targetBackend: KernelDeviceBackend, allowTwin: boolean) => {
+    capturedOwnedGpuDevice = undefined;
     const userObserver = options.gpuDeviceObserver;
     const effectiveOptions: CreateKernelRendererOptions =
-      backend === 'webgpu'
+      targetBackend === 'webgpu'
         ? {
             ...options,
             gpuDeviceObserver: {
@@ -650,30 +695,41 @@ async function createCanvasKernelRenderer(
           }
         : options;
     return createKernelRenderHostForCanvas(
-      backend === 'webgl2' && hostTarget !== null
+      targetBackend === 'webgl2' && hostTarget !== null
         ? (hostTarget as unknown as Parameters<typeof createKernelRenderHostForCanvas>[0])
         : surface,
       ownedKernelHostOptions(effectiveOptions, {
         wgpuWasmModule,
-        backend,
+        backend: targetBackend,
         alphaMode,
         hostSurface,
-        twinAllowed,
+        twinAllowed: allowTwin,
       }),
     );
   };
-  let backend = await selectKernelDeviceBackend(options);
-  const twinAllowed =
-    options.gpuDeviceObserver !== undefined && (await kernelReportsGpuDevice(options));
-  let ownedRes = await createOwned(backend);
+  const decision = await resolveKernelDeviceBackend(options);
+  let backend: KernelDeviceBackend = decision.backend;
+  const attempted: KernelDeviceBackend[] = [backend];
+  let webgpuFailureReason: string | undefined;
+  const resolveTwinAllowed = async (
+    targetBackend: KernelDeviceBackend,
+    webgpuAttemptFailed: boolean,
+  ): Promise<boolean> =>
+    options.gpuDeviceObserver !== undefined &&
+    (await resolveWebGl2ObserverTwinAllowed(decision, targetBackend, webgpuAttemptFailed));
+  const initialTwinAllowed = await resolveTwinAllowed(backend, false);
+  let ownedRes = await createOwned(backend, initialTwinAllowed);
   if (
     !ownedRes.ok &&
     hostTarget === null &&
-    mayRetryKernelOnWebGl2(options.renderBackend, backend, ownedRes.error.hint)
+    mayRetryKernelOnWebGl2(decision.requested, backend, ownedRes.error.hint)
   ) {
     // Everything reported below describes the device the kernel ended up on.
+    webgpuFailureReason = ownedRes.error.hint || ownedRes.error.message;
     backend = 'webgl2';
-    ownedRes = await createOwned(backend);
+    attempted.push(backend);
+    const retryTwinAllowed = await resolveTwinAllowed(backend, true);
+    ownedRes = await createOwned(backend, retryTwinAllowed);
   }
   if (!ownedRes.ok) {
     return err(
@@ -683,16 +739,45 @@ async function createCanvasKernelRenderer(
   const owned = ownedRes.value;
   const timingEnabled = enableKernelPassTiming(options, owned);
   const kernelDeviceCaps = kernelDeviceCapsOf(backend, owned);
+  const selectedBackend: 'webgpu' | 'wgpu-webgl2' = backend === 'webgpu' ? 'webgpu' : 'wgpu-webgl2';
+  const qualityLoss = deriveBackendQualityLoss(kernelDeviceCaps);
+  const fallbackReason =
+    webgpuFailureReason ??
+    (decision.requested === 'auto' && selectedBackend === 'wgpu-webgl2'
+      ? decision.reason
+      : undefined);
+  const backendSelection: KernelBackendSelectionReport = {
+    requested: decision.requested,
+    attempted,
+    selected: selectedBackend,
+    reason: webgpuFailureReason === undefined ? decision.reason : 'auto-webgpu-retry-webgl2',
+    ...(fallbackReason === undefined ? {} : { fallbackReason }),
+    ...(qualityLoss === undefined ? {} : { qualityLoss }),
+  };
   const negotiateColorSpace = (requested: OutputColorSpace): OutputColorSpaceReport =>
     hostBinding?.configure !== undefined
       ? negotiateHostTargetColorSpace(hostBinding.configure, requested)
       : negotiateSurfaceColorSpace(owned, backend, surface, requested);
+  const outputColorSpaceReport = negotiateColorSpace(options.outputColorSpace ?? 'srgb');
+  // Use the configured presentation views. Format support alone cannot tell
+  // whether the owner actually requested an sRGB view of the raw surface.
+  const surfaceProfile = () => {
+    if (hostBinding?.profile !== undefined) return hostBinding.profile;
+    if (backend === 'webgl2') return 'raw-only' as const;
+    const context = surface?.getContext('webgpu') as GPUCanvasContext | null | undefined;
+    const configured = context?.getConfiguration?.();
+    if (!configured) return undefined;
+    return configured.viewFormats?.some((format) => format.endsWith('-srgb'))
+      ? ('dual-view' as const)
+      : ('raw-only' as const);
+  };
   return ok(
     wrapKernelRuntimeRenderer({
       host: owned.host,
       assets,
-      backendKind: backend === 'webgpu' ? 'webgpu' : 'wgpu-webgl2',
+      backendKind: selectedBackend,
       kernelBackendKind: owned.kernel.backendKind,
+      backendSelection,
       kernelDeviceCaps,
       ...(timingEnabled ? { consumeLastFrameTimingHandle: () => owned.takeFrameTiming?.() } : {}),
       ...(owned.captureKernelJournal === undefined
@@ -703,7 +788,8 @@ async function createCanvasKernelRenderer(
       initialWidth: dims.width,
       initialHeight: dims.height,
       ...ownedDeviceSignals(owned, options.deviceFaults?.deviceLost?.()),
-      outputColorSpaceReport: negotiateColorSpace(options.outputColorSpace ?? 'srgb'),
+      outputColorSpaceReport,
+      surfaceProfile: surfaceProfile(),
       reconfigureColorSpace: (requested) => ok(negotiateColorSpace(requested)),
       onSubmittedWorkDone: () => owned.kernel.onSubmittedWorkDone(),
       ...(backend === 'webgpu' && capturedOwnedGpuDevice !== undefined
@@ -784,12 +870,20 @@ export async function createKernelRenderer(
 ): Promise<Result<KernelRuntimeRenderer, EngineEnvironmentError>> {
   const assets = options.assets ?? new AssetRegistry();
   if (options.assets === undefined) {
-    installDefaultAssetDecoders(assets);
+    if (options.assetDecoderContributions !== undefined) {
+      installAssetDecoderContributions(assets, options.assetDecoderContributions);
+    } else {
+      const { installDefaultAssetDecoders } = await import('./asset-contributions');
+      installDefaultAssetDecoders(assets);
+    }
   }
   const dims = resolveCanvasDimensions(canvas, options.width, options.height);
 
   if (options.kernel !== undefined) {
-    return createExplicitKernelRenderer(assets, dims, { ...options, kernel: options.kernel });
+    return createExplicitKernelRenderer(canvas, assets, dims, {
+      ...options,
+      kernel: options.kernel,
+    });
   }
 
   return createCanvasKernelRenderer(canvas, assets, dims, options);

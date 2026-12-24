@@ -84,10 +84,6 @@ const uninstrumentedFiles = [
 ];
 const serialCoveragePreflights = [
   {
-    project: '@forgeax/engine-render',
-    file: 'packages/render/src/__tests__/docs-gate-green.unit.test.ts',
-  },
-  {
     project: '@forgeax/engine-runtime',
     file: 'packages/runtime/src/__tests__/surface-fixture-types.unit.test.ts',
   },
@@ -152,7 +148,19 @@ const devkitNativeScene = {
   weight: 75,
   gpuLease: true,
 };
+const animationAllocationUnitFiles = {
+  project: '@forgeax/engine-animation',
+  // Keep V8 young-generation scavenge observation in its own single-worker child
+  // so sibling worker threads do not inject minor GCs that trigger multi-pass retries.
+  files: ['packages/animation/src/__tests__/rig-allocation.integration.test.ts'],
+  splitFromReceipt:
+    '@forgeax/engine,@forgeax/engine-animation,@forgeax/engine-app,@forgeax/engine-assets-runtime,@forgeax/engine-audio,@forgeax/engine-audio-webaudio,@forgeax/engine-codec,@forgeax/engine-content',
+  weight: 20,
+  gpuLease: false,
+  exclusiveUnit: true,
+};
 const devkitNativeUnitFileSets = [
+  animationAllocationUnitFiles,
   devkitNativeWorkers,
   {
     ...devkitNativeScene,
@@ -174,6 +182,7 @@ const devkitNativeUnitFiles = devkitNativeUnitFileSets.flatMap(({ files }) => fi
 // one 15-second process/transform startup, rather than three separate startups.
 const sourceContractStartupWeight = 15;
 const isolatedCoverageFileSets = [
+  animationAllocationUnitFiles,
   {
     // Run 42758031056 crossed the original 15 s repository scan beside a
     // TypeScript compiler child. Keep the complete file instrumented and cold.
@@ -210,25 +219,13 @@ const isolatedCoverageFileSets = [
     // Run 41703381180 crossed the unchanged 30 s fractional-sharpness oracle
     // while ordinary coverage children shared its lane. Run 41959265373 also
     // crossed the unchanged 30 s near-coil case under the 16-way Modeling load.
-    // Run 46131584275 also reached 80.8 s in the 60 s wrapped-cable case.
-    // Reserve the complete isolated cable file (57.5 s) beside both sweep owners.
     project: '@forgeax/engine-modeling',
     files: [
       'packages/modeling/src/__tests__/subd-crease.unit.test.ts',
       'packages/modeling/src/__tests__/sweep.unit.test.ts',
-      'packages/modeling/src/__tests__/recipe-cable.unit.test.ts',
-      // The tube/plate march crossed its 60 s limit in a parallel coverage child.
-      'packages/modeling/src/brep/__tests__/ssi/nurbs-nurbs.unit.test.ts',
     ],
-    // The daily perf step owns the analytic hook. Full coverage instruments it
-    // beside the serial geometry cases under its original 120-second limits.
-    fullModelingFiles: [
-      'packages/modeling/src/brep/__tests__/ssi/intersect-nurbs-analytic-hook.unit.test.ts',
-      'packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts',
-      'packages/modeling/src/brep/__tests__/ssi/ssi-nurbs-analytic.unit.test.ts',
-      // The hood-linkage example overlapped the entire E1 corpus in run 46250969658.
-      'packages/modeling/src/brep/__tests__/e1/e1-corpus.unit.test.ts',
-    ],
+    // Full coverage instruments the serial motion stress test beside the sweep owners.
+    fullModelingFiles: ['packages/modeling/src/__tests__/scan-motion-bound.unit.test.ts'],
     receiptLabel: 'packages/modeling/src/__tests__/subd-crease.unit.test.ts',
     weight: 60,
     reservationWeight: 245,
@@ -263,25 +260,6 @@ const isolatedCoverageFileSets = [
     weight: 240,
   },
   {
-    // Runs 40643748921 and 40646042246 contended cold production cooking and irradiance recovery
-    // with instrumented Shader children on eight CPUs. Keep the full files and
-    // their 30 s / 5 s deadlines; this is a placement estimate, not a new timing receipt.
-    // Run 42250822849 also crossed the two direct/vertex 30 s cooking budgets
-    // beside Modeling. Keep their complete files in this same cold-producer owner.
-    project: '@forgeax/engine-render',
-    files: [
-      'packages/render/src/__tests__/mesh-builder-stock-material-inputs.integration.test.ts',
-      'packages/render/src/__tests__/planar-receiver-routing.unit.test.ts',
-    ],
-    weight: 100,
-    // Added reservations are forecasts, not timing samples of this larger owner.
-    reservationWeight: 520,
-    // Run 44402862972 also crossed the consumed-resource case's 30 s limit
-    // in this existing exclusive child with seven shader workers.
-    sourceCompilation: true,
-    packagesOnly: true,
-  },
-  {
     // The catalog checks every selection without compiling the archived Engine
     // profile. Keep the >256 MiB source identity case in its exclusive child.
     project: '@forgeax/engine-shader',
@@ -290,21 +268,14 @@ const isolatedCoverageFileSets = [
     packagesOnly: true,
     weight: 180,
   },
-  // These provisional costs charge the real runtime compiler on the four
-  // disjoint Water selections, with a separate 60 s bound for each batch.
-  ...[
-    ['dry-rgba32', 420],
-    ['dry-rgba16', 55],
-    ['waves-rgba32', 390],
-    ['waves-rgba16', 390],
-  ].map(([mode, weight]) => ({
+  {
     project: '@forgeax/engine-shader',
-    files: [`packages/shader/src/__tests__/standard-transmission-${mode}.unit.test.ts`],
+    files: ['packages/shader/src/__tests__/standard-transmission-dry-rgba32.unit.test.ts'],
     splitFromReceipt: standardOutputReceipt,
     sourceCompilation: true,
     packagesOnly: true,
-    weight,
-  })),
+    weight: 420,
+  },
   {
     // Run 45388190303 exceeded the 15 s doctor source/cook check in the
     // two-worker DevKit child. Keep the entire bootstrap suite instrumented.
@@ -558,9 +529,10 @@ export function isExclusiveCoverageGroup(group) {
 
 export function isExclusiveUnitGroup(group) {
   // Uninstrumented unit shards have no V8 coverage memory pressure; retain
-  // exclusivity only for GPU-lease, cold shader-compilation, and contract batches.
+  // exclusivity only for GPU-lease, allocation benchmarks, cold shader-compilation, and contract batches.
   return (
     group.gpuLease === true ||
+    group.exclusiveUnit === true ||
     group.sourceCompilation === true ||
     group.batch === 'source-contracts' ||
     group.batch === 'scriptable-publications'
@@ -587,7 +559,6 @@ const coverageProjectWeights = new Map([
   ['@forgeax/engine-import', 55],
   ['@forgeax/engine-input', 35],
   ['@forgeax/engine-math', 30],
-  ['@forgeax/engine-net', 55],
   ['@forgeax/engine-pack', 165],
   ['@forgeax/engine-physics-rapier2d', 15],
   ['@forgeax/engine-physics-rapier3d', 90],
@@ -773,7 +744,7 @@ function validateTypecheckOnlyOptions(options) {
 // Packages removed after the recorded Coverage receipts keep their roster slot,
 // so the chunks and timing identities of the eighty-project prefix stay stable.
 // They have no Vitest project and are dropped from every command line.
-export const retiredCoverageProjects = Object.freeze([
+const retiredEnginePackageProjects = Object.freeze([
   '@forgeax/engine-audio-webaudio',
   '@forgeax/engine-dawn-node',
   '@forgeax/engine-ddc',
@@ -786,6 +757,7 @@ export const retiredCoverageProjects = Object.freeze([
   '@forgeax/engine-intelligence-fake',
   '@forgeax/engine-interaction',
   '@forgeax/engine-naga',
+  '@forgeax/engine-net',
   '@forgeax/engine-net-websocket',
   '@forgeax/engine-npc',
   '@forgeax/engine-path',
@@ -806,6 +778,16 @@ export const retiredCoverageProjects = Object.freeze([
   '@forgeax/engine-wgpu-node',
 ]);
 
+const retiredNodeAppProjects = Object.freeze([
+  '@forgeax/water-r5-gpu-mesh-async-pontoons',
+  '@forgeax/water-r8-entry-experiment',
+]);
+
+export const retiredCoverageProjects = Object.freeze([
+  ...retiredEnginePackageProjects,
+  ...retiredNodeAppProjects,
+]);
+
 /** Roster names that still own a Vitest project. */
 export function runnableProjects(projects) {
   return projects.filter((project) => !retiredCoverageProjects.includes(project));
@@ -824,15 +806,13 @@ function packageProjectNames() {
           name !== '@forgeax/engine-render-kernel' &&
           (name === '@forgeax/engine' || name.startsWith('@forgeax/engine-')),
       ),
-    ...retiredCoverageProjects,
+    ...retiredEnginePackageProjects,
   ].sort();
 }
 
 // These registered Node app projects cook ordinary CPU assets or exercise DOM
 // controls. They consume package outputs, not prepared Engine shader profiles.
 export const packageOnlyNodeAppProjects = Object.freeze([
-  '@forgeax/water-r5-gpu-mesh-async-pontoons',
-  '@forgeax/water-r8-entry-experiment',
   '@forgeax/water-mesh-demo',
   '@forgeax/water-r8-integration-acceptance',
   'unit',
@@ -846,6 +826,7 @@ export function allProjectNames() {
     '@forgeax/hello-triangle',
     // Registered Node app projects share the primary/typecheck and coverage
     // selector. Keep the legacy eighty-project prefix on its original chunks.
+    ...retiredNodeAppProjects,
     ...packageOnlyNodeAppProjects,
   ];
 }
@@ -1044,7 +1025,7 @@ export function coverageGroups(
       files: [],
       excludes,
       gpuLease: false,
-      ...(group.every((project) => packageOnlyNodeAppProjects.includes(project))
+      ...(runnableProjects(group).every((project) => packageOnlyNodeAppProjects.includes(project))
         ? { packagesOnly: true }
         : {}),
       weight: group.reduce((total, project) => total + projectWeight(project), 0),
@@ -1058,6 +1039,7 @@ export function coverageGroups(
           weight,
           reservationWeight,
           gpuLease = false,
+          exclusiveUnit = false,
           receiptLabel,
           batch,
           batchReceiptLabel,
@@ -1075,6 +1057,7 @@ export function coverageGroups(
           weight,
           ...(reservationWeight === undefined ? {} : { reservationWeight }),
           gpuLease,
+          ...(exclusiveUnit ? { exclusiveUnit: true } : {}),
           sourceCompilation,
           ...(packagesOnly ? { packagesOnly: true } : {}),
         }),

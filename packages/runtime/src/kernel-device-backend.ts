@@ -2,6 +2,101 @@ import type { RendererOptions } from '@forgeax/engine-render';
 import { ensureKernelModuleReady } from '@forgeax/engine-render-kernel';
 import { isAndroidBrowserHost, resolveAndroidBrowserBackend } from './android-backend-policy';
 
+export type KernelRequestedBackend = 'auto' | 'webgpu' | 'webgl2';
+export type KernelDeviceBackend = 'webgpu' | 'webgl2';
+
+export interface KernelBackendDecision {
+  readonly requested: KernelRequestedBackend;
+  readonly backend: KernelDeviceBackend;
+  readonly reason: string;
+  readonly isAndroidHost: boolean;
+  /**
+   * Whether primary backend selection already probed WebGPU adapter availability:
+   * - `true`: an adapter was granted and admitted by host policy
+   * - `false`: `navigator.gpu` was absent, no adapter was granted, or host policy rejected WebGPU
+   * - `undefined`: explicit backend preference bypassed primary WebGPU probing
+   */
+  readonly webgpuAdapterProbed: boolean | undefined;
+}
+
+/**
+ * Resolves the primary browser GPU backend for a single kernel creation attempt, carrying the
+ * host policy and capability evidence so callers do not repeat backend selection.
+ */
+export async function resolveKernelDeviceBackend(options?: {
+  readonly renderBackend?: RendererOptions['renderBackend'] | undefined;
+  readonly androidBackendPolicy?: RendererOptions['androidBackendPolicy'] | undefined;
+}): Promise<KernelBackendDecision> {
+  const requested: KernelRequestedBackend = options?.renderBackend ?? 'auto';
+  const isAndroidHost = isAndroidBrowserHost();
+  if (requested === 'webgpu') {
+    return {
+      requested,
+      backend: 'webgpu',
+      reason: 'explicit-webgpu',
+      isAndroidHost,
+      webgpuAdapterProbed: undefined,
+    };
+  }
+  if (requested === 'webgl2') {
+    return {
+      requested,
+      backend: 'webgl2',
+      reason: 'explicit-webgl2',
+      isAndroidHost,
+      webgpuAdapterProbed: undefined,
+    };
+  }
+  const gpu = (
+    globalThis.navigator as { gpu?: { requestAdapter?: () => Promise<unknown> } | null } | undefined
+  )?.gpu;
+  if (gpu === undefined || gpu === null || typeof gpu.requestAdapter !== 'function') {
+    return {
+      requested,
+      backend: 'webgl2',
+      reason: 'auto-webgpu-unavailable',
+      isAndroidHost,
+      webgpuAdapterProbed: false,
+    };
+  }
+  if (isAndroidHost) {
+    const resolution = await resolveAndroidBrowserBackend({
+      policy: options?.androidBackendPolicy ?? 'permissive',
+    });
+    return resolution.backend === 'webgpu'
+      ? {
+          requested,
+          backend: 'webgpu',
+          reason: 'auto-android-webgpu',
+          isAndroidHost: true,
+          webgpuAdapterProbed: true,
+        }
+      : {
+          requested,
+          backend: 'webgl2',
+          reason: `auto-android-webgl2:${resolution.reason}`,
+          isAndroidHost: true,
+          webgpuAdapterProbed: false,
+        };
+  }
+  const adapter = await gpu.requestAdapter().catch(() => null);
+  return adapter === undefined || adapter === null
+    ? {
+        requested,
+        backend: 'webgl2',
+        reason: 'auto-webgpu-adapter-unavailable',
+        isAndroidHost: false,
+        webgpuAdapterProbed: false,
+      }
+    : {
+        requested,
+        backend: 'webgpu',
+        reason: 'auto-webgpu-adapter-available',
+        isAndroidHost: false,
+        webgpuAdapterProbed: true,
+      };
+}
+
 /**
  * The browser GPU implementation a kernel that owns its device is created on. `'auto'` takes
  * WebGPU when the host grants an adapter and, on Android, when the Android policy admits it.
@@ -9,35 +104,28 @@ import { isAndroidBrowserHost, resolveAndroidBrowserBackend } from './android-ba
 export async function selectKernelDeviceBackend(options?: {
   readonly renderBackend?: RendererOptions['renderBackend'] | undefined;
   readonly androidBackendPolicy?: RendererOptions['androidBackendPolicy'] | undefined;
-}): Promise<'webgpu' | 'webgl2'> {
-  const preference = options?.renderBackend ?? 'auto';
-  if (preference !== 'auto') return preference;
-  const gpu = (globalThis.navigator as { gpu?: { requestAdapter(): Promise<unknown> } } | undefined)
-    ?.gpu;
-  if (gpu === undefined || gpu === null) return 'webgl2';
-  if (isAndroidBrowserHost()) {
-    const resolution = await resolveAndroidBrowserBackend({
-      policy: options?.androidBackendPolicy ?? 'permissive',
-    });
-    return resolution.backend === 'webgpu' ? 'webgpu' : 'webgl2';
-  }
-  const adapter = await gpu.requestAdapter().catch(() => null);
-  return adapter === undefined || adapter === null ? 'webgl2' : 'webgpu';
+}): Promise<KernelDeviceBackend> {
+  return (await resolveKernelDeviceBackend(options)).backend;
 }
 
 /**
- * Whether a kernel that owns its device will report a WebGPU device to a `gpuDeviceObserver`:
- * its own on WebGPU, or on WebGL2 the device of its WebGPU twin, which needs an adapter on the
- * host. Android never runs a twin, because its policy may have rejected WebGPU there.
+ * Whether an already-selected WebGL2 host may run a diagnostic headless WebGPU capture twin for
+ * `gpuDeviceObserver`. Separated from primary backend selection: reuses prior selection evidence
+ * when available, never probes on Android or after a failed WebGPU attempt, and cannot promote
+ * the rendering backend.
  */
-export async function kernelReportsGpuDevice(
-  options?: Parameters<typeof selectKernelDeviceBackend>[0],
+export async function resolveWebGl2ObserverTwinAllowed(
+  decision: KernelBackendDecision,
+  actualBackend: KernelDeviceBackend,
+  webgpuAttemptFailed: boolean,
 ): Promise<boolean> {
-  if ((await selectKernelDeviceBackend(options)) === 'webgpu') return true;
-  if (isAndroidBrowserHost()) return false;
-  const gpu = (globalThis.navigator as { gpu?: { requestAdapter(): Promise<unknown> } } | undefined)
-    ?.gpu;
-  if (gpu === undefined || gpu === null) return false;
+  if (actualBackend !== 'webgl2') return false;
+  if (decision.isAndroidHost || webgpuAttemptFailed) return false;
+  if (decision.webgpuAdapterProbed !== undefined) return decision.webgpuAdapterProbed;
+  const gpu = (
+    globalThis.navigator as { gpu?: { requestAdapter?: () => Promise<unknown> } | null } | undefined
+  )?.gpu;
+  if (gpu === undefined || gpu === null || typeof gpu.requestAdapter !== 'function') return false;
   const adapter = await gpu.requestAdapter().catch(() => null);
   return adapter !== undefined && adapter !== null;
 }

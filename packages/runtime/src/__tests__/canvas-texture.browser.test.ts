@@ -1,14 +1,6 @@
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import {
-  Camera,
-  CanvasTexture,
-  createRenderPublisher,
-  Materials,
-  MeshFilter,
-  MeshRenderer,
-  renderPublicationTransfers,
-} from '@forgeax/engine-render';
+import { Camera, CanvasTexture, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import {
   buildFrameModel,
   decodeTape,
@@ -19,6 +11,7 @@ import {
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it, onTestFailed } from 'vitest';
 import { commands, page } from 'vitest/browser';

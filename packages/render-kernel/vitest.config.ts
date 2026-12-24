@@ -4,7 +4,8 @@ export default defineProject({
   test: {
     environment: 'node',
     name: '@forgeax/engine-render-kernel',
-    passWithNoTests: true,
+    include: ['src/**/*.unit.test.ts'],
+    passWithNoTests: false,
     exclude: [
       '**/node_modules/**',
       '**/dist/**',
@@ -12,6 +13,7 @@ export default defineProject({
       '**/*.browser.test.ts',
       '**/*.browser-no-webgpu.test.ts',
       '**/*.dawn.test.ts',
+      '**/*.desktop.test.ts',
     ],
     typecheck: {
       enabled: true,

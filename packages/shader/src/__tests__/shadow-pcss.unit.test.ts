@@ -133,4 +133,16 @@ describe('Directional PCSS numeric oracle', () => {
       /let kernel = select\(select\(3u, 5u, filterProfile == 3u\), 1u, filterProfile == 1u\)/,
     );
   });
+
+  it('keeps contact-safe PCSS blocker-search radius across all directional PCSS paths', () => {
+    expect(directional).toContain('let rawRadius = select(2.0, 3.0, profile == 5u);');
+    for (const rel of [
+      'kernel/pipeline-assets/lighting/ltc-planar/raw-csm-helpers.wgsl',
+      'kernel/pipeline-assets/pbr/shared/shadow-dir-point-compare.wgsl',
+      'kernel/pipeline-assets/lighting/ltc-planar/fb-calc-receiver-plane-gradient.wgsl',
+    ]) {
+      const src = readFileSync(`${shaderRoot}/${rel}`, 'utf8');
+      expect(src, rel).toContain('let raw_radius = select(2.0, 3.0, profile == 5u);');
+    }
+  });
 });

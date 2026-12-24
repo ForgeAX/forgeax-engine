@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
+import { MODELING_KERNEL_WASM_FILES } from '../../packages/modeling-kernel/scripts/verify-current.mjs';
 import {
   ENGINE_SOURCE_GIT_DEPENDENCIES,
   ENGINE_SOURCE_WASM,
@@ -75,8 +76,8 @@ try {
   await rm(archive);
   // Contributor builds carry these checked substrate inputs independently of View.
   // Source-built WASM packages restored from core-build may carry payloads in dist/ before pkg/ or wasm/ is mirrored.
-  for (const { root: owner, files } of ENGINE_SOURCE_WASM)
-    for (const file of files) {
+  for (const { package: name, root: owner, files } of ENGINE_SOURCE_WASM)
+    for (const file of name === '@forgeax/modeling-kernel' ? MODELING_KERNEL_WASM_FILES : files) {
       const destination = resolve(scratch, owner, file);
       await mkdir(dirname(destination), { recursive: true });
       const primary = resolve(root, owner, file);

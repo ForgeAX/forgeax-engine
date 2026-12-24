@@ -1,11 +1,5 @@
-import {
-  type Model,
-  model,
-  type NurbsCurve,
-  type NurbsSurface,
-  nurbs,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import { type Model, model, type Tuple3 } from '@forgeax/engine-modeling';
+import { type NurbsCurve, type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
 import type { SessionFactory } from '../case/record.ts';
 
 /**

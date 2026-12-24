@@ -1,7 +1,9 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bakeMaps, EditMesh, encodeSnapshot, type Model, model, sel, type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling';
+import { bakeMaps, type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling/bake';
+import { EditMesh, encodeSnapshot } from '@forgeax/engine-modeling/recipes';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
@@ -101,7 +103,7 @@ const TILES = [3, 2] as const;
 function tiled(g: Built, index: number, plain = false): Model {
   const copy = model();
   copy.append(g.base.snapshot());
-  const mesh = copy.editMesh;
+  copy.editSnapshot(copy.readSnapshot(), (mesh) => {
   const [col, row] = [index % TILES[0], Math.floor(index / TILES[0])];
   for (const f of mesh.faces()) {
     for (const h of mesh.faceHalves(f)) {
@@ -109,7 +111,8 @@ function tiled(g: Built, index: number, plain = false): Model {
       mesh.setCorner('uv0', h, [((uv[0] as number) + col) / TILES[0], ((uv[1] as number) + row) / TILES[1]]);
     }
   }
-  if (plain && copy.count(sel.material('louvre')) > 0) copy.assign(sel.material('louvre'), 'louvre-plain');
+});
+  if (plain && copy.count(sel.material('louvre')) > 0) copy.attributes(sel.material('louvre'), { material: 'louvre-plain' });
   return copy;
 }
 
@@ -216,7 +219,7 @@ async function mechanics(group: S6Mechanics): Promise<Mechanics> {
   const buildMs = performance.now() - t0;
   const view = model();
   view.append(built.snapshot());
-  for (const slot of used(view)) view.assign(sel.material(slot), `mech-${slot}`);
+  for (const slot of used(view)) view.attributes(sel.material(slot), { material: `mech-${slot}` });
   const pid = definePackageId('01900000-0000-7000-8000-0000000c1069');
   const generated = await generateMeshLods(exportOf(built), { ...S6_LODS, levels: S6_LODS.levels.map((level, k) => ({ ...level, mesh: AssetGuid.derive(pid, `lod/${group}/${k}`) })) });
   if (!generated.ok) throw new Error(JSON.stringify(generated.error));
@@ -291,7 +294,7 @@ describe('C-100 S6 case evidence on the real renderer (Dawn)', () => {
       const detailView = model();
       detailView.append(detail.snapshot());
       for (const channel of ['uv0', 'uv1'] as const) detailView.uv.project({ mode: 'box', scale: 1, channel });
-      if (detailView.count(sel.material('louvre')) > 0) detailView.assign(sel.material('louvre'), 'louvre-plain');
+      if (detailView.count(sel.material('louvre')) > 0) detailView.attributes(sel.material('louvre'), { material: 'louvre-plain' });
       views['V-bake-source'] = await r.render(exportOf(detailView));
       for (const g of groups) {
         const layout = uvLayoutMesh(g.base.snapshot());
@@ -358,7 +361,7 @@ describe('C-100 S6 case evidence on the real renderer (Dawn)', () => {
     for (const m of mech) bare.append(m.model.snapshot());
     const plainWheels = model();
     plainWheels.append(wheels.base.snapshot());
-    for (const slot of used(plainWheels)) plainWheels.assign(sel.material(slot), `mech-wheel-${slot}`);
+    for (const slot of used(plainWheels)) plainWheels.attributes(sel.material(slot), { material: `mech-wheel-${slot}` });
     bare.append(plainWheels.snapshot());
     const body = s6Materials({ mips: false });
     const recipes = {

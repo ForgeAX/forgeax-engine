@@ -14,7 +14,7 @@ import type { Tape } from '../protocol/types';
 
 function tape(bytes: Uint8Array): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 1 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 1 },
     bootstrap: [],
     events: [],
     blobs: [{ hash: 'complete-payload', bytes, compression: 'gzip' }],

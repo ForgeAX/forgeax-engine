@@ -10,6 +10,7 @@ export default defineConfig({
     geometry: 'src/geometry.ts',
     wasm: 'src/wasm.ts',
     'wasm-poly': 'src/wasm-poly.ts',
+    'wasm-auto': 'src/wasm-auto.ts',
   },
   external: ['@forgeax/modeling-kernel/wasm', '@forgeax/modeling-kernel/wasm/poly'],
   clean: false,

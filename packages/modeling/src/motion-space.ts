@@ -737,6 +737,8 @@ export function sweepParts(
     return invalidArgument('a positive voxel in meters', { voxel });
   }
   const out: { part: ResolvedPart; source: SweepSource }[] = [];
+  if (names.length === 0) return ok(out);
+  const snapshot = r.source.readSnapshot();
   for (const name of names) {
     const part = parts.find((p) => p.name === name);
     if (part === undefined) {
@@ -745,14 +747,18 @@ export function sweepParts(
         parts: parts.map((p) => p.name),
       });
     }
-    const mesh = r.partMesh(r.source.editMesh, part, IDENTITY);
+    const mesh = r.partMesh(snapshot, part, IDENTITY);
     const { min, max } = vertexBounds(mesh);
     const scratch = model();
-    scratch.append(encodeSnapshot(mesh));
-    // A band of two voxels covers the reach (about 1.4 voxels).
-    const sdf = scratch.voxel.fromMesh(undefined, { voxelSize: voxel / 2, band: 4 });
-    if (scratch.poisoned !== undefined) return err(scratch.poisoned);
-    out.push({ part, source: { name: part.name, closed: part.closed, sdf, box: [min, max] } });
+    try {
+      scratch.append(encodeSnapshot(mesh));
+      // A band of two voxels covers the reach (about 1.4 voxels).
+      const sdf = scratch.voxel.fromMesh(undefined, { voxelSize: voxel / 2, band: 4 });
+      if (scratch.poisoned !== undefined) return err(scratch.poisoned);
+      out.push({ part, source: { name: part.name, closed: part.closed, sdf, box: [min, max] } });
+    } finally {
+      scratch.dispose();
+    }
   }
   return ok(out);
 }

@@ -1,5 +1,5 @@
 // Player input: the same behaviour as the Node desktop route's adapter, which is
-// deleted with that route. Events arrive decoded from the host's event batch.
+// deleted with that route. Events arrive decoded from the host's event batch or mobile bridge.
 import {
   diffGamepadFrame,
   type GamepadSlotSample,
@@ -8,7 +8,7 @@ import {
 } from '@forgeax/engine-input';
 import type { BlitzDesktopInput } from '@forgeax/engine-ui-blitz';
 
-/** One decoded window event, as the `FXE1` batch carries it. */
+/** One decoded window or touch event, with pointer coordinates in physical drawing-buffer pixels. */
 export type NativeWindowInputEvent =
   | { readonly kind: 'redraw' | 'display' | 'close-requested' | 'surface-lost' | 'pointer-leave' }
   | { readonly kind: 'visibility'; readonly visible: boolean }
@@ -44,6 +44,13 @@ export type NativeWindowInputEvent =
       readonly x: number;
       readonly y: number;
       readonly button: 'left' | 'right' | 'middle';
+    }
+  | {
+      readonly kind: 'touch';
+      readonly phase: 'down' | 'move' | 'up' | 'cancel';
+      readonly pointerId: number;
+      readonly x: number;
+      readonly y: number;
     };
 
 export interface NativeUiPointer {
@@ -52,7 +59,7 @@ export interface NativeUiPointer {
     readonly pointerId: number;
     readonly x: number;
     readonly y: number;
-    readonly pointerType: 'mouse';
+    readonly pointerType: 'mouse' | 'touch' | 'pen';
   }): boolean;
   wheel?(event: { x: number; y: number; deltaX: number; deltaY: number }): boolean;
   cancel(options?: { readonly preserveFocus?: boolean }): void;
@@ -62,6 +69,7 @@ export type NativeUi = NativeUiPointer &
   Partial<Pick<BlitzDesktopInput, 'key' | 'composition' | 'focusedTextArea' | 'subscribeFocus'>>;
 
 export interface NativeInputDevices {
+  readonly touchCapable?: boolean;
   setImeArea?(area: readonly [number, number, number, number] | null): number;
   gamepads?():
     | readonly {
@@ -73,7 +81,7 @@ export interface NativeInputDevices {
 }
 
 /**
- * Input backend fed by window events. UI gets first refusal on pointer, wheel and
+ * Input backend fed by window events. UI gets first refusal on pointer, touch, wheel and
  * key events; pointer lock, IME generations and gamepad edges are tracked here.
  */
 export function createNativeInput(
@@ -105,10 +113,19 @@ export function createNativeInput(
   let wheelDelta = 0;
   let lockAllowed = false;
   let pointerLocked = false;
+  let touchMode = Boolean(devices.touchCapable);
   let imeGeneration: number | undefined;
   let previousGamepads = new Map<number, GamepadSlotSample>();
   let gamepadBaseline = true;
   const modeListeners = new Set<() => void>();
+  const notifyControlMode = () => {
+    for (const listener of modeListeners) listener();
+  };
+  const setTouchMode = (next: boolean) => {
+    if (touchMode === next) return;
+    touchMode = next;
+    notifyControlMode();
+  };
   const changeLock = (locked: boolean) => {
     if (pointerLocked === locked) return;
     const applied = setCursorGrab(locked);
@@ -116,7 +133,7 @@ export function createNativeInput(
     pointerLocked = applied;
     pointer = undefined;
     movementX = movementY = 0;
-    for (const listener of modeListeners) listener();
+    notifyControlMode();
   };
   const refreshImeArea = () => {
     const area = focused ? (ui.focusedTextArea?.() ?? null) : null;
@@ -183,6 +200,8 @@ export function createNativeInput(
     >,
     pixelRatio: number,
   ): void => {
+    setTouchMode(false);
+    const ratio = pixelRatio > 0 ? pixelRatio : 1;
     const { x, y } = event;
     const consumed =
       !pointerLocked &&
@@ -191,8 +210,8 @@ export function createNativeInput(
         phase:
           event.kind === 'pointer-move' ? 'move' : event.kind === 'pointer-down' ? 'down' : 'up',
         pointerId: 1,
-        x: x / pixelRatio,
-        y: y / pixelRatio,
+        x: x / ratio,
+        y: y / ratio,
         pointerType: 'mouse',
       });
     if (!allowed) return;
@@ -202,6 +221,21 @@ export function createNativeInput(
       movementY += y - pointer.y;
     }
     if (!pointerLocked) pointer = { x, y };
+  };
+  const acceptTouch = (
+    event: Extract<NativeWindowInputEvent, { readonly kind: 'touch' }>,
+    pixelRatio: number,
+  ): void => {
+    if (pointerLocked) changeLock(false);
+    setTouchMode(true);
+    const ratio = pixelRatio > 0 ? pixelRatio : 1;
+    ui.pointer({
+      phase: event.phase,
+      pointerId: event.pointerId,
+      x: event.x / ratio,
+      y: event.y / ratio,
+      pointerType: 'touch',
+    });
   };
   const releaseKey = (code: string) => {
     const held = codes.get(code);
@@ -263,15 +297,29 @@ export function createNativeInput(
     event: Extract<NativeWindowInputEvent, { readonly kind: 'pointer-wheel' }>,
     ratio: number,
   ) => {
+    const scale = ratio > 0 ? ratio : 1;
     const consumed =
       !pointerLocked &&
       ui.wheel?.({
-        x: event.x / ratio,
-        y: event.y / ratio,
-        deltaX: event.dx / ratio,
-        deltaY: event.dy / ratio,
+        x: event.x / scale,
+        y: event.y / scale,
+        deltaX: event.dx / scale,
+        deltaY: event.dy / scale,
       });
     if (allowed && !consumed) wheelDelta += Math.sign(event.dy);
+  };
+  const acceptIme = (
+    event: Extract<NativeWindowInputEvent, { kind: 'ime-preedit' | 'ime-commit' | 'ime-cancel' }>,
+  ) => {
+    if (imeGeneration !== event.generation) return;
+    if (event.kind === 'ime-cancel') {
+      ui.composition?.({ kind: 'cancel' });
+      return;
+    }
+    ui.composition?.({
+      kind: event.kind === 'ime-preedit' ? 'preedit' : 'commit',
+      text: event.text,
+    });
   };
   const leavePointer = () => {
     if (pointerLocked) return;
@@ -316,7 +364,7 @@ export function createNativeInput(
   refreshImeArea();
   return {
     controlMode: {
-      read: () => (pointerLocked ? 'pointer-locked' : 'pointer'),
+      read: () => (pointerLocked ? 'pointer-locked' : touchMode ? 'touch' : 'pointer'),
       subscribe(listener) {
         modeListeners.add(listener);
         return () => modeListeners.delete(listener);
@@ -335,19 +383,16 @@ export function createNativeInput(
           break;
         case 'ime-preedit':
         case 'ime-commit':
-          if (imeGeneration === event.generation)
-            ui.composition?.({
-              kind: event.kind === 'ime-preedit' ? 'preedit' : 'commit',
-              text: event.text,
-            });
-          break;
         case 'ime-cancel':
-          if (imeGeneration === event.generation) ui.composition?.({ kind: 'cancel' });
+          acceptIme(event);
           break;
         case 'pointer-move':
         case 'pointer-down':
         case 'pointer-up':
           acceptPointer(event, pixelRatio);
+          break;
+        case 'touch':
+          acceptTouch(event, pixelRatio);
           break;
         case 'pointer-relative':
           if (allowed && pointerLocked) {

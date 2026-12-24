@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { cos, sin } from '../dmath';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
+import { cutPanelLine } from '../recipes/index';
 import { sel } from '../selectors';
 import { expectContract, sharpEdges } from './contract';
 
@@ -16,7 +17,8 @@ const top = () => sel.facing('+y');
 describe('panelLine across a plane', () => {
   it('cuts a square groove into the selected faces only', () => {
     const m = slab();
-    const op = m.panelLine(
+    const op = cutPanelLine(
+      m,
       { faces: top(), point: [0, 0, 0], normal: [1, 0, 0] },
       { width: 0.02, depth: 0.01, label: 'seam' },
     );
@@ -36,7 +38,8 @@ describe('panelLine across a plane', () => {
   it('runs a closed groove around every face the plane crosses', () => {
     const m = slab();
     const sharp = sharpEdges(m.editMesh);
-    const op = m.panelLine(
+    const op = cutPanelLine(
+      m,
       { faces: sel.all(), point: [0.1, 0, 0], normal: [1, 0, 0] },
       { width: 0.01, depth: 0.004, label: 'band', material: 'gap' },
     );
@@ -52,7 +55,8 @@ describe('panelLine across a plane', () => {
   it('sinks V and U profiles without walls and keeps the rim in place', () => {
     for (const profile of ['v', 'u'] as const) {
       const m = slab();
-      const op = m.panelLine(
+      const op = cutPanelLine(
+        m,
         { faces: top(), point: [0, 0, 0], normal: [0, 0, 1] },
         { width: 0.03, depth: 0.006, profile, label: 'seam' },
       );
@@ -81,7 +85,8 @@ describe('panelLine across a plane', () => {
       radialSegments: 24,
       label: 'can',
     });
-    const op = m.panelLine(
+    const op = cutPanelLine(
+      m,
       { faces: sel.createdBy('can', 'side'), point: [0, 0, 0], normal: [0, 1, 0] },
       { width: 0.01, depth: 0.003, label: 'ring' },
     );
@@ -100,7 +105,7 @@ describe('panelLine along edges', () => {
     const m = slab([2, 1, 1]);
     const seam = top().toEdges('contained').and(sel.edges.dihedral('<', 1));
     expect(m.count(seam)).toBe(1);
-    const op = m.panelLine(seam, { width: 0.02, depth: 0.005, label: 'seam' });
+    const op = cutPanelLine(m, seam, { width: 0.02, depth: 0.005, label: 'seam' });
     expect(op.status).toBe('ok');
     expect(op.roles.groove).toBeGreaterThanOrEqual(1);
     expect(op.roles.lip).toBeGreaterThanOrEqual(2);
@@ -120,7 +125,7 @@ describe('panelLine along edges', () => {
       const m = slab([2, 1, 2]);
       const seams = top().toEdges('contained').and(sel.edges.dihedral('<', 1));
       expect(m.count(seams)).toBe(4);
-      const op = m.panelLine(seams, { width: 0.02, depth: 0.004, profile, label: 'cross' });
+      const op = cutPanelLine(m, seams, { width: 0.02, depth: 0.004, profile, label: 'cross' });
       expect(op.status).toBe('ok');
       expect(m.validate().closed).toBe(true);
       expect(m.validate().volume).toBeLessThan(0.2);
@@ -135,7 +140,7 @@ describe('panelLine along edges', () => {
         .createdBy('cover')
         .and(sel.facing('+z'))
         .and(sel.inBox([-0.016, -0.01, -1], [0.016, 0.01, 1]));
-      const op = m.panelLine(cell.boundary(), {
+      const op = cutPanelLine(m, cell.boundary(), {
         width: 0.0022,
         depth: 0.001,
         profile,
@@ -158,7 +163,8 @@ describe('panelLine failures and determinism', () => {
       [
         'model-invalid-argument',
         (m) =>
-          m.panelLine(
+          cutPanelLine(
+            m,
             { faces: top(), point: [0, 0, 0], normal: [1, 0, 0] },
             { width: 0, depth: 0.01 },
           ),
@@ -166,7 +172,8 @@ describe('panelLine failures and determinism', () => {
       [
         'model-invalid-argument',
         (m) =>
-          m.panelLine(
+          cutPanelLine(
+            m,
             { faces: top(), point: [0, 0, 0], normal: [1, 0, 0] },
             { width: 0.01, depth: -1 },
           ),
@@ -174,7 +181,8 @@ describe('panelLine failures and determinism', () => {
       [
         'model-invalid-argument',
         (m) =>
-          m.panelLine(
+          cutPanelLine(
+            m,
             { faces: top(), point: [0, 0, 0], normal: [1, 0, 0] },
             { width: 0.01, depth: 0.01, profile: 'w' as never },
           ),
@@ -182,7 +190,8 @@ describe('panelLine failures and determinism', () => {
       [
         'model-invalid-argument',
         (m) =>
-          m.panelLine(
+          cutPanelLine(
+            m,
             { faces: top(), point: [0, 0, 0], normal: [0, 0, 0] },
             { width: 0.01, depth: 0.01 },
           ),
@@ -190,7 +199,8 @@ describe('panelLine failures and determinism', () => {
       [
         'model-op-no-effect',
         (m) =>
-          m.panelLine(
+          cutPanelLine(
+            m,
             { faces: top(), point: [5, 0, 0], normal: [1, 0, 0] },
             { width: 0.01, depth: 0.01 },
           ),
@@ -198,7 +208,8 @@ describe('panelLine failures and determinism', () => {
       [
         'model-selection-empty',
         (m) =>
-          m.panelLine(
+          cutPanelLine(
+            m,
             { faces: sel.tag('none'), point: [0, 0, 0], normal: [1, 0, 0] },
             { width: 0.01, depth: 0.01 },
           ),
@@ -211,18 +222,19 @@ describe('panelLine failures and determinism', () => {
     }
     const open = model();
     open.plane({ width: 1, height: 1, widthSegments: 2 });
-    open.panelLine(sel.edges.meshBoundary(), { width: 0.01, depth: 0.01 });
+    cutPanelLine(open, sel.edges.meshBoundary(), { width: 0.01, depth: 0.01 });
     expect(open.poisoned?.code).toBe('model-precondition');
   });
 
   it('is deterministic', () => {
     const build = () => {
       const m = slab([2, 1, 2]);
-      m.panelLine(
+      cutPanelLine(
+        m,
         { faces: sel.all(), point: [0.13, 0, 0], normal: [1, 0, 0.2] },
         { width: 0.01, depth: 0.003, profile: 'u' },
       );
-      m.panelLine(top().toEdges('contained').and(sel.edges.dihedral('<', 1)), {
+      cutPanelLine(m, top().toEdges('contained').and(sel.edges.dihedral('<', 1)), {
         width: 0.012,
         depth: 0.002,
         profile: 'v',

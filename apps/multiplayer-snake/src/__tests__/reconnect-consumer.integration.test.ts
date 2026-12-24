@@ -1,8 +1,8 @@
-import type { NetEndpoint, SessionId } from '@forgeax/engine-net';
-import { createSessionId, NetSession as NetSessionClass } from '@forgeax/engine-net';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { installKeyboardInput } from '../client';
+import { SnakeClientSession } from '../shared/session';
+import type { SnakeSocket } from '../shared/transport';
 
 interface TestKeyboardTarget {
   readonly addEventListener: (name: string, listener: (event: KeyboardEvent) => void) => void;
@@ -23,33 +23,27 @@ function keyboardTarget(): TestKeyboardTarget {
   return target;
 }
 
-function sessionId(value: number): SessionId {
-  const result = createSessionId(value);
-  if (!result.ok) throw result.error;
-  return result.value;
-}
-
-function idleEndpoint(): NetEndpoint {
+function idleSocket(): SnakeSocket {
   return {
     poll: () => [],
     send: () => ok(undefined),
-    disconnect: () => ok(undefined),
-    close: () => ok(undefined),
+    close: () => {},
   };
 }
 
 describe('Snake reconnect consumer contract', () => {
-  it('does not deliver commands while the public session is recovering or resyncing', () => {
+  it('does not deliver commands while the session is recovering or resyncing', () => {
     const sent: Uint8Array[] = [];
     const target = keyboardTarget();
-    const endpoint: NetEndpoint = {
-      ...idleEndpoint(),
-      send: (_peerId: never, data: Uint8Array) => {
+    const socket: SnakeSocket = {
+      ...idleSocket(),
+      send: (data: Uint8Array) => {
         sent.push(data);
         return ok(undefined);
       },
     };
-    const session = new NetSessionClass({ endpoint, sessionId: sessionId(40), maxRawMessages: 8 });
+    const session = new SnakeClientSession({ socket, sessionId: 40 });
+    sent.length = 0; // ignore initial session-open control packet
     const disposeKeyboard = installKeyboardInput(
       session,
       target as unknown as Pick<Window, 'addEventListener' | 'removeEventListener'>,
@@ -62,15 +56,14 @@ describe('Snake reconnect consumer contract', () => {
     session.dispose();
   });
 
-  it('uses one SessionId and accepted baseline before interaction, then disposes cleanly', () => {
-    const session = new NetSessionClass({
-      endpoint: idleEndpoint(),
-      sessionId: sessionId(41),
-      maxRawMessages: 8,
+  it('uses one sessionId and accepted baseline before interaction, then disposes cleanly', () => {
+    const session = new SnakeClientSession({
+      socket: idleSocket(),
+      sessionId: 41,
     });
     const before = session.getRecoverySnapshot();
 
-    expect(before.sessionId).toBe(sessionId(41));
+    expect(before.sessionId).toBe(41);
     expect(before.state.kind).toBe('resyncing');
     expect(before.ownedResources).toEqual({
       pendingConnects: 0,
@@ -78,7 +71,7 @@ describe('Snake reconnect consumer contract', () => {
       ledgers: 0,
       callbacks: 0,
     });
-    expect(session.sendRaw(1 as never, new Uint8Array([1]))).toMatchObject({
+    expect(session.sendToAuthority(41, new Uint8Array([1]))).toMatchObject({
       ok: false,
       error: { code: 'recovery-rejected' },
     });
@@ -105,10 +98,9 @@ describe('Snake reconnect consumer contract', () => {
       'acknowledgedSequence',
       'ownedResources',
     ] as const;
-    const session = new NetSessionClass({
-      endpoint: idleEndpoint(),
-      sessionId: sessionId(42),
-      maxRawMessages: 8,
+    const session = new SnakeClientSession({
+      socket: idleSocket(),
+      sessionId: 42,
     });
     const snapshot = session.getRecoverySnapshot();
 

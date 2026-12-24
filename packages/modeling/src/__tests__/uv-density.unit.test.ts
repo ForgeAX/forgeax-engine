@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { runComputeJob } from '../compute/job';
+import { tsUvBackend } from '../compute/uv-backend';
 import { measureUv, partList } from '../compute/uv-ts';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
@@ -28,9 +30,9 @@ function parts(): Model {
       center: [i * 2.5, 0, 0],
       label: `b${i}`,
     });
-    if (tag !== undefined) m.tag(sel.createdBy(`b${i}`), tag);
+    if (tag !== undefined) m.attributes(sel.createdBy(`b${i}`), { tag: tag });
   }
-  m.markSharp(sel.edges.dihedral('>', 30));
+  m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
   m.uv.unwrap({ seams: 'sharp' });
   return m;
 }
@@ -174,6 +176,31 @@ describe('uv.pack density parts (BK53)', () => {
     expect(m.poisoned?.code).toBe('model-invalid-argument');
   });
 
+  it('rejects density overrides on an unnormalized pack job at the input boundary', () => {
+    const m = parts();
+    try {
+      const result = runComputeJob(
+        {
+          kind: 'uv.pack',
+          inputs: [m.snapshot()],
+          params: {
+            resolution: 512,
+            padding: 4,
+            rotate: true,
+            normalize: false,
+            density: { tolerance: 0, parts: [['hero', 2]] },
+          },
+        },
+        tsUvBackend,
+      );
+      if (result.ok) throw new Error('density overrides require normalized islands');
+      expect(result.error.code).toBe('model-invalid-argument');
+      expect(result.error.detail).toMatchObject({ normalize: false, parts: [['hero', 2]] });
+    } finally {
+      m.dispose();
+    }
+  });
+
   it('warns about a part no face carries and about islands spanning two parts', () => {
     const m = parts();
     const report = pack(m, { parts: { hero: 2, ghost: 3 } });
@@ -182,8 +209,8 @@ describe('uv.pack density parts (BK53)', () => {
     // A planar projection joins the faces of a box into one island: two tags share it.
     const mixed = model();
     mixed.box({ size: [1, 1, 1] });
-    mixed.tag(sel.facing('+y'), 'hidden');
-    mixed.tag(sel.facing('-y'), 'hero');
+    mixed.attributes(sel.facing('+y'), { tag: 'hidden' });
+    mixed.attributes(sel.facing('-y'), { tag: 'hero' });
     mixed.uv.project({ mode: 'planar', axis: 'y', scale: 1 });
     const r2 = pack(mixed, { parts: { hero: 2, hidden: 0.5 } });
     expect(warnings(r2).some((w) => /several density parts/.test(w))).toBe(true);

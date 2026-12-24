@@ -12,25 +12,15 @@ import {
 import {
   defineResource,
   defineSystem,
-  type EntityHandle,
   FixedTime,
   FixedUpdate,
   World,
   worldPlugin,
 } from '@forgeax/engine-ecs';
-import {
-  createAuthorityCoordinator,
-  isTerminalNetSessionState,
-  type NetEndpoint,
-  NetSessionResource,
-  netPlugin,
-  type SessionId,
-} from '@forgeax/engine-net';
-import { listenWebSocketEndpoint } from '@forgeax/engine-net/websocket/node';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
+import { err, ok } from '@forgeax/engine-types';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { snakeHostRoot } from './host';
-import type { Direction } from './shared/commands';
 import {
   decodeCommand,
   processCommands,
@@ -38,35 +28,24 @@ import {
   processReadyCommands,
 } from './shared/commands';
 import {
-  ControlledBy,
-  Food,
-  GridPosition,
-  Networked,
-  PendingDirection,
-  Snake,
-  SnakeBody,
-  SnakeSegment,
-  SnakeSession,
-  snakeProfile,
-} from './shared/components';
+  isTerminalSnakeSessionState,
+  SnakeSyncError,
+  snapshotSnakeGameState,
+} from './shared/protocol';
 import { SNAKE_MOVE_INTERVAL_SECONDS, type SnakeGameState, tickSimulation } from './shared/rules';
+import { SnakeAuthorityHub, SnakeAuthorityResource } from './shared/session';
+import type { SnakeServerEvent, SnakeServerTransport } from './shared/transport';
 
-const resource2 = defineResource<SnakeGameState>('snake-game');
+const SnakeGameResource = defineResource<SnakeGameState>('snake-game');
 
 export interface SnakeServer {
   readonly world: World;
   readonly game: SnakeGameState;
+  readonly authority: SnakeAuthorityHub;
   readonly pluginContext: Context;
   readonly host: BackendHost;
   readonly hostTransport: HostTransportServer;
   readonly activationReports: readonly HostActivationReport[];
-}
-
-const directionValue: Record<Direction, number> = { up: 0, right: 1, down: 2, left: 3 };
-
-interface SnakeEntities {
-  readonly snake: EntityHandle;
-  segments: EntityHandle[];
 }
 
 /** The server plugin owns the simulation clock and its reversible timer. */
@@ -95,112 +74,179 @@ function initialSnakeCells(index: number) {
   ];
 }
 
-/**
- * Materialize the plain deterministic game state into the replicated ECS
- * surface. The coordinator assigns network ids from these stable handles;
- * segment references therefore get remapped correctly on every replica.
- */
-function projectGameState(
-  world: World,
-  game: SnakeGameState,
-  bySession: Map<SessionId, SnakeEntities>,
-  foodRef: { entity?: EntityHandle },
-): void {
-  if (foodRef.entity === undefined) {
-    foodRef.entity = world
-      .spawn(
-        { component: Networked, data: { enabled: true } },
-        { component: Food, data: { enabled: true } },
-        { component: GridPosition, data: game.food },
-      )
-      .unwrap();
-  } else world.set(foodRef.entity, GridPosition, { x: game.food.x, y: game.food.y }).unwrap();
+function toBytes(data: unknown): Uint8Array | undefined {
+  if (data instanceof Uint8Array)
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data))
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return undefined;
+}
 
-  const liveSessions = new Set([...game.snakes.keys()].map((value) => value as SessionId));
-  for (const [sessionId, entities] of [...bySession]) {
-    const snake = game.snakes.get(sessionId);
-    if (snake === undefined || snake.cells.length === 0) {
-      for (const segment of entities.segments) world.despawn(segment).unwrap();
-      world.despawn(entities.snake).unwrap();
-      bySession.delete(sessionId);
-    }
-  }
+/** Ordinary ws WebSocketServer wrapped as a bounded SnakeServerTransport. */
+export async function listenSnakeWebSocketServer(
+  port: number,
+  options: { readonly host?: string; readonly maxPeers?: number } = {},
+): Promise<{ readonly transport: SnakeServerTransport; readonly port: number }> {
+  const host = options.host ?? '127.0.0.1';
+  const maxQueuedEvents = 512;
+  const maxQueuedBytes = 4 * 1024 * 1024;
+  const wsServer = new WebSocketServer({ host, port, perMessageDeflate: false });
+  await new Promise<void>((resolve, reject) => {
+    const onListening = () => {
+      wsServer.off('error', onError);
+      resolve();
+    };
+    const onError = (cause: Error) => {
+      wsServer.off('listening', onListening);
+      reject(cause);
+    };
+    wsServer.once('listening', onListening);
+    wsServer.once('error', onError);
+  });
 
-  for (const [playerId, snake] of game.snakes) {
-    if (snake.cells.length === 0) continue;
-    const sessionId = playerId as SessionId;
-    const head = snake.cells[0] ?? { x: 0, y: 0 };
-    let entities = bySession.get(sessionId);
-    if (entities === undefined) {
-      const created = world
-        .spawn(
-          { component: Networked, data: { enabled: true } },
-          {
-            component: Snake,
-            data: {
-              direction: directionValue[snake.direction],
-              score: snake.score,
-              playerNetworkId: Number(sessionId),
-            },
-          },
-          { component: GridPosition, data: head },
-          { component: SnakeBody, data: { segments: [] } },
-          { component: ControlledBy, data: { sessionId: Number(sessionId) } },
-          { component: PendingDirection, data: { value: directionValue[snake.direction] } },
-        )
-        .unwrap();
-      entities = { snake: created, segments: [] };
-      bySession.set(sessionId, entities);
+  const address = wsServer.address();
+  const boundPort = address && typeof address !== 'string' ? address.port : port;
+  const sockets = new Map<number, WebSocket>();
+  const events: SnakeServerEvent[] = [];
+  let queuedBytes = 0;
+  let nextConnectionId = 1;
+  let closed = false;
+
+  wsServer.on('connection', (socket) => {
+    if (closed) {
+      socket.close();
+      return;
     }
-    world
-      .set(entities.snake, Snake, {
-        direction: directionValue[snake.direction],
-        score: snake.score,
-        playerNetworkId: Number(sessionId),
-      })
-      .unwrap();
-    world.set(entities.snake, GridPosition, { x: head.x, y: head.y }).unwrap();
-    world
-      .set(entities.snake, PendingDirection, { value: directionValue[snake.direction] })
-      .unwrap();
-    while (entities.segments.length > snake.cells.length - 1) {
-      const segment = entities.segments.pop();
-      if (segment !== undefined) world.despawn(segment).unwrap();
-    }
-    while (entities.segments.length < snake.cells.length - 1) {
-      entities.segments.push(
-        world
-          .spawn(
-            { component: Networked, data: { enabled: true } },
-            {
-              component: SnakeSegment,
-              data: { playerNetworkId: Number(sessionId), order: entities.segments.length + 1 },
-            },
-            { component: GridPosition, data: { x: 0, y: 0 } },
-          )
-          .unwrap(),
-      );
-    }
-    for (const [index, segment] of entities.segments.entries()) {
-      const cell = snake.cells[index + 1] ?? { x: 0, y: 0 };
-      world.set(segment, GridPosition, { x: cell.x, y: cell.y }).unwrap();
-    }
-    world.set(entities.snake, SnakeBody, { segments: entities.segments }).unwrap();
-  }
-  // The set above is authoritative; this guard documents that disconnected
-  // peers never retain a projected entity even when no simulation tick ran.
-  for (const sessionId of bySession.keys())
-    if (!liveSessions.has(sessionId)) bySession.delete(sessionId);
+    const connectionId = nextConnectionId++;
+    sockets.set(connectionId, socket);
+    events.push({ kind: 'peer-connected', connectionId });
+
+    const drop = () => {
+      if (!sockets.delete(connectionId)) return;
+      events.push({ kind: 'peer-disconnected', connectionId });
+    };
+
+    socket.on('message', (data, isBinary) => {
+      if (closed || !sockets.has(connectionId)) return;
+      if (!isBinary) {
+        socket.close(1003, 'binary frames required');
+        drop();
+        return;
+      }
+      const bytes = toBytes(data);
+      if (bytes === undefined) {
+        socket.close(1003, 'invalid frame');
+        drop();
+        return;
+      }
+      if (events.length >= maxQueuedEvents || queuedBytes + bytes.byteLength > maxQueuedBytes) {
+        socket.close(1008, 'inbound queue limit exceeded');
+        drop();
+        return;
+      }
+      queuedBytes += bytes.byteLength;
+      events.push({ kind: 'message', connectionId, data: new Uint8Array(bytes) });
+    });
+    socket.on('close', drop);
+    socket.on('error', () => {
+      drop();
+      try {
+        socket.terminate();
+      } catch {
+        // Ignore already closed socket.
+      }
+    });
+  });
+
+  const transport: SnakeServerTransport = {
+    poll() {
+      queuedBytes = 0;
+      return events.splice(0);
+    },
+    send(connectionId, data) {
+      if (closed) {
+        return err(
+          new SnakeSyncError({
+            code: 'already-closed',
+            expected: 'an open server transport',
+            hint: 'server transport is closed',
+          }),
+        );
+      }
+      const socket = sockets.get(connectionId);
+      if (socket === undefined || socket.readyState !== 1) {
+        return err(
+          new SnakeSyncError({
+            code: 'connection-closed',
+            expected: 'an open client socket',
+            hint: `connection ${connectionId} is not open`,
+          }),
+        );
+      }
+      try {
+        socket.send(data, { binary: true });
+        return ok(undefined);
+      } catch (cause) {
+        return err(
+          new SnakeSyncError({
+            code: 'send-failed',
+            expected: 'writable client socket',
+            hint: cause instanceof Error ? cause.message : String(cause),
+          }),
+        );
+      }
+    },
+    disconnect(connectionId) {
+      const socket = sockets.get(connectionId);
+      if (socket === undefined) return;
+      sockets.delete(connectionId);
+      try {
+        socket.close(1000, 'disconnected by authority');
+      } catch {
+        // Ignore close error on broken socket.
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const socket of sockets.values()) {
+        try {
+          socket.close(1000, 'server shutting down');
+        } catch {
+          // Ignore close error.
+        }
+      }
+      sockets.clear();
+      events.length = 0;
+      queuedBytes = 0;
+      try {
+        wsServer.close();
+      } catch {
+        // Listener may already be closed.
+      }
+    },
+  };
+
+  return { transport, port: boundPort };
 }
 
 interface SnakeServerState {
   game?: SnakeGameState;
   world?: World;
+  authority?: SnakeAuthorityHub;
 }
 
-async function configureSnakeServer(world: World): Promise<SnakeGameState> {
-  const session = world.getResource(NetSessionResource);
-  session.attachAuthority(createAuthorityCoordinator(world, snakeProfile));
+function configureSnakeServer(
+  world: World,
+  transport: SnakeServerTransport,
+): { readonly game: SnakeGameState; readonly authority: SnakeAuthorityHub } {
+  const authority = new SnakeAuthorityHub(transport, {
+    maxPeers: 4,
+    maxPendingPackets: 32,
+    ackRetryIntervalMs: 250,
+    maxAckRetries: 6,
+  });
   const game: SnakeGameState = {
     tick: 0,
     started: false,
@@ -215,73 +261,59 @@ async function configureSnakeServer(world: World): Promise<SnakeGameState> {
     movementAccumulatorSeconds: SNAKE_MOVE_INTERVAL_SECONDS,
     movementIntervalSeconds: SNAKE_MOVE_INTERVAL_SECONDS,
   };
-  world.insertResource(resource2, game);
-  const sessionEntity = world
-    .spawn(
-      { component: Networked, data: { enabled: true } },
-      {
-        component: SnakeSession,
-        data: {
-          started: false,
-          gameplayTick: 0,
-          startedAtGameplayTick: 0,
-          lastDirectionCommandPlayerNetworkId: 0,
-          lastDirectionCommandGameplayTick: 0,
-        },
-      },
-    )
-    .unwrap();
-  const projected = new Map<SessionId, SnakeEntities>();
+  world.insertResource(SnakeAuthorityResource, authority);
+  world.insertResource(SnakeGameResource, game);
   const readySessions = new Set<number>();
-  const foodRef: { entity?: EntityHandle } = {};
-  projectGameState(world, game, projected, foodRef);
-  const systemToken1 = defineSystem({
+
+  const fixedTickSystem = defineSystem({
     name: 'snake-fixed-tick',
     queries: [],
     fn: (world) => {
-      const activeSession = world.getResource(NetSessionResource);
-      const activeGame = world.getResource(resource2);
+      const hub = world.getResource(SnakeAuthorityResource);
+      const activeGame = world.getResource(SnakeGameResource);
       const fixedDeltaSeconds = world.getResource(FixedTime).delta;
-      const recoverySnapshot = activeSession.getRecoverySnapshot();
-      if (isTerminalNetSessionState(recoverySnapshot.state)) return;
+      if (isTerminalSnakeSessionState(hub.getRecoverySnapshot().state)) return;
+
+      hub.receiveEvents();
       const wasStarted = activeGame.started;
-      const rawMessages = activeSession.drainRawMessages();
-      const sessionIds = activeSession.getSessionSnapshot().sessionIds;
-      const connectedSessions = new Set(sessionIds.map(Number));
-      const commandMessages = rawMessages.map((message) => ({
-        sessionId: Number(message.sessionId),
-        data: message.data,
-      }));
-      for (const sessionId of [...readySessions])
+      const commandMessages = hub.drainCommands();
+      const connectedSessions = new Set(hub.getSessionIds());
+
+      for (const sessionId of [...readySessions]) {
         if (!connectedSessions.has(sessionId)) readySessions.delete(sessionId);
+      }
+
       const joined = new Set(activeGame.snakes.keys());
       for (const sessionId of processJoinCommands(commandMessages, connectedSessions))
         joined.add(sessionId);
       for (const sessionId of processReadyCommands(commandMessages, connectedSessions))
         readySessions.add(sessionId);
-      for (const sessionId of [...joined])
+      for (const sessionId of [...joined]) {
         if (!connectedSessions.has(sessionId)) joined.delete(sessionId);
-      for (const sessionId of [...activeGame.snakes.keys()])
+      }
+      for (const sessionId of [...activeGame.snakes.keys()]) {
         if (!joined.has(sessionId)) activeGame.snakes.delete(sessionId);
+      }
+
       for (const sessionId of joined) {
         if (activeGame.snakes.has(sessionId)) continue;
         if (activeGame.snakes.size >= activeGame.maxPeers) continue;
         activeGame.snakes.set(sessionId, {
           sessionId,
+          incarnationId: activeGame.nextId++,
           direction: 'right',
           score: 0,
           cells: initialSnakeCells(activeGame.snakes.size),
           respawnAt: null,
         });
-        activeSession.requestFullBaselineForSession(sessionId as SessionId);
+        hub.requestBaselineForSession(sessionId);
       }
-      // Admission is complete only after both peers have a projected snake.
-      // This keeps the replicated waiting state observable until the second
-      // peer has actually been accepted and baselined.
+
       if (!activeGame.started && readySessions.size >= 2) {
         activeGame.started = true;
         activeGame.startedAtGameplayTick = activeGame.gameplayTick ?? 0;
       }
+
       const directions = new Map(
         [...activeGame.snakes.values()].map((snake) => [snake.sessionId, snake.direction]),
       );
@@ -296,25 +328,18 @@ async function configureSnakeServer(world: World): Promise<SnakeGameState> {
         activeGame.lastDirectionCommandPlayerNetworkId = sessionId;
         activeGame.lastDirectionCommandGameplayTick = activeGame.gameplayTick ?? 0;
       }
+
       if (wasStarted) tickSimulation(activeGame, fixedDeltaSeconds);
-      world
-        .set(sessionEntity, SnakeSession, {
-          started: activeGame.started ?? false,
-          gameplayTick: activeGame.gameplayTick ?? 0,
-          startedAtGameplayTick: activeGame.startedAtGameplayTick ?? 0,
-          lastDirectionCommandPlayerNetworkId: activeGame.lastDirectionCommandPlayerNetworkId ?? 0,
-          lastDirectionCommandGameplayTick: activeGame.lastDirectionCommandGameplayTick ?? 0,
-        })
-        .unwrap();
-      projectGameState(world, activeGame, projected, foodRef);
+      hub.publish(snapshotSnakeGameState(activeGame));
     },
   });
-  world.addSystem(FixedUpdate, systemToken1);
-  return game;
+
+  world.addSystem(FixedUpdate, fixedTickSystem);
+  return { game, authority };
 }
 
 function snakeServerPlugin(
-  endpoint: NetEndpoint,
+  transport: SnakeServerTransport,
   state: SnakeServerState,
   withClock: boolean,
 ): Plugin {
@@ -323,9 +348,16 @@ function snakeServerPlugin(
     async apply(ctx) {
       const world = new World();
       await ctx.plugin(worldPlugin(world));
-      await ctx.plugin(netPlugin({ endpoint }));
+      const { game, authority } = configureSnakeServer(world, transport);
       state.world = world;
-      state.game = await configureSnakeServer(world);
+      state.game = game;
+      state.authority = authority;
+      ctx.effect(
+        () => () => {
+          authority.dispose();
+        },
+        'snake/authority-hub',
+      );
       if (withClock) await ctx.plugin(snakeSimulationClockPlugin());
     },
   };
@@ -362,23 +394,8 @@ function snakeHostSocketPlugin(
   };
 }
 
-/** Keep the gameplay endpoint inside the backend Host Fiber lifetime. */
-function snakeEndpointLifecyclePlugin(endpoint: NetEndpoint): Plugin {
-  return {
-    name: 'snake:net-endpoint-lifecycle',
-    apply(ctx) {
-      ctx.effect(
-        () => () => {
-          endpoint.close();
-        },
-        'snake/net-endpoint',
-      );
-    },
-  };
-}
-
 export async function createServerWorld(
-  endpoint: NetEndpoint,
+  transport: SnakeServerTransport,
   options: {
     readonly withClock?: boolean;
     readonly hostTransport?: HostTransportServer;
@@ -393,8 +410,7 @@ export async function createServerWorld(
     assembly: createHostAssembly({ root: options.root ?? snakeHostRoot() }),
     transport: hostTransport,
     startupPlugins: [
-      snakeServerPlugin(endpoint, state, options.withClock ?? false),
-      snakeEndpointLifecyclePlugin(endpoint),
+      snakeServerPlugin(transport, state, options.withClock ?? false),
       ...(options.hostSocketServer === undefined
         ? []
         : [snakeHostSocketPlugin(options.hostSocketServer, hostTransport)]),
@@ -403,11 +419,12 @@ export async function createServerWorld(
       activationReports.push(report);
     },
   });
-  if (state.world === undefined || state.game === undefined)
-    throw new Error('snake: server plugin did not publish its World and game state');
+  if (state.world === undefined || state.game === undefined || state.authority === undefined)
+    throw new Error('snake: server plugin did not publish its World, game state, and authority');
   return {
     world: state.world,
     game: state.game,
+    authority: state.authority,
     pluginContext: host.context,
     host,
     hostTransport,
@@ -434,27 +451,29 @@ export async function startServer(
     hostSocketServer.once('listening', onListening);
     hostSocketServer.once('error', onError);
   });
-  const listened = await listenWebSocketEndpoint({ port, maxPeers: 4 });
-  if (!listened.ok) {
+  let listened: { readonly transport: SnakeServerTransport; readonly port: number };
+  try {
+    listened = await listenSnakeWebSocketServer(port, { maxPeers: 4 });
+  } catch (error) {
     await new Promise<void>((resolve) => hostSocketServer.close(() => resolve()));
-    throw listened.error;
+    throw error;
   }
   let server: SnakeServer;
   try {
-    server = await createServerWorld(listened.value, {
+    server = await createServerWorld(listened.transport, {
       withClock,
       hostTransport,
       hostSocketServer,
     });
   } catch (error) {
-    listened.value.close();
+    listened.transport.close();
     hostSocketServer.close();
     hostTransport.close('snake backend startup failed');
     throw error;
   }
   return {
     ...server,
-    port,
+    port: listened.port,
     hostPort,
     close: () => server.host.dispose(),
   };

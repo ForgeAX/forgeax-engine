@@ -1,4 +1,4 @@
-import type { BakeSlot } from '@forgeax/engine-modeling';
+import type { BakeSlot } from '@forgeax/engine-modeling/bake';
 
 /** Physically based values of the eight bake classes (linear color): orange paint over gunmetal. */
 export const PBR: Record<string, { color: [number, number, number]; metallic: number; roughness: number; emissive?: [number, number, number]; ei?: number }> = {

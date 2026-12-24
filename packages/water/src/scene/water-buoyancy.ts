@@ -1,687 +1,540 @@
+// Overlap-gated ECS buoyancy schedule aligned with UE 5.8 BuoyancyComponent & BuoyancySubsystem.
 import {
-  beginScheduleWork,
   defineSystem,
   Entity,
   type EntityHandle,
   FixedTime,
   FixedUpdate,
-  hasScheduleRunObservers,
-  registerScheduleWork,
   type SchemaOf,
   type ShapeOf,
   Time,
   type World,
 } from '@forgeax/engine-ecs';
+import { readEntityComponentEpoch } from '@forgeax/engine-ecs/projection';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
-import type {
-  PhysicsBodyDynamics,
-  PhysicsSolverParticipant,
-  PhysicsWorld,
-} from '@forgeax/engine-physics';
 import {
+  type PhysicsBodyDynamics,
   PhysicsSimulation,
   PhysicsSync,
+  type PhysicsWorld,
   PhysicsWorldResource,
   PhysicsWritebackPhase,
+  RigidBody,
 } from '@forgeax/engine-physics';
 import { ChildOf, GlobalTransform, Transform, WaterPontoonSet } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
-  decodeWaterSolverOutput,
-  encodeWaterSolverSnapshot,
-  rotateWaterVector,
   stepWaterBuoyancy,
-  type Vec3,
-  WATER_BUOYANCY_DEFAULTS,
-  WATER_BUOYANCY_RESOURCE,
-  type WaterAsyncOutputSelection,
-  WaterAsyncOutputTimeline,
-  type WaterBodySnapshot,
+  transformAnchoredWaterPoint,
   WaterBuoyancyCoefficientCache,
   type WaterBuoyancyError,
   type WaterBuoyancyFailure,
-  type WaterBuoyancySettings,
-  type WaterBuoyancyState,
+  type WaterBuoyancyForceEvent,
   type WaterBuoyancyStep,
   type WaterPontoon,
   type WaterSplashWakeEvent,
-  type WaterSystem,
+} from '../buoyancy.js';
+import {
+  requireWaterValue,
+  type Vec3,
+  WATER_BUOYANCY_RESOURCE,
+  type WaterBodySnapshot,
+  WaterBuoyancy,
+  WaterBuoyancyCompletion,
+  type WaterBuoyancyState,
   type WaterWaveSetAsset,
-  waterSolverBodySnapshot,
-} from '../index.js';
-import { requireWaterValue } from '../internal.js';
-import { WaterBuoyancy, WaterBuoyancyCompletion } from './water-system-order.js';
+} from '../contracts.js';
+import { vecAdd } from '../mesh-transforms.js';
+import type { WaterSystem } from '../system.js';
 
-const WATER_BUOYANCY_PROFILE_WORK = [
-  'water/buoyancy/body-dynamics',
-  'water/buoyancy/signature-match',
-  'water/buoyancy/sensor-overlaps',
-  'water/buoyancy/pontoon-resolution',
-  'water/buoyancy/ocean-query-preparation',
-  'water/buoyancy/spline-sample',
-  'water/buoyancy/candidate-query',
-  'water/buoyancy/worker-snapshot',
-  'water/buoyancy/worker-submit',
-  'water/zone/ground-snapshot-copy',
-  'water/query/terrain-routing',
-  'water/query/terrain-sample',
-  'water/query/wave-preparation',
-  'water/query/spline-evaluation',
-  'water/query/wave-evaluation',
-  'water/query/residual-evaluation',
-] as const;
+type PontoonComponentData = ShapeOf<SchemaOf<typeof WaterPontoonSet>>;
 
-const invalid = (detail: WaterBuoyancyError['detail']): WaterBuoyancyFailure => ({
-  code: 'buoyancy-config-invalid',
-  expected:
-    'WaterPontoonSet configurationVersion 1 with one exclusive, live root-relative anchor authority',
-  hint: 'repair the saved pontoon configuration or socket hierarchy',
-  detail,
-});
-const point = (values: ArrayLike<number>, index: number): Vec3 => [
-  values[index * 3] as number,
-  values[index * 3 + 1] as number,
-  values[index * 3 + 2] as number,
-];
-
-function configurationKeys(c: ShapeOf<SchemaOf<typeof WaterPontoonSet>>, asyncEnabled: boolean) {
-  const geometryKey = JSON.stringify([
-    c.configurationVersion,
-    c.anchorMode,
-    Array.from(c.radiiM),
-    Array.from(c.anchorsM),
-    Array.from(c.socketEntities),
-    c.centerPontoonsOnCOM,
-  ]);
-  return {
-    geometryKey,
-    signature: JSON.stringify([
-      geometryKey,
-      c.enabled,
-      c.useAsyncPath,
-      asyncEnabled,
-      Array.from(c.enabledPontoons),
-      ...Object.keys(WATER_BUOYANCY_DEFAULTS).map(
-        (key) => c[key as keyof typeof WATER_BUOYANCY_DEFAULTS],
-      ),
-    ]),
-  };
-}
-
-function socketPosition(
-  world: World,
-  root: EntityHandle,
-  socket: EntityHandle,
-): Result<Readonly<{ rootPositionM: Vec3; coefficientPositionM: Vec3 }>, WaterBuoyancyFailure> {
-  if (socket === root) return err(invalid({ kind: 'socket', socket, reason: 'not-descendant' }));
-  const chain: EntityHandle[] = [];
-  let current = socket;
-  while (current !== root) {
-    if (chain.length >= 128 || chain.includes(current) || !world.get(current, Entity).ok)
-      return err(invalid({ kind: 'socket', socket, reason: 'stale-or-cyclic' }));
-    chain.push(current);
-    const parent = world.get(current, ChildOf);
-    if (!parent.ok || parent.value.parent === null)
-      return err(invalid({ kind: 'socket', socket, reason: 'detached' }));
-    current = parent.value.parent;
-  }
-  const matrix = mat4.identity(mat4.create()),
-    local = mat4.create();
-  for (const entity of chain.reverse()) {
-    const transform = world.get(entity, Transform);
-    if (!transform.ok) return err(invalid({ kind: 'socket', socket, reason: 'transform-missing' }));
-    const t = transform.value;
-    mat4.compose(local, t.pos, t.quat, t.scale);
-    mat4.multiply(matrix, matrix, local);
-  }
-  const socketTransform = world.get(socket, Transform);
-  if (!socketTransform.ok)
-    return err(invalid({ kind: 'socket', socket, reason: 'transform-missing' }));
-  return ok({
-    rootPositionM: [matrix[12] as number, matrix[13] as number, matrix[14] as number],
-    coefficientPositionM: point(socketTransform.value.pos, 0),
-  });
-}
-
-function resolvePontoons(
-  world: World,
-  entity: EntityHandle,
-  dynamics: PhysicsBodyDynamics,
-): Result<readonly WaterPontoon[], WaterBuoyancyFailure> {
-  const read = world.get(entity, WaterPontoonSet);
-  if (!read.ok) return err(invalid({ kind: 'configuration', entity, reason: 'retired' }));
-  const c = read.value,
-    n = c.radiiM.length;
-  if (
-    c.configurationVersion !== 1 ||
-    n < 1 ||
-    n > 32 ||
-    c.anchorsM.length !== n * 3 ||
-    (c.enabledPontoons.length !== 0 && c.enabledPontoons.length !== n) ||
-    (c.anchorMode !== 0 && c.anchorMode !== 1) ||
-    (c.anchorMode === 0 && c.socketEntities.length !== 0) ||
-    (c.anchorMode === 1 && c.socketEntities.length !== n)
-  )
-    return err(invalid({ kind: 'configuration', entity, reason: 'cardinality' }));
-  if (Array.from(c.enabledPontoons).some((enabled) => enabled !== 0 && enabled !== 1))
-    return err(invalid({ kind: 'configuration', entity, reason: 'enabled-mask' }));
-  const transform = world.get(entity, GlobalTransform);
-  if (!transform.ok)
-    return err(invalid({ kind: 'configuration', entity, reason: 'root-transform-missing' }));
-  const m = transform.value.world;
-  const sourceRotation = quat.create();
-  const resolvePontoonSourceRotation = () => {
-    if (world.get(entity, ChildOf).ok) {
-      // Match ordinary Physics' source orientation; retain the complete affine remainder.
-      mat4.decompose(vec3.create(), sourceRotation, vec3.create(), m);
-    } else {
-      const local = world.get(entity, Transform);
-      if (!local.ok)
-        return err(invalid({ kind: 'configuration', entity, reason: 'root-transform-missing' }));
-      sourceRotation.set(local.value.quat);
-    }
-    return undefined;
-  };
-  const rotationFailure = resolvePontoonSourceRotation();
-  if (rotationFailure !== undefined) return rotationFailure;
-  const length = Math.hypot(...sourceRotation);
-  if (!Array.from(m).every(Number.isFinite) || !Number.isFinite(length) || length === 0)
-    return err(invalid({ kind: 'configuration', entity, reason: 'root-transform-invalid' }));
-  const inverseRotation: PhysicsBodyDynamics['rotation'] = [
-    -(sourceRotation[0] as number) / length,
-    -(sourceRotation[1] as number) / length,
-    -(sourceRotation[2] as number) / length,
-    (sourceRotation[3] as number) / length,
-  ];
-  const worldPosition = (local: Vec3): Vec3 => {
-    const affine: Vec3 = [
-      (m[0] as number) * local[0] + (m[4] as number) * local[1] + (m[8] as number) * local[2],
-      (m[1] as number) * local[0] + (m[5] as number) * local[1] + (m[9] as number) * local[2],
-      (m[2] as number) * local[0] + (m[6] as number) * local[1] + (m[10] as number) * local[2],
-    ];
-    const rotated = rotateWaterVector(
-      dynamics.rotation,
-      rotateWaterVector(inverseRotation, affine),
-    );
-    return [
-      dynamics.positionM[0] + rotated[0],
-      dynamics.positionM[1] + rotated[1],
-      dynamics.positionM[2] + rotated[2],
-    ];
-  };
-  const collectPontoons = () => {
-    const output: WaterPontoon[] = [];
-    for (let i = 0; i < n; i++) {
-      const authored = point(c.anchorsM, i);
-      let coefficientPosition = authored,
-        center = worldPosition(authored);
-      if (c.anchorMode === 1) {
-        const socket = socketPosition(world, entity, c.socketEntities[i] as EntityHandle);
-        if (!socket.ok) return socket;
-        coefficientPosition = socket.value.coefficientPositionM;
-        const position = worldPosition(socket.value.rootPositionM);
-        center = [position[0] + authored[0], position[1] + authored[1], position[2] + authored[2]];
-      }
-      output.push({
-        id: `pontoon-${i}`,
-        radiusM: c.radiiM[i] as number,
-        enabled: c.enabledPontoons.length === 0 || c.enabledPontoons[i] === 1,
-        centerM: center,
-        coefficientPositionM: coefficientPosition,
-        anchor: c.anchorMode === 0 ? 'relative' : 'socket',
-      });
-    }
-    return ok(output);
-  };
-  return collectPontoons();
-}
-
-function withWorkScope<T>(world: World, operation: string, fn: () => T): T {
-  const scope = beginScheduleWork(world, operation);
-  if (!scope) return fn();
-  try {
-    return fn();
-  } finally {
-    scope.end();
-  }
-}
-
-type PendingTaskBody = Readonly<{
-  entity: number;
-  guid: string;
-  generation: number;
-  collisionRevision: number;
-  zoneGuid?: string;
-  groundGeneration: number;
-  residualLifecycle?: string;
-}>;
-
-interface PendingBuoyancyTask {
-  entity: number;
-  generation: number;
-  signature: string;
-  snapshotHash: string;
-  sourceStep: number;
-  solveStep: number;
-  bodies: readonly PendingTaskBody[];
+interface CachedPontoonGeometry {
+  readonly configurationVersion: number;
+  readonly anchorMode: number;
+  readonly centerPontoonsOnCOM: boolean;
+  readonly radiiM: Float32Array;
+  readonly anchorsM: Float32Array;
+  readonly socketEntities: Float64Array;
 }
 
 interface BuoyancyParticipant {
   rootGeneration: number;
-  geometryKey: string;
+  componentEpoch: number;
+  geometry: CachedPontoonGeometry;
   coefficientCache: WaterBuoyancyCoefficientCache;
-  pending?: WaterBuoyancyStep;
-  previous: Map<string, NonNullable<WaterPontoon['previousWaterState']>>;
-  timeline: WaterAsyncOutputTimeline;
-  signature: string;
-  selection?: WaterAsyncOutputSelection;
+  pendingStep?: WaterBuoyancyStep;
+  previousWaterStates: Map<string, NonNullable<WaterPontoon['previousWaterState']>>;
 }
 
-/** Installed by the existing Water Scene owner; no separate body/asset registry. */
+const EMPTY_FROZEN_LIST: readonly never[] = Object.freeze([]);
+const DEFAULT_WORLD_GRAVITY_MPS2: Vec3 = Object.freeze([0, -9.81, 0]);
+const scratchAccumulatedMatrix = mat4.create();
+const scratchLocalMatrix = mat4.create();
+const scratchDecomposePos = vec3.create();
+const scratchDecomposeScale = vec3.create();
+const scratchRotationQuat = quat.create();
+const scratchHierarchyChain: EntityHandle[] = [];
+
+function invalidBuoyancyConfig(detail: WaterBuoyancyError['detail']): WaterBuoyancyFailure {
+  return {
+    code: 'buoyancy-config-invalid',
+    expected: 'WaterPontoonSet configurationVersion 1 with one live root-relative anchor authority',
+    hint: 'repair the saved pontoon configuration or socket hierarchy',
+    detail,
+  };
+}
+
+function readTriplet(values: ArrayLike<number>, tripletIndex: number): Vec3 {
+  const offset = tripletIndex * 3;
+  return [
+    requireWaterValue(values[offset]),
+    requireWaterValue(values[offset + 1]),
+    requireWaterValue(values[offset + 2]),
+  ];
+}
+
+function arraysEqual(left: ArrayLike<number>, right: ArrayLike<number>): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function matchesCachedGeometry(
+  cached: CachedPontoonGeometry,
+  component: PontoonComponentData,
+): boolean {
+  return (
+    cached.configurationVersion === component.configurationVersion &&
+    cached.anchorMode === component.anchorMode &&
+    cached.centerPontoonsOnCOM === component.centerPontoonsOnCOM &&
+    arraysEqual(cached.radiiM, component.radiiM) &&
+    arraysEqual(cached.anchorsM, component.anchorsM) &&
+    arraysEqual(cached.socketEntities, component.socketEntities)
+  );
+}
+
+function resolveSocketRelativePose(
+  world: World,
+  rootEntity: EntityHandle,
+  socketEntity: EntityHandle,
+): Result<{ rootPositionM: Vec3; coefficientPositionM: Vec3 }, WaterBuoyancyFailure> {
+  const failSocket = (reason: string) => {
+    scratchHierarchyChain.length = 0;
+    return err(invalidBuoyancyConfig({ kind: 'socket', socket: socketEntity, reason }));
+  };
+  if (socketEntity === rootEntity) return failSocket('not-descendant');
+
+  scratchHierarchyChain.length = 0;
+  let cursor = socketEntity;
+  while (cursor !== rootEntity) {
+    if (
+      scratchHierarchyChain.length >= 128 ||
+      scratchHierarchyChain.includes(cursor) ||
+      !world.get(cursor, Entity).ok
+    ) {
+      return failSocket('stale-or-cyclic');
+    }
+    scratchHierarchyChain.push(cursor);
+    const parentLink = world.get(cursor, ChildOf);
+    if (!parentLink.ok || parentLink.value.parent === null) return failSocket('detached');
+    cursor = parentLink.value.parent;
+  }
+
+  mat4.identity(scratchAccumulatedMatrix);
+  let coefficientPositionM: Vec3 = [0, 0, 0];
+  for (let index = scratchHierarchyChain.length - 1; index >= 0; index--) {
+    const localTransform = world.get(requireWaterValue(scratchHierarchyChain[index]), Transform);
+    if (!localTransform.ok) return failSocket('transform-missing');
+    const { pos, quat: localQuat, scale } = localTransform.value;
+    mat4.compose(scratchLocalMatrix, pos, localQuat, scale);
+    mat4.multiply(scratchAccumulatedMatrix, scratchAccumulatedMatrix, scratchLocalMatrix);
+    if (index === 0) coefficientPositionM = readTriplet(pos, 0);
+  }
+  scratchHierarchyChain.length = 0;
+  return ok({
+    rootPositionM: [
+      requireWaterValue(scratchAccumulatedMatrix[12]),
+      requireWaterValue(scratchAccumulatedMatrix[13]),
+      requireWaterValue(scratchAccumulatedMatrix[14]),
+    ],
+    coefficientPositionM,
+  });
+}
+
+function computeRootInverseRotation(
+  world: World,
+  entity: EntityHandle,
+  worldMatrix: Float32Array,
+): Result<PhysicsBodyDynamics['rotation'], WaterBuoyancyFailure> {
+  if (world.get(entity, ChildOf).ok) {
+    mat4.decompose(scratchDecomposePos, scratchRotationQuat, scratchDecomposeScale, worldMatrix);
+  } else {
+    const localTransform = world.get(entity, Transform);
+    if (!localTransform.ok) {
+      return err(
+        invalidBuoyancyConfig({ kind: 'configuration', entity, reason: 'root-transform-missing' }),
+      );
+    }
+    scratchRotationQuat.set(localTransform.value.quat);
+  }
+  const qx = requireWaterValue(scratchRotationQuat[0]);
+  const qy = requireWaterValue(scratchRotationQuat[1]);
+  const qz = requireWaterValue(scratchRotationQuat[2]);
+  const qw = requireWaterValue(scratchRotationQuat[3]);
+  const norm = Math.hypot(qx, qy, qz, qw);
+  if (!worldMatrix.every(Number.isFinite) || !Number.isFinite(norm) || norm === 0) {
+    return err(
+      invalidBuoyancyConfig({ kind: 'configuration', entity, reason: 'root-transform-invalid' }),
+    );
+  }
+  return ok([-qx / norm, -qy / norm, -qz / norm, qw / norm]);
+}
+
+function validatePontoonComponentHeader(
+  entity: EntityHandle,
+  component: PontoonComponentData,
+): WaterBuoyancyFailure | undefined {
+  const count = component.radiiM.length;
+  const validSocketLayout =
+    (component.anchorMode === 0 && component.socketEntities.length === 0) ||
+    (component.anchorMode === 1 && component.socketEntities.length === count);
+  const validEnabledLength =
+    component.enabledPontoons.length === 0 || component.enabledPontoons.length === count;
+  if (
+    component.configurationVersion !== 1 ||
+    count < 1 ||
+    count > 32 ||
+    component.anchorsM.length !== count * 3 ||
+    !validEnabledLength ||
+    !validSocketLayout
+  ) {
+    return invalidBuoyancyConfig({ kind: 'configuration', entity, reason: 'cardinality' });
+  }
+  for (let i = 0; i < component.enabledPontoons.length; i++) {
+    const flag = component.enabledPontoons[i];
+    if (flag !== 0 && flag !== 1) {
+      return invalidBuoyancyConfig({ kind: 'configuration', entity, reason: 'enabled-mask' });
+    }
+  }
+  return undefined;
+}
+
+function resolveEntityPontoons(
+  world: World,
+  entity: EntityHandle,
+  component: PontoonComponentData,
+  dynamics: PhysicsBodyDynamics,
+  previousStates: ReadonlyMap<string, NonNullable<WaterPontoon['previousWaterState']>> | undefined,
+): Result<readonly WaterPontoon[], WaterBuoyancyFailure> {
+  const globalTransform = world.get(entity, GlobalTransform);
+  if (!globalTransform.ok) {
+    return err(
+      invalidBuoyancyConfig({ kind: 'configuration', entity, reason: 'root-transform-missing' }),
+    );
+  }
+  const worldMatrix = globalTransform.value.world;
+  const inverseRotation = computeRootInverseRotation(world, entity, worldMatrix);
+  if (!inverseRotation.ok) return inverseRotation;
+
+  const pontoons: WaterPontoon[] = [];
+  for (let index = 0; index < component.radiiM.length; index++) {
+    const id = `pontoon-${index}`;
+    const authoredAnchor = readTriplet(component.anchorsM, index);
+    let coefficientPositionM = authoredAnchor;
+    let centerM: Vec3;
+    if (component.anchorMode === 1) {
+      const socketPose = resolveSocketRelativePose(
+        world,
+        entity,
+        requireWaterValue(component.socketEntities[index]) as EntityHandle,
+      );
+      if (!socketPose.ok) return socketPose;
+      coefficientPositionM = socketPose.value.coefficientPositionM;
+      const worldSocketOrigin = transformAnchoredWaterPoint(
+        worldMatrix,
+        socketPose.value.rootPositionM,
+        inverseRotation.value,
+        dynamics,
+      );
+      centerM = vecAdd(worldSocketOrigin, authoredAnchor);
+    } else {
+      centerM = transformAnchoredWaterPoint(
+        worldMatrix,
+        authoredAnchor,
+        inverseRotation.value,
+        dynamics,
+      );
+    }
+    pontoons.push({
+      id,
+      radiusM: requireWaterValue(component.radiiM[index]),
+      enabled: component.enabledPontoons.length === 0 || component.enabledPontoons[index] === 1,
+      centerM,
+      coefficientPositionM,
+      anchor: component.anchorMode === 0 ? 'relative' : 'socket',
+      previousWaterState: previousStates?.get(id) ?? { inWater: false },
+    });
+  }
+  return ok(pontoons);
+}
+
+function hasPreviouslySubmergedPontoon(participant: BuoyancyParticipant | undefined): boolean {
+  if (!participant) return false;
+  for (const state of participant.previousWaterStates.values()) {
+    if (state.inWater) return true;
+  }
+  return false;
+}
+
+function resolveEntityGravityMps2(world: World, physics: PhysicsWorld, entity: EntityHandle): Vec3 {
+  const baseGravity =
+    typeof physics.getGravity === 'function' ? physics.getGravity() : DEFAULT_WORLD_GRAVITY_MPS2;
+  const rigidBody = world.get(entity, RigidBody);
+  const scale =
+    rigidBody.ok && Number.isFinite(rigidBody.value.gravityScale)
+      ? rigidBody.value.gravityScale
+      : 1;
+  return [
+    Number(baseGravity[0]) * scale,
+    Number(baseGravity[1]) * scale,
+    Number(baseGravity[2]) * scale,
+  ];
+}
+
+function pruneStalePreviousWaterBodies(participant: BuoyancyParticipant, water: WaterSystem): void {
+  for (const [pontoonId, previousState] of participant.previousWaterStates) {
+    if (
+      previousState.bodyGuid !== undefined &&
+      water.snapshot(previousState.bodyGuid)?.sceneGeneration !== previousState.bodyGeneration
+    ) {
+      const {
+        bodyGuid: _staleGuid,
+        bodyGeneration: _staleGeneration,
+        ...retainedBaseline
+      } = previousState;
+      participant.previousWaterStates.set(pontoonId, retainedBaseline);
+    }
+  }
+}
+
+function recordCompletedPontoonState(
+  participant: BuoyancyParticipant,
+  pontoonTrace: WaterBuoyancyStep['pontoons'][number],
+  stepSleeping: boolean,
+): void {
+  if (!pontoonTrace.enabled) return;
+  const existing = participant.previousWaterStates.get(pontoonTrace.pontoonId);
+  if (stepSleeping && !pontoonTrace.inWater && existing?.inWater) return;
+  if (
+    stepSleeping &&
+    existing?.inWater === pontoonTrace.inWater &&
+    existing.bodyGuid === pontoonTrace.selectedBodyGuid &&
+    existing.bodyGeneration === pontoonTrace.selectedBodyGeneration &&
+    (!pontoonTrace.inWater || existing.waterYM !== undefined)
+  ) {
+    return;
+  }
+  participant.previousWaterStates.set(pontoonTrace.pontoonId, {
+    inWater: pontoonTrace.inWater,
+    ...(pontoonTrace.selectedBodyGuid !== undefined &&
+    pontoonTrace.selectedBodyGeneration !== undefined
+      ? {
+          bodyGuid: pontoonTrace.selectedBodyGuid,
+          bodyGeneration: pontoonTrace.selectedBodyGeneration,
+        }
+      : {}),
+    ...(pontoonTrace.waterYM !== undefined
+      ? {
+          waterYM: pontoonTrace.waterYM,
+          ...(pontoonTrace.waterVelocityMps !== undefined
+            ? { waterVelocityMps: pontoonTrace.waterVelocityMps }
+            : {}),
+        }
+      : {}),
+  });
+}
+
 export function installWaterBuoyancy(
   world: World,
   water: WaterSystem,
   resolveBody: (entity: number) => WaterBodySnapshot | undefined,
 ): () => void {
-  const releaseProfileWork = WATER_BUOYANCY_PROFILE_WORK.map((name) =>
-    registerScheduleWork(world, name),
-  );
-  const state: WaterBuoyancyState = {
-    asyncEnabled: true,
-    async: {
-      execution: 'disabled',
-      submitted: 0,
-      completed: 0,
-      cancelled: 0,
-      rejected: 0,
-      pending: 0,
-      selections: [],
-    },
-    steps: [],
-    forceEvents: [],
-    splashWakeEvents: [],
+  const buoyancyState: WaterBuoyancyState = {
+    steps: EMPTY_FROZEN_LIST,
+    forceEvents: EMPTY_FROZEN_LIST,
+    splashWakeEvents: EMPTY_FROZEN_LIST,
   };
-  let solver: PhysicsSolverParticipant | undefined;
-  let taskId = 0;
-  let splashWakeBatchTimeSeconds = Number.NaN;
-  const pendingTasks = new Map<number, PendingBuoyancyTask>();
+  let lastCompletionTimeSeconds = Number.NaN;
   const participants = new Map<number, BuoyancyParticipant>();
+  const liveEntities = new Set<number>();
+  const addedPontoonsQuery = world.query({ added: [WaterPontoonSet] }).unwrap();
+  const pontoonsQuery = world.query({ read: [WaterPontoonSet] }).unwrap();
+  world.insertResource(WATER_BUOYANCY_RESOURCE, buoyancyState);
 
-  const cancelEntity = (entity: number) => {
-    for (const [id, task] of pendingTasks)
-      if (task.entity === entity) {
-        solver?.cancel(id);
-        pendingTasks.delete(id);
-        state.async = {
-          ...state.async,
-          cancelled: state.async.cancelled + 1,
-          pending: pendingTasks.size,
-        };
-      }
-    const participant = participants.get(entity);
-    if (participant) {
-      participant.timeline.clear();
-      delete participant.selection;
-      delete participant.pending;
-    }
-  };
-
-  const retainCurrentWetState = (participant: BuoyancyParticipant, step: WaterBuoyancyStep) => {
-    for (const pontoon of step.pontoons)
-      if (pontoon.enabled)
-        participant.previous.set(pontoon.pontoonId, {
-          inWater: pontoon.inWater,
-          ...(pontoon.selectedBodyGuid === undefined || pontoon.selectedBodyGeneration === undefined
-            ? {}
-            : {
-                bodyGuid: pontoon.selectedBodyGuid,
-                bodyGeneration: pontoon.selectedBodyGeneration,
-              }),
-        });
-  };
-
-  const bodyStateStale = (
-    body: PendingTaskBody,
-    observe: { begin: (operation: string) => ReturnType<typeof beginScheduleWork> } | undefined,
-  ): boolean => {
-    const current = resolveBody(body.entity);
-    return (
-      current?.guid !== body.guid ||
-      current.sceneGeneration !== body.generation ||
-      current.dirty.has('collision') ||
-      current.outputGenerations.collision !== body.collisionRevision ||
-      water.oceanPatchQueryLifecycle(body.guid) !== body.residualLifecycle ||
-      (body.zoneGuid !== undefined &&
-        (water.zoneGroundSnapshot(body.zoneGuid, observe)?.generation ?? 0) !==
-          body.groundGeneration)
-    );
-  };
-
-  const publishedBody = (physics: PhysicsWorld, entity: number) => {
-    const snapshot = resolveBody(entity);
-    const publication = physics.getDerivedPublication?.(entity);
-    const valid =
-      snapshot !== undefined &&
-      publication !== undefined &&
-      publication.revision === snapshot.outputGenerations.collision &&
-      !snapshot.dirty.has('collision');
-    return { snapshot, publication, valid };
-  };
-
-  const currentObserver = () =>
-    hasScheduleRunObservers(world)
-      ? { begin: (operation: string) => beginScheduleWork(world, operation) }
-      : undefined;
-
-  const ensureSolver = (
-    physics: PhysicsWorld,
-    fail: (error: WaterBuoyancyFailure) => void,
-  ): 'ready' | 'fallback' | 'failed' => {
-    if (solver) return 'ready';
-    const created = physics.createSolverParticipant?.({
-      id: 'water-buoyancy',
-      capacity: 64,
-      workerUrl: new URL('./water-buoyancy-solver.mjs', import.meta.url).href,
-    });
-    if (
-      created?.ok &&
-      created.value.asyncResults &&
-      created.value.execution === 'worker-solver' &&
-      physics.getSolverClock
-    ) {
-      solver = created.value;
-      return 'ready';
-    }
-    if (created?.ok) created.value.dispose();
-    if (created && !created.ok && created.error.code !== 'fixed-operation-unavailable') {
-      fail(created.error);
-      state.async = { ...state.async, rejected: state.async.rejected + 1 };
-      return 'failed';
-    }
-    state.async = { ...state.async, execution: 'unsupported' };
-    return 'fallback';
-  };
-
-  const reconcileParticipant = (
-    entity: number,
-    c: ShapeOf<SchemaOf<typeof WaterPontoonSet>>,
-    generation: number,
-  ) => {
-    const { geometryKey, signature } = withWorkScope(world, 'water/buoyancy/signature-match', () =>
-      configurationKeys(c, state.asyncEnabled),
-    );
-    let participant = participants.get(entity);
-    if (
-      participant === undefined ||
-      participant.rootGeneration !== generation ||
-      participant.geometryKey !== geometryKey
-    ) {
-      cancelEntity(entity);
-      participant = {
-        rootGeneration: generation,
-        geometryKey,
-        coefficientCache: new WaterBuoyancyCoefficientCache(),
-        previous: new Map(),
-        timeline: new WaterAsyncOutputTimeline(64),
-        signature,
-      };
-      participants.set(entity, participant);
-    }
-    if (participant.signature !== signature) {
-      cancelEntity(entity);
-      participant.signature = signature;
-    }
-    return { participant, signature };
-  };
-
-  const submitAsyncStep = (
-    physics: PhysicsWorld,
-    entity: number,
-    participant: BuoyancyParticipant,
-    signature: string,
-    dynamics: Extract<
-      ReturnType<NonNullable<PhysicsWorld['getCommittedBodyDynamics']>>,
-      { readonly ok: true }
-    >['value'],
-    overlaps: Extract<
-      ReturnType<NonNullable<PhysicsWorld['getSensorOverlaps']>>,
-      { readonly ok: true }
-    >['value'],
-    pontoons: readonly WaterPontoon[],
-    inputs: readonly WaterPontoon[],
-    settings: WaterBuoyancySettings,
-    referenceTimeSeconds: number,
-    observe: ReturnType<typeof currentObserver>,
-    steps: { entity: number; result: Result<WaterBuoyancyStep, WaterBuoyancyFailure> }[],
-    fail: (error: WaterBuoyancyFailure) => void,
-  ) => {
-    if (!solver) return false;
-    const bodies = overlaps.current.flatMap((overlap) => {
-      const { snapshot, valid } = publishedBody(physics, overlap.entity);
-      if (!valid || !snapshot) return [];
-      const ground =
-        snapshot.binding.kind === 'bound'
-          ? water.zoneGroundSnapshot(snapshot.binding.zoneGuid, observe)
-          : undefined;
-      return [
-        waterSolverBodySnapshot(
-          snapshot,
-          ground?.providers.map((provider) => provider.entity) ?? [],
-          ground?.generation ?? 0,
-          water.oceanPatchQuerySnapshot(snapshot.guid),
-        ),
-      ];
-    });
-    const encoded = withWorkScope(world, 'water/buoyancy/worker-snapshot', () =>
-      encodeWaterSolverSnapshot({
-        schema: 'forgeax-water-solver/3',
-        nativePhysicsTimeSeconds: physics.getSolverClock?.().simulationTimeSeconds ?? null,
-        sourceDynamics: dynamics,
-        overlaps,
-        pontoons: inputs,
-        settings,
-        bodies,
-        coefficientResolution: participant.coefficientCache.resolve(
-          pontoons,
-          dynamics.localCenterOfMassM,
-          settings.centerPontoonsOnCOM,
-        ),
-      }),
-    );
-    const id = ++taskId;
-    const submitted = withWorkScope(world, 'water/buoyancy/worker-submit', () =>
-      requireWaterValue(solver).submit({
-        taskId: id,
-        entity,
-        entityGeneration: dynamics.generation,
-        sourceStep: dynamics.completedStep,
-        solveStep: dynamics.nextFixedStep,
-        referenceTimeSeconds,
-        ...encoded,
-      }),
-    );
-    if (!submitted.ok) {
-      fail(submitted.error);
-      state.async = { ...state.async, rejected: state.async.rejected + 1 };
-      return true;
-    }
-    pendingTasks.set(id, {
-      entity,
-      generation: dynamics.generation,
-      signature,
-      snapshotHash: encoded.snapshotHash,
-      sourceStep: dynamics.completedStep,
-      solveStep: dynamics.nextFixedStep,
-      bodies: bodies.map((body) => {
-        const lifecycle = water.oceanPatchQueryLifecycle(body.body.guid);
-        return {
-          entity: body.entity,
-          guid: body.body.guid,
-          generation: body.body.sceneGeneration,
-          collisionRevision: requireWaterValue(resolveBody(body.entity)).outputGenerations
-            .collision,
-          ...(body.body.binding.kind === 'bound' ? { zoneGuid: body.body.binding.zoneGuid } : {}),
-          groundGeneration: body.groundGeneration,
-          ...(lifecycle === undefined ? {} : { residualLifecycle: lifecycle }),
-        };
-      }),
-    });
-    state.async = {
-      ...state.async,
-      execution: 'worker-solver',
-      submitted: state.async.submitted + 1,
-      pending: pendingTasks.size,
-    };
-    const current =
-      participant.selection?.current && state.steps.find((step) => step.entity === entity);
-    if (current) steps.push(current);
-    return true;
-  };
-
-  const referenceTime = (
+  const selectWaveTimeSeconds = (
     overlaps: readonly { readonly entity: number }[],
-    time: { readonly tick: number; readonly delta: number },
-  ) => {
-    const wavedBody = overlaps
-      .map((overlap) => resolveBody(overlap.entity))
-      .find((body) => body && body.asset.type !== 'river' && body.asset.waveSetGuid);
+    fixedTime: { tick: number; delta: number },
+  ): number => {
+    let wavedBody: WaterBodySnapshot | undefined;
+    for (const overlap of overlaps) {
+      const snapshot = resolveBody(overlap.entity);
+      if (snapshot && snapshot.asset.type !== 'river' && snapshot.asset.waveSetGuid) {
+        wavedBody = snapshot;
+        break;
+      }
+    }
     const waveSet = wavedBody?.dependencies.find(
-      (dependency) => dependency.field === 'waveSetGuid' && dependency.status === 'valid',
+      (dep) => dep.field === 'waveSetGuid' && dep.status === 'valid',
     )?.payload as WaterWaveSetAsset | undefined;
     return waveSet?.timeSource === 'fixed-step'
-      ? time.tick * time.delta
+      ? fixedTime.tick * fixedTime.delta
       : world.getResource(Time).elapsed;
   };
 
-  const stepEntityBuoyancy = (
+  const syncParticipant = (
     entity: EntityHandle,
-    c: ShapeOf<SchemaOf<typeof WaterPontoonSet>>,
+    component: PontoonComponentData,
+    rootGeneration: number,
+  ): BuoyancyParticipant => {
+    const componentEpoch = readEntityComponentEpoch(world, entity, WaterPontoonSet);
+    const existing = participants.get(entity);
+    if (
+      existing &&
+      existing.rootGeneration === rootGeneration &&
+      existing.componentEpoch === componentEpoch
+    ) {
+      return existing;
+    }
+    const keepCache =
+      existing !== undefined &&
+      existing.rootGeneration === rootGeneration &&
+      matchesCachedGeometry(existing.geometry, component);
+    const updated: BuoyancyParticipant = {
+      rootGeneration,
+      componentEpoch,
+      geometry: keepCache
+        ? existing.geometry
+        : {
+            configurationVersion: component.configurationVersion,
+            anchorMode: component.anchorMode,
+            centerPontoonsOnCOM: component.centerPontoonsOnCOM,
+            radiiM: Float32Array.from(component.radiiM),
+            anchorsM: Float32Array.from(component.anchorsM),
+            socketEntities: Float64Array.from(component.socketEntities),
+          },
+      coefficientCache: keepCache ? existing.coefficientCache : new WaterBuoyancyCoefficientCache(),
+      previousWaterStates: keepCache ? existing.previousWaterStates : new Map(),
+    };
+    participants.set(entity, updated);
+    return updated;
+  };
+
+  const resolveCandidateOverlap = (physics: PhysicsWorld, overlap: { readonly entity: number }) => {
+    const snapshot = resolveBody(overlap.entity);
+    const publication = physics.getDerivedPublication?.(overlap.entity);
+    if (
+      snapshot &&
+      publication &&
+      (publication.revision === snapshot.sceneGeneration ||
+        publication.revision === snapshot.collisionGeneration)
+    ) {
+      return ok(snapshot);
+    }
+    return err<WaterBuoyancyFailure>({
+      code: 'buoyancy-candidate-rejected',
+      expected: 'overlap collider matching current accepted Water collision and Scene generation',
+      hint: 'wait for WaterBody collision publication',
+      detail: {
+        kind: 'candidate',
+        reason: 'water-publication',
+        overlap,
+        ...(snapshot ? { bodyGuid: snapshot.guid, bodyGeneration: snapshot.sceneGeneration } : {}),
+        ...(publication ? { collisionRevision: publication.revision } : {}),
+      },
+    });
+  };
+
+  const evaluateEntityBuoyancy = (
+    entity: EntityHandle,
+    component: PontoonComponentData,
     physics: PhysicsWorld | undefined,
-    time: { readonly tick: number; readonly delta: number },
-    observe: ReturnType<typeof currentObserver>,
-    steps: { entity: number; result: Result<WaterBuoyancyStep, WaterBuoyancyFailure> }[],
-    queryReceivers: { entity: number; generation: number }[],
-  ) => {
-    const fail = (error: WaterBuoyancyFailure) => steps.push({ entity, result: err(error) });
+    fixedTime: { tick: number; delta: number },
+    stepRecords: { entity: number; result: Result<WaterBuoyancyStep, WaterBuoyancyFailure> }[],
+  ): void => {
     if (!physics?.getCommittedBodyDynamics || !physics.getSensorOverlaps) {
-      fail({
-        code: 'buoyancy-physics-unsupported',
-        expected: 'ordinary committed dynamics and persistent completed sensor roster',
-        hint: 'select a backend with the synchronous buoyancy prerequisites',
-        detail: {
-          kind: 'physics',
-          reason: physics === undefined ? 'backend-missing' : 'dynamics-capability',
-          entity,
-        },
+      stepRecords.push({
+        entity,
+        result: err({
+          code: 'buoyancy-physics-unsupported',
+          expected: 'committed dynamics and completed sensor overlap roster',
+          hint: 'select a physics backend supporting synchronous buoyancy',
+          detail: {
+            kind: 'physics',
+            reason: physics === undefined ? 'backend-missing' : 'dynamics-capability',
+            entity,
+          },
+        }),
       });
       return;
     }
-    const bounded = physics as PhysicsWorld &
-      Required<Pick<PhysicsWorld, 'getCommittedBodyDynamics' | 'getSensorOverlaps'>>;
-    const dynamics = withWorkScope(world, 'water/buoyancy/body-dynamics', () =>
-      bounded.getCommittedBodyDynamics(entity),
-    );
-    if (!dynamics.ok) return void fail(dynamics.error);
-    const { participant, signature } = reconcileParticipant(entity, c, dynamics.value.generation);
-    const overlaps = withWorkScope(world, 'water/buoyancy/sensor-overlaps', () =>
-      bounded.getSensorOverlaps(entity, c.overlapFilterMask),
-    );
-    if (!overlaps.ok) return void fail(overlaps.error);
-    const pontoons = withWorkScope(world, 'water/buoyancy/pontoon-resolution', () =>
-      resolvePontoons(world, entity, dynamics.value),
-    );
-    if (!pontoons.ok) return void fail(pontoons.error);
-    for (const [id, previous] of participant.previous)
-      if (
-        previous.bodyGuid !== undefined &&
-        water.snapshot(previous.bodyGuid)?.sceneGeneration !== previous.bodyGeneration
-      )
-        participant.previous.delete(id);
-    const inputs = pontoons.value.map((pontoon) => ({
-      ...pontoon,
-      previousWaterState: participant.previous.get(pontoon.id) ?? { inWater: false },
-    }));
-    queryReceivers.push({ entity, generation: dynamics.value.generation });
-    const enabledCenters = inputs.filter((p) => p.enabled).map((p) => p.centerM);
-    for (const overlap of overlaps.value.current) {
-      const body = resolveBody(overlap.entity);
-      if (body)
-        withWorkScope(world, 'water/buoyancy/ocean-query-preparation', () =>
-          water.prepareOceanPatchQueries(body.guid, body.sceneGeneration, enabledCenters, {
-            entity,
-            generation: dynamics.value.generation,
-          }),
-        );
-    }
-    const settings = Object.fromEntries(
-      Object.keys(WATER_BUOYANCY_DEFAULTS).map((key) => [
-        key,
-        c[key as keyof typeof WATER_BUOYANCY_DEFAULTS],
-      ]),
-    ) as WaterBuoyancySettings;
-    const referenceTimeSeconds = referenceTime(overlaps.value.current, time);
-    const asyncMode =
-      c.useAsyncPath && state.asyncEnabled ? ensureSolver(physics, fail) : 'fallback';
-    if (asyncMode === 'failed') return;
-    if (
-      asyncMode === 'ready' &&
-      submitAsyncStep(
-        physics,
-        entity,
-        participant,
-        signature,
-        dynamics.value,
-        overlaps.value,
-        pontoons.value,
-        inputs,
-        settings,
-        referenceTimeSeconds,
-        observe,
-        steps,
-        fail,
-      )
-    )
+    const dynamics = physics.getCommittedBodyDynamics(entity);
+    if (!dynamics.ok) {
+      stepRecords.push({ entity, result: err(dynamics.error) });
       return;
-    const result = stepWaterBuoyancy({
+    }
+    const overlaps = physics.getSensorOverlaps(entity, component.overlapFilterMask);
+    if (!overlaps.ok) {
+      stepRecords.push({ entity, result: err(overlaps.error) });
+      return;
+    }
+    const headerError = validatePontoonComponentHeader(entity, component);
+    if (headerError) {
+      stepRecords.push({ entity, result: err(headerError) });
+      return;
+    }
+    if (
+      overlaps.value.current.length === 0 &&
+      overlaps.value.stale.length === 0 &&
+      !hasPreviouslySubmergedPontoon(participants.get(entity))
+    ) {
+      return;
+    }
+
+    const participant = syncParticipant(entity, component, dynamics.value.generation);
+    pruneStalePreviousWaterBodies(participant, water);
+    const pontoons = resolveEntityPontoons(
+      world,
+      entity,
+      component,
+      dynamics.value,
+      participant.previousWaterStates,
+    );
+    if (!pontoons.ok) {
+      stepRecords.push({ entity, result: err(pontoons.error) });
+      return;
+    }
+
+    const motion = physics.getBodyMotion?.(entity);
+    const stepResult = stepWaterBuoyancy({
       physics,
       water,
       dynamics: dynamics.value,
       overlaps: overlaps.value,
       coefficientCache: participant.coefficientCache,
-      pontoons: inputs,
-      settings,
-      fixedDeltaSeconds: time.delta,
-      fixedTimeSeconds: referenceTimeSeconds,
-      ...(physics.getSolverClock
-        ? { nativePhysicsTimeSeconds: physics.getSolverClock().simulationTimeSeconds }
-        : {}),
-      ...(observe === undefined ? {} : { observe }),
-      resolveBody: (overlap) => {
-        const { snapshot, publication, valid } = publishedBody(physics, overlap.entity);
-        if (valid && snapshot) return ok(snapshot);
-        return err({
-          code: 'buoyancy-candidate-rejected',
-          expected:
-            'the overlap collider resolves to the current accepted Water collision and Scene generation',
-          hint: 'wait for this Body collision publication; non-water sensors never become water candidates',
-          detail: {
-            kind: 'candidate',
-            reason: 'water-publication',
-            overlap,
-            ...(snapshot === undefined
-              ? {}
-              : { bodyGuid: snapshot.guid, bodyGeneration: snapshot.sceneGeneration }),
-            ...(publication === undefined ? {} : { collisionRevision: publication.revision }),
-          },
-        });
-      },
+      pontoons: pontoons.value,
+      settings: component,
+      fixedDeltaSeconds: fixedTime.delta,
+      fixedTimeSeconds: selectWaveTimeSeconds(overlaps.value.current, fixedTime),
+      isSleeping: motion?.ok ? motion.value.sleeping : false,
+      gravityMps2: resolveEntityGravityMps2(world, physics, entity),
+      resolveBody: (overlap) => resolveCandidateOverlap(physics, overlap),
     });
-    steps.push({ entity, result });
-    if (result.ok) participant.pending = result.value;
+    stepRecords.push({ entity, result: stepResult });
+    if (stepResult.ok) participant.pendingStep = stepResult.value;
   };
-
-  const incarnations = world.query({ added: [WaterPontoonSet] }).unwrap();
-  world.insertResource(WATER_BUOYANCY_RESOURCE, state);
 
   const waterBuoyancySystem = defineSystem({
     name: 'waterBuoyancy',
@@ -690,131 +543,90 @@ export function installWaterBuoyancy(
     before: [PhysicsSimulation],
     queries: [],
     fn: () => {
-      const observe = currentObserver();
-      state.forceEvents = [];
-      for (const row of incarnations) {
-        cancelEntity(row.entity);
-        participants.delete(row.entity);
+      for (const span of addedPontoonsQuery.spans().unwrap()) {
+        for (const entity of span.entities) participants.delete(entity);
       }
       const physics = world.hasResource(PhysicsWorldResource)
         ? world.getResource<PhysicsWorld>(PhysicsWorldResource)
         : undefined;
-      const time = world.getResource(FixedTime);
-      // The gravity-wave ocean patch issues frames on the solver's completed-step clock, the same
-      // clock its wave impulses and residual queries are stamped with.
-      const patch = water.oceanPatch();
-      if (
-        physics?.getSolverClock &&
-        patch?.recipe.asset.oceanPatchConfig.algorithm === 'mode-projected-gravity/1'
-      ) {
-        const clock = physics.getSolverClock();
-        // Refused only for a retired patch, which has no frames left to issue.
-        patch.bindNativeSourceTime(physics, clock.simulationTimeSeconds, clock.completedStep);
-      }
-      // Cancellation must precede the native participant's pre-integration boundary.
-      for (const task of pendingTasks.values())
-        if (task.bodies.some((body) => bodyStateStale(body, observe))) cancelEntity(task.entity);
-      const steps: { entity: number; result: Result<WaterBuoyancyStep, WaterBuoyancyFailure> }[] =
-        [];
-      const live = new Set<number>();
-      let hasAsyncParticipant = false;
-      const queryReceivers: { entity: number; generation: number }[] = [];
-      for (const span of world
-        .query({ read: [WaterPontoonSet] })
-        .unwrap()
-        .spans()
-        .unwrap()) {
-        const entities = span.entities;
-        const enabled = span.get(WaterPontoonSet).enabled;
+      const fixedTime = world.getResource(FixedTime);
+      let stepRecords:
+        | { entity: number; result: Result<WaterBuoyancyStep, WaterBuoyancyFailure> }[]
+        | undefined;
+      liveEntities.clear();
+
+      for (const span of pontoonsQuery.spans().unwrap()) {
+        const enabledColumn = span.get(WaterPontoonSet).enabled;
         for (let index = 0; index < span.length; index++) {
-          const entity = entities[index] as EntityHandle;
-          const c = world.get(entity, WaterPontoonSet).unwrap();
-          live.add(entity);
-          if (enabled[index] === 0) {
-            cancelEntity(entity);
+          const entity = requireWaterValue(span.entities[index]) as EntityHandle;
+          liveEntities.add(Number(entity));
+          if (enabledColumn[index] === 0) {
+            delete participants.get(Number(entity))?.pendingStep;
             continue;
           }
-          hasAsyncParticipant ||= c.useAsyncPath && state.asyncEnabled;
-          stepEntityBuoyancy(entity, c, physics, time, observe, steps, queryReceivers);
+          stepRecords ??= [];
+          evaluateEntityBuoyancy(
+            entity,
+            world.get(entity, WaterPontoonSet).unwrap(),
+            physics,
+            fixedTime,
+            stepRecords,
+          );
         }
       }
-      for (const entity of participants.keys())
-        if (!live.has(entity)) {
-          cancelEntity(entity);
-          participants.delete(entity);
-        }
-      water.retainOceanPatchQueryReceivers(queryReceivers);
-      if (solver && !hasAsyncParticipant) {
-        for (const entity of participants.keys()) cancelEntity(entity);
-        solver.dispose();
-        solver = undefined;
-        state.async = { ...state.async, execution: 'disabled' };
+      for (const entity of participants.keys()) {
+        if (!liveEntities.has(entity)) participants.delete(entity);
       }
-      state.steps = Object.freeze(steps);
-      state.forceEvents = Object.freeze(
-        steps.flatMap((step) => (step.result.ok ? [...step.result.value.forceEvents] : [])),
-      );
+      liveEntities.clear();
+
+      if (!stepRecords || stepRecords.length === 0) {
+        buoyancyState.steps = EMPTY_FROZEN_LIST;
+        buoyancyState.forceEvents = EMPTY_FROZEN_LIST;
+        return;
+      }
+      buoyancyState.steps = Object.freeze(stepRecords);
+      let forceEvents: WaterBuoyancyForceEvent[] | undefined;
+      for (const record of stepRecords) {
+        if (record.result.ok && record.result.value.forceEvents.length > 0) {
+          forceEvents ??= [];
+          forceEvents.push(...record.result.value.forceEvents);
+        }
+      }
+      buoyancyState.forceEvents = forceEvents ? Object.freeze(forceEvents) : EMPTY_FROZEN_LIST;
     },
   });
   world.addSystem(FixedUpdate, waterBuoyancySystem).unwrap();
 
-  const selectAsyncOutputs = (
-    resultsTimeSeconds: number | undefined,
-    validTask: (id: number) => PendingBuoyancyTask | undefined,
-    completed: { entity: number; step: WaterBuoyancyStep; synchronous: boolean }[],
-  ) => {
-    if (resultsTimeSeconds === undefined) return;
-    for (const [entity, participant] of participants) {
-      const previousTaskId = participant.selection?.current?.taskId;
-      participant.selection = participant.timeline.select(resultsTimeSeconds);
-      for (const consumed of participant.selection.consumed) {
-        if (!validTask(consumed.taskId)) continue;
-        const result = decodeWaterSolverOutput(consumed);
-        if (result.ok) completed.push({ entity, step: result.value, synchronous: false });
-        if (consumed.taskId !== participant.selection.current?.taskId)
-          pendingTasks.delete(consumed.taskId);
-      }
-      if (previousTaskId !== undefined && previousTaskId !== participant.selection.current?.taskId)
-        pendingTasks.delete(previousTaskId);
-      if (participant.selection.current) {
-        const result = decodeWaterSolverOutput(participant.selection.current);
-        state.steps = Object.freeze([
-          ...state.steps.filter((step) => step.entity !== entity),
-          { entity, result },
-        ]);
-        if (result.ok) retainCurrentWetState(participant, result.value);
-      }
-    }
-  };
-
-  const collectCompletedSplashEvents = (
+  const commitCompletedSteps = (
     physics: PhysicsWorld,
-    completed: readonly { entity: number; step: WaterBuoyancyStep; synchronous: boolean }[],
-  ) => {
-    const events: WaterSplashWakeEvent[] = [];
-    for (const { entity, step, synchronous } of completed) {
-      const participant = participants.get(entity);
-      if (!participant) continue;
+    completedEvents: WaterSplashWakeEvent[],
+  ): void => {
+    for (const [entity, participant] of participants) {
+      const step = participant.pendingStep;
+      delete participant.pendingStep;
+      if (!step) continue;
       const dynamics = physics.getCommittedBodyDynamics?.(entity);
       if (
         !dynamics?.ok ||
         dynamics.value.generation !== step.rootGeneration ||
         dynamics.value.completedStep < step.physicsStep
-      )
+      ) {
         continue;
+      }
       for (const event of step.splashWakeEvents) {
         if (
           event.bodyGuid !== undefined &&
           water.snapshot(event.bodyGuid)?.sceneGeneration !== event.bodyGeneration
         ) {
-          participant.previous.delete(event.pontoonId);
+          participant.previousWaterStates.delete(event.pontoonId);
           continue;
         }
-        events.push(event);
+        completedEvents.push(event);
       }
-      if (synchronous) retainCurrentWetState(participant, step);
+      for (const pontoonTrace of step.pontoons) {
+        recordCompletedPontoonState(participant, pontoonTrace, step.sleeping);
+      }
     }
-    return events;
   };
 
   const waterBuoyancyCompletionSystem = defineSystem({
@@ -823,119 +635,30 @@ export function installWaterBuoyancy(
     after: [PhysicsWritebackPhase],
     queries: [],
     fn: () => {
-      const observe = currentObserver();
       if (!world.hasResource(PhysicsWorldResource)) {
-        state.splashWakeEvents = [];
+        buoyancyState.splashWakeEvents = EMPTY_FROZEN_LIST;
         return;
       }
-      const physics = world.getResource<PhysicsWorld>(PhysicsWorldResource);
-      const completed: { entity: number; step: WaterBuoyancyStep; synchronous: boolean }[] = [];
-      for (const [entity, participant] of participants) {
-        if (participant.pending)
-          completed.push({ entity, step: participant.pending, synchronous: true });
-        delete participant.pending;
+      const completedEvents: WaterSplashWakeEvent[] = [];
+      commitCompletedSteps(world.getResource<PhysicsWorld>(PhysicsWorldResource), completedEvents);
+      const elapsedSeconds = world.getResource(Time).elapsed;
+      const sameVisualFrame = elapsedSeconds === lastCompletionTimeSeconds;
+      lastCompletionTimeSeconds = elapsedSeconds;
+      if (completedEvents.length === 0) {
+        if (!sameVisualFrame) buoyancyState.splashWakeEvents = EMPTY_FROZEN_LIST;
+        return;
       }
-      const validTask = (id: number) => {
-        const task = pendingTasks.get(id);
-        const participant = task && participants.get(task.entity);
-        const component = task && world.get(task.entity as EntityHandle, WaterPontoonSet);
-        const dynamics = task && physics.getCommittedBodyDynamics?.(task.entity);
-        return task &&
-          participant &&
-          participant.signature === task.signature &&
-          component?.ok &&
-          component.value.enabled &&
-          component.value.useAsyncPath &&
-          state.asyncEnabled &&
-          configurationKeys(component.value, state.asyncEnabled).signature === task.signature &&
-          dynamics?.ok &&
-          dynamics.value.generation === task.generation &&
-          !task.bodies.some((body) => bodyStateStale(body, observe))
-          ? task
-          : undefined;
-      };
-      for (const [id, task] of pendingTasks) if (!validTask(id)) cancelEntity(task.entity);
-      const drainOutputs = () => {
-        for (const output of solver?.drain() ?? []) {
-          const task = validTask(output.taskId);
-          const participant = task && participants.get(task.entity);
-          if (
-            !task ||
-            !participant ||
-            output.entity !== task.entity ||
-            output.entityGeneration !== task.generation ||
-            output.snapshotHash !== task.snapshotHash ||
-            output.sourceStep !== task.sourceStep ||
-            output.solveStep !== task.solveStep ||
-            output.completedStep !== task.solveStep
-          ) {
-            pendingTasks.delete(output.taskId);
-            continue;
-          }
-          if (!participant.timeline.admit(output))
-            throw new Error('Water async output timeline reached its bounded capacity');
-          state.async = { ...state.async, completed: state.async.completed + 1 };
-        }
-      };
-      drainOutputs();
-      const physicsResultsTimeSeconds = physics.getSolverClock?.().resultsTimeSeconds;
-      const resultsTimeSeconds =
-        physicsResultsTimeSeconds === undefined
-          ? undefined
-          : physicsResultsTimeSeconds + world.getResource(Time).delta;
-      if (resultsTimeSeconds !== undefined) state.async = { ...state.async, resultsTimeSeconds };
-      selectAsyncOutputs(resultsTimeSeconds, validTask, completed);
-      const retainedCurrent = [...participants.values()].filter(
-        (participant) => participant.selection?.current !== undefined,
-      ).length;
-      state.async = {
-        ...state.async,
-        pending: pendingTasks.size - retainedCurrent,
-        selections: Object.freeze(
-          [...participants].flatMap(([entity, participant]) => {
-            const selection = participant.selection;
-            return selection
-              ? [
-                  {
-                    entity,
-                    ...(selection.current
-                      ? {
-                          currentTaskId: selection.current.taskId,
-                          sourceStep: selection.current.sourceStep,
-                          solveStep: selection.current.solveStep,
-                          referenceTimeSeconds: selection.current.referenceTimeSeconds,
-                          outputTimestampSeconds: selection.current.outputTimestampSeconds,
-                        }
-                      : {}),
-                    ...(selection.next ? { nextTaskId: selection.next.taskId } : {}),
-                    alpha: selection.alpha,
-                  },
-                ]
-              : [];
-          }),
-        ),
-      };
-      state.forceEvents = Object.freeze(
-        state.steps.flatMap((step) => (step.result.ok ? [...step.result.value.forceEvents] : [])),
-      );
-      const events = collectCompletedSplashEvents(physics, completed);
-      const batchTimeSeconds = world.getResource(Time).elapsed;
-      state.splashWakeEvents = Object.freeze([
-        ...(batchTimeSeconds === splashWakeBatchTimeSeconds ? state.splashWakeEvents : []),
-        ...events,
-      ]);
-      splashWakeBatchTimeSeconds = batchTimeSeconds;
+      buoyancyState.splashWakeEvents = sameVisualFrame
+        ? Object.freeze([...buoyancyState.splashWakeEvents, ...completedEvents])
+        : Object.freeze(completedEvents);
     },
   });
   world.addSystem(FixedUpdate, waterBuoyancyCompletionSystem).unwrap();
+
   return () => {
     world.removeSystem(FixedUpdate, waterBuoyancySystem);
     world.removeSystem(FixedUpdate, waterBuoyancyCompletionSystem);
     world.removeResource(WATER_BUOYANCY_RESOURCE);
-    for (const release of releaseProfileWork) release();
-    water.retainOceanPatchQueryReceivers([]);
-    for (const entity of participants.keys()) cancelEntity(entity);
-    solver?.dispose();
     participants.clear();
   };
 }

@@ -36,11 +36,18 @@ beforeAll(() => {
   initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
 });
 
-it('rejects images from a different WASM instance even with matching handle values', () => {
+it('blocks WASM replacement while images/surfaces are live and rejects stale handles across instances', () => {
+  const bytes = readFileSync(modelingKernelWasmUrl());
   const image = () => createRustImageBufferFromFloat32(1, 1, 1, new Float32Array([1])).unwrap();
   const previous = image();
   const surface = createRustPbrSurface(1, 1).unwrap();
-  initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+  try {
+    expect(() => initModelingKernelWasmSync(bytes)).toThrow(/remain allocated/);
+  } finally {
+    previous.dispose();
+    surface.dispose();
+  }
+  initModelingKernelWasmSync(bytes);
   const current = image();
   try {
     for (const result of [
@@ -52,8 +59,6 @@ it('rejects images from a different WASM instance even with matching handle valu
     ])
       expect(result).toMatchObject({ ok: false, error: { code: 'kernel-invalid-handle' } });
   } finally {
-    previous.dispose();
-    surface.dispose();
     current.dispose();
   }
 });

@@ -678,9 +678,7 @@ impl KnifeBvh {
         let mut stack: Vec<(usize, f64)> = Vec::with_capacity(128);
         stack.push((0, self.box_distance(0, p)));
         while let Some((node, distance)) = stack.pop() {
-            if best.is_some()
-                && distance > best_d2 + best_d2 * BVH_PRUNE_SLACK + BVH_PRUNE_SLACK
-            {
+            if best.is_some() && distance > best_d2 + best_d2 * BVH_PRUNE_SLACK + BVH_PRUNE_SLACK {
                 continue;
             }
             let c = self.child[node];
@@ -816,18 +814,16 @@ impl SurfaceQuery {
         self.normals.as_ref().unwrap()
     }
 
-    fn surface_point(
-        &mut self,
-        triangle: usize,
-        u: f64,
-        v: f64,
-        distance: f64,
-    ) -> SurfacePoint {
+    fn surface_point(&mut self, triangle: usize, u: f64, v: f64, distance: f64) -> SurfacePoint {
         self.ensure_normals();
         let normals = self.normals.as_ref().unwrap();
         let pos = &self.bvh.positions;
         let idx = &self.bvh.indices;
-        let ids = [idx[triangle * 3], idx[triangle * 3 + 1], idx[triangle * 3 + 2]];
+        let ids = [
+            idx[triangle * 3],
+            idx[triangle * 3 + 1],
+            idx[triangle * 3 + 2],
+        ];
         let weights = [1.0 - u - v, u, v];
         let mut point = [0.0f64; 3];
         let mut normal = [0.0f64; 3];
@@ -1165,11 +1161,7 @@ fn knife_rewrite_faces(
     let active_channels: Vec<(usize, CornerChannelKind, usize)> = CornerChannelKind::ALL
         .iter()
         .enumerate()
-        .filter_map(|(idx, &kind)| {
-            mesh.channels[idx]
-                .as_ref()
-                .map(|ch| (idx, kind, ch.dim))
-        })
+        .filter_map(|(idx, &kind)| mesh.channels[idx].as_ref().map(|ch| (idx, kind, ch.dim)))
         .collect();
 
     let mut created = Vec::with_capacity(rewrites.len());
@@ -1215,15 +1207,39 @@ fn knife_rewrite_faces(
                             }
                         }
                         if complete {
-                            mesh.set_corner(kind, nh, &value[..dim]);
+                            if kind == CornerChannelKind::Domain {
+                                let p0 = corner_map
+                                    .get(&ws[0].0)
+                                    .and_then(|&s| corner_values[s][ch_idx])
+                                    .map(|v| v[0].round())
+                                    .unwrap_or(0.0);
+                                let same_patch = ws.iter().all(|&(c, _)| {
+                                    corner_map
+                                        .get(&c)
+                                        .and_then(|&s| corner_values[s][ch_idx])
+                                        .is_some_and(|v| (v[0] - p0).abs() <= 0.5)
+                                });
+                                if same_patch {
+                                    value[0] = p0;
+                                    mesh.set_corner(kind, nh, &value[..dim]);
+                                }
+                            } else {
+                                mesh.set_corner(kind, nh, &value[..dim]);
+                            }
                         }
                     } else if let Some((h0, h1, t)) = cs.interp {
                         let from = corner_map.get(&h0).and_then(|&s| corner_values[s][ch_idx]);
                         let to = corner_map.get(&h1).and_then(|&s| corner_values[s][ch_idx]);
                         if let (Some(a), Some(b)) = (from, to) {
+                            if kind == CornerChannelKind::Domain && (a[0] - b[0]).abs() > 0.5 {
+                                continue;
+                            }
                             let mut value = [0.0f32; 4];
                             for k in 0..dim {
                                 value[k] = (a[k] as f64 + (b[k] as f64 - a[k] as f64) * t) as f32;
+                            }
+                            if kind == CornerChannelKind::Domain {
+                                value[0] = a[0].round();
                             }
                             mesh.set_corner(kind, nh, &value[..dim]);
                         }
@@ -1401,10 +1417,10 @@ fn knife_at(
     }
     if let Some(dir) = options.direction {
         if !finite3(dir) || length(dir) == 0.0 {
-            return Err(
-                OpError::invalid_argument("direction is three finite numbers, not all zero")
-                    .with_detail(format!("{{\"direction\":{}}}", json_vec3(dir))),
-            );
+            return Err(OpError::invalid_argument(
+                "direction is three finite numbers, not all zero",
+            )
+            .with_detail(format!("{{\"direction\":{}}}", json_vec3(dir))));
         }
     }
     if options.through && options.direction.is_none() {
@@ -1951,7 +1967,13 @@ fn knife_at(
         pieces
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| if reached.contains(&i) { Some(p.clone()) } else { None })
+            .filter_map(|(i, p)| {
+                if reached.contains(&i) {
+                    Some(p.clone())
+                } else {
+                    None
+                }
+            })
             .collect()
     };
 
@@ -2069,7 +2091,10 @@ fn knife_at(
                             .map_err(kernel_err_to_op_error)?;
                         vertex_of.insert(eid, v);
                         parent.insert(v, (*a, *b));
-                        edge_points.entry(edge_key(*a, *b)).or_default().push((*t, v));
+                        edge_points
+                            .entry(edge_key(*a, *b))
+                            .or_default()
+                            .push((*t, v));
                     }
                     CutEventKind::Inside { point, .. } => {
                         let v = mesh
@@ -2342,7 +2367,9 @@ fn knife_at(
         );
     }
 
-    report.roles.push(("cut".to_string(), chains_of.len() as u32));
+    report
+        .roles
+        .push(("cut".to_string(), chains_of.len() as u32));
     Ok(report)
 }
 
@@ -2691,7 +2718,10 @@ mod tests {
             }
         }
         assert!((area - 0.36).abs() < 1e-9);
-        assert!(report.roles.iter().any(|(k, v)| k == "inside" && *v as usize == inside.len()));
+        assert!(report
+            .roles
+            .iter()
+            .any(|(k, v)| k == "inside" && *v as usize == inside.len()));
 
         // Every corner keeps UV0.
         for f in mesh.faces() {
@@ -2736,10 +2766,11 @@ mod tests {
             seam: false,
         };
         let r1 = knife(&mut m1, &s1, &opts, 0, -1, 1e-6).unwrap();
-        assert!(r1
-            .diagnostics
-            .iter()
-            .any(|d| d.detail_json.as_deref().unwrap_or("").contains("\"crossings\":0")));
+        assert!(r1.diagnostics.iter().any(|d| d
+            .detail_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("\"crossings\":0")));
 
         let mut m2 = make_slab(4);
         let s2 = m2.faces();
@@ -2882,8 +2913,18 @@ mod tests {
         }
 
         let mut cyl = EditMesh::new();
-        append_cylinder(&mut cyl, 0.5, 0.5, 0.2, 64, 1, false, [0.0; 3], Attribution::default())
-            .unwrap();
+        append_cylinder(
+            &mut cyl,
+            0.5,
+            0.5,
+            0.2,
+            64,
+            1,
+            false,
+            [0.0; 3],
+            Attribution::default(),
+        )
+        .unwrap();
         let label = cyl.name_index_label("wedge");
         let scope = cyl.faces();
         knife(
@@ -3064,7 +3105,11 @@ mod tests {
                 -1,
                 1e-5,
             );
-            assert!(r.is_ok(), "through={through} dir={direction:?} err={:?}", r.err());
+            assert!(
+                r.is_ok(),
+                "through={through} dir={direction:?} err={:?}",
+                r.err()
+            );
             assert_eq!(sphere.face_count(), expected_faces);
         }
     }

@@ -28,8 +28,6 @@ export type { AssetVerificationReport } from './evidence/verification-report.js'
 
 import { parsePackV2 } from './schema-compiled.js';
 
-export { runAtlas, runAtlasCommand } from './atlas/run-atlas.js';
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

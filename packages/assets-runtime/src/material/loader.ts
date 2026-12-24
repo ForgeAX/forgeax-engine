@@ -271,12 +271,7 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
           );
         copyRetainedZstdBytes(published.bytes, program.artifact.bytes);
       }
-      const refs = [
-        ...record.refs.parent,
-        ...record.refs.textures,
-        ...record.refs.samplers,
-        ...record.refs.modules,
-      ];
+      const refs = [...record.refs.textures, ...record.refs.samplers, ...record.refs.modules];
       const missing = options.loadReference
         ? (
             await Promise.all(
@@ -289,7 +284,7 @@ export function createMaterialLoader(options: MaterialLoaderOptions) {
           request,
           'material-reference-not-ready',
           'all cooked material references to be available',
-          'load referenced parent, texture, sampler, and module assets before publishing Ready',
+          'load referenced texture, sampler, and module assets before publishing Ready',
           { publicationGeneration, missing },
           true,
         );

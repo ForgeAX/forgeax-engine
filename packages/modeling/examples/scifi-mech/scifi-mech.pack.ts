@@ -1,4 +1,4 @@
-import { assetsJobSources } from '@forgeax/engine-modeling';
+import { assetsJobSources } from '@forgeax/engine-modeling/tools';
 import { AssetGuid, definePack, definePackageId, type PackCookSource } from '@forgeax/engine-pack/source';
 import { Materials } from '@forgeax/engine-render';
 import { type Asset, ok } from '@forgeax/engine-types';

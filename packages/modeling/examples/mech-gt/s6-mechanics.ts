@@ -1,4 +1,5 @@
-import { type Model, model, proceduralMaterials, sel, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { proceduralMaterials, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
 import type { SessionFactory } from '../case/record.ts';
 import { buildS3Mech } from './s3-rough.ts';
 import { buildS5Internals } from './s5-chassis.ts';
@@ -23,7 +24,7 @@ export function buildS6Mechanics(group: S6Mechanics, session: SessionFactory = (
     m.append(buildS5JointsStowed().snapshot());
   }
   // The B4 recipes use `paint` for cylinder barrels; here they are hydraulic red, distinct from the body paint.
-  if (m.count(sel.material('paint')) > 0) m.assign(sel.material('paint'), 'hydraulic');
+  if (m.count(sel.material('paint')) > 0) m.attributes(sel.material('paint'), { material: 'hydraulic' });
   m.checkpoint('parts');
   for (const channel of ['uv0', 'uv1'] as const) m.uv.project({ mode: 'box', scale: 1, faces: sel.all(), channel });
   return m;

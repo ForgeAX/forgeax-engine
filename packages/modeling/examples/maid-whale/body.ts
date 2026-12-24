@@ -1,4 +1,5 @@
 import { type FaceSelector, type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { attachDrawing, rotateMatrix, scaleMatrix } from '@forgeax/engine-modeling/recipes';
 import { BOARD, LANDMARK, part } from './reference.ts';
 
 /**
@@ -84,14 +85,14 @@ function trunk(m: Model): void {
   const [y1, , f1, k1] = TRUNK[1] as Trunk;
   m.box({ size: [(2 * a0) / CC, y1 - y0, (f0 - k0) / CC], center: [0, (y0 + y1) / 2, (f0 + k0) / 2], segments: [2, 1, 2], tag: 'torso', material: 'skin' });
   // The box spans the pelvis ring; move its top onto the next ring's depth center.
-  m.translate(sel.tag('torso').and(sel.facing('+y', 10)), [0, 0, (f1 + k1) / 2 - (f0 + k0) / 2]);
+  m.transform(sel.tag('torso').and(sel.facing('+y', 10)), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, (f1 + k1) / 2 - (f0 + k0) / 2]);
   let top = sel.tag('torso').and(sel.facing('+y', 10));
   for (let i = 2; i < TRUNK.length; i++) {
     const [y, a, f, k] = TRUNK[i] as Trunk;
     const [yp, ap, fp, kp] = TRUNK[i - 1] as Trunk;
     top = grow(m, top, `trunk-${i}`, y - yp);
-    m.translate(top, [0, 0, (f + k) / 2 - (fp + kp) / 2]);
-    m.scale(top, [a / ap, 1, (f - k) / (fp - kp)], [0, y, (f + k) / 2]);
+    m.transform(top, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, (f + k) / 2 - (fp + kp) / 2]);
+    m.transform(top, scaleMatrix([a / ap, 1, (f - k) / (fp - kp)], [0, y, (f + k) / 2]), { pivot: [0, y, (f + k) / 2] });
   }
 }
 
@@ -103,9 +104,9 @@ function trunk(m: Model): void {
 function growTo(m: Model, top: FaceSelector, label: string, target: Tuple3, deg: number, k: number): FaceSelector {
   const next = grow(m, top, label, 0.01);
   const c = centerOf(m, next);
-  m.rotate(next, 'z', deg, c);
-  m.translate(next, [target[0] - c[0], target[1] - c[1], target[2] - c[2]]);
-  m.scale(next, [k, k, k], target);
+  m.transform(next, rotateMatrix('z', deg, c), { pivot: c });
+  m.transform(next, [1, 0, 0, target[0] - c[0], 0, 1, 0, target[1] - c[1], 0, 0, 1, target[2] - c[2]]);
+  m.transform(next, scaleMatrix([k, k, k], target), { pivot: target });
   return next;
 }
 
@@ -117,7 +118,7 @@ function arm(m: Model, side: 'l' | 'r'): void {
   const z = -part('right', 'cuff-l').center[0];
   const armhole = sel.createdBy('trunk-4', 'side').and(sel.facing(s > 0 ? '+x' : '-x', 30));
   let top = grow(m, armhole, `armhole-${side}`, 0.012);
-  m.scale(top, [1, 0.8, 0.75], centerOf(m, top));
+  m.transform(top, scaleMatrix([1, 0.8, 0.75], centerOf(m, top)), { pivot: centerOf(m, top) });
   const shoulder = centerOf(m, top);
   // Wrist target: the fist then ends at the sheet's hand bottom (0.304 l / 0.314 r) under
   // the measured hand center; the offsets are the fist's own length and lean.
@@ -128,7 +129,7 @@ function arm(m: Model, side: 'l' | 'r'): void {
   top = growTo(m, top, `arm-${side}-upper`, elbow, s * angle(shoulder, elbow), 0.92);
   top = growTo(m, top, `arm-${side}-fore`, wrist, s * (angle(elbow, wrist) - angle(shoulder, elbow)), 1);
   // Wrist ring: wider across the front (the forearm read thin) and flatter front to back.
-  m.scale(top, [1.1, 1, 0.72], centerOf(m, top));
+  m.transform(top, scaleMatrix([1.1, 1, 0.72], centerOf(m, top)), { pivot: centerOf(m, top) });
   // Mitten fist along the forearm: palm widened to the measured hand, fist, notched underside, thumb.
   top = grow(m, top, `hand-${side}-palm`, 0.008);
   const b = m.bounds(top);
@@ -137,7 +138,7 @@ function arm(m: Model, side: 'l' | 'r'): void {
   const depth = b.value.max[2] - b.value.min[2];
   // width 0.06-0.07, depth 0.066 including the thumb (measured on the finished hand).
   const target = (0.82 * hand.size[0]) / CC;
-  m.scale(top, [target / width, target / width, 0.066 / CC / depth], centerOf(m, top));
+  m.transform(top, scaleMatrix([target / width, target / width, 0.066 / CC / depth], centerOf(m, top)), { pivot: centerOf(m, top) });
   const palm = centerOf(m, top);
   top = grow(m, top, `hand-${side}-fist`, (hand.size[1] * 0.7) / CC);
   fistBottom(m, side, top, palm, target);
@@ -172,11 +173,11 @@ function fistBottom(m: Model, side: 'l' | 'r', bottom: FaceSelector, palm: Tuple
   const fingers = bottom.and(outside(cuts[1] as number));
   const thumb = bottom.and(inside(cuts[0] as number));
   const notch = bottom.minus(outside(cuts[1] as number)).minus(inside(cuts[0] as number));
-  m.translate(notch, [axis[0] * -0.006, axis[1] * -0.006, axis[2] * -0.006]);
+  m.transform(notch, [1, 0, 0, axis[0] * -0.006, 0, 1, 0, axis[1] * -0.006, 0, 0, 1, axis[2] * -0.006]);
   const roll = grow(m, fingers, `hand-${side}-fingers`, 0.014);
-  m.scale(roll, [0.9, 0.9, 0.85], centerOf(m, roll));
+  m.transform(roll, scaleMatrix([0.9, 0.9, 0.85], centerOf(m, roll)), { pivot: centerOf(m, roll) });
   const tip = grow(m, thumb, `hand-${side}-thumb-tip`, 0.006);
-  m.scale(tip, [0.85, 0.85, 0.8], centerOf(m, tip));
+  m.transform(tip, scaleMatrix([0.85, 0.85, 0.8], centerOf(m, tip)), { pivot: centerOf(m, tip) });
 }
 
 /** Straight leg columns at the G1 width and spacing, sock and ankle stations, foot block. */
@@ -190,22 +191,22 @@ function leg(m: Model, side: 'l' | 'r'): void {
   if (!hb.ok) throw hb.error;
   const hipHalf = (hb.value.max[0] - hb.value.min[0]) / 2;
   top = grow(m, top, `leg-${side}-thigh`, hip[1] - LEG.kneeY);
-  m.translate(top, [s * LEG.x - hip[0], 0, -hip[2]]);
+  m.transform(top, [1, 0, 0, s * LEG.x - hip[0], 0, 1, 0, 0, 0, 0, 1, -hip[2]]);
   const cage = LEG.halfWidth / CC;
-  m.scale(top, [cage / hipHalf, 1, cage / hipHalf], [s * LEG.x, LEG.kneeY, 0]);
+  m.transform(top, scaleMatrix([cage / hipHalf, 1, cage / hipHalf], [s * LEG.x, LEG.kneeY, 0]), { pivot: [s * LEG.x, LEG.kneeY, 0] });
   top = grow(m, top, `leg-${side}-shin`, LEG.kneeY - LEG.sockTop);
   top = grow(m, top, `leg-${side}-sock`, LEG.sockTop - LEG.ankle - 0.02);
-  m.scale(top, [0.88, 1, 0.88], [s * LEG.x, LEG.ankle + 0.02, 0]);
+  m.transform(top, scaleMatrix([0.88, 1, 0.88], [s * LEG.x, LEG.ankle + 0.02, 0]), { pivot: [s * LEG.x, LEG.ankle + 0.02, 0] });
   // Ankle narrowing, then the foot: heel down to the insole, a flat-topped instep forward
   // and a lower toe block (toe <= 0.10, inside the shoe).
   top = grow(m, top, `leg-${side}-ankle`, 0.02);
-  m.scale(top, [0.82, 1, 0.82], [s * LEG.x, LEG.ankle, 0]);
+  m.transform(top, scaleMatrix([0.82, 1, 0.82], [s * LEG.x, LEG.ankle, 0]), { pivot: [s * LEG.x, LEG.ankle, 0] });
   top = grow(m, top, `foot-${side}`, LEG.ankle - 0.022);
-  m.scale(top, [1 / 0.82, 1, 1 / 0.82], [s * LEG.x, 0.022, 0]);
+  m.transform(top, scaleMatrix([1 / 0.82, 1, 1 / 0.82], [s * LEG.x, 0.022, 0]), { pivot: [s * LEG.x, 0.022, 0] });
   let toe = grow(m, sel.createdBy(`foot-${side}`, 'side').and(sel.facing('+z', 30)), `foot-${side}-instep`, 0.025);
-  m.scale(toe, [1, 0.92, 1], [s * LEG.x, 0.022, 0]);
+  m.transform(toe, scaleMatrix([1, 0.92, 1], [s * LEG.x, 0.022, 0]), { pivot: [s * LEG.x, 0.022, 0] });
   toe = grow(m, toe, `foot-${side}-toe`, 0.016);
-  m.scale(toe, [0.94, 0.9, 1], [s * LEG.x, 0.022, 0]);
+  m.transform(toe, scaleMatrix([0.94, 0.9, 1], [s * LEG.x, 0.022, 0]), { pivot: [s * LEG.x, 0.022, 0] });
 }
 
 /** Neck up into the head cage: chin, jaw, cheek, eye, temple, cranium and crown rings. */
@@ -217,22 +218,22 @@ function neckAndHead(m: Model): void {
   // Neck column, about 0.07 x 0.06 m.
   const neckTop = firstY - 0.006;
   top = grow(m, top, 'neck', neckTop - last[0]);
-  m.scale(top, [0.035 / last[1], 1, 0.03 / ((last[2] - last[3]) / 2)], [0, neckTop, (last[2] + last[3]) / 2]);
+  m.transform(top, scaleMatrix([0.035 / last[1], 1, 0.03 / ((last[2] - last[3]) / 2)], [0, neckTop, (last[2] + last[3]) / 2]), { pivot: [0, neckTop, (last[2] + last[3]) / 2] });
   // Cage half extents of the current top (width, depth, z center), tracked to scale each ring absolutely.
   let prev = { y: neckTop, a: 0.035 / CC, d: 0.03 / CC, z: (last[2] + last[3]) / 2 };
   for (const [i, [y, a, zf, zb]] of rings.entries()) {
     const d = (zf - zb) / 2;
     const z = (zf + zb) / 2;
     top = grow(m, top, `head-${i}`, y - prev.y);
-    m.translate(top, [0, 0, z - prev.z]);
-    m.scale(top, [a / CC / prev.a, 1, d / CC / prev.d], [0, y, z]);
+    m.transform(top, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, z - prev.z]);
+    m.transform(top, scaleMatrix([a / CC / prev.a, 1, d / CC / prev.d], [0, y, z]), { pivot: [0, y, z] });
     prev = { y, a: a / CC, d: d / CC, z };
   }
 }
 
 export function buildBody(): Model {
   const m = model();
-  m.drawing(BOARD);
+  attachDrawing(m, BOARD);
   trunk(m);
   m.checkpoint('trunk');
   for (const side of ['l', 'r'] as const) arm(m, side);
@@ -244,20 +245,20 @@ export function buildBody(): Model {
   // Region tags for later stages (garments select the body by region).
   const labels = (...names: string[]) => names.map((n) => sel.createdBy(n)).reduce((a, b) => a.or(b));
   for (const side of ['l', 'r'] as const) {
-    m.tag(labels(`armhole-${side}`, `arm-${side}-upper`, `arm-${side}-fore`), `arm-${side}`);
-    m.tag(labels(`hand-${side}-palm`, `hand-${side}-fist`, `hand-${side}-fingers`, `hand-${side}-thumb`, `hand-${side}-thumb-tip`), `hand-${side}`);
-    m.tag(labels(`leg-${side}-thigh`, `leg-${side}-shin`, `leg-${side}-sock`, `leg-${side}-ankle`, `foot-${side}`, `foot-${side}-instep`, `foot-${side}-toe`), `leg-${side}`);
+    m.attributes(labels(`armhole-${side}`, `arm-${side}-upper`, `arm-${side}-fore`), { tag: `arm-${side}` });
+    m.attributes(labels(`hand-${side}-palm`, `hand-${side}-fist`, `hand-${side}-fingers`, `hand-${side}-thumb`, `hand-${side}-thumb-tip`), { tag: `hand-${side}` });
+    m.attributes(labels(`leg-${side}-thigh`, `leg-${side}-shin`, `leg-${side}-sock`, `leg-${side}-ankle`, `foot-${side}`, `foot-${side}-instep`, `foot-${side}-toe`), { tag: `leg-${side}` });
   }
-  m.tag(labels('neck', ...headRings().map((_, i) => `head-${i}`)), 'head');
+  m.attributes(labels('neck', ...headRings().map((_, i) => `head-${i}`)), { tag: 'head' });
   // An edge loop through the eye band of the head cage (for the G7 face; the mouth sits on the cheek ring).
   for (const ring of ['head-5']) {
     m.loopCut(sel.createdBy(ring, 'side').toEdges('touching').and(sel.edges.parallel('y', 30)).ring(), { cuts: 1 });
   }
-  m.markSharp(sel.edges.all(), false);
+  m.attributes(sel.edges.all(), { sharp: false });
   // The fist and the foot stay blocks: their folds (finger step, thumb notch, instep
   // top, toe block) are creases.
   const blocks = sel.tag('hand-l').or(sel.tag('hand-r')).or(sel.createdBy('foot-l-instep')).or(sel.createdBy('foot-l-toe')).or(sel.createdBy('foot-r-instep')).or(sel.createdBy('foot-r-toe'));
-  m.markSharp(blocks.toEdges('contained').and(sel.edges.dihedral('>', 25)));
+  m.attributes(blocks.toEdges('contained').and(sel.edges.dihedral('>', 25)), { sharp: true });
   m.subdivide(sel.all(), { levels: 2 });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
@@ -269,7 +270,8 @@ export function buildBody(): Model {
  * shin, sock, ankle, foot, instep, toe), each guiding its limb's faces.
  */
 export function limbAxes(m: Model): { readonly faces: FaceSelector; readonly curve: readonly Tuple3[] }[] {
-  const chain = (labels: readonly string[]) => labels.filter((l) => sel.createdBy(l).evaluate(m.editMesh).length > 0).map((l) => centerOf(m, sel.createdBy(l)));
+  const mesh = m.readSnapshot();
+  const chain = (labels: readonly string[]) => labels.filter((l) => sel.createdBy(l).evaluate(mesh).length > 0).map((l) => centerOf(m, sel.createdBy(l)));
   return (['l', 'r'] as const).flatMap((s) => [
     { faces: sel.tag(`arm-${s}`).or(sel.tag(`hand-${s}`)), curve: chain([`armhole-${s}`, `arm-${s}-upper`, `arm-${s}-fore`, `hand-${s}-palm`, `hand-${s}-fist`, `hand-${s}-fingers`]) },
     { faces: sel.tag(`leg-${s}`), curve: chain([`leg-${s}-thigh`, `leg-${s}-shin`, `leg-${s}-sock`, `leg-${s}-ankle`, `foot-${s}`, `foot-${s}-instep`, `foot-${s}-toe`]) },

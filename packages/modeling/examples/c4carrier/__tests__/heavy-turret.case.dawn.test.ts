@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { type Model, model } from '@forgeax/engine-modeling';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
-import { attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
+import { booleanKind, attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
 import { CASE_FOV, createCaseRenderer, historyStep, stateMesh, touched } from '../../case/render';
 import { fitView, meshPositions } from '../frame';
 import { METALLIC, SLOT_COLORS } from '../palette';
@@ -50,8 +50,8 @@ describe('C-600 heavy turret case evidence on the real renderer (Dawn)', () => {
     const recording = recordingSessions();
     const turret = buildTurret(TURRET_DEFAULTS, recording.session);
     const steps = attachSourceLines(recording.steps, SOURCE);
-    const at = (session: string, op: string, label?: string, last = false): number => {
-      const hits = steps.flatMap((s, i) => (s.session === session && s.entry.op === op && (label === undefined || s.entry.label === label) ? [i] : []));
+    const at = (session: string, op: 'difference' | 'union' | 'bevel', label?: string, last = false): number => {
+      const hits = steps.flatMap((s, i) => (s.session === session && (op === 'bevel' ? s.entry.op === 'bevel' : booleanKind(s.entry) === op) && (label === undefined || s.entry.label === label) ? [i] : []));
       const index = last ? hits.at(-1) : hits[0];
       if (index === undefined) throw new Error(`no step ${session}.${op} ${label ?? ''}`);
       return index;

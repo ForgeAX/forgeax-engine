@@ -1,5 +1,5 @@
 import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import { EngineContent } from '@forgeax/engine/content';
+import { WaterContent } from '@forgeax/engine/water/content';
 import type { EntityHandle, World } from '@forgeax/engine/ecs';
 import { Visibility, VisibilityStateValue } from '@forgeax/engine/render';
 import { waterSceneSnapshot } from '@forgeax/engine/water/scene';
@@ -78,7 +78,7 @@ export function createSceneControls(input: {
               farExtentM: { spanXM: 240, spanZM: 240 },
               farWaterLevelM: 0,
               farOwnerBodyGuid: input.selectedBody().guid,
-              farMaterialGuid: zone.farMaterialGuid ?? EngineContent.water.materials.far,
+              farMaterialGuid: zone.farMaterialGuid ?? WaterContent.materials.far,
             }
           : {}),
       }),
@@ -98,7 +98,7 @@ export function createSceneControls(input: {
       body.collision.collisionGroups ?? 0x0001_0001,
     );
     node<HTMLSelectElement>('trace-group').value = String(
-      input.water().underwaterTraceFilterMask(),
+      body.collision.collisionGroups ?? 0x0001_0001,
     );
     const snapshot = selectedSnapshot();
     node('selection-admission').textContent =
@@ -142,13 +142,9 @@ export function createSceneControls(input: {
       },
     });
   });
-  node<HTMLSelectElement>('trace-group').addEventListener('change', (event) =>
-    report(
-      input
-        .water()
-        .setUnderwaterTraceFilterMask(Number((event.currentTarget as HTMLSelectElement).value)),
-    ),
-  );
+  node<HTMLSelectElement>('trace-group').addEventListener('change', () => {
+    refresh();
+  });
   node('exclusion').addEventListener('change', updateExclusion);
   node<HTMLInputElement>('baked-data').addEventListener('change', (event) => {
     const snapshot = selectedSnapshot();

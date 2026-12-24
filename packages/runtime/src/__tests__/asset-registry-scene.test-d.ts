@@ -45,7 +45,6 @@ describe('Asset union covers all engine-known kinds', () => {
       | 'audio'
       | 'font'
       | 'render-pipeline'
-      | 'tileset'
       | 'video'
       | 'particle-effect'
       | 'subsurface-profile'

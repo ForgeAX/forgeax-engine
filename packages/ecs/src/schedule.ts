@@ -69,7 +69,16 @@ export function defineSystem<const Qs extends readonly QueryDescriptor[]>(
     readonly sets?: readonly SystemSet[];
   },
 ): System<Qs> {
-  const { name, queries, fn, commands, before, after, runIf, sets } = descriptor;
+  const {
+    name,
+    queries = [] as unknown as Qs,
+    fn,
+    commands,
+    before,
+    after,
+    runIf,
+    sets,
+  } = descriptor;
   if (name.length === 0) throw new RangeError('A system requires a diagnostic name');
   for (const set of sets ?? [])
     if (!isSystemSet(set)) throw new TypeError('System membership requires a system set token');

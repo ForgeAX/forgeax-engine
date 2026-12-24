@@ -8,7 +8,6 @@ import {
   type KernelColorAttachmentDesc,
   type KernelDepthAttachmentDesc,
   type KernelDrawRenderersDesc,
-  type KernelRenderPassDesc,
   packTextureBindingSubresource,
 } from '../command-stream.js';
 import type { FrameSubmitReceipt, RenderKernelExecutionTarget } from '../contract.js';
@@ -45,6 +44,7 @@ import type {
   KernelGraphRasterPassDesc,
   KernelGraphReadbackPassDesc,
   KernelGraphResourceInfo,
+  KernelGraphSurfaceCachePreparePassDesc,
   KernelGraphTextureHandle,
   KernelGraphTextureRef,
 } from './types.js';
@@ -105,6 +105,11 @@ export type CompiledGraphPassEntry<Frame> =
       readonly desc: KernelGraphNativeUiPassDesc;
     }
   | {
+      readonly kind: 'surface-cache-prepare';
+      readonly name: string;
+      readonly desc: KernelGraphSurfaceCachePreparePassDesc<Frame>;
+    }
+  | {
       readonly kind: 'copy-buffer';
       readonly name: string;
       readonly desc: KernelGraphCopyBufferPassDesc<Frame>;
@@ -137,7 +142,7 @@ type MutableDepthAttachmentDesc = {
 };
 
 interface RetainedRasterPassDesc {
-  readonly labelId: number;
+  labelId: number;
   readonly colorAttachments: MutableColorAttachmentDesc[];
   readonly depthAttachment?: MutableDepthAttachmentDesc;
 }
@@ -267,13 +272,13 @@ class ReusableFrameResources implements KernelGraphFrameResources {
   recorder!: FrameRecorder;
 
   constructor(
-    private readonly texHandles: Uint32Array,
+    private readonly resolveTex: (id: number) => TextureOrTempId,
     private readonly bufHandles: Uint32Array,
   ) {}
 
   texture(ref: KernelGraphTextureRef): TextureOrTempId {
     const handle = unwrapTextureHandle(ref);
-    return this.texHandles[handle.id] as number as TextureOrTempId;
+    return this.resolveTex(handle.id);
   }
   buffer(handle: KernelGraphBufferHandle): BufferId {
     return this.bufHandles[handle.id] as number as BufferId;
@@ -286,7 +291,7 @@ class ReusableFrameResources implements KernelGraphFrameResources {
   }
   bindTexture(builder: BindingSetBuilder, slot: number, ref: KernelGraphTextureRef): void {
     const handle = unwrapTextureHandle(ref);
-    const texId = this.texHandles[handle.id] as number as TextureOrTempId;
+    const texId = this.resolveTex(handle.id);
     if (ref.kind === 'graph-texture-view') {
       builder.bindTexture(
         slot,
@@ -345,6 +350,15 @@ class ReusableFrameResources implements KernelGraphFrameResources {
   bindSceneRtTriangles(builder: BindingSetBuilder, slot: number): void {
     builder.bindSceneRtTriangles(slot);
   }
+  bindSceneRtTexTable(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneRtTexTable(slot);
+  }
+  bindSceneLights(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneLights(slot);
+  }
+  bindSceneLightTree(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneLightTree(slot);
+  }
 }
 
 export interface KernelGraphExecuteOptions<Frame> {
@@ -361,6 +375,7 @@ export class CompiledKernelGraph<Frame> {
   private readonly computeEncoder = new ReusableComputeEncoder();
   private readonly rasterPassDescs: (RetainedRasterPassDesc | undefined)[];
   private readonly executedPassNames: string[] = [];
+  private activeRecorder: FrameRecorder | undefined;
   private lastBatchMergedPassCount = 0;
   private nextFrameId = 1;
 
@@ -375,7 +390,10 @@ export class CompiledKernelGraph<Frame> {
   ) {
     this.texHandles = new Uint32Array(textures.length);
     this.bufHandles = new Uint32Array(buffers.length);
-    this.frameResources = new ReusableFrameResources(this.texHandles, this.bufHandles);
+    this.frameResources = new ReusableFrameResources(
+      (id) => this.ensureTexture(id),
+      this.bufHandles,
+    );
     this.rasterPassDescs = this.allocateRetainedRasterDescs();
   }
 
@@ -403,7 +421,8 @@ export class CompiledKernelGraph<Frame> {
     frame: Frame,
     options?: Pick<KernelGraphExecuteOptions<Frame>, 'beforePasses'>,
   ): void {
-    this.bindFrameResources(recorder, frame);
+    this.activeRecorder = recorder;
+    this.bindFrameResources(frame);
     this.frameResources.recorder = recorder;
     options?.beforePasses?.(frame, this.frameResources);
 
@@ -535,17 +554,17 @@ export class CompiledKernelGraph<Frame> {
     attachments: readonly PlacedColorAttachment<Frame>[],
     depth: KernelGraphDepthAttachment<Frame> | undefined,
     frame: Frame,
-  ): KernelRenderPassDesc {
+  ): RetainedRasterPassDesc {
     const retained = this.rasterPassDescs[slotIndex] as RetainedRasterPassDesc;
     for (let i = 0; i < attachments.length; i++) {
       const a = attachments[i];
       const dst = retained.colorAttachments[i];
       if (a === undefined || dst === undefined) continue;
       const texHandle = unwrapTextureHandle(a.target);
-      dst.texture = this.texHandles[texHandle.id] as number as TextureOrTempId;
+      dst.texture = this.ensureTexture(texHandle.id);
       if (a.resolveTarget !== undefined) {
         const resolveHandle = unwrapTextureHandle(a.resolveTarget);
-        dst.resolveTarget = this.texHandles[resolveHandle.id] as number as TextureOrTempId;
+        dst.resolveTarget = this.ensureTexture(resolveHandle.id);
       }
       dst.mipLevel =
         a.mipLevel !== undefined
@@ -571,7 +590,7 @@ export class CompiledKernelGraph<Frame> {
     if (depth !== undefined && retained.depthAttachment !== undefined) {
       const dDst = retained.depthAttachment;
       const dHandle = unwrapTextureHandle(depth.target);
-      dDst.texture = this.texHandles[dHandle.id] as number as TextureOrTempId;
+      dDst.texture = this.ensureTexture(dHandle.id);
       dDst.loadOp =
         depth.loadOp === undefined
           ? 'clear'
@@ -588,11 +607,12 @@ export class CompiledKernelGraph<Frame> {
     return retained;
   }
 
-  private bindFrameResources(recorder: FrameRecorder, frame: Frame): void {
-    for (let i = 0; i < this.textures.length; i++) {
-      const slot = this.textures[i];
-      if (slot === undefined) continue;
-      if (slot.origin === 'transient') {
+  private ensureTexture(id: number): TextureOrTempId {
+    let handle = this.texHandles[id] as number;
+    if (handle === 0) {
+      const slot = this.textures[id];
+      const recorder = this.activeRecorder;
+      if (slot !== undefined && slot.origin === 'transient' && recorder !== undefined) {
         const tempId: TempTextureId = recorder.acquireTempTexture(
           slot.formatCode,
           slot.width,
@@ -605,7 +625,20 @@ export class CompiledKernelGraph<Frame> {
           slot.is3d,
           slot.name,
         );
-        this.texHandles[i] = tempId >>> 0;
+        handle = tempId >>> 0;
+        this.texHandles[id] = handle;
+      }
+    }
+    return handle as TextureOrTempId;
+  }
+
+  private bindFrameResources(frame: Frame): void {
+    for (let i = 0; i < this.textures.length; i++) {
+      const slot = this.textures[i];
+      if (slot === undefined) continue;
+      if (slot.origin === 'transient') {
+        // Lazily acquire transient pool textures only when an active pass references them.
+        this.texHandles[i] = 0;
       } else if (slot.resolve !== undefined) {
         this.texHandles[i] = slot.resolve(frame) >>> 0;
       } else {
@@ -618,6 +651,26 @@ export class CompiledKernelGraph<Frame> {
         this.bufHandles[i] = bufSlot.resolve(frame) >>> 0;
       }
     }
+  }
+
+  private emitSurfaceCachePreparePass(
+    name: string,
+    desc: KernelGraphSurfaceCachePreparePassDesc<Frame>,
+    recorder: FrameRecorder,
+    frame: Frame,
+  ): void {
+    if (desc.when !== undefined && !desc.when(frame)) return;
+    const scParams = desc.getParams(frame);
+    if (scParams === undefined) return;
+    this.executedPassNames.push(name);
+    recorder.prepareSurfaceCache(
+      scParams.atlasSize,
+      scParams.defaultCardShaderId,
+      scParams.cameraPos,
+      scParams.cachedPreExposure ?? 1,
+      scParams.maxCapturesPerFrame ?? 300,
+      scParams.customQueues,
+    );
   }
 
   private emitPass(
@@ -643,13 +696,16 @@ export class CompiledKernelGraph<Frame> {
         if (entry.desc.when === undefined || entry.desc.when()) {
           this.executedPassNames.push(entry.name);
           recorder.rasterNativeUi(
-            this.texHandles[entry.desc.backdrop.id] as TextureOrTempId,
-            this.texHandles[entry.desc.output.id] as number,
+            this.ensureTexture(entry.desc.backdrop.id),
+            this.ensureTexture(entry.desc.output.id) as number,
             entry.desc.background !== undefined
-              ? (this.texHandles[entry.desc.background.id] as TextureOrTempId)
+              ? this.ensureTexture(entry.desc.background.id)
               : undefined,
           );
         }
+        break;
+      case 'surface-cache-prepare':
+        this.emitSurfaceCachePreparePass(entry.name, entry.desc, recorder, frame);
         break;
       case 'copy-buffer':
         if (this.emitCopyBufferPass(entry.desc, recorder, frame)) {
@@ -664,7 +720,7 @@ export class CompiledKernelGraph<Frame> {
       case 'mipgen':
         if (entry.when === undefined || entry.when(frame)) {
           this.executedPassNames.push(entry.name);
-          recorder.generateMips(this.texHandles[entry.target.id] as TextureOrTempId);
+          recorder.generateMips(this.ensureTexture(entry.target.id));
         }
         break;
       case 'readback':
@@ -683,8 +739,10 @@ export class CompiledKernelGraph<Frame> {
   ): void {
     // Emit all member binding sets & frame uniforms before beginRenderPass so CMD_DEF_BINDING_SET
     // stays strictly outside the GPU render pass scope.
-    this.lastBatchMergedPassCount += batch.last - batch.first;
-    for (let i = batch.first; i <= batch.last; i++) {
+    const last =
+      batch.tailWhen === undefined || batch.tailWhen(frame) ? batch.last : batch.last - 1;
+    this.lastBatchMergedPassCount += last - batch.first;
+    for (let i = batch.first; i <= last; i++) {
       const member = this.passes[i] as RasterCompiledPassEntry<Frame>;
       this.executedPassNames.push(member.name);
       member.desc.prepare?.(frame, resources);
@@ -695,6 +753,9 @@ export class CompiledKernelGraph<Frame> {
       batch.depthAttachment,
       frame,
     );
+    if (batch.tailWhen !== undefined) {
+      passDesc.labelId = last === batch.last ? batch.labelId : batch.last + 1;
+    }
     const resetTargetRef = batch.colorAttachments[0]?.target ?? batch.depthAttachment?.target;
     const resetMip =
       passDesc.colorAttachments[0]?.mipLevel ?? passDesc.depthAttachment?.mipLevel ?? 0;
@@ -709,7 +770,7 @@ export class CompiledKernelGraph<Frame> {
 
     recorder.beginRenderPass(passDesc);
     try {
-      for (let i = batch.first; i <= batch.last; i++) {
+      for (let i = batch.first; i <= last; i++) {
         const member = this.passes[i] as RasterCompiledPassEntry<Frame>;
         if (i === batch.first) {
           this.rasterEncoder.resetDirtyState();
@@ -795,8 +856,8 @@ export class CompiledKernelGraph<Frame> {
         : (desc.height ?? Math.max(1, (srcSlot?.height ?? 1) >>> srcMip));
     const origin = desc.origin?.(frame);
     recorder.copyTexture(
-      this.texHandles[srcH.id] as TextureOrTempId,
-      this.texHandles[dstH.id] as TextureOrTempId,
+      this.ensureTexture(srcH.id),
+      this.ensureTexture(dstH.id),
       copyW,
       copyH,
       typeof desc.depth === 'function' ? desc.depth(frame) : (desc.depth ?? 1),
@@ -849,7 +910,7 @@ export class CompiledKernelGraph<Frame> {
     const bytesPerRow =
       typeof desc.bytesPerRow === 'function' ? desc.bytesPerRow(frame) : desc.bytesPerRow;
     recorder.copyTextureToBuffer(
-      this.texHandles[srcH.id] as TextureOrTempId,
+      this.ensureTexture(srcH.id),
       this.bufHandles[desc.destination.id] as BufferId,
       copyW,
       copyH,
@@ -878,7 +939,7 @@ export class CompiledKernelGraph<Frame> {
         ? desc.arrayLayer(frame)
         : (desc.arrayLayer ??
           (desc.source.kind === 'graph-texture-view' ? desc.source.baseArrayLayer : 0));
-    recorder.requestReadback(this.texHandles[handle.id] as TextureOrTempId, ticketId, mip, layer);
+    recorder.requestReadback(this.ensureTexture(handle.id), ticketId, mip, layer);
     return true;
   }
 }

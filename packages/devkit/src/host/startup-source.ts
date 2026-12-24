@@ -1,6 +1,5 @@
 /** Shared author markup and one startup lifecycle, emitted statically for each host. */
 
-import { renderStartupCover, STARTUP_COVER_STYLES } from '@forgeax/engine-app';
 import {
   DEFAULT_LOAD_PROGRESS_LABELS,
   type LoadProgressLabels,
@@ -12,6 +11,8 @@ import {
   startupCacheSource,
   startupEntrySource,
 } from './startup-cache-source.js';
+import { renderStartupCover, STARTUP_COVER_STYLES } from './startup-cover.js';
+import { startupDiagnosticsCollectorSource } from './startup-diagnostics.js';
 import type { StartupUiOptions, StartupUiTemplate } from './startup-ui.js';
 import type { HostVersions } from './versions.js';
 
@@ -69,12 +70,12 @@ export function hostStartupDocument(
   return `<!doctype html>
 <html lang="${escapeHtml(labels.lang)}">
   <head>
-    <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><link rel="icon" href="data:," /><title>${escapeHtml(title)}</title>
-    <style>html,body,#app-shell,#app{width:100%;height:100%;margin:0;overflow:hidden}body{background:transparent}#app{display:block}#app-shell{position:relative;isolation:isolate}#game-ui{position:absolute;inset:0;overflow:hidden;pointer-events:none}#forgeax-status{display:none;position:absolute;left:10px;bottom:8px;max-width:calc(100% - 20px);z-index:2147483645;color:#fff;opacity:.5;font:400 10px/14px system-ui,sans-serif;pointer-events:none;user-select:none}#forgeax-fps-history{position:absolute;left:clamp(12px,3vw,32px);top:clamp(12px,3vh,24px);width:276px;max-width:calc(100% - 24px);height:auto;z-index:2147483645;pointer-events:none;background:#101e23eb;border:1px solid #e9d4a869;border-radius:9px}${STARTUP_COVER_STYLES}#forgeax-loading-reload,#forgeax-fatal-copy,#forgeax-fatal-reload{border:1px solid rgb(230 235 245 / 35%);border-radius:5px;padding:7px 14px;background:transparent;color:inherit;cursor:pointer;font:inherit}#forgeax-fatal{position:absolute;inset:0;z-index:2147483647;display:none;place-items:center;overflow:auto;padding:24px;box-sizing:border-box;background:#0b0d10;color:#e6e6e6;font:15px/1.6 system-ui,sans-serif;text-align:center}#forgeax-fatal-content{display:grid;gap:12px;width:min(680px,100%);text-align:left}#forgeax-fatal-message{margin:0;font-size:18px}#forgeax-fatal-diagnostics-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}#forgeax-fatal-diagnostics-title{margin:0;font-size:15px;font-weight:600}#forgeax-fatal-copy-status{min-height:1.5em;margin:0;color:rgb(230 235 245 / 68%);font-size:12px}#forgeax-fatal-details{min-width:0;max-height:45vh;margin:0;padding:12px;border:1px solid rgb(230 235 245 / 16%);border-radius:5px;background:rgb(0 0 0 / 24%);overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}</style>
+    <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" /><link rel="icon" href="data:," /><title>${escapeHtml(title)}</title>
+    <style>html,body,#app-shell,#app{width:100%;height:100%;margin:0;overflow:hidden}body{background:transparent}#app{display:block}#app-shell{position:relative;isolation:isolate}#game-ui{position:absolute;inset:0;overflow:hidden;pointer-events:none}#forgeax-status{display:none;position:absolute;left:10px;bottom:8px;max-width:calc(100% - 20px);z-index:2147483645;color:#fff;opacity:.5;font:400 10px/14px system-ui,sans-serif;pointer-events:none;user-select:none}#forgeax-fps-history{position:absolute;left:clamp(12px,3vw,32px);top:clamp(12px,3vh,24px);width:276px;max-width:calc(100% - 24px);height:auto;z-index:2147483645;pointer-events:none;background:#101e23eb;border:1px solid #e9d4a869;border-radius:9px}${STARTUP_COVER_STYLES}#forgeax-loading-reload,#forgeax-fatal-copy,#forgeax-fatal-reload{border:1px solid rgb(230 235 245 / 35%);border-radius:5px;padding:7px 14px;background:transparent;color:inherit;cursor:pointer;font:inherit}#forgeax-fatal{position:absolute;inset:0;z-index:2147483647;display:none;place-items:center;overflow:auto;padding:24px;box-sizing:border-box;background:#0b0d10;color:#e6e6e6;font:15px/1.6 system-ui,sans-serif;text-align:center}#forgeax-fatal-content{display:grid;gap:12px;width:min(680px,100%);text-align:left}#forgeax-fatal-message{margin:0;font-size:18px}#forgeax-fatal-diagnostics-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}#forgeax-fatal-diagnostics-title{margin:0;font-size:15px;font-weight:600}#forgeax-fatal-copy-status{min-height:1.5em;margin:0;color:rgb(230 235 245 / 68%);font-size:12px}#forgeax-fatal-copy-status:empty{display:none}#forgeax-fatal-details{min-width:0;max-height:45vh;margin:0;padding:12px;border:1px solid rgb(230 235 245 / 16%);border-radius:5px;background:rgb(0 0 0 / 24%);font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}</style>
 <style>${ui.loading === 'none' ? '#app-shell{background:#000}' : ''}${customRoots === '' ? '' : `${customRoots}{display:grid;padding:0;background:#000;color:#e6e6e6;font:15px/1.6 system-ui,sans-serif;text-align:initial}`}${styles.replaceAll('<', '\\3c ')}</style>
 ${head === '' ? '' : `${head}\n`}  </head>
   <body>
-    <div id="app-shell"><canvas id="app"></canvas><div id="game-ui"></div><div id="forgeax-status">${versionPrefix}<span id="forgeax-fps" aria-label="${escapeHtml(labels.host.completedFramesPerSecond)}">Render FPS --</span> <span id="forgeax-frame-gap"></span></div>
+    <div id="app-shell"><canvas id="app"></canvas><div id="game-ui"></div><div id="forgeax-status">${versionPrefix}<span id="forgeax-backend"></span><span id="forgeax-fps" aria-label="${escapeHtml(labels.host.completedFramesPerSecond)}">Render FPS --</span> <span id="forgeax-frame-gap"></span></div>
 ${startupMarkup('forgeax-loading', 'status', ui.loading, renderStartupCover(title, labels))}
 ${startupMarkup('forgeax-fatal', 'alert', ui.failure, `<div id="forgeax-fatal" role="alert"><div id="forgeax-fatal-content"><p id="forgeax-fatal-message">${escapeHtml(labels.host.startupFailed)}</p><section id="forgeax-fatal-diagnostics" aria-labelledby="forgeax-fatal-diagnostics-title"><div id="forgeax-fatal-diagnostics-header"><h2 id="forgeax-fatal-diagnostics-title">${escapeHtml(labels.host.diagnostics)}</h2><button id="forgeax-fatal-copy" type="button">${escapeHtml(labels.host.copyDiagnostics)}</button></div><p id="forgeax-fatal-copy-status" aria-live="polite"></p><pre id="forgeax-fatal-details" tabindex="0"></pre></section><button id="forgeax-fatal-reload" type="button">${escapeHtml(labels.reload)}</button></div></div>\n`)}
     </div><noscript>${escapeHtml(labels.host.javascriptRequired)}</noscript>
@@ -104,7 +105,7 @@ export function browserStartupDocument(
         });
   return hostStartupDocument(title, labels, versions, startupUi, head).replace(
     '  </body>',
-    `    <script>${hostStartupScript(startupScreen, 'undefined', labels, identity, startupUi)}</script>
+    `    <script>${hostStartupScript(startupScreen, 'undefined', labels, identity, startupUi, versions)}</script>
     <script type="module">
       ${startupEntrySource(identity, entry)}
     </script>
@@ -157,8 +158,14 @@ export function hostStartupScript(
   input: LoadProgressLabels = DEFAULT_LOAD_PROGRESS_LABELS,
   cacheIdentity?: StartupCacheIdentity,
   ui: StartupUiOptions = {},
+  versions?: HostVersions,
 ): string {
   const labels = resolveLoadProgressLabels(input);
+  const resolvedVersions =
+    versions ??
+    (cacheIdentity === undefined
+      ? undefined
+      : { game: cacheIdentity.game, engine: cacheIdentity.engine });
   return `((host) => {
   const document = host?.document ?? globalThis.document, window = host?.events ?? globalThis.window, $ = (s) => document.querySelector(s);
   const findCanvas = (root) => {
@@ -181,9 +188,11 @@ export function hostStartupScript(
   const query = typeof URLSearchParams === 'function' && typeof location === 'object' && location !== null ? new URLSearchParams(location.search) : { has: () => false, get: () => null };
   const gamePage = ${startupScreen ? 'true' : 'false'} && (!query.has('forgeaxWorkspace') || query.get('forgeaxWorkspace') === 'game') && !query.has('forgeax-tool-recipe') && !query.has('forgeax-tool-replay');
   const startupCache = ${startupCacheSource(cacheIdentity, labels.host)};
+  const diagnosticsEnv = ${startupDiagnosticsCollectorSource(resolvedVersions)};
   let phase = gamePage ? 'loading' : 'disabled', slowTimer, fadeTimer, elapsedTimer, slowVisibleSince, lastView, latestSubmitted, expectedSession, inputBinding, fadeCanvasWatch, detailLayout;
-  let slowRemainingMs = 15000, progressBound = false, shownPercent = 0, shownElapsed = '', shownDetail = '', shownActivity = labels.phases['engine-code'] ?? labels.loading;
+  let slowRemainingMs = 60000, progressBound = false, shownPercent = 0, shownElapsed = '', shownDetail = '', shownActivity = labels.phases['engine-code'] ?? labels.loading;
   let uiMessage = '', uiDiagnostics = '', uiRecovery = 'idle', uiCopyStatus = 'idle', inputEnabled = false, sessionGeneration = 0, enteredCallbacks = [], submittedFrames = new Set();
+  let failureBody = '', failureSuffix = '', fatalRuntime = false;
   const uiListeners = new Set(), uiDisposers = new Map();
   const submissionKey = (w, g, f) => JSON.stringify([w, g, f]);
   const validFrameDetail = (d, session) => d !== null && typeof d === 'object' && session !== undefined && d.worldIdentity === session && Number.isSafeInteger(d.frameId) && d.frameId >= 0 && Number.isSafeInteger(d.deviceGeneration) && d.deviceGeneration >= 0;
@@ -203,7 +212,8 @@ export function hostStartupScript(
   const reload = () => { if (phase === 'destroyed') return; destroy(false); if (host !== undefined) host.reload(); else if (typeof location?.reload === 'function') location.reload(); };
   const copyDiagnostics = async () => {
     if (phase === 'destroyed') return false;
-    const text = [uiMessage, uiDiagnostics].map((v) => v?.trim()).filter((v) => v && v.length > 0).join('\\n\\n');
+    const rawUa = diagnosticsEnv.rawUserAgent();
+    const text = [uiMessage, uiDiagnostics, rawUa ? 'UA: ' + rawUa : ''].map((v) => v?.trim()).filter((v) => v && v.length > 0).join('\\n\\n');
     let copied = false;
     try { const clipboard = host?.clipboard ?? globalThis.navigator?.clipboard; if (typeof clipboard?.writeText === 'function') { await clipboard.writeText(text); copied = true; } } catch {}
     if (!copied) { try { const textarea = document.createElement?.('textarea'), parent = document.body ?? document.documentElement; if (textarea !== undefined && parent != null) { textarea.value = text; textarea.setAttribute('readonly', ''); textarea.style.position = 'fixed'; textarea.style.left = '-10000px'; parent.appendChild(textarea); try { textarea.focus?.(); textarea.select(); copied = document.execCommand?.('copy') === true; } finally { textarea.remove?.(); } } } catch { copied = false; } }
@@ -242,7 +252,8 @@ export function hostStartupScript(
   const onEntered = (cb) => { if (typeof cb === 'function') enteredCallbacks.push(cb); };
   const runEntered = () => { const cbs = enteredCallbacks; enteredCallbacks = []; for (const cb of cbs) { try { cb(); } catch {} } };
   const frameRate = (() => {
-    const node = $('#forgeax-fps'), gap = $('#forgeax-frame-gap'), status = $('#forgeax-status');
+    const node = $('#forgeax-fps'), gap = $('#forgeax-frame-gap'), backendNode = $('#forgeax-backend'), status = $('#forgeax-status');
+    const formatBackend = (kind) => kind === 'webgpu' ? 'WebGPU | ' : kind === 'wgpu-webgl2' ? 'WebGL2 | ' : kind === 'wgpu-native' ? 'Native | ' : '';
     let closed = !gamePage || node?.id !== 'forgeax-fps';
     const graph = !closed && query.get('forgeax-fps-chart') === '1' ? document.createElement('canvas') : null, ctx = graph?.getContext?.('2d');
     if (ctx && status !== null) { graph.id = 'forgeax-fps-history'; graph.width = 276; graph.height = 78; graph.hidden = true; graph.setAttribute('role', 'img'); graph.setAttribute('aria-label', 'Render FPS over the last 20 seconds'); status.after(graph); }
@@ -276,57 +287,135 @@ export function hostStartupScript(
     const toggle = (active) => { const method = active ? 'addEventListener' : 'removeEventListener'; if (host !== undefined) return; window[method]('forgeax:frame-completed', onReceipt, { capture: true }); window[method]('visibilitychange', visibilityChanged); window[method]('pagehide', pageHidden); };
     const destroy = () => { if (!closed) { closed = true; reset(); toggle(false); } };
     if (!closed) toggle(true);
-    return { completed, visibilityChanged, destroy, bindSession(value) { if (session === value || closed) return; reset(); session = value; surface = undefined; deviceGeneration = lastFrame = -1; } };
+    return { completed, visibilityChanged, destroy, bindSession(value, backendKind) { if (typeof backendKind === 'string' && backendNode !== null) setText(backendNode, formatBackend(backendKind)); if (session === value || closed) return; reset(); session = value; surface = undefined; deviceGeneration = lastFrame = -1; } };
   })();
   const accountForegroundTime = () => { if (slowVisibleSince === undefined) return; slowRemainingMs = Math.max(0, slowRemainingMs - Math.max(0, clockNow() - slowVisibleSince)); slowVisibleSince = undefined; };
   const showSlow = () => { if (!gamePage || (phase !== 'loading' && phase !== 'preparing') || !isForeground()) return; accountForegroundTime(); if (slowRemainingMs > 0) { slowVisibleSince = clockNow(); slowTimer = setStartupTimeout(showSlow, slowRemainingMs); return; } slowTimer = slowVisibleSince = undefined; setDisplay(loadingSlow, 'block'); setDisplay(loadingReload, 'inline-block'); notifyUi(); };
   const armSlowTimer = () => { if (gamePage && elapsedTimer === undefined) tickElapsed(); if (!gamePage || (phase !== 'loading' && phase !== 'preparing') || !isForeground()) return; accountForegroundTime(); clearStartupTimeout(slowTimer); if (slowRemainingMs <= 0) { showSlow(); return; } slowVisibleSince = clockNow(); slowTimer = setStartupTimeout(showSlow, slowRemainingMs); };
   const formatValue = (c) => { if (typeof c === 'string') return c; try { const e = JSON.stringify(c); if (e !== undefined) return e; } catch {} return String(c); };
+  const skipDiagKeys = new Set(['evidence', 'publication', 'receipt', 'externalEvidence', 'current', 'outputs', 'outputSetDigest', 'sourceRevision', 'inputFingerprint', 'outputDigest', 'digest', 'schemaVersion', 'uid', 'cleanup']);
+  const isEmptyDiag = (v) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0) || (typeof v === 'object' && !Array.isArray(v) && typeof v.message !== 'string' && typeof v.name !== 'string' && typeof v.code !== 'string' && Object.keys(v).length === 0);
+  const formatFibers = (list) => {
+    const actionable = list.filter((f) => f && typeof f === 'object' && (f.state === 'failed' || (Array.isArray(f.missingServices) && f.missingServices.length > 0)));
+    const picked = actionable.length > 0 ? actionable : list.filter((f) => f && typeof f === 'object' && f.state !== 'active');
+    const out = [];
+    for (const f of picked.slice(0, 6)) {
+      const label = (typeof f.name === 'string' && f.name) || (typeof f.origin?.guid === 'string' && f.origin.guid) || 'fiber';
+      const state = typeof f.state === 'string' && f.state ? ' [' + f.state + ']' : '';
+      const rawProg = typeof f.origin?.program === 'string' ? f.origin.program.replace(/^project:/, '') : '';
+      const missing = Array.isArray(f.missingServices) && f.missingServices.length > 0 ? ' missing=' + f.missingServices.join(',') : '';
+      out.push(label + state + (rawProg ? ' (' + rawProg + ')' : '') + missing);
+    }
+    return out;
+  };
   const appendStructuredFailure = (value, prefix, seen, lines) => {
-    if (value === null || typeof value !== 'object') { if (prefix && value !== undefined) lines.push(prefix + ': ' + formatValue(value)); return; }
+    if (value === null || typeof value !== 'object') { if (prefix && value !== undefined && value !== '') lines.push(prefix + ': ' + formatValue(value)); return; }
     if (seen.size >= 64) { lines.push((prefix || 'cause') + ': ' + labels.host.diagnosticNodeLimit); return; }
     if (seen.has(value)) { lines.push((prefix || 'cause') + ': ' + labels.host.circularDiagnostic); return; }
     seen.add(value);
-    if (Array.isArray(value)) { value.forEach((n, i) => appendStructuredFailure(n, (prefix || 'cause') + '[' + i + ']', seen, lines)); return; }
+    if (Array.isArray(value)) {
+      if (value.length === 0) return;
+      if (/(?:^|\\.)fibers$/.test(prefix) && value.every((f) => f && typeof f === 'object' && typeof f.state === 'string')) {
+        for (const row of formatFibers(value)) lines.push('fiber: ' + row);
+        return;
+      }
+      value.forEach((n, i) => appendStructuredFailure(n, (prefix || 'cause') + '[' + i + ']', seen, lines));
+      return;
+    }
     const name = typeof value.name === 'string' && value.name ? value.name : undefined, code = typeof value.code === 'string' && value.code ? value.code : undefined, message = typeof value.message === 'string' && value.message ? value.message : undefined;
     if (name !== undefined || code !== undefined || message !== undefined) lines.push((prefix ? prefix + ': ' : '') + [name || 'Error', code].filter(Boolean).join(' ') + (message ? ': ' + message : ''));
-    const sub = (key) => (prefix ? prefix + '.' : '') + key, emit = (key, allowNull) => { const nested = value[key]; if (nested === undefined || (!allowNull && nested === null)) return; if (nested !== null && typeof nested === 'object') appendStructuredFailure(nested, sub(key), seen, lines); else lines.push(sub(key) + ': ' + formatValue(nested)); };
-    const scalarKeys = ['expected', 'hint', 'reason'], nestedKeys = ['cause', 'detail', 'failure', 'webgpuError', 'wgpuError', 'error'], known = new Set(['name', 'code', 'message', ...scalarKeys, ...nestedKeys]);
-    for (const k of scalarKeys) if (value[k] != null) lines.push(sub(k) + ': ' + formatValue(value[k]));
-    for (const k of nestedKeys) emit(k, false);
-    for (const k of Object.keys(value)) if (!known.has(k)) emit(k, true);
+    const hasFibers = Array.isArray(value.fibers) && value.fibers.length > 0;
+    const sub = (key) => (prefix ? prefix + '.' : '') + key, emit = (key) => {
+      if (skipDiagKeys.has(key)) return;
+      if (hasFibers && ((key === 'guid' && value[key] === 'forgeax:project-root') || (key === 'reason' && value[key] === 'failed'))) return;
+      const nested = value[key];
+      if (isEmptyDiag(nested)) return;
+      if (typeof nested === 'object') appendStructuredFailure(nested, sub(key), seen, lines);
+      else lines.push(sub(key) + ': ' + formatValue(nested));
+    };
+    const nestedKeys = ['cause', 'detail', 'failure', 'webgpuError', 'wgpuError', 'error'], tailKeys = ['reason', 'hint', 'expected'], known = new Set(['name', 'code', 'message', ...nestedKeys, ...tailKeys]);
+    for (const k of nestedKeys) emit(k);
+    for (const k of Object.keys(value)) if (!known.has(k)) emit(k);
+    for (const k of tailKeys) {
+      if (k === 'expected' && prefix === '' && (value.cause != null || value.detail?.cause != null)) continue;
+      if (k === 'reason' && prefix === 'detail' && value[k] === 'failed' && hasFibers) continue;
+      if (!isEmptyDiag(value[k])) lines.push(sub(k) + ': ' + formatValue(value[k]));
+    }
+  };
+  const compactUrl = (raw) => { if (typeof raw !== 'string' || !raw) return ''; try { const u = new URL(raw, globalThis.location?.href); return u.origin === globalThis.location?.origin ? u.pathname : u.host + u.pathname; } catch { return raw; } };
+  const probeResourceFailure = (rawUrl, tagName, onReason) => {
+    if (typeof fetch !== 'function' || !/^https?:/i.test(rawUrl)) return;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : undefined;
+    const timer = ctrl ? setStartupTimeout(() => ctrl.abort(), 3000) : undefined;
+    void Promise.resolve().then(() => fetch(rawUrl, { cache: 'no-store', ...(ctrl ? { signal: ctrl.signal } : {}) })).then((res) => {
+      if (!res) return;
+      if (!res.ok) { onReason('HTTP ' + res.status + (res.statusText ? ' ' + res.statusText : '')); return; }
+      const ct = String(res.headers?.get?.('content-type') || '').split(';')[0].trim();
+      const isJs = tagName === 'SCRIPT' || /\\.m?js(?:$|\\?)/i.test(rawUrl);
+      const isCss = tagName === 'LINK' && /\\.css(?:$|\\?)/i.test(rawUrl);
+      if (isJs && ct && !/javascript|ecmascript/i.test(ct)) { onReason('unexpected MIME ' + ct + ' (expected JavaScript)'); return; }
+      if (isCss && ct && !/css/i.test(ct)) { onReason('unexpected MIME ' + ct + ' (expected CSS)'); return; }
+      onReason('HTTP ' + res.status + (isJs ? ' (script parse/execution or CORS/SRI blocked)' : ' (resource blocked or invalid)'));
+    }, (err) => {
+      if (globalThis.navigator?.onLine === false) onReason('network error (offline)');
+      else if (err?.name === 'AbortError') onReason('request timed out');
+      else onReason('network/CORS error' + (typeof err?.message === 'string' && err.message ? ' (' + err.message + ')' : ''));
+    }).finally(() => { clearStartupTimeout(timer); });
+  };
+  const samePreviousFailure = (prev, body) => {
+    if (typeof prev !== 'string' || !prev) return false;
+    const stripReason = (s) => s.replace(/\\ndetail\\.reason:[^\\n]*$/, '');
+    const normBody = stripReason(body);
+    if (stripReason(prev) === normBody) return true;
+    const nl = prev.indexOf('\\n');
+    if (nl <= 0 || stripReason(prev.slice(nl + 1)) !== normBody) return false;
+    const first = prev.slice(0, nl);
+    const v = ${JSON.stringify(resolvedVersions)};
+    return v != null && first === labels.host.game + ' ' + v.game + ' | ' + labels.host.engine + ' ' + v.engine;
   };
   const formatStartupFailure = (reason) => { if (reason !== null && typeof reason === 'object') { const lines = []; appendStructuredFailure(reason, '', new Set(), lines); if (lines.length > 0) return lines.join('\\n'); try { return JSON.stringify(reason) || labels.host.unknownStructuredFailure; } catch { return labels.host.unserializableStructuredFailure; } } return String(reason ?? labels.host.unknownStartupFailure); };
+  const composeDiagnostics = () => { const hdr = diagnosticsEnv.header(); const body = failureBody + failureSuffix; return hdr ? hdr + '\\n' + body : body; };
+  const renderFatalText = (message) => {
+    const details = composeDiagnostics();
+    uiMessage = message; uiDiagnostics = details;
+    if (fatal !== null && fatalMessage === fatal) fatal.textContent = (fatalRuntime ? labels.host.runtimeFailureTitle : labels.host.startupFailureTitle) + '\\n' + message + '\\n' + details;
+    else { setText(fatalMessage, message); setText(fatalDetails, details); }
+    notifyUi();
+  };
   const show = (reason, execution) => {
     const runtimeFailure = execution?.fault != null;
     if (phase === 'failed' || phase === 'destroyed' || (phase === 'entered' && !runtimeFailure)) return;
-    phase = 'failed'; frameRate.destroy(); setInputEnabled(false); clearStartupWork();
+    phase = 'failed'; fatalRuntime = runtimeFailure; frameRate.destroy(); setInputEnabled(false); clearStartupWork();
     cleanupStartupListeners(); toggleUiKeys(true); toggleInputCapture(true); toggleButton(fatalReload, reload, true); toggleButton(fatalCopy, onCopyDiagnostics, true);
+    diagnosticsEnv.collectSync();
     let details = formatStartupFailure(reason); const message = runtimeFailure ? labels.host.runtimeFailed : labels.host.startupFailed;
-    if (/webgpu|adapter-unavailable|no usable (rendering )?backend/i.test(details)) details += '\\n\\n' + labels.host.rendererDiagnosis;
-    if (fatal !== null && fatalMessage === fatal) fatal.textContent = (runtimeFailure ? labels.host.runtimeFailureTitle : labels.host.startupFailureTitle) + '\\n' + message + '\\n' + details;
-    else { setText(fatalMessage, message); setText(fatalDetails, details); }
-    uiMessage = message; uiDiagnostics = details; console.warn?.('[ForgeAX game failure]', message, details); notifyUi();
+    if (/webgpu|adapter-unavailable|no usable (rendering )?backend/i.test(details)) details += '\\n' + labels.host.rendererDiagnosis;
+    failureBody = details; failureSuffix = '';
+    renderFatalText(message);
+    console.warn?.('[ForgeAX game failure]', message, uiDiagnostics);
+    diagnosticsEnv.enrichAsync(() => { if (phase === 'failed') renderFatalText(message); });
     if (startupCache === undefined) disposeUi('loading');
     setDisplay(loading, 'none'); setDisplay(fatal, 'grid'); setDisplay(fatalReload, 'inline-block'); setAttr(loading, 'aria-hidden', 'true'); setAttr(loading, 'data-fading', 'false');
     if (gamePage && fatalReload !== null && isElement(fatalReload)) fatalReload.focus?.();
     if (startupCache !== undefined) {
-      void startupCache.recover(details, () => { uiRecovery = 'retrying'; notifyUi(); setDisplay(fatal, 'none'); setDisplay(loading, 'grid'); setAttr(loading, 'aria-hidden', 'false'); setText(loadingStatus, labels.host.cacheRefreshing); }).then((result) => {
+      void startupCache.recover(failureBody, () => { uiRecovery = 'retrying'; notifyUi(); setDisplay(fatal, 'none'); setDisplay(loading, 'grid'); setAttr(loading, 'aria-hidden', 'false'); setText(loadingStatus, labels.host.cacheRefreshing); }).then((result) => {
         if (phase === 'destroyed') return;
         if (result.status === 'reloaded' || result.status === 'disabled') { disposeUi('loading'); return; }
-        setDisplay(loading, 'none'); setAttr(loading, 'aria-hidden', 'true'); setDisplay(fatal, 'grid'); setText(fatalMessage, message);
-        if (result.status === 'exhausted') { uiRecovery = 'exhausted'; uiDiagnostics = details + '\\n\\n' + labels.host.cacheRetried + (result.previous ? '\\n' + labels.host.firstFailure + '\\n' + result.previous : ''); }
-        else if (result.status === 'failed') { uiRecovery = 'failed'; uiDiagnostics = details + '\\n\\n' + labels.host.cacheRecoveryFailed + ' ' + result.error; }
-        setText(fatalDetails, uiDiagnostics); notifyUi(); disposeUi('loading');
+        setDisplay(loading, 'none'); setAttr(loading, 'aria-hidden', 'true'); setDisplay(fatal, 'grid');
+        if (result.status === 'exhausted') { uiRecovery = 'exhausted'; failureSuffix = '\\n' + labels.host.cacheRetried + (result.previous ? (samePreviousFailure(result.previous, failureBody) ? '\\n' + labels.host.firstFailure + ' (same error)' : '\\n' + labels.host.firstFailure + '\\n' + result.previous) : ''); }
+        else if (result.status === 'failed') { uiRecovery = 'failed'; failureSuffix = '\\n' + labels.host.cacheRecoveryFailed + ' ' + result.error; }
+        renderFatalText(message); disposeUi('loading');
       });
     }
   };
   const setLoadingControls = (active) => { if (loading !== null && isElement(loading)) { loading.inert = !active; const focused = document.activeElement; if (!active && focused != null && typeof loading.contains === 'function' && loading.contains(focused)) focused.blur?.(); } toggleButton(loadingReload, reload, active); };
-  const prepare = () => { if (!gamePage || (phase !== 'loading' && phase !== 'fading')) return; if (phase === 'fading') { stopFadeCanvasWatch(); clearStartupTimeout(fadeTimer); fadeTimer = undefined; setInputEnabled(false); setLoadingControls(true); setAttr(loading, 'aria-hidden', 'false'); setAttr(loading, 'data-fading', 'false'); } phase = 'preparing'; shownActivity = labels.phases['first-frame'] ?? labels.loading; notifyUi(); latestSubmitted = undefined; submittedFrames = new Set(); setText(loadingStatus, shownActivity); armSlowTimer(); };
+  const prepare = () => { if (!gamePage || (phase !== 'loading' && phase !== 'fading')) return; if (phase === 'fading') { stopFadeCanvasWatch(); clearStartupTimeout(fadeTimer); fadeTimer = undefined; setInputEnabled(false); setLoadingControls(true); setAttr(loading, 'aria-hidden', 'false'); setAttr(loading, 'data-fading', 'false'); latestSubmitted = undefined; submittedFrames = new Set(); } else if (latestSubmitted === undefined || latestSubmitted.canvas !== currentCanvas() || latestSubmitted.worldIdentity !== expectedSession) { latestSubmitted = undefined; submittedFrames = new Set(); } phase = 'preparing'; shownActivity = labels.phases['first-frame'] ?? labels.loading; notifyUi(); setText(loadingStatus, shownActivity); armSlowTimer(); };
   const enter = (event) => {
     if (host !== undefined) frameRate.completed(event);
-    if (!gamePage || phase !== 'preparing' || !validFrameDetail(event, expectedSession)) return;
+    if (!gamePage || !validFrameDetail(event, expectedSession)) return;
     const key = submissionKey(event.worldIdentity, event.deviceGeneration, event.frameId);
+    if (phase === 'loading') { submittedFrames.delete(key); return; }
+    if (phase !== 'preparing') return;
     if (latestSubmitted === undefined || latestSubmitted.canvas !== currentCanvas() || event.deviceGeneration !== latestSubmitted.deviceGeneration || (latestSubmitted.worldIdentity !== undefined && event.worldIdentity !== latestSubmitted.worldIdentity) || !submittedFrames.has(key)) return;
     submittedFrames.delete(key);
     if (event.presentation !== 'ready' || phase === 'fading') return;
@@ -340,7 +429,26 @@ export function hostStartupScript(
   const onCompleted = (event) => { if (eventCanvas(event) === currentCanvas()) enter(event?.detail); };
   const onVisibilityChange = () => { frameRate.visibilityChanged(); if (isForeground()) armSlowTimer(); else { accountForegroundTime(); clearStartupTimeout(slowTimer); slowTimer = undefined; } };
   const onPageHide = (event) => { if (event?.persisted !== true) destroy(); };
-  const onError = (event) => { if (event?.error !== undefined) { show(event.error); return; } const target = event?.target, source = target != null && (typeof target.src === 'string' || typeof target.href === 'string') ? (target.src ?? target.href) : undefined; if (source !== undefined || event?.message !== undefined) { show({ name: 'ScriptResourceError', message: event?.message ?? 'startup resource failed to load', ...(source === undefined ? {} : { detail: { source } }) }); return; } show(event); };
+  const onError = (event) => {
+    if (event?.error != null) { show(event.error); return; }
+    const target = event?.target, rawSource = target != null && (typeof target.src === 'string' || typeof target.href === 'string') ? (target.src || target.href) : undefined;
+    if (rawSource) {
+      const displaySource = compactUrl(rawSource);
+      show({ name: 'ScriptResourceError', message: event?.message || 'startup resource failed to load', detail: { source: displaySource } });
+      probeResourceFailure(rawSource, typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '', (reasonText) => {
+        if (phase !== 'failed' || !reasonText || failureBody.includes('detail.reason:')) return;
+        failureBody += '\\ndetail.reason: ' + reasonText;
+        renderFatalText(uiMessage || labels.host.startupFailed);
+      });
+      return;
+    }
+    if (typeof event?.message === 'string' && event.message) {
+      const loc = typeof event.filename === 'string' && event.filename ? compactUrl(event.filename) + (event.lineno ? ':' + event.lineno + (event.colno ? ':' + event.colno : '') : '') : undefined;
+      show({ name: 'ScriptError', message: event.message, ...(loc ? { detail: { at: loc } } : {}) });
+      return;
+    }
+    show(event);
+  };
   const onUnhandledRejection = (event) => show(event?.reason ?? event);
   const cleanupStartupListeners = () => { toggleUiKeys(false); if (typeof window.removeEventListener === 'function') { window.removeEventListener('forgeax:frame-submitted', onSubmitted, { capture: true }); window.removeEventListener('forgeax:frame-completed', onCompleted, { capture: true }); window.removeEventListener('visibilitychange', onVisibilityChange); window.removeEventListener('pagehide', onPageHide); window.removeEventListener('error', onError, { capture: true }); window.removeEventListener('unhandledrejection', onUnhandledRejection); } toggleInputCapture(false); toggleButton(loadingReload, reload, false); toggleButton(fatalReload, reload, false); toggleButton(fatalCopy, onCopyDiagnostics, false); };
   toggleUiKeys(true); setLoadingControls(true);
@@ -350,9 +458,10 @@ export function hostStartupScript(
     toggleInputCapture(true); setInputEnabled(false); armSlowTimer();
   } else setDisplay(loading, 'none');
   window.addEventListener('error', onError, { capture: true }); window.addEventListener('unhandledrejection', onUnhandledRejection);
-  const bindSession = (session) => {
+  const bindSession = (session, backendKind, adapterInfo) => {
+    diagnosticsEnv.setSessionInfo(backendKind, adapterInfo);
     if (typeof session !== 'string' || session.length === 0) return;
-    frameRate.bindSession(session);
+    frameRate.bindSession(session, backendKind);
     if (phase === 'entered' || phase === 'failed' || phase === 'destroyed' || expectedSession === session) return;
     expectedSession = session; sessionGeneration += 1; latestSubmitted = undefined; submittedFrames = new Set();
     if (phase === 'loading' || phase === 'preparing' || phase === 'fading') {

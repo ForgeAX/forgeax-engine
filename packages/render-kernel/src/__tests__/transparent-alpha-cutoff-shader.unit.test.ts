@@ -1,17 +1,18 @@
+import type { KernelStandardMaterialInput } from '@forgeax/engine-shader/kernel-srp';
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import type { ShaderProgramId } from '../contract';
-import { packMaterialParams } from '../pipeline/standard-renderer-helpers';
 import {
   type MaterialPrograms,
   resolveMaterialShaderProgram,
   resolveNewMaterialSetup,
 } from '../pipeline/standard-renderer-resources';
-import type { KernelStandardMaterialInput } from '../pipeline/types';
 
 function makeFakePrograms(): MaterialPrograms {
   return {
     pbr: 10 as ShaderProgramId,
     pbrOpaque: 11 as ShaderProgramId,
+    standardOnlyOpaque: 12 as ShaderProgramId,
     skinnedPbr: 13 as ShaderProgramId,
     skinnedPbrOpaque: 14 as ShaderProgramId,
     lineList: 16 as ShaderProgramId,
@@ -73,6 +74,6 @@ describe('Transparent + alphaCutoff > 0 material shader selection & discard flag
         shaders,
         true,
       ).shaderProgramId,
-    ).toBe(shaders.pbrOpaque);
+    ).toBe(shaders.standardOnlyOpaque);
   });
 });

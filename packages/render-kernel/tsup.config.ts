@@ -14,6 +14,8 @@ export default defineConfig({
     '@forgeax/engine-native-runtime',
     '@forgeax/engine-native-runtime/cabi',
     '@forgeax/engine-rhi-debug',
+    '@forgeax/engine-shader',
+    '@forgeax/engine-shader/kernel-srp',
     '@forgeax/engine-types',
     '@forgeax/engine-render-wasm',
     '@forgeax/engine-render-kernel/kernel-module-runtime',

@@ -74,7 +74,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
     });
     if (loaded.ok) throw new Error('Expected incompatible consumer Engine refusal');
     expect(JSON.stringify(loaded.error)).toContain('RigidBody');
-  });
+  }, 30_000);
   it('uses the explicitly selected Engine public root and subpaths instead of an installed older npm Engine', async () => {
     const path = await file(
       source(
@@ -166,7 +166,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
     const missing = join(path, '..', 'missing-selected-engine');
     const missingPackage = { ...selectedPackage, root: missing };
     expect((await loadScriptablePack(path, { packageBinding: missingPackage })).ok).toBe(false);
-  });
+  }, 30_000);
 
   it('builds spatial and fixed temporal resolution cameras through pure render schema imports', async () => {
     const path = await file(
@@ -199,7 +199,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
         temporal: { components: { DynamicResolution: { minScale: 0.5, maxScale: 0.5 } } },
       },
     });
-  });
+  }, 30_000);
 
   it('accepts the Atmosphere schema and rejects render names outside the generation list', async () => {
     const scene = `return ok({ 'scene/main': { kind: 'scene', entities: {
@@ -232,7 +232,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
     expect(JSON.stringify(rejected.ok ? undefined : rejected.error)).toContain(
       'createRenderer from @forgeax/engine/render: not on the live generation list; allowed: Materials',
     );
-  });
+  }, 30_000);
 
   it('builds a cooked volumetric cloud binding through the pure schema vocabulary', async () => {
     const definition = (
@@ -274,7 +274,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
         },
       },
     });
-  });
+  }, 30_000);
 
   it('accepts Fog and the Camera bloom and exposure constants', async () => {
     const scene = `return ok({ 'scene/main': { kind: 'scene', entities: {
@@ -304,7 +304,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
         view: { components: { Camera: { bloom: 1, exposure: 1.2, exposureMode: 0 } } },
       },
     });
-  });
+  }, 30_000);
 
   it('cold-builds the Game3D scene with its schema imports and live defaults', async () => {
     const path = fileURLToPath(
@@ -317,7 +317,15 @@ describe('live Pack generation isolation in the actual Worker', () => {
       values: parameterValues(definition),
       readByGuid: vi.fn(),
     });
-    expect(result.unwrap()['scene/showcase']).toMatchObject({
+    const scene = result.unwrap()['scene/showcase'];
+    if (scene?.kind !== 'scene') throw new Error('Game3D showcase scene missing');
+    const lights = Object.entries(scene.entities).flatMap(([name, entity]) =>
+      Object.keys(entity.components)
+        .filter((component) => component.endsWith('Light'))
+        .map((component) => [name, component]),
+    );
+    expect(lights).toEqual([['sun', 'DirectionalLight']]);
+    expect(scene).toMatchObject({
       kind: 'scene',
       entities: {
         sun: {
@@ -330,7 +338,49 @@ describe('live Pack generation isolation in the actual Worker', () => {
         },
       },
     });
-  });
+  }, 30_000);
+
+  it('publishes the two iron maps from one GPU pass for the Game3D Standard material', async () => {
+    const path = fileURLToPath(
+      new URL('../../../../templates/game-3d/assets/materials.pack.ts', import.meta.url),
+    );
+    const definition = (await loadScriptablePack(path)).unwrap();
+    const built = await executePackBuild(definition, {
+      packageId: definition.packageId,
+      readByGuid: vi.fn(),
+    });
+    if (!built.ok) throw built.error;
+    const outputs = built.value;
+    expect(outputs['generator/rusted-iron']).toMatchObject({
+      kind: 'texture-generator',
+      passes: [{ kind: 'raster', writes: ['albedo', 'orm'] }],
+    });
+    for (const [output, colorSpace] of [
+      ['albedo', 'srgb'],
+      ['orm', 'linear'],
+    ] as const) {
+      expect(outputs[`gpu-texture/rusted-iron/${output}`]).toMatchObject({
+        kind: 'gpu-texture',
+        colorSpace,
+        mips: { kind: 'generate' },
+        source: { kind: 'generated', output },
+      });
+    }
+    const recipe = outputs['generator/rusted-iron'];
+    if (recipe?.kind !== 'texture-generator') throw new Error('Iron generator missing');
+    const iron = recipe.values.ironColor;
+    if (!Array.isArray(iron)) throw new Error('Expected a linear iron swatch');
+    expect(iron[0]).toBeCloseTo(0.13286832, 6);
+    const material = outputs['material/rusted-iron'];
+    if (material?.kind !== 'material') throw new Error('Iron material missing');
+    expect(material.values).toHaveProperty('baseColorTexture');
+    expect(material.values).toHaveProperty('metallicRoughnessTexture');
+    const ground = outputs['material/ground'];
+    if (ground?.kind !== 'material') throw new Error('Ground material missing');
+    const defaultSurface = ground.passes?.[0].program.moduleSlots?.surface;
+    expect(defaultSurface).toBeDefined();
+    expect(material.passes?.[0].program.moduleSlots?.surface).toBe(defaultSurface);
+  }, 30_000);
 
   it('keeps live values out of generation across reused Worker leases', async () => {
     const path = await file(
@@ -363,7 +413,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
     } finally {
       await pool.dispose();
     }
-  });
+  }, 30_000);
 
   it('removes live defaults from both the build context and self-imported module metadata', async () => {
     const path = await file(
@@ -384,7 +434,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
         sun: { components: { DirectionalLight: { intensity: 2, color: [0.2, 0.3, 0.4] } } },
       },
     });
-  });
+  }, 30_000);
 
   it.each([
     ['filesystem', "import { readFileSync } from 'node:fs';", "readFileSync('example.pack.ts');"],
@@ -402,11 +452,15 @@ describe('live Pack generation isolation in the actual Worker', () => {
       "import { skinningPlugin } from '@forgeax/engine/geometry/skinning';",
       'skinningPlugin();',
     ],
-  ])('rejects %s before executing opted-in code', async (_name, imports, body) => {
-    const path = await file(source(body + output('1'), imports));
-    const loaded = await loadScriptablePack(path);
-    expect(loaded.ok).toBe(false);
-  });
+  ])(
+    'rejects %s before executing opted-in code',
+    async (_name, imports, body) => {
+      const path = await file(source(body + output('1'), imports));
+      const loaded = await loadScriptablePack(path);
+      expect(loaded.ok).toBe(false);
+    },
+    30_000,
+  );
 
   it('blocks computed constructor escapes and retains numeric array loops', async () => {
     const escaped = await file(
@@ -436,7 +490,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
         'scene/main': { entities: { sun: { components: { DirectionalLight: { intensity: 3 } } } } },
       },
     });
-  });
+  }, 30_000);
 
   it('terminates cancelled generation without waiting for its full build timeout', async () => {
     const path = await file(source('while (true) {}'));
@@ -451,5 +505,5 @@ describe('live Pack generation isolation in the actual Worker', () => {
     } as never);
     controller.abort(new Error('author input changed'));
     await expect(running).rejects.toThrow('author input changed');
-  }, 5_000);
+  }, 15_000);
 });

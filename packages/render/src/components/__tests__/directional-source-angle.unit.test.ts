@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { World } from '@forgeax/engine-ecs';
+import { validateDirectionalLightData } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import { DirectionalLight } from '../directional-light';
-import { validateDirectionalLightData } from '../light-helpers';
+import { DirectionalLight } from '../index';
 
 function sunSourceRadiusOf(sourceAngleDegrees: number): number {
   if (!(sourceAngleDegrees > 0)) return 0;
@@ -15,13 +15,13 @@ const read = (rel: string): string =>
 
 describe('DirectionalLight.sourceAngle', () => {
   it('defaults to the sun apparent diameter, 0.5357 degrees', () => {
-    expect(read('../directional-light.ts')).toMatch(
-      /sourceAngle: \{ type: 'f32', default: 0\.5357 \}/,
-    );
+    expect(read('../index.ts')).toMatch(/sourceAngle: \{ type: 'f32', default: 0\.5357 \}/);
   });
 
   it('is validated as finite and >= 0 at the render boundary', () => {
-    const helpers = read('../light-helpers.ts');
+    const helpers = read(
+      '../../../../render-kernel/src/host-bridge/contracts/camera-and-components.ts',
+    );
     expect(helpers).toMatch(/!Number\.isFinite\(sourceAngle\) \|\| sourceAngle < 0/);
     expect(helpers).toMatch(/'sourceAngle'/);
     expect(validateDirectionalLightData({ direction: [0, -1, 0], sourceAngle: 0 }).ok).toBe(true);

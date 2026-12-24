@@ -1,4 +1,5 @@
 import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import joints from './joints.json' with { type: 'json' };
 
@@ -138,7 +139,7 @@ export function carEnvelope(m: Model): void {
   // Body envelope: corner posts and side bars on +X mirrored, then the cross bars; pieces keep GAP apart.
   m.box({ size: [BAR, H - floor, BAR], center: [postX, (floor + H) / 2, nose - BAR / 2], label: 'post', tag: 'body-envelope', material: 'frame' });
   m.duplicate(sel.createdBy('post'), { label: 'post-tail' });
-  m.translate(sel.createdBy('post-tail'), [0, 0, tail - nose + BAR]);
+  m.transform(sel.createdBy('post-tail'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, tail - nose + BAR]);
   m.box({ size: [BAR, BAR, span], center: [postX, lowY, midZ], label: 'sill', tag: 'body-envelope', material: 'frame' });
   m.box({ size: [BAR, BAR, span], center: [postX, topY, midZ], label: 'roofline', tag: 'body-envelope', material: 'frame' });
   m.mirror({ axis: 'x' });
@@ -161,22 +162,22 @@ export function buildCarFrame(session: SessionFactory = () => model()): Model {
   const fw = session('front-wheel');
   fw.revolve({ points: [[front.rim / 2, -front.w / 2], [front.d / 2, -front.w / 2], [front.d / 2, front.w / 2], [front.rim / 2, front.w / 2], [front.rim / 2, -front.w / 2]], segments: 32, label: 'tire', tag: 'front-axle', material: 'tire' });
   fw.cylinder({ radiusTop: front.rim / 2 - GAP, radiusBottom: front.rim / 2 - GAP, height: front.w * 0.8, radialSegments: 32, label: 'rim', tag: 'front-axle', material: 'rim' });
-  fw.rotate(sel.all(), 'z', 90);
-  fw.translate(sel.all(), [front.track / 2, front.d / 2, front.z]);
+  fw.transform(sel.all(), rotateMatrix('z', 90));
+  fw.transform(sel.all(), [1, 0, 0, front.track / 2, 0, 1, 0, front.d / 2, 0, 0, 1, front.z]);
   fw.mirror({ axis: 'x' });
   fw.cylinder({ radiusTop: 0.015, radiusBottom: 0.015, height: front.track - front.w - 2 * GAP, radialSegments: 8, label: 'axle', tag: 'front-axle', material: 'axle' });
-  fw.rotate(sel.createdBy('axle'), 'z', 90);
-  fw.translate(sel.createdBy('axle'), [0, front.d / 2, front.z]);
+  fw.transform(sel.createdBy('axle'), rotateMatrix('z', 90));
+  fw.transform(sel.createdBy('axle'), [1, 0, 0, 0, 0, 1, 0, front.d / 2, 0, 0, 1, front.z]);
 
   const rw = session('rear-wheel');
   rw.revolve({ points: [[rear.rim / 2, -rear.w / 2], [rear.d / 2, -rear.w / 2], [rear.d / 2, rear.w / 2], [rear.rim / 2, rear.w / 2], [rear.rim / 2, -rear.w / 2]], segments: 32, label: 'tire', tag: 'rear-axle', material: 'tire' });
   rw.cylinder({ radiusTop: rear.rim / 2 - GAP, radiusBottom: rear.rim / 2 - GAP, height: rear.w * 0.8, radialSegments: 32, label: 'rim', tag: 'rear-axle', material: 'rim' });
-  rw.rotate(sel.all(), 'z', 90);
-  rw.translate(sel.all(), [rear.track / 2, rear.d / 2, rear.z]);
+  rw.transform(sel.all(), rotateMatrix('z', 90));
+  rw.transform(sel.all(), [1, 0, 0, rear.track / 2, 0, 1, 0, rear.d / 2, 0, 0, 1, rear.z]);
   rw.mirror({ axis: 'x' });
   rw.cylinder({ radiusTop: 0.015, radiusBottom: 0.015, height: rear.track - rear.w - 2 * GAP, radialSegments: 8, label: 'axle', tag: 'rear-axle', material: 'axle' });
-  rw.rotate(sel.createdBy('axle'), 'z', 90);
-  rw.translate(sel.createdBy('axle'), [0, rear.d / 2, rear.z]);
+  rw.transform(sel.createdBy('axle'), rotateMatrix('z', 90));
+  rw.transform(sel.createdBy('axle'), [1, 0, 0, 0, 0, 1, 0, rear.d / 2, 0, 0, 1, rear.z]);
 
   m.append(fw);
   m.append(rw);
@@ -189,7 +190,7 @@ export function buildCarFrame(session: SessionFactory = () => model()): Model {
   for (const [zone, [min, max]] of Object.entries(ZONES)) {
     m.box({ size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]], center: [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2], label: zone, tag: zone, material: zone === 'engine-bay' ? 'engine' : zone });
   }
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 0.5 });
   return m;
 }
@@ -225,9 +226,9 @@ export function bone(
   const turn = (Math.atan2(d[2], d[1]) * 180) / Math.PI;
   const mid = [0, 1, 2].map((k) => (from[k] as number) + ((d[k] as number) * (clearFrom + height / 2)) / length) as [number, number, number];
   m.cylinder({ radiusTop: BONE, radiusBottom: BONE, height, radialSegments: 8, label, tag: 'bone', material: 'bone' });
-  m.rotate(sel.createdBy(label), 'z', -pitch);
-  m.rotate(sel.createdBy(label), 'x', turn);
-  m.translate(sel.createdBy(label), mid);
+  m.transform(sel.createdBy(label), rotateMatrix('z', -pitch));
+  m.transform(sel.createdBy(label), rotateMatrix('x', turn));
+  m.transform(sel.createdBy(label), translateMatrix(mid));
 }
 
 export function buildMechFrame(session: SessionFactory = () => model()): Model {
@@ -256,7 +257,7 @@ export function buildMechFrame(session: SessionFactory = () => model()): Model {
     ruler.box({ size: [0.06, top - bottom - (top === MECH.height ? 0 : GAP), 0.06], center: [-1.6, (bottom + top - (top === MECH.height ? 0 : GAP)) / 2, 0], label: `unit-${i + 1}`, tag: 'ruler', material: i % 2 === 0 ? 'ruler' : 'ruler-alt' });
   }
   m.append(ruler);
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 0.5 });
   return m;
 }

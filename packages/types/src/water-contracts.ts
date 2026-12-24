@@ -3,30 +3,31 @@ export type WaterVec3 = readonly [number, number, number];
 export type WaterQuat = readonly [number, number, number, number];
 
 /** Synchronous water buoyancy defaults in SI units. */
-export const WATER_BUOYANCY_DEFAULTS = Object.freeze({
-  buoyancyCoefficientNPerM3: 1000,
-  dampingNPerMps: 1000,
-  dampingNPerMpsSquared: 100,
-  rampMinSpeedMps: 20 / 3.6,
-  rampMaxSpeedMps: 50 / 3.6,
-  rampMax: 1,
-  maxBuoyantForceN: 50000,
-  centerPontoonsOnCOM: true,
-  riverVelocityStrength: 0.01,
-  riverShoreFactor: 0.3,
-  maxRiverAccelerationMps2: 100,
-  riverTraversalPathWidthM: 3,
-  maxLateralAccelerationMps2: 3,
-  allowFastUpstream: false,
-  alwaysAllowLateralPush: false,
-  velocityPontoonIndex: 0,
-  applyRiverForces: true,
-  applyDrag: false,
-  linearDragCoefficient: 20,
-  quadraticDragCoefficient: 0.01,
-  maxDragSpeedMps: 15 / 3.6,
-  angularDragPerSecond: 1,
-});
+export const WATER_BUOYANCY_DEFAULTS = /* @__PURE__ */ (() =>
+  Object.freeze({
+    buoyancyCoefficientNPerM3: 1000,
+    dampingNPerMps: 1000,
+    dampingNPerMpsSquared: 100,
+    rampMinSpeedMps: 20 / 3.6,
+    rampMaxSpeedMps: 50 / 3.6,
+    rampMax: 1,
+    maxBuoyantForceN: 50000,
+    centerPontoonsOnCOM: true,
+    riverVelocityStrength: 0.01,
+    riverShoreFactor: 0.3,
+    maxRiverAccelerationMps2: 100,
+    riverTraversalPathWidthM: 3,
+    maxLateralAccelerationMps2: 3,
+    allowFastUpstream: false,
+    alwaysAllowLateralPush: false,
+    velocityPontoonIndex: 0,
+    applyRiverForces: true,
+    applyDrag: false,
+    linearDragCoefficient: 20,
+    quadraticDragCoefficient: 0.01,
+    maxDragSpeedMps: 15 / 3.6,
+    angularDragPerSecond: 1,
+  }))();
 
 export type WaterSplineSourcePoint = {
   readonly inputKey: number;
@@ -60,7 +61,7 @@ export type WaterFlags = {
 
 export const WATER_BODY_DEFAULT_SHAPE_DILATION_M = 40.96;
 export const WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M = 5.12;
-export const WATER_UNDERWATER_POST_PROCESS_DEFAULTS = Object.freeze({
+export const WATER_UNDERWATER_POST_PROCESS_DEFAULTS = /* @__PURE__ */ Object.freeze({
   enabled: true,
   priority: 0,
   blendRadiusM: 1,
@@ -149,6 +150,8 @@ export type WaterBodySource = {
     readonly receiveShadow: boolean;
     readonly visible: boolean;
   };
+  /** Interior Lake island cutout rings in local XZ meters. */
+  readonly holes?: readonly (readonly WaterVec2[])[];
   readonly waveBounds?: {
     readonly minimumM: number;
     readonly maximumM: number;
@@ -403,6 +406,7 @@ export type WaterWaveSetSource = {
   readonly maxWaveHeightM: number;
   readonly timeSource: 'fixed-step' | 'scene-clock';
 };
+
 export type WaterWaveSetAsset = {
   readonly kind: 'water-wave-set';
   readonly sourceMode: 'generated' | 'predefined';

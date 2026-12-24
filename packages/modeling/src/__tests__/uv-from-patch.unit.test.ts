@@ -34,14 +34,13 @@ function strips() {
   return m;
 }
 
-const corners = (m: ReturnType<typeof strips>, channel: 'uv0' | 'uv1') =>
-  m.editMesh
-    .faces()
-    .flatMap((f) =>
-      m.editMesh
-        .faceHalves(f)
-        .map((h) => Array.from(m.editMesh.corner(channel, h) as Float32Array)),
-    );
+const corners = (m: ReturnType<typeof strips>, channel: 'uv0' | 'uv1' | 'domain') =>
+  m.editMesh.faces().flatMap((f) =>
+    m.editMesh.faceHalves(f).map((h) => {
+      const c = m.editMesh.corner(channel, h);
+      return c === undefined ? null : Array.from(c);
+    }),
+  );
 
 function density(m: ReturnType<typeof strips>, role: string): number {
   const mesh = m.editMesh;
@@ -121,13 +120,49 @@ function uvSpan(m: ReturnType<typeof strips>, role: string): [number, number] {
 }
 
 describe('uv.fromPatch: BK51', () => {
+  it('writes a separate decal set and preserves tiled coordinates and the patch identity', () => {
+    const m = strips();
+    try {
+      const primary = corners(m, 'uv0');
+      const domain = corners(m, 'domain');
+      expect(corners(m, 'uv1').every((p) => p === null)).toBe(true);
+      const written = m.uv.fromPatch({ mode: 'intrinsic', channel: 'uv1' });
+      expect(written.status).toBe('ok');
+      expect(corners(m, 'uv1')).toEqual(domain.map((p) => p?.slice(1)));
+      expect(corners(m, 'uv0')).toEqual(primary);
+      expect(corners(m, 'domain')).toEqual(domain);
+      const out = m.toMesh({}).unwrap().mesh;
+      expect(out.attributes.uv1).toBeDefined();
+      expect(out.attributes.uv).toBeDefined();
+    } finally {
+      m.dispose();
+    }
+  });
+
+  it('rejects a patch write to a non-texture channel without modifying the mesh', () => {
+    const m = strips();
+    try {
+      const before = m.snapshot();
+      const r = m.uv.fromPatch({ mode: 'intrinsic', channel: 'domain' as never });
+      expect(r.status).toBe('failed');
+      expect(r.error?.code).toBe('model-invalid-argument');
+      expect(m.snapshot()).toEqual(before);
+    } finally {
+      m.dispose();
+    }
+  });
+
   it('intrinsic leaves each patch its own unit cell and uv1 untouched', () => {
     const m = strips();
-    const before = corners(m, 'uv1');
+    const beforeUv1 = corners(m, 'uv1');
+    const beforeDomain = corners(m, 'domain');
     const r = m.uv.fromPatch({ mode: 'intrinsic', zone: [2, 3] });
     expect(r.status).toBe('ok');
-    expect(corners(m, 'uv1')).toEqual(before);
+    expect(corners(m, 'uv1')).toEqual(beforeUv1);
+    expect(corners(m, 'domain')).toEqual(beforeDomain);
     for (const c of corners(m, 'uv0')) {
+      expect(c).not.toBeNull();
+      if (c === null) continue;
       expect(c[0] as number).toBeGreaterThanOrEqual(2);
       expect(c[0] as number).toBeLessThanOrEqual(3);
       expect(c[1] as number).toBeGreaterThanOrEqual(3);
@@ -155,7 +190,7 @@ describe('uv.fromPatch: BK51', () => {
     expect(density(m, 'long')).toBeCloseTo(1 / 8, 4);
     expect(
       m
-        .validate({ surface: { zones: { small: [1, 0], long: [1, 0] }, need: ['uv0', 'uv1'] } })
+        .validate({ surface: { zones: { small: [1, 0], long: [1, 0] }, need: ['uv0'] } })
         .issues.filter((i) => i.code === 'surface'),
     ).toEqual([]);
   });
@@ -249,13 +284,33 @@ describe('uv.fromPatch: audit follow-up', () => {
     role: string,
     fn: (c: Float32Array) => [number, number],
   ) => {
-    for (const f of facesOf(m, role))
-      for (const h of m.editMesh.faceHalves(f)) {
-        const c = m.editMesh.corner('uv1', h) as Float32Array;
-        m.editMesh.setCorner('uv1', h, fn(c));
+    const store = m.store;
+    const v = store.views();
+    const dom = store.channelViews('domain') as NonNullable<ReturnType<typeof store.channelViews>>;
+    const targetPatch = role === 'long' ? 1 : 0;
+    const updates: Array<[number, [number, number, number]]> = [];
+    for (let f = 0; f < v.faceHighWater; f++) {
+      if (((v.fGen[f] ?? 0) & 0x80000000) === 0) continue;
+      const firstH = v.fHalf[f] ?? -1;
+      if (firstH < 0 || Math.round(dom.values[firstH * 3] ?? -1) !== targetPatch) continue;
+      let h = firstH;
+      while (h >= 0) {
+        const pid = dom.values[h * 3] as number;
+        const [nu, nv] = fn(
+          new Float32Array([dom.values[h * 3 + 1] as number, dom.values[h * 3 + 2] as number]),
+        );
+        updates.push([h, [pid, nu, nv]]);
+        h = v.hNext[h] ?? -1;
+        if (h === firstH) break;
       }
+    }
+    for (const [h, triple] of updates) {
+      store.setCorner('domain', h, triple);
+    }
+    store.bumpShapeStamp();
   };
-  const uv0Of = (m: ReturnType<typeof strips>) => corners(m, 'uv0');
+  const uv0Of = (m: ReturnType<typeof strips>) =>
+    corners(m, 'uv0').filter((c): c is number[] => c !== null);
 
   it('intrinsic spread is the ratio of root texel densities (1 / sqrt(1/8))', () => {
     const r = strips().uv.fromPatch({ mode: 'intrinsic' });
@@ -289,6 +344,29 @@ describe('uv.fromPatch: audit follow-up', () => {
     expect(info(m.uv.fromPatch({ mode: 'conformalScaled' }))?.groups).toBe(2);
   });
 
+  const sharedEdgeCorners = (m: ReturnType<typeof strips>, tagIdx: number): number[] => {
+    const v = m.store.views();
+    const out: number[] = [];
+    for (let f = 0; f < v.faceHighWater; f++) {
+      if (((v.fGen[f] ?? 0) & 0x80000000) === 0) continue;
+      if ((((v.fTags[f * v.tagWords] ?? 0) >>> tagIdx) & 1) === 0) continue;
+      const start = v.fHalf[f] ?? -1;
+      let h = start;
+      while (h >= 0) {
+        const vid = v.hVert[h] ?? 0;
+        if (
+          Math.abs((v.pos[vid * 3] ?? 0) - 1) < 1e-9 &&
+          Math.abs(v.pos[vid * 3 + 2] ?? 0) < 1e-9
+        ) {
+          out.push(h);
+        }
+        h = v.hNext[h] ?? -1;
+        if (h === start) break;
+      }
+    }
+    return out;
+  };
+
   it('two patches that agree on one end of a shared edge only are still two groups', () => {
     const m = model();
     m.surface({
@@ -298,17 +376,17 @@ describe('uv.fromPatch: audit follow-up', () => {
       ],
       chord: 0.5,
     });
-    const mesh = m.editMesh;
-    const shared = (p: Float32Array | number[]) =>
-      Math.abs((p[0] as number) - 1) < 1e-9 && Math.abs(p[2] as number) < 1e-9;
-    const aFace = facesOf(m, 'a')[0] as number;
-    const at = mesh
-      .faceHalves(aFace)
-      .find((h) => shared(mesh.position(mesh.hVert[h] as number))) as number;
-    const want = Array.from(mesh.corner('uv1', at) as Float32Array);
-    for (const f of facesOf(m, 'b'))
-      for (const h of mesh.faceHalves(f))
-        if (shared(mesh.position(mesh.hVert[h] as number))) mesh.setCorner('uv1', h, want);
+    const store = m.store;
+    const dom = store.channelViews('domain') as NonNullable<ReturnType<typeof store.channelViews>>;
+    const cornersA = sharedEdgeCorners(m, store.internTag('a', false));
+    const cornersB = sharedEdgeCorners(m, store.internTag('b', false));
+    const srcH = cornersA.at(-1) ?? 0;
+    const want: [number, number, number] = [
+      dom.values[srcH * 3] as number,
+      dom.values[srcH * 3 + 1] as number,
+      dom.values[srcH * 3 + 2] as number,
+    ];
+    for (const hb of cornersB) store.setCorner('domain', hb, want);
     expect(info(m.uv.fromPatch({ mode: 'conformalScaled' }))?.groups).toBe(2);
   });
 

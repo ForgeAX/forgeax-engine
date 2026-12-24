@@ -253,7 +253,7 @@ test('stage binding reconciliation leaves collapsed material observations demand
     callback;
   const previousPerformance = globalThis.performance;
   globalThis.performance = { now: () => now };
-  let material = { values: { roughness: 0.7 }, staticSwitches: { waterFoam: true } };
+  let material = { values: { roughness: 0.7 }, staticSwitches: { waterNormalTexture: true } };
   const materials = [1];
   const app = {
     world: {
@@ -305,7 +305,7 @@ test('stage binding reconciliation leaves collapsed material observations demand
     reads = 0;
     await tick();
     assert.equal(reads, 1, 'An open binding shares the form observation');
-    material = { values: { metallic: 0.25 }, staticSwitches: { waterFoam: true } };
+    material = { values: { metallic: 0.25 }, staticSwitches: { waterNormalTexture: true } };
     await tick();
     assert.equal(parent.querySelector('[data-parameter="values.roughness"]'), null);
     assert.equal(parent.querySelector('[data-parameter="values.metallic"]').value, '0.25');

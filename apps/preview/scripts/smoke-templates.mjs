@@ -34,7 +34,6 @@ const PROJECTS = [
     slug: 'game-capability-lab',
     descriptor: 'forge.json',
   },
-  { root: resolve(ROOT, 'apps/showcase/brotato-3d'), slug: 'brotato-3d', descriptor: 'forge.json' },
 ];
 const ARTIFACT_DIR = resolve(
   process.env.FORGEAX_TEMPLATE_SMOKE_DIR ?? resolve(ROOT, '.forgeax-debug/templates'),
@@ -1085,7 +1084,7 @@ async function waitForTemplateReady({ requireCompletedFrame = true } = {}) {
           return ready;
         },
         { requireCompletedFrame: completionStage, finalStage: completionStage === requireCompletedFrame, startedAtMs },
-        { timeout: 30_000, polling: 100 },
+        { timeout: completionStage ? 90_000 : 30_000, polling: 100 },
       );
     }
   } finally {

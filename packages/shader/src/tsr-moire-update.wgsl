@@ -114,11 +114,26 @@ fn tsr_moire_update(
   let finalHistory = input * finalBlend - finalPrevious * (finalBlend - 1.0);
   let ghosting = input * TSR_MOIRE_MIN_BLEND - previousLuma * (TSR_MOIRE_MIN_BLEND - 1.0);
   let rawGradient = finalHistory - ghosting;
-  let gradient = sign(rawGradient) * max(abs(rawGradient) - own.w, 0.0);
+  let hasThinRelax = own.w < -0.5;
+  let filtMod = select(own.w, -own.w - 1.0, hasThinRelax);
+  let gradient = sign(rawGradient) * max(abs(rawGradient) - filtMod, 0.0);
   let previousGradient = tsrMoireGradient(previous.y);
-  let withinError = abs(gradient) < TSR_MOIRE_ENCODING_ERROR || abs(previousGradient) < TSR_MOIRE_ENCODING_ERROR;
+  var withinError = abs(gradient) < TSR_MOIRE_ENCODING_ERROR || abs(previousGradient) < TSR_MOIRE_ENCODING_ERROR;
+  let anyGrad = abs(gradient) > TSR_MOIRE_VALID_GEOMETRY_GRADIENT_THRESHOLD ||
+    abs(previousGradient) > TSR_MOIRE_VALID_GEOMETRY_GRADIENT_THRESHOLD;
+  let thinGradRegion = hasThinRelax && anyGrad && withinError;
+  withinError = select(withinError, false, thinGradRegion);
   let isFlicker = select(1.0, 0.0,
     gradient * previousGradient > 0.0 || withinError || params.historyValid == 0u);
-  textureStore(moireUpdateOutput, pixel,
-    vec4<f32>(min(abs(previousGradient), abs(gradient)) * isFlicker, isFlicker, gradient, sqrt(max(finalHistory, 0.0))));
+  let histOut = sqrt(max(finalHistory, 0.0));
+  textureStore(
+    moireUpdateOutput,
+    pixel,
+    vec4<f32>(
+      min(abs(previousGradient), abs(gradient)) * isFlicker,
+      isFlicker,
+      gradient,
+      select(histOut, -(histOut + 1.0), thinGradRegion),
+    ),
+  );
 }

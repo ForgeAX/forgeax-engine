@@ -7,6 +7,7 @@ import { zoomPerspectiveFov } from '../camera-zoom';
 import { CameraRig, GameplayInput } from '../components/gameplay';
 import { isPlaying } from '../gameplay-state';
 import { GAME_DEFAULT_GAMEPLAY_CONFIG } from '../resources/gameplay';
+import { isGameActionPressed } from '../resources/input';
 
 export type CameraInputSystemContext = {
   readonly world: World;
@@ -28,10 +29,10 @@ export function installCameraInputSystem(ctx: CameraInputSystemContext): void {
       const dt = ctx.world.getResource(Time).delta;
       const config = ctx.world.getResource(GAME_DEFAULT_GAMEPLAY_CONFIG);
       const snap = ctx.readInput();
-      const arrowUp = snap.action('arrowUp').isPressed();
-      const arrowDown = snap.action('arrowDown').isPressed();
-      const arrowLeft = snap.action('arrowLeft').isPressed();
-      const arrowRight = snap.action('arrowRight').isPressed();
+      const arrowUp = isGameActionPressed(snap, 'arrowUp');
+      const arrowDown = isGameActionPressed(snap, 'arrowDown');
+      const arrowLeft = isGameActionPressed(snap, 'arrowLeft');
+      const arrowRight = isGameActionPressed(snap, 'arrowRight');
       const rig = ctx.world.get(ctx.camera, CameraRig);
       if (!rig.ok) return;
       const mode = ctx.getMode();

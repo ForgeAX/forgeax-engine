@@ -3,8 +3,8 @@ import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createSphereGeometry } from '@forgeax/engine-geometry';
 import { encodePng } from '@forgeax/engine-image/png';
 import {
+  ANTIALIAS_FXAA,
   ANTIALIAS_NONE,
-  ANTIALIAS_SMAA,
   Camera,
   CameraView,
   DirectionalLight,
@@ -249,14 +249,14 @@ it('binds Deferred display and texture views directly during output changes', {
   const before = renderGraphCompileCount();
   const direct = renderOrderedViewBindCount();
   try {
-    for (const [height, smaa, toTexture] of [
+    for (const [height, fxaa, toTexture] of [
       [HEIGHT, false, false],
       [HEIGHT, true, true],
       [80, false, true],
       [80, true, false],
     ] as const) {
       surface.canvas.height = height;
-      world.set(left, Camera, { antialias: smaa ? ANTIALIAS_SMAA : ANTIALIAS_NONE }).unwrap();
+      world.set(left, Camera, { antialias: fxaa ? ANTIALIAS_FXAA : ANTIALIAS_NONE }).unwrap();
       world
         .set(right, Camera, { antialias: ANTIALIAS_NONE, target: toTexture ? offscreen : 0 })
         .unwrap();
@@ -268,7 +268,7 @@ it('binds Deferred display and texture views directly during output changes', {
       const second = views?.find((view) => view.entityKey === Number(right));
       assert(first !== undefined && second !== undefined);
       expect(first.passes).toContain('deferred-display-draws');
-      expect(first.passes.includes('smaa-edges')).toBe(smaa);
+      expect(first.passes.includes('standard-final') || first.passes.includes('fxaa')).toBe(fxaa);
       expect(second.passes).toContain('deferred-display-draws');
       expect(second.output).toBe(toTexture ? 'texture' : 'screen');
       const context = surface.canvas.getContext();

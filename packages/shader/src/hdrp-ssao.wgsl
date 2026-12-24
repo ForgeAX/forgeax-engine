@@ -222,7 +222,7 @@ fn gtaoVisibilityAt(pixel: vec2<i32>, depth: f32, normal: vec3<f32>) -> f32 {
     let openIntegral = gtaoSliceIntegral(n, n - 1.57079632679, n + 1.57079632679);
     occlusion += projectedLength * max(0.0, openIntegral - gtaoSliceIntegral(n, hNegative, hPositive));
   }
-  return clamp(1.0 - occlusion / f32(slices), 0.0, 1.0);
+  return saturate(1.0 - occlusion / f32(slices));
 }
 
 // ── hemisphere SSAO: 64-sample kernel (LO 5.9) ──────────────────────────────
@@ -530,7 +530,7 @@ fn screenSsaoDownsample(taps: array<vec4f, 4>) -> vec4f {
   var weighted = vec3f(0.0001);
   var weight = 0.0001;
   for (var i = 0u; i < 4u; i++) {
-    let similarity = clamp(1.0 - abs(taps[i].w - z) * inverseThreshold, 0.0, 1.0);
+    let similarity = saturate(1.0 - abs(taps[i].w - z) * inverseThreshold);
     weighted += (taps[i].xyz * 0.5 + 0.5) * similarity;
     weight += similarity;
   }
@@ -580,7 +580,7 @@ fn screenSsaoWedge(uv: vec2f, center: vec3f, weightedNormal: vec3f) -> f32 {
   let distance = textureLoad(ssaoFurthestDepth, pixel, 0).r;
   if (distance <= 0.0) { return 0.0; }
   let delta = screenSsaoPositionAtDistance(uv, distance) - center;
-  return clamp(dot(delta, weightedNormal) / max(dot(delta, delta), 1e-12), 0.0, 1.0);
+  return saturate(dot(delta, weightedNormal) / max(dot(delta, delta), 1e-12));
 }
 
 fn screenSsaoVisibility(in: SsaoVsOut, surface: vec4f, coarse: bool) -> f32 {
@@ -636,8 +636,8 @@ fn screenSsaoCombine(in: SsaoVsOut, surface: vec4f, fine: f32, coarse: bool) -> 
                         vec2f(vec2i(i % 3, i / 3)) - 1.0, coarse);
     let pixel = clamp(vec2i(floor(texel + offset)), vec2i(0), size - 1);
     let tap = textureLoad(ssaoCoarseSetup, pixel, 0);
-    let similar = clamp(1.0 - abs(tap.w - surface.w) * 0.3, 0.0, 1.0);
-    let w = similar * clamp(dot(centerNormal, tap.xyz), 0.0, 1.0);
+    let similar = saturate(1.0 - abs(tap.w - surface.w) * 0.3);
+    let w = similar * saturate(dot(centerNormal, tap.xyz));
     sum += textureLoad(ssaoCoarseVisibility, pixel, 0).r * w;
     weight += w;
   }
@@ -649,7 +649,7 @@ fn screenSsaoQuad(in: SsaoVsOut, normal: vec3f, visibility: f32) -> f32 {
   let parity = vec2f(vec2u(in.position.xy) & vec2u(1u)) * 2.0 - 1.0;
   let horizontal = center - dpdxFine(center) * parity.x;
   let vertical = center - dpdyFine(center) * parity.y;
-  let alignment = clamp(vec2f(dot(normal, horizontal.xyz), dot(normal, vertical.xyz)), vec2f(0.0), vec2f(1.0));
+  let alignment = saturate(vec2f(dot(normal, horizontal.xyz), dot(normal, vertical.xyz)));
   let squared = alignment * alignment;
   let weight = squared * squared;
   let filtered = (visibility + dot(vec2f(horizontal.w, vertical.w), weight)) / (1.0 + weight.x + weight.y);
@@ -658,7 +658,7 @@ fn screenSsaoQuad(in: SsaoVsOut, normal: vec3f, visibility: f32) -> f32 {
 }
 
 fn screenSsaoFinish(in: SsaoVsOut, surface: vec4f, visibility: f32, valid: bool) -> f32 {
-  let fade = clamp(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w, 0.0, 1.0);
+  let fade = saturate(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w);
   let faded = mix(visibility, 1.0, fade);
   let shaped = 1.0 - (1.0 - pow(abs(faded), screenSsao.shape.y)) * screenSsao.shape.x;
   let normal = select(vec3f(0.0), screenSsaoSafeNormal(surface.xyz), valid);
@@ -790,8 +790,8 @@ fn screenGtaoRaw(in: SsaoVsOut, uv: vec2f, surface: vec4f, sceneSize: vec2u) -> 
     occlusion += screenGtaoSliceOcclusion(horizon, direction, viewRay, surface.xyz);
     startOffset = fract(startOffset + 0.617);
   }
-  let fade = clamp(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w, 0.0, 1.0);
-  let visibility = 1.0 - clamp(occlusion / f32(angles), 0.0, 1.0);
+  let fade = saturate(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w);
+  let visibility = 1.0 - saturate(occlusion / f32(angles));
   // The spatial pass consumes the integral convention and restores pi/2.
   // The bypass instead publishes visibility directly to temporal/resolve.
   let raw = select(visibility, visibility * (2.0 / pi), screenSsao.mip.x > 0.5);
@@ -848,12 +848,12 @@ fn fs_gtao_spatial(in: SsaoVsOut) -> @location(0) f32 {
       let pos = clamp(center + offset, vec2i(0), size - 1);
       let predicted = z + dot(vec2f(pos - center), slope);
       let tapDepth = screenGtaoDepthAt(pos, size);
-      let w = select(0.0, clamp(1.0 - abs(tapDepth - predicted) * 20000.0, 0.0, 1.0), tapDepth > 0.0);
+      let w = select(0.0, saturate(1.0 - abs(tapDepth - predicted) * 20000.0), tapDepth > 0.0);
       sum += textureLoad(ssaoCoarseVisibility, pos, 0).r * w;
       weight += w;
     }
   }
-  let raw = clamp(sum / max(weight, 1e-6) * 1.57079632679, 0.0, 1.0);
+  let raw = saturate(sum / max(weight, 1e-6) * 1.57079632679);
   return 1.0 - (1.0 - pow(raw, screenSsao.shape.y * 0.5)) * screenSsao.shape.x;
 }
 
@@ -883,12 +883,12 @@ fn screenGtaoTemporal(in: SsaoVsOut, motion: vec3f, previousMotion: vec2f) -> f3
   let previousUv = in.uv - motion.xy;
   if (screenSsao.phase.x < 0.5 || motion.z <= 0.0 ||
       any(previousUv < vec2f(0.0)) || any(previousUv >= vec2f(1.0))) { return current; }
-  let window = 0.1 * (1.0 - clamp(length(motion.xy) * 100.0, 0.0, 1.0));
-  let bounds = clamp(vec2f(current - window, current + window), vec2f(0.0), vec2f(1.0));
+  let window = 0.1 * (1.0 - saturate(length(motion.xy) * 100.0));
+  let bounds = saturate(vec2f(current - window, current + window));
   let reprojected = screenAoBilinear(gtaoPrevious, previousUv, bounds);
   let stationary = screenAoBilinear(gtaoPrevious, in.uv, bounds);
   let mismatch = abs((motion.x - previousMotion.x) + (motion.y - previousMotion.y));
-  let previous = mix(reprojected, stationary, clamp(mismatch * 100.0, 0.0, 1.0));
+  let previous = mix(reprojected, stationary, saturate(mismatch * 100.0));
   return mix(previous, current, screenSsao.phase.y);
 }
 
@@ -914,7 +914,8 @@ fn fs_gtao_temporal_velocity(in: SsaoVsOut) -> @location(0) f32 {
 fn screenGtaoSceneDataMotion(uv: vec2f) -> vec3f {
   let camera = screenGtaoCameraMotion(uv);
   let sampled = textureLoad(gtaoSceneData, screenAoPixel(uv, textureDimensions(gtaoSceneData)), 0);
-  if (sampled.w >= 2.0 || sampled.z <= 0.0) { return camera; }
+  let sampledBaseW = sampled.w - select(0.0, 4.0, sampled.w >= 4.0);
+  if (sampledBaseW >= 2.0 || sampled.z <= 0.0) { return camera; }
   return vec3f(sampled.xy + screenSsao.phase.zw, 1.0);
 }
 

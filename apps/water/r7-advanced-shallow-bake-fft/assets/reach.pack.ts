@@ -1,4 +1,3 @@
-import { EngineContent } from '@forgeax/engine/content';
 import {
   createBoxGeometry,
   createCapsuleGeometry,
@@ -8,18 +7,26 @@ import {
 } from '@forgeax/engine/geometry';
 import { cookMeshDistanceFieldProduct } from '@forgeax/engine/import';
 import { AssetGuid, definePack } from '@forgeax/engine/pack/source';
+import { Materials } from '@forgeax/engine/render';
 import { buildTerrainAssets } from '@forgeax/engine/terrain/cook';
 import {
   type MaterialAsset,
   type MaterialRootAsset,
+  type MaterialStaticSwitches,
+  type MaterialValue,
   ok,
   standardSurfaceParameters,
   type TextureAsset,
   type WaterAdvancedSimulationSource,
   type WaterBodySource,
 } from '@forgeax/engine/types';
-import { buildWaterPackOutputs, waterMaterialFamilySlots } from '@forgeax/engine/water';
-import { resolveDemoMaterialSource } from '../../material-source';
+import {
+  buildWaterMaterialFamily,
+  buildWaterPackOutputs,
+  type WaterMaterialFamilyKey,
+  waterMaterialFamilySlots,
+} from '@forgeax/engine/water';
+import { WATER_CONTENT_PACKAGE_IDS, WaterContent } from '@forgeax/engine/water/content';
 import { presentationGuid } from '../../presentation-identity';
 import { terrainPresentation } from '../../terrain-presentation';
 import { WATER_R7_PACKAGE } from '../src/identity';
@@ -68,7 +75,7 @@ export default definePack({
   build: async ({ packageId, readByGuid }) => {
     const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
     const zoneGuid = guid('zone/reach'),
-      family = { guids: EngineContent.water.materials };
+      family = { guids: WaterContent.materials };
     const square = [point(0, -13, -15), point(1, 13, -15), point(2, 13, 15), point(3, -13, 15)];
     const body = (type: 'lake' | 'river' | 'ocean', name: string): WaterBodySource => ({
       kind: 'water-body',
@@ -127,81 +134,6 @@ export default definePack({
       { packageId, readByGuid },
     );
     if (!built.ok) return built;
-    const rigid = (
-      kind: 'simple' | 'distance-field',
-      accurate = false,
-      useWaterHeightForCollision = false,
-    ) => ({
-      kind,
-      accurate,
-      useWaterHeightForCollision,
-      collisionGroups: 0xffffffff,
-      collisionOffsetCells: 0,
-      overlapThicknessCells: 1,
-      softCollisionFalloffM: 0.3,
-      maxElements: 100,
-    });
-    const shallowConfig = (
-      river: boolean,
-      collisions: NonNullable<
-        WaterAdvancedSimulationSource['shallowStageConfig']
-      >['rigidMeshCollisions'] = river ? { kind: 'disabled' } : rigid('simple'),
-    ): NonNullable<WaterAdvancedSimulationSource['shallowStageConfig']> => ({
-      stageProfile: river ? 'river-shallow/2' : 'water-body-shallow/2',
-      gridResolution: [64, 64],
-      extentM: river ? [24, 28] : [20, 20],
-      baseHeightM: 0,
-      initialDepthM: 2.5,
-      gravityMPerSec2: 9.8,
-      frictionPerSecond: 0.012,
-      maximumVelocityMPerSec: 5,
-      dryDepthM: 0.000001,
-      maximumDepthM: 8,
-      keepWaterDepthInsideColliders: false,
-      distributeOverlapVolume: true,
-      advection: 'bilinear',
-      advectionVelocityMultiplier: 1,
-      velocityDissipationPerSecond: 0.02,
-      complexUpwind: true,
-      upwind: true,
-      depthLimiter: true,
-      integrationDepthMax: 1,
-      thinFilmDepthM: 0.02,
-      thinFilmDampingPerSecond: 0.005,
-      edgeDissipationEnabled: !river,
-      overlapRadiusCells: 2,
-      overlapVolumeMultiplier: 1,
-      collisionFalloff: 0.3,
-      rigidMeshCollisions: collisions,
-      postSimVelocityBlurRadiusCells: 0,
-      normalSmoothingRadiusCells: river ? 1 : 0,
-      normalFoamRange: [0, 1],
-      startFadeSeconds: 2,
-      runLiveSimulation: true,
-      foam: {
-        advectionVelocityMultiplier: 0,
-        dissipationRatePerSecond: 0.25,
-        dissipationSubtractionPerSecond: 0,
-        minimum: 0,
-        maximum: 1,
-        emission: {
-          vorticity: { range: [0.2, 1], multiplier: 0.8 },
-          curvature: { range: [0.01, 0.2], multiplier: 0.8 },
-          speed: { range: [0.5, 3], multiplier: 0.2 },
-          depthDifference: { range: [0.02, 0.2], multiplier: 0.5 },
-          multiplier: 0.08,
-          maximum: 1,
-          depthRestrictionRangeM: [0, 0.1],
-          speedRestrictionRangeMPerSec: [0, 0.2],
-        },
-      },
-      followPawn: !river,
-      waterInfoRequired: true,
-      debug: { enabled: false, writers: [], foamEmission: false },
-      beautyEnabled: !river,
-      materialGuids: [],
-      normalRtFormat: 'rgba16float',
-    });
     const noiseData = new Uint8Array(64 * 64 * 4);
     let seed = 0x73fa1821;
     for (let i = 0; i < 64 * 64; i++) {
@@ -246,7 +178,56 @@ export default definePack({
       normalRtFormat: 'rgba16float',
       gridMesh: null,
     };
-    const materialEntries = await Promise.all(
+    const stockWaterFamily = buildWaterMaterialFamily(
+      WATER_CONTENT_PACKAGE_IDS.water,
+      'material/water',
+      {
+        waterNormalTexture: {
+          texture: WaterContent.textures.normal,
+          sampler: WaterContent.sampler,
+        },
+        waterFlowTexture: {
+          texture: WaterContent.textures['river-diffuse'],
+          sampler: WaterContent.sampler,
+        },
+        waterFlowNormalTexture: {
+          texture: WaterContent.textures['river-normal'],
+          sampler: WaterContent.sampler,
+        },
+        waterFoamTexture: {
+          texture: WaterContent.textures.foam,
+          sampler: WaterContent.sampler,
+        },
+        waterFoamNormalTexture: {
+          texture: WaterContent.textures['foam-normal'],
+          sampler: WaterContent.sampler,
+        },
+        waterNoiseTexture: {
+          texture: WaterContent.textures.noise,
+          sampler: WaterContent.sampler,
+        },
+        waterVolumeNoiseTexture: {
+          texture: WaterContent.textures['volume-noise'],
+          sampler: WaterContent.sampler,
+        },
+      },
+    );
+    const deriveStockWater = (
+      key: WaterMaterialFamilyKey,
+      values?: Readonly<Record<string, MaterialValue>>,
+      staticSwitches?: MaterialStaticSwitches,
+    ): MaterialAsset => {
+      const base = stockWaterFamily.outputs[`material/water/${key}`];
+      if (base === undefined) throw new Error(`Missing stock water material ${key}`);
+      return {
+        ...base,
+        ...(staticSwitches === undefined
+          ? {}
+          : { staticSwitches: { ...base.staticSwitches, ...staticSwitches } }),
+        ...(values === undefined ? {} : { values: { ...base.values, ...values } }),
+      };
+    };
+    const materials: Record<string, MaterialAsset> = Object.fromEntries(
       (
         [
           'shallow',
@@ -257,50 +238,34 @@ export default definePack({
           'ocean',
           'ocean-active',
         ] as const
-      ).map(async (name) => {
-        const material = await resolveDemoMaterialSource(
+      ).map((name) => [
+        `material/water/${name}`,
+        deriveStockWater(
+          name.startsWith('river') ? 'river' : name.startsWith('ocean') ? 'ocean' : 'lake',
           {
-            kind: 'material',
-            parent:
-              family.guids[
-                name.startsWith('river') ? 'river' : name.startsWith('ocean') ? 'ocean' : 'lake'
-              ],
-            staticSwitches: {
-              waterWaves: false,
-              waterFlowmap: false,
-              waterNormalTexture: false,
-              waterFoam: false,
-              waterOceanFoam: false,
-              waterShallowSimulation:
-                name === 'shallow' || name === 'river' || name === 'river-fft',
-              waterOceanPatch: name === 'ocean-active' || name === 'river-fft',
-              waterOceanDisplacement: name === 'ocean-active',
-              waterDynamicBoundsClip: false,
-            },
-            values: {
-              absorptionPerM: [0.22, 0.075, 0.045],
-              scatteringPerM: [0.025, 0.055, 0.065],
-              roughness: 0.065,
-              fresnelRoughness: 0.12,
-              waterAlbedo: [0.55, 0.85, 0.82],
-              specular: 0.35,
-              refractionPixelNormalStrength: 1.005,
-              distantRefractionPixelNormalStrength: 1.001,
-              foamRoughness: 0.45,
-              oceanPatchDomainM: 16,
-              oceanPatchNormalStrength: 1,
-            },
-          } satisfies MaterialAsset,
-          readByGuid,
-        );
-        return [`material/water/${name}`, material] as const;
-      }),
+            absorptionPerM: [0.22, 0.075, 0.045],
+            scatteringPerM: [0.025, 0.055, 0.065],
+            roughness: 0.065,
+            fresnelRoughness: 0.12,
+            waterAlbedo: [0.55, 0.85, 0.82],
+            specular: 0.35,
+            refractionPixelNormalStrength: 1.005,
+            distantRefractionPixelNormalStrength: 1.001,
+            foamRoughness: 0.45,
+            oceanPatchDomainM: 16,
+            oceanPatchNormalStrength: 1,
+          },
+          {
+            waterWaves: false,
+            waterFlowmap: false,
+            waterNormalTexture: false,
+            waterOceanPatch: name === 'ocean-active' || name === 'river-fft',
+            waterOceanDisplacement: name === 'ocean-active',
+            waterDynamicBoundsClip: false,
+          },
+        ),
+      ]),
     );
-    const materials: Record<string, MaterialAsset> = {};
-    for (const [key, material] of materialEntries) {
-      if (!material.ok) return material;
-      materials[key] = material.value;
-    }
     const terrainSurface = terrainPresentation(guid);
     const terrainMaterial = {
       ...terrainSurface.rock,
@@ -339,21 +304,6 @@ export default definePack({
       field.artifacts['distance-field.bin'].bytes,
     );
     if (!attached.ok) return attached;
-    const shallowRecipe = (
-      collisions: NonNullable<
-        WaterAdvancedSimulationSource['shallowStageConfig']
-      >['rigidMeshCollisions'],
-    ) => ({
-      ...common,
-      enabledFeatures: ['shallow'] as const,
-      shallowStageConfig: shallowConfig(false, collisions),
-      substepConfig: {
-        numSteps: 2,
-        simSpeed: 1,
-        timeStepSource: 'frame-delta' as const,
-        deltaLimit: { kind: 'application-cap' as const, maximumDeltaSeconds: 1 / 60 },
-      },
-    });
     return ok({
       ...built.value,
       ...terrainSurface.textures,
@@ -362,22 +312,26 @@ export default definePack({
         Object.entries(terrain.value).map(([key, asset]) => [`terrain/reach/${key}`, asset]),
       ),
       'material/bed': terrainMaterial,
-      'material/stone': {
-        kind: 'material',
-        parent: presentationGuid('material/limestone'),
-        values: {},
-      },
-      'material/wood': { kind: 'material', parent: presentationGuid('material/wood'), values: {} },
-      'material/brass': {
-        kind: 'material',
-        parent: presentationGuid('material/brass'),
-        values: {},
-      },
-      'material/edge': {
-        kind: 'material',
-        parent: presentationGuid('material/rock'),
-        values: { baseColor: [0.2, 0.25, 0.24, 1], roughness: 0.82 },
-      },
+      'material/stone': Materials.standard({
+        baseColor: [0.76, 0.73, 0.65, 1],
+        roughness: 0.55,
+        baseColorTexture: presentationGuid('texture/limestone'),
+      }),
+      'material/wood': Materials.standard({
+        baseColor: [0.45, 0.26, 0.12, 1],
+        roughness: 0.78,
+        baseColorTexture: presentationGuid('texture/wood'),
+      }),
+      'material/brass': Materials.standard({
+        baseColor: [0.72, 0.49, 0.17, 1],
+        metallic: 0.68,
+        roughness: 0.3,
+      }),
+      'material/edge': Materials.standard({
+        baseColor: [0.2, 0.25, 0.24, 1],
+        roughness: 0.82,
+        baseColorTexture: presentationGuid('texture/rock'),
+      }),
       'material/red': standard([0.8, 0.065, 0.035, 1], 0.28),
       'material/yellow': standard([0.95, 0.7, 0.06, 1], 0.3),
       'material/teal': standard([0.025, 0.48, 0.36, 1], 0.3),
@@ -389,33 +343,6 @@ export default definePack({
       'mesh/df-sphere': { ...fieldSphere, distanceField: attached.value },
       'mesh/ring': createTorusGeometry(1, 0.12, 16, 48).unwrap(),
       'texture/ocean-phase': noise,
-      'recipe/shallow': shallowRecipe(rigid('simple')),
-      'recipe/shallow-accurate': shallowRecipe(rigid('simple', true)),
-      'recipe/shallow-distance-field': shallowRecipe(rigid('distance-field', true)),
-      'recipe/shallow-water-height': shallowRecipe(rigid('distance-field', true, true)),
-      'recipe/shallow-disabled': shallowRecipe({ kind: 'disabled' }),
-      'recipe/river': {
-        ...common,
-        enabledFeatures: ['shallow', 'riverBake'],
-        shallowStageConfig: shallowConfig(true),
-        substepConfig: {
-          numSteps: 10,
-          simSpeed: 1,
-          timeStepSource: 'frame-delta',
-          deltaLimit: { kind: 'application-cap', maximumDeltaSeconds: 1 / 60 },
-        },
-        riverBakeConfig: {
-          sourceBodyGuid: guid('body/river'),
-          outputSourceKey: 'river/baked',
-          bakeExtentM: [24, 28],
-          queryFootprint: [
-            [-12, -14],
-            [12, -14],
-            [12, 14],
-            [-12, 14],
-          ],
-        },
-      },
       'recipe/ocean': {
         ...common,
         enabledFeatures: ['oceanPatch'],

@@ -17,7 +17,7 @@ describe('export to MeshAsset', () => {
 
     const sharp = model();
     sharp.box({ size: [1, 1, 1] });
-    sharp.markSharp(sel.edges.dihedral('>', 40));
+    sharp.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     sharp.uv.project({ mode: 'planar', axis: 'y', scale: 1 });
     const h = sharp.toMesh();
     if (!h.ok) throw h.error;
@@ -52,7 +52,7 @@ describe('export to MeshAsset', () => {
   it('material slots follow first use and become submeshes', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.assign(sel.facing('+y'), 'glow');
+    m.attributes(sel.facing('+y'), { material: 'glow' });
     m.uv.project({ mode: 'box', scale: 1 });
     const out = m.toMesh();
     if (!out.ok) throw out.error;
@@ -124,7 +124,7 @@ describe('export to MeshAsset', () => {
         ],
         depth: 0.5,
       });
-      m.translate(sel.all(), [at, at, 0]);
+      m.transform(sel.all(), [1, 0, 0, at, 0, 1, 0, at, 0, 0, 1, 0]);
       m.uv.project({ mode: 'box', scale: 1 });
       const out = m.toMesh({ normals: { mode: 'flat' } });
       if (!out.ok) throw out.error;

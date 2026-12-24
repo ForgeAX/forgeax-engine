@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { videoContribution } from '@forgeax/engine-assets-runtime';
 import { fontContribution } from '@forgeax/engine-font';
-import { tilesetContribution } from '@forgeax/engine-geometry';
 import { textureContribution } from '@forgeax/engine-image';
 import { samplerContribution } from '@forgeax/engine-render';
 import {
@@ -23,7 +22,7 @@ afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
 });
 
-function fixture(kind: 'tileset' | 'font' | 'video') {
+function fixture(kind: 'font' | 'video') {
   let rows: CatalogEntry[] = [];
   let revision = 0;
   const packages = new Map<string, string | Uint8Array>();
@@ -48,7 +47,6 @@ function fixture(kind: 'tileset' | 'font' | 'video') {
     },
   });
   assets.installDecoder(videoContribution.kind, videoContribution.decoder);
-  assets.installDecoder(tilesetContribution.kind, tilesetContribution.decoder);
   assets.installDecoder(fontContribution.kind, fontContribution.decoder);
   assets.installDecoder(textureContribution.kind, textureContribution.decoder);
   assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
@@ -132,18 +130,6 @@ function fixture(kind: 'tileset' | 'font' | 'video') {
   return { assets, publish, fetcher };
 }
 
-function tileset() {
-  return {
-    kind: 'tileset',
-    atlases: [ATLAS],
-    tileWidth: 1,
-    tileHeight: 1,
-    columns: 2,
-    rows: 1,
-    regions: [{ x: 0, y: 0, width: 1, height: 1 }],
-    tiles: [{ regionIndex: 0 }],
-  };
-}
 function font() {
   return {
     kind: 'font',
@@ -161,46 +147,6 @@ function font() {
     },
   };
 }
-
-it.each([
-  false,
-  true,
-])('loads a Tileset source closure and fixes old content across a body update: artifact=%s', async (artifact) => {
-  const f = fixture('tileset');
-  f.publish(artifact ? { kind: 'tileset' } : tileset(), [ATLAS], artifact ? tileset() : undefined);
-  const handle = (await f.assets.load(ROOT, 'tileset')).unwrap();
-  const before = f.assets.read(handle).unwrap();
-  expect(typeof before.atlases[0]).toBe('number');
-  const old = f.assets.snapshot(handle).unwrap();
-  const next = { ...tileset(), regions: [{ x: 1, y: 0, width: 1, height: 1 }] };
-  f.publish(artifact ? { kind: 'tileset' } : next, [ATLAS], artifact ? next : undefined);
-  (await f.assets.reload(handle, { conflict: 'reject' })).unwrap();
-  expect(f.assets.read(handle).unwrap().regions[0]?.x).toBe(1);
-  expect(old.read(handle).unwrap()).toEqual(before);
-  old.dispose();
-});
-
-it.each([
-  false,
-  true,
-])('rejects mismatched Tileset envelope references even when the atlas is already loaded: artifact=%s', async (artifact) => {
-  const f = fixture('tileset');
-  f.publish(tileset(), [ATLAS]);
-  (await f.assets.load(ATLAS, 'texture')).unwrap();
-  f.publish(artifact ? { kind: 'tileset' } : tileset(), [], artifact ? tileset() : undefined);
-  expect((await f.assets.load(ROOT, 'tileset')).ok).toBe(false);
-});
-
-it.each([
-  '{broken',
-  { kind: 'font' },
-  { ...tileset(), tileWidth: 0 },
-  { ...tileset(), tiles: [{ regionIndex: 9 }] },
-])('rejects malformed Tileset artifact without admitting an asset: %j', async (body) => {
-  const f = fixture('tileset');
-  f.publish({ kind: 'tileset' }, [ATLAS], body);
-  expect((await f.assets.load(ROOT, 'tileset')).ok).toBe(false);
-});
 
 it('loads Font source GUIDs and rejects malformed metrics without replacing accepted content', async () => {
   const f = fixture('font');

@@ -23,9 +23,9 @@ async function loadNodeBlitzAssets(): Promise<{ wasm: UiWasmHost; font: Uint8Arr
   };
 }
 
-describe('Blitz Bench 24 Game UI Stress Scenarios (S01-S24)', () => {
-  it('defines all 24 scenarios across Zones A-D', () => {
-    expect(SCENARIO_CASES.length).toBe(24);
+describe('Blitz Bench 30 Game UI Stress Scenarios (S01-S30)', () => {
+  it('defines all 30 scenarios across Zones A-E', () => {
+    expect(SCENARIO_CASES.length).toBe(30);
     const groups = new Map<string, number>();
     for (const s of SCENARIO_CASES) {
       groups.set(s.group, (groups.get(s.group) ?? 0) + 1);
@@ -34,9 +34,10 @@ describe('Blitz Bench 24 Game UI Stress Scenarios (S01-S24)', () => {
     expect(groups.get('ZB')).toBe(6);
     expect(groups.get('ZC')).toBe(6);
     expect(groups.get('ZD')).toBe(6);
+    expect(groups.get('ZE')).toBe(6);
   });
 
-  it('runs all 24 stress scenarios in real Blitz WASM without runtime crashes', async () => {
+  it('runs all 30 stress scenarios in real Blitz WASM without runtime crashes', async () => {
     const { wasm, font } = await loadNodeBlitzAssets();
     const audit = auditProfileCoverage(CATALOG_CASES);
     const reports = [];
@@ -70,7 +71,7 @@ describe('Blitz Bench 24 Game UI Stress Scenarios (S01-S24)', () => {
       )}`,
     );
 
-    expect(reports.length).toBe(24);
+    expect(reports.length).toBe(30);
     for (const report of reports) {
       expect(report.caseId).toBeTruthy();
       expect(report.timing.samplesMs.length + report.runtimeErrors.length).toBeGreaterThan(0);

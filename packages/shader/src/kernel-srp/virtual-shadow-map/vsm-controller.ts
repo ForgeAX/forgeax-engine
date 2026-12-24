@@ -1,0 +1,3683 @@
+// Runtime controller for optional WebGPU two-level Virtual Shadow Maps (VSM):
+// - Zero allocation / zero passes when disabled; deterministic retirement on disable, unsupported requests & pool resize
+// - Consumes `ChangedShadowBoundsTracker` old+new AABBs across rootObjects & sceneSources BEFORE CSM clears them
+// - Stages projection & pending world-AABB invalidations during `prepareFrame`, committing ONLY after GPU submit succeeds
+// - Prepares GPU page lifecycle, regular/alpha-cutout caster draws, and bounded Cluster LOD window culling
+// - Epoch-, generation-, and buffer-identity-guarded asynchronous counter readback + device-loss `recover()` reset
+
+import type {
+  ClusterLodBatchDispatchPlan,
+  ClusterLodController,
+  ClusterLodPreparedViewPlan,
+} from '../cluster-lod/cluster-lod-controller.js';
+import type { ResolvedClusterLodConfig } from '../cluster-lod/cluster-lod-renderer-bridge.js';
+import type {
+  DirectRowIndirectMaterialMeta,
+  DirectRowIndirectObjectInfo,
+} from '../direct-row-indirect.js';
+import type {
+  KernelAssetApi,
+  KernelBindGroupLayoutEntry,
+  KernelShaderProgramDesc,
+  RenderKernelExecutionTarget,
+} from '../kernel-interfaces.js';
+import type {
+  BufferId,
+  MaterialId,
+  MeshId,
+  SamplerId,
+  ShaderProgramId,
+  TextureId,
+} from '../kernel-primitives.js';
+import { RENDER_STATE_FRONT_FACE_CW } from '../kernel-primitives.js';
+import {
+  OBJ_FLAG_CAST_SHADOW,
+  OBJ_FLAG_MASKED,
+  OBJ_FLAG_TRANSPARENT,
+  OBJ_FLAG_VISIBLE,
+} from '../scene-delta.js';
+import type { ChangedShadowBoundsTracker } from '../shadow-cache.js';
+import { resolveStandardShadowBiases } from '../standard-renderer-helpers.js';
+import type { CachedMaterialRecord, CachedMeshRecord } from '../standard-renderer-resources.js';
+import type {
+  KernelResourceKey,
+  KernelStandardCameraInput,
+  KernelStandardLightInput,
+} from '../types.js';
+import {
+  decodeVirtualShadowMapAttribution,
+  type VirtualShadowMapAttributionSnapshot,
+} from './vsm-attribution.js';
+import {
+  VsmDeferredBufferRetirementQueue,
+  VsmDynamicBudgetFeedbackController,
+} from './vsm-budget-feedback.js';
+import { VsmCasterUpload, writeVsmRasterDrawUniform } from './vsm-caster-upload.js';
+import {
+  computeConservativeLightPageRect,
+  computeNearLayerVsmProjection,
+  copyVsmRetainedProjectionState,
+  createVsmRetainedProjectionState,
+  type ResolvedVsmLevelSelectionPlan,
+  resetVsmRetainedProjectionState,
+  resolveEffectiveVsmActiveLevelMasks,
+  resolveVirtualShadowMapLevelSelection,
+  VSM_DEFAULT_NORMALIZED_LIGHT_DIR,
+  type VsmActiveLevelLayerMasks,
+  type VsmPageRect,
+  type VsmProjectionResult,
+} from './vsm-math.js';
+import {
+  buildVsmAllocatePagesWgsl,
+  buildVsmClearDirtySlotsWgsl,
+  buildVsmCullClustersEmitWgsl,
+  buildVsmCullRegularCastersWgsl,
+  buildVsmFinishClustersWindowWgsl,
+  buildVsmMarkPagesWgsl,
+  buildVsmPrepareAndInvalidateWgsl,
+  computeVsmWorkListsWords,
+  packVsmClusterWindowCullUniform,
+  packVsmFrameUniform,
+  packVsmInvalidRects,
+  VSM_ALLOCATE_PAGES_BGL,
+  VSM_CLEAR_DIRTY_SLOTS_BGL,
+  VSM_CLUSTER_WIN_COUNTERS_HEADER_WORDS,
+  VSM_CLUSTER_WIN_COUNTERS_SLOT_WORDS,
+  VSM_CULL_CLUSTERS_EMIT_BGL,
+  VSM_CULL_REGULAR_CASTERS_BGL,
+  VSM_FINISH_CLUSTERS_WINDOW_BGL,
+  VSM_FRAME_UNIFORM_BYTES,
+  VSM_MARK_PAGES_BGL,
+  VSM_PREPARE_INVALIDATE_BGL,
+  VSM_REGULAR_CASTER_STRIDE_BYTES,
+  VSM_WINDOW_STRIDE_BYTES,
+} from './vsm-page-wgsl.js';
+import {
+  buildVsmCopyProjectedShadowWgsl,
+  buildVsmDebugViewportWgsl,
+  buildVsmDirectionalProjectionWgsl,
+  buildVsmRasterMaskedWgsl,
+  buildVsmRasterOpaqueWgsl,
+  VSM_COPY_PROJECTED_SHADOW_BGL,
+  VSM_DEBUG_VIEWPORT_BGL,
+  VSM_DIRECTIONAL_PROJECTION_BGL,
+  VSM_RASTER_CLUSTER_GROUP1_BGL,
+  VSM_RASTER_DRAW_UNIFORM_BYTES,
+  VSM_RASTER_DRAW_UNIFORM_STRIDE,
+  VSM_RASTER_MASKED_GROUP1_BGL,
+  VSM_RASTER_OPAQUE_GROUP1_BGL,
+  VSM_RASTER_SHARED_GROUP0_BGL,
+} from './vsm-raster-projection-wgsl.js';
+import {
+  computeVsmPageTableBytes,
+  computeVsmTableEntries,
+  decodeVirtualShadowMapCounters,
+  decodeVirtualShadowMapOwnership,
+  type NormalizedVirtualShadowMapOptions,
+  normalizeVirtualShadowMapOptions,
+  type VirtualShadowMapCacheMode,
+  type VirtualShadowMapClipmapLevelCount,
+  type VirtualShadowMapCostAccounting,
+  type VirtualShadowMapDebugMode,
+  type VirtualShadowMapDirtyTarget,
+  type VirtualShadowMapFallbackReason,
+  type VirtualShadowMapFrameDiagnostics,
+  type VirtualShadowMapGpuTelemetry,
+  type VirtualShadowMapInspectionBuffers,
+  type VirtualShadowMapInvalidationKind,
+  type VirtualShadowMapOptions,
+  type VirtualShadowMapOwnershipSnapshot,
+  VSM_COUNTERS_BYTES,
+  VSM_COUNTERS_WORDS,
+  VSM_DEFAULT_CLIPMAP_LEVELS,
+  VSM_DEFAULT_MAX_WINDOW_INDEX_POOL_BYTES,
+  VSM_FRAME_FLAG_ATTRIBUTION_STATS,
+  VSM_FRAME_FLAG_DIRTY_MIDDLE,
+  VSM_FRAME_FLAG_DIRTY_NEAR,
+  VSM_FRAME_FLAG_DIRTY_OUTER,
+  VSM_FRAME_FLAG_DISABLE_BOUNDS_CONVERGENCE,
+  VSM_FRAME_FLAG_RESET_MIDDLE_ONLY,
+  VSM_HARD_MAX_PHYSICAL_PAGES,
+  VSM_INVALIDATION_BOUNDS_OVERFLOW,
+  VSM_INVALIDATION_COLD_START,
+  VSM_INVALIDATION_CONFIG_CHANGED,
+  VSM_INVALIDATION_DEPTH_RANGE,
+  VSM_INVALIDATION_LIGHT_DIRECTION,
+  VSM_INVALIDATION_MANUAL,
+  VSM_INVALIDATION_NONE,
+  VSM_INVALIDATION_STOP_REBUILD,
+  VSM_MAX_INVALID_BOXES,
+  VSM_MAX_INVALID_RECTS,
+  VSM_PAGE_BYTES,
+  VSM_PAGE_TABLE_DIM,
+  VSM_WINDOW_LEVEL_TRAILER_COUNT,
+} from './vsm-types.js';
+
+const GPU_USAGE_UNIFORM_COPY_DST = 0x0040 | 0x0008 | 0x0004;
+const GPU_USAGE_STORAGE_COPY_DST_SRC = 0x0080 | 0x0008 | 0x0004;
+const GPU_USAGE_STORAGE_INDEX_COPY_DST_SRC = 0x0080 | 0x0010 | 0x0008 | 0x0004;
+const GPU_USAGE_STORAGE_INDIRECT_COPY_DST_SRC = 0x0080 | 0x0100 | 0x0008 | 0x0004;
+
+const DEFAULT_MAX_STORAGE_BINDING_BYTES = 134_217_728; // 128 MiB WebGPU baseline
+const MIN_STORAGE_BUFFERS_PER_STAGE = 8;
+const VSM_RASTER_STATE_MASK = (0x3 << 3) | RENDER_STATE_FRONT_FACE_CW;
+const VISIBLE_SHADOW_CASTER = OBJ_FLAG_VISIBLE | OBJ_FLAG_CAST_SHADOW;
+
+const align16 = (size: number): number => Math.max(16, (size + 15) & ~15);
+
+export interface VsmRasterMeshLayoutSpec {
+  readonly key: string;
+  readonly masked: boolean;
+  readonly vertexLayoutId: number;
+  readonly cluster?: boolean;
+  readonly vertexStreamMask?: number | undefined;
+  readonly maxVertexStreamCount?: number | undefined;
+  readonly layouts: NonNullable<KernelShaderProgramDesc['vertexBufferLayouts']>;
+}
+
+export interface VsmPreparedRegularDraw {
+  readonly casterIndex: number;
+  readonly meshId: MeshId;
+  readonly isUint32Index: boolean;
+  readonly rasterLayout: VsmRasterMeshLayoutSpec;
+  readonly renderStateBits: number;
+  readonly masked: boolean;
+  readonly baseColorTexId: TextureId;
+  readonly samplerId: SamplerId;
+  readonly sceneRow: number;
+  readonly alphaCutoff: number;
+  readonly albedoAlpha: number;
+  readonly flipY: boolean;
+  readonly uvTransform: readonly [number, number, number, number, number, number];
+}
+
+export interface VsmPreparedClusterBatchWindow {
+  readonly batch: ClusterLodBatchDispatchPlan;
+  readonly cullUniformBytes: Uint8Array;
+  readonly baseDrawOffsetU32: number;
+  readonly instanceDraws: readonly {
+    readonly meshId: MeshId;
+    readonly positionStrideWords: number;
+    readonly positionOffsetWords: number;
+    readonly sceneRow: number;
+    readonly renderStateBits: number;
+  }[];
+}
+
+export interface VsmShaderBundle {
+  readonly resetPages: ShaderProgramId;
+  readonly applyInvalidations: ShaderProgramId;
+  readonly shiftSlots: ShaderProgramId;
+  readonly markPages: ShaderProgramId;
+  readonly classifyResident: ShaderProgramId;
+  readonly pairMissing: ShaderProgramId;
+  readonly finalizeWindows: ShaderProgramId;
+  readonly clearDirtySlots: ShaderProgramId;
+  readonly cullRegularCasters: ShaderProgramId;
+  readonly initClusterWindows: ShaderProgramId;
+  readonly countClustersWindow: ShaderProgramId;
+  readonly reserveClustersWindow: ShaderProgramId;
+  readonly cullClustersWindow: ShaderProgramId;
+  readonly finishClustersWindow: ShaderProgramId;
+  readonly copyProjectedShadow: ShaderProgramId;
+  readonly directionalProjection: ShaderProgramId;
+  readonly debugViewport: ShaderProgramId;
+  readonly resolveRasterShader: (spec: VsmRasterMeshLayoutSpec) => ShaderProgramId;
+}
+
+export interface PreparedVirtualShadowMapPlan {
+  readonly active: boolean;
+  readonly clipmapLevels: VirtualShadowMapClipmapLevelCount;
+  readonly tableEntries: number;
+  readonly uncachedFullReset: boolean;
+  readonly cacheMode: VirtualShadowMapCacheMode;
+  readonly debugMode: VirtualShadowMapDebugMode | undefined;
+  readonly maxPhysicalPages: number;
+  readonly maxRasterWindows: number;
+  readonly regularCasterCount: number;
+  readonly totalClusterWindowPairs: number;
+  readonly totalRasterDrawCount: number;
+  readonly windowIndexCapacityU32: number;
+  readonly hasContactShadow: boolean;
+  readonly defaultWhiteTexture: TextureId;
+  readonly defaultSampler: SamplerId;
+  readonly shaders: VsmShaderBundle;
+  readonly frameUniformBuffer: BufferId;
+  readonly invalidRectsBuffer: BufferId;
+  readonly pageTableBuffer: BufferId;
+  readonly pageFlagsBuffer: BufferId;
+  readonly slotMetaBuffer: BufferId;
+  readonly depthPoolBuffer: BufferId;
+  readonly countersBuffer: BufferId;
+  readonly workListsBuffer: BufferId;
+  readonly windowsBuffer: BufferId;
+  readonly clearIndirectBuffer: BufferId;
+  readonly regularCastersBuffer: BufferId;
+  readonly regularIndirectArgsBuffer: BufferId;
+  readonly clusterWindowCountersBuffer: BufferId;
+  readonly clusterWindowIndicesBuffer: BufferId;
+  readonly clusterIndirectArgsBuffer: BufferId;
+  readonly rasterDrawsBuffer: BufferId;
+  readonly projectedShadowReadbackBuffer: BufferId;
+  readonly projectedWidth: number;
+  readonly projectedHeight: number;
+  readonly regularDraws: readonly VsmPreparedRegularDraw[];
+  readonly clusterBatches: readonly VsmPreparedClusterBatchWindow[];
+  readonly clusterViews: readonly ClusterLodPreparedViewPlan[];
+  readonly diagnostics: VirtualShadowMapFrameDiagnostics;
+}
+
+export interface PrepareVirtualShadowMapFrameInput {
+  readonly options: boolean | VirtualShadowMapOptions | undefined;
+  readonly debugModeOverride?: VirtualShadowMapDebugMode | undefined;
+  readonly externalShadowCastersRevision?: number | undefined;
+  readonly supportsCompute: boolean;
+  readonly deferredPath: boolean;
+  readonly isMsaa: boolean;
+  readonly hdrFormat: GPUTextureFormat;
+  readonly viewWidth: number;
+  readonly viewHeight: number;
+  readonly camera: KernelStandardCameraInput;
+  readonly lights: readonly KernelStandardLightInput[] | undefined;
+  readonly shadowLightIdx: number;
+  readonly hasContactShadow: boolean;
+  readonly defaultWhiteTexture: TextureId;
+  readonly defaultMaterialSampler: SamplerId;
+  readonly rowToObjectId: ArrayLike<number> | undefined;
+  readonly resolveObject: (objectId: number) => DirectRowIndirectObjectInfo | undefined;
+  readonly meshesById: ReadonlyMap<MeshId, CachedMeshRecord>;
+  readonly materialsByKey: ReadonlyMap<KernelResourceKey, CachedMaterialRecord>;
+  readonly materialsById: ReadonlyMap<MaterialId, CachedMaterialRecord>;
+  readonly materialMetaById: ReadonlyMap<MaterialId, DirectRowIndirectMaterialMeta>;
+  readonly clusterController: ClusterLodController;
+  readonly clusterConfig: ResolvedClusterLodConfig;
+}
+
+interface PoolBuffers {
+  clipmapLevels: VirtualShadowMapClipmapLevelCount;
+  tableEntries: number;
+  pageTableBytes: number;
+  maxPhysicalPages: number;
+  maxRasterWindows: number;
+  frameUniformBuffer: BufferId;
+  invalidRectsBuffer: BufferId;
+  pageTableBuffer: BufferId;
+  pageFlagsBuffer: BufferId;
+  slotMetaBuffer: BufferId;
+  depthPoolBuffer: BufferId;
+  countersBuffer: BufferId;
+  workListsBuffer: BufferId;
+  windowsBuffer: BufferId;
+  clearIndirectBuffer: BufferId;
+  poolBytes: number;
+  coreBytes: number;
+  lastCommittedSerial: number;
+}
+
+interface DynamicWorkBuffers {
+  usedInSubmittedFrame: boolean;
+  regularCap: number;
+  regularMaxWindows: number;
+  regularCastersBuffer: BufferId;
+  regularIndirectArgsBuffer: BufferId;
+  regularBytes: number;
+  clusterPairCap: number;
+  clusterPoolWordsU32: number;
+  clusterWindowCountersBuffer: BufferId;
+  clusterWindowIndicesBuffer: BufferId;
+  clusterIndirectArgsBuffer: BufferId;
+  clusterBytes: number;
+  rasterDrawCap: number;
+  rasterDrawsBuffer: BufferId;
+  rasterDrawBytes: number;
+}
+
+interface CandidateRegularCaster {
+  readonly sceneRow: number;
+  readonly levelAcceptMask: number;
+  readonly meshId: MeshId;
+  readonly isUint32Index: boolean;
+  readonly rasterLayout: VsmRasterMeshLayoutSpec;
+  readonly renderStateBits: number;
+  readonly firstIndex: number;
+  readonly indexCount: number;
+  readonly baseVertex: number;
+  readonly vertexCount: number;
+  readonly worldMin: readonly [number, number, number];
+  readonly worldMax: readonly [number, number, number];
+  readonly masked: boolean;
+  readonly alphaCutoff: number;
+  readonly albedoAlpha: number;
+  readonly flipY: boolean;
+  readonly baseColorTexId: TextureId;
+  readonly samplerId: SamplerId;
+  readonly uvTransform: readonly [number, number, number, number, number, number];
+}
+
+function transformWorldAabb(
+  localMin: readonly [number, number, number],
+  localMax: readonly [number, number, number],
+  world: ArrayLike<number>,
+  off: number,
+): {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+} {
+  const cx = 0.5 * (localMin[0] + localMax[0]);
+  const cy = 0.5 * (localMin[1] + localMax[1]);
+  const cz = 0.5 * (localMin[2] + localMax[2]);
+  const ex = 0.5 * Math.abs(localMax[0] - localMin[0]);
+  const ey = 0.5 * Math.abs(localMax[1] - localMin[1]);
+  const ez = 0.5 * Math.abs(localMax[2] - localMin[2]);
+
+  const m0 = world[off] ?? 1;
+  const m1 = world[off + 1] ?? 0;
+  const m2 = world[off + 2] ?? 0;
+  const m4 = world[off + 4] ?? 0;
+  const m5 = world[off + 5] ?? 1;
+  const m6 = world[off + 6] ?? 0;
+  const m8 = world[off + 8] ?? 0;
+  const m9 = world[off + 9] ?? 0;
+  const m10 = world[off + 10] ?? 1;
+  const m12 = world[off + 12] ?? 0;
+  const m13 = world[off + 13] ?? 0;
+  const m14 = world[off + 14] ?? 0;
+
+  const wcx = m0 * cx + m4 * cy + m8 * cz + m12;
+  const wcy = m1 * cx + m5 * cy + m9 * cz + m13;
+  const wcz = m2 * cx + m6 * cy + m10 * cz + m14;
+
+  const wex = Math.abs(m0) * ex + Math.abs(m4) * ey + Math.abs(m8) * ez;
+  const wey = Math.abs(m1) * ex + Math.abs(m5) * ey + Math.abs(m9) * ez;
+  const wez = Math.abs(m2) * ex + Math.abs(m6) * ey + Math.abs(m10) * ez;
+
+  return {
+    min: [wcx - wex, wcy - wey, wcz - wez],
+    max: [wcx + wex, wcy + wey, wcz + wez],
+  };
+}
+
+function extractCameraForward(
+  camera: KernelStandardCameraInput,
+): readonly [number, number, number] {
+  const v = camera.view;
+  if (v !== undefined && v.length >= 16) {
+    const fx = -(v[2] ?? 0);
+    const fy = -(v[6] ?? 0);
+    const fz = -(v[10] ?? -1);
+    const len = Math.hypot(fx, fy, fz);
+    if (len > 1e-5) return [fx / len, fy / len, fz / len];
+  }
+  const vp = camera.viewProj;
+  if (vp !== undefined && vp.length >= 16) {
+    const wx = vp[3] ?? 0;
+    const wy = vp[7] ?? 0;
+    const wz = vp[11] ?? 0;
+    const wLen = Math.hypot(wx, wy, wz);
+    if (wLen > 1e-5) return [wx / wLen, wy / wLen, wz / wLen];
+  }
+  return [0, 0, -1];
+}
+
+function resolveDebugModeCode(mode: VirtualShadowMapDebugMode | undefined): number {
+  if (mode === 'vsm-pages') return 1;
+  if (mode === 'vsm-slots') return 2;
+  if (mode === 'vsm-invalidation') return 3;
+  if (mode === 'vsm-fallback') return 4;
+  if (mode === 'vsm-wanted-level') return 5;
+  if (mode === 'vsm-sampled-level') return 6;
+  if (mode === 'vsm-cross-level-reason') return 7;
+  return 0;
+}
+
+function resolveFilterProfileAndMargin(shadowFilter: number | undefined): {
+  readonly filterProfile: number;
+  readonly marginTexels: number;
+} {
+  const raw =
+    shadowFilter !== undefined && Number.isFinite(shadowFilter)
+      ? Math.max(0, Math.min(15, Math.round(shadowFilter)))
+      : 0;
+  const profile = raw === 0 ? 6 : raw;
+  if (profile === 1) return { filterProfile: 1, marginTexels: 1.5 };
+  if (profile === 3) return { filterProfile: 3, marginTexels: 3.5 };
+  return { filterProfile: profile === 2 ? 2 : 6, marginTexels: 2.5 };
+}
+
+// Window ID occupies the high byte of each packed index. Unrepresentable
+// meshes use the existing regular caster path, including non-f32 positions.
+function canPullClusterPositions(mesh: CachedMeshRecord, limit: number): boolean {
+  if (mesh.vertexCount > 0x1_000000) return false;
+  if (mesh.hasSplitStreams !== true) {
+    const stride = mesh.vertexStrideBytes ?? 48;
+    return stride >= 12 && stride % 4 === 0 && mesh.vertexCount * stride <= limit;
+  }
+  const streams = mesh.vertexStreams;
+  const first = streams?.[0];
+  const pos = first?.attributes.find((attr) => attr.shaderLocation === 0);
+  if (!streams || !first || !pos || pos.format !== 'float32x3') return false;
+  return (
+    first.arrayStride % 4 === 0 &&
+    (first.offset + pos.offset) % 4 === 0 &&
+    streams.every((stream) => stream.offset + stream.size <= limit)
+  );
+}
+
+function resolveOpaqueRasterLayout(
+  mesh: CachedMeshRecord | undefined,
+  fallbackStride: number,
+): VsmRasterMeshLayoutSpec {
+  const split = mesh?.hasSplitStreams === true;
+  const stride = split
+    ? (mesh?.vertexStreams?.[0]?.arrayStride ?? 12)
+    : Math.max(12, mesh?.vertexStrideBytes ?? fallbackStride);
+  const posAttr = split
+    ? (mesh?.vertexStreams?.[0]?.attributes.find((a) => a.shaderLocation === 0) ?? {
+        shaderLocation: 0,
+        offset: 0,
+        format: 'float32x3' as const,
+      })
+    : { shaderLocation: 0, offset: 0, format: 'float32x3' as const };
+  return {
+    key: `op:${stride}:${posAttr.offset}:${posAttr.format}`,
+    masked: false,
+    vertexLayoutId: 0,
+    maxVertexStreamCount: 1,
+    layouts: [
+      {
+        arrayStride: stride,
+        stepMode: 'vertex',
+        attributes: [{ shaderLocation: 0, offset: posAttr.offset, format: posAttr.format }],
+      },
+    ],
+  };
+}
+
+function resolveMaskedSplitRasterLayout(
+  mesh: CachedMeshRecord,
+): VsmRasterMeshLayoutSpec | undefined {
+  const streams = mesh.vertexStreams;
+  if (mesh.hasSplitStreams !== true || streams === undefined || streams.length < 2) {
+    return undefined;
+  }
+  const posStream = streams[0];
+  if (posStream === undefined) return undefined;
+  const posAttr = posStream.attributes.find((a) => a.shaderLocation === 0) ?? {
+    shaderLocation: 0,
+    offset: 0,
+    format: 'float32x3' as const,
+  };
+  for (let sIdx = 1; sIdx < streams.length; sIdx++) {
+    const st = streams[sIdx];
+    const uvAttr = st?.attributes.find((a) => a.shaderLocation === 2);
+    if (st === undefined || uvAttr === undefined) continue;
+    const mask = (1 << 0) | (1 << sIdx);
+    return {
+      key: `mk:sp:${mask}:${posStream.arrayStride}:${posAttr.offset}:${st.arrayStride}:${uvAttr.offset}:${uvAttr.format}`,
+      masked: true,
+      vertexLayoutId: 1,
+      vertexStreamMask: mask,
+      layouts: [
+        {
+          arrayStride: posStream.arrayStride,
+          stepMode: 'vertex',
+          attributes: [{ shaderLocation: 0, offset: posAttr.offset, format: posAttr.format }],
+        },
+        {
+          arrayStride: st.arrayStride,
+          stepMode: 'vertex',
+          attributes: [{ shaderLocation: 2, offset: uvAttr.offset, format: uvAttr.format }],
+        },
+      ],
+    };
+  }
+  return undefined;
+}
+
+function resolveMeshRasterLayout(mesh: CachedMeshRecord, masked: boolean): VsmRasterMeshLayoutSpec {
+  if (!masked) {
+    return resolveOpaqueRasterLayout(mesh, 48);
+  }
+  const splitSpec = resolveMaskedSplitRasterLayout(mesh);
+  if (splitSpec !== undefined) return splitSpec;
+  const stride = Math.max(20, mesh.vertexStrideBytes ?? 48);
+  const uvOffset = stride >= 32 ? 24 : 12;
+  return {
+    key: `mk:in:${stride}:${uvOffset}`,
+    masked: true,
+    vertexLayoutId: 0,
+    maxVertexStreamCount: 1,
+    layouts: [
+      {
+        arrayStride: stride,
+        stepMode: 'vertex',
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x3' },
+          { shaderLocation: 2, offset: uvOffset, format: 'float32x2' },
+        ],
+      },
+    ],
+  };
+}
+
+function resetReasonToCode(reason: VirtualShadowMapInvalidationKind): number {
+  if (reason === 'cold-start') return VSM_INVALIDATION_COLD_START;
+  if (reason === 'light-direction-changed') return VSM_INVALIDATION_LIGHT_DIRECTION;
+  if (reason === 'depth-range-shift') return VSM_INVALIDATION_DEPTH_RANGE;
+  return VSM_INVALIDATION_CONFIG_CHANGED;
+}
+
+function countDirectionalShadowLights(
+  lights: readonly KernelStandardLightInput[] | undefined,
+): number {
+  if (lights === undefined) return 0;
+  let count = 0;
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i];
+    const isDir = l?.kind === 'directional' || l?.kind === undefined;
+    if (isDir && l?.castShadow === true) count += 1;
+  }
+  return count;
+}
+
+function findUnsupportedCasterReason(
+  input: PrepareVirtualShadowMapFrameInput,
+  lightMask: number,
+): VirtualShadowMapFallbackReason | undefined {
+  const rows = input.rowToObjectId;
+  if (rows === undefined) return undefined;
+  for (let r = 0; r < rows.length; r++) {
+    const objId = rows[r];
+    if (!objId) continue;
+    const obj = input.resolveObject(objId);
+    const activeCaster =
+      obj !== undefined &&
+      (obj.objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER &&
+      (obj.layerMask & lightMask) !== 0;
+    if (!activeCaster) continue;
+    if (obj.skinned) return 'unsupported-caster-skinning';
+    const mat = input.materialsById.get(obj.materialId);
+    if (mat?.input.customShadowShaderKey !== undefined) {
+      return 'unsupported-caster-custom-shadow';
+    }
+  }
+  return undefined;
+}
+
+interface VsmBatchRollbackSnapshot {
+  readonly committedProjState: ReturnType<typeof createVsmRetainedProjectionState>;
+  readonly committedFrameIndex: number;
+  readonly committedSubmissionSerial: number;
+  readonly committedClusterCfgKey: string;
+  readonly committedExternalShadowRev: number | undefined;
+  readonly committedWasRotatingUncached: boolean;
+  readonly committedCameraHistoryKey: string | null;
+  readonly poolRef: PoolBuffers | undefined;
+  readonly poolLastCommittedSerial: number;
+  readonly consumedWorldBoxes: number[];
+  consumedCameraCut: boolean;
+  consumedBoundsOverflow: boolean;
+  consumedManualInvalidate: boolean;
+  consumedDirtyLevelMask: number;
+  hadTentativeViewCommit: boolean;
+  poolMutatedInBatch: boolean;
+}
+
+export class VirtualShadowMapController {
+  private readonly committedProjState = createVsmRetainedProjectionState();
+  private readonly stagedProjState = createVsmRetainedProjectionState();
+  private pool: PoolBuffers | undefined;
+  private work: DynamicWorkBuffers | undefined;
+  private projectedReadback:
+    | {
+        buffer: BufferId;
+        bytes: number;
+        width: number;
+        height: number;
+        usedInSubmittedFrame: boolean;
+      }
+    | undefined;
+  private compiledShaders:
+    | Omit<VsmShaderBundle, 'debugViewport' | 'resolveRasterShader'>
+    | undefined;
+  private readonly debugViewportShaders = new Map<GPUTextureFormat, ShaderProgramId>();
+  private readonly rasterShaders = new Map<string, ShaderProgramId>();
+
+  private readonly pendingWorldBoxes: number[] = [];
+  private pendingBoundsOverflow = false;
+  private pendingManualInvalidate = false;
+  private pendingDirtyLevelMask = 0;
+
+  private committedFrameIndex = 0;
+  private committedSubmissionSerial = 0;
+  private stagedFrameIndex = 0;
+  private committedClusterCfgKey = '';
+  private stagedClusterCfgKey = '';
+  private committedExternalShadowRev: number | undefined = undefined;
+  private stagedExternalShadowRev: number | undefined = undefined;
+  private committedWasRotatingUncached = false;
+  private stagedWasRotatingUncached = false;
+  private committedCameraHistoryKey: string | null = null;
+  private stagedCameraHistoryKey: string | null = null;
+  private pendingCameraCut = false;
+  private stagedConsumedCameraCut = false;
+  private stagedConsumedBoxFloats = 0;
+  private stagedConsumedOverflow = false;
+  private stagedConsumedManual = false;
+  private stagedConsumedDirtyLevelMask = 0;
+  private hasPreparedUncommittedFrame = false;
+  private batchDepth = 0;
+  private batchRollbackSnapshot: VsmBatchRollbackSnapshot | undefined;
+  private batchRollbackProjScratch: ReturnType<typeof createVsmRetainedProjectionState> | undefined;
+
+  private deviceEpoch = 1;
+  private prepareEpoch = 0;
+  private peakBufferBytes = 0;
+  private replacementPeakBytes = 0;
+  private poolAllocations = 0;
+  private poolRetirements = 0;
+  private deviceRecoveryResets = 0;
+  private droppedLateReadbacks = 0;
+  private stagedDynamicBudgetEnabled = false;
+  private stagedDynamicLodBias = 0;
+  private readonly budgetFeedback = new VsmDynamicBudgetFeedbackController();
+  private readonly retirementQueue = new VsmDeferredBufferRetirementQueue();
+  private lastCompletedTelemetry: VirtualShadowMapGpuTelemetry | undefined;
+  private lastDiagnostics: VirtualShadowMapFrameDiagnostics | undefined;
+  private lastPlan: PreparedVirtualShadowMapPlan | undefined;
+
+  private readonly frameUboScratch = new Uint8Array(VSM_FRAME_UNIFORM_BYTES);
+  private readonly invalidRectsScratch = new Uint8Array(VSM_MAX_INVALID_RECTS * 16);
+  private readonly casterUpload = new VsmCasterUpload(VSM_REGULAR_CASTER_STRIDE_BYTES);
+  private readonly drawUpload = new VsmCasterUpload(
+    VSM_RASTER_DRAW_UNIFORM_BYTES,
+    VSM_RASTER_DRAW_UNIFORM_STRIDE,
+  );
+  private rowSnapshotScratch = new Uint32Array(256);
+
+  constructor(
+    private readonly kernel: RenderKernelExecutionTarget,
+    private readonly assets: KernelAssetApi,
+  ) {}
+
+  get diagnostics(): VirtualShadowMapFrameDiagnostics | undefined {
+    return this.lastDiagnostics;
+  }
+
+  get currentPlan(): PreparedVirtualShadowMapPlan | undefined {
+    return this.lastPlan;
+  }
+
+  hasRetainedState(): boolean {
+    return (
+      this.pool !== undefined ||
+      this.work !== undefined ||
+      this.retirementQueue.pendingCount > 0 ||
+      this.compiledShaders !== undefined ||
+      this.debugViewportShaders.size > 0 ||
+      this.rasterShaders.size > 0
+    );
+  }
+
+  invalidate(target: VirtualShadowMapDirtyTarget = 'all'): void {
+    if (target === 'near') {
+      this.pendingDirtyLevelMask |= VSM_FRAME_FLAG_DIRTY_NEAR;
+    } else if (target === 'middle') {
+      this.pendingDirtyLevelMask |= VSM_FRAME_FLAG_DIRTY_MIDDLE;
+    } else if (target === 'outer') {
+      this.pendingDirtyLevelMask |= VSM_FRAME_FLAG_DIRTY_OUTER;
+    } else {
+      this.pendingManualInvalidate = true;
+    }
+  }
+
+  invalidateLevel(target: VirtualShadowMapDirtyTarget): void {
+    this.invalidate(target);
+  }
+
+  /** Marks an explicit camera cut so pre-cut async pressure feedback is discarded before polling. */
+  notifyCameraCut(): void {
+    this.pendingCameraCut = true;
+  }
+
+  markBoundsOverflow(): void {
+    this.pendingBoundsOverflow = true;
+  }
+
+  /**
+   * Records a single world-space AABB invalidation. When `committedProjState.initialized` is true,
+   * finite boxes completely outside the last committed near-layer `lightVp` cannot overlap any
+   * resident cached virtual page and are culled immediately so distant movers never trigger the
+   * 128-box overflow cap.
+   */
+  recordInvalidatedWorldBounds(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+  ): void {
+    if (this.pendingBoundsOverflow) return;
+    if (this.committedProjState.initialized) {
+      const hitPrevLayer = computeConservativeLightPageRect(
+        minX,
+        minY,
+        minZ,
+        maxX,
+        maxY,
+        maxZ,
+        this.committedProjState.coarseLightVp,
+        (2 * VSM_PAGE_TABLE_DIM) / this.committedProjState.coarseSide,
+      );
+      if (hitPrevLayer === undefined) return;
+    }
+    if (this.pendingWorldBoxes.length >= VSM_MAX_INVALID_BOXES * 6) {
+      this.pendingBoundsOverflow = true;
+      return;
+    }
+    this.pendingWorldBoxes.push(minX, minY, minZ, maxX, maxY, maxZ);
+  }
+
+  /**
+   * Captures Old + New world-space AABBs from `ChangedShadowBoundsTracker` BEFORE CSM resets them.
+   * No-op with zero allocations while VSM is disabled and has no live pool.
+   */
+  capturePendingShadowBounds(
+    enabledHint: boolean,
+    trackers: readonly ChangedShadowBoundsTracker[],
+  ): void {
+    if (!enabledHint && this.pool === undefined) return;
+    for (let t = 0; t < trackers.length; t++) {
+      const tr = trackers[t];
+      if (tr === undefined || !tr.hasChanges) continue;
+      if (tr.isUnbounded) {
+        this.pendingBoundsOverflow = true;
+        continue;
+      }
+      const count = tr.count;
+      const raw = tr.rawBoxes;
+      for (let i = 0; i < count; i++) {
+        const base = i * 6;
+        this.recordInvalidatedWorldBounds(
+          raw[base] ?? 0,
+          raw[base + 1] ?? 0,
+          raw[base + 2] ?? 0,
+          raw[base + 3] ?? 0,
+          raw[base + 4] ?? 0,
+          raw[base + 5] ?? 0,
+        );
+        if (this.pendingBoundsOverflow) break;
+      }
+    }
+  }
+
+  private readPublishedCommittedProjState() {
+    return this.batchDepth > 0 && this.batchRollbackSnapshot !== undefined
+      ? this.batchRollbackSnapshot.committedProjState
+      : this.committedProjState;
+  }
+
+  private readPublishedSubmissionSerial(): number {
+    return this.batchDepth > 0 && this.batchRollbackSnapshot !== undefined
+      ? this.batchRollbackSnapshot.committedSubmissionSerial
+      : this.committedSubmissionSerial;
+  }
+
+  private hasUnflushedBatchMutation(): boolean {
+    const snap = this.batchRollbackSnapshot;
+    return (
+      this.batchDepth > 0 &&
+      snap !== undefined &&
+      (snap.hadTentativeViewCommit || snap.poolMutatedInBatch)
+    );
+  }
+
+  private hasPendingInvalidationState(): boolean {
+    return (
+      this.pendingWorldBoxes.length > 0 ||
+      this.pendingCameraCut ||
+      this.pendingBoundsOverflow ||
+      this.pendingManualInvalidate ||
+      this.pendingDirtyLevelMask !== 0
+    );
+  }
+
+  private ensureBatchRollbackSnapshot(): VsmBatchRollbackSnapshot | undefined {
+    if (this.batchDepth === 0) return undefined;
+    if (this.batchRollbackSnapshot !== undefined) return this.batchRollbackSnapshot;
+    if (this.batchRollbackProjScratch === undefined) {
+      this.batchRollbackProjScratch = createVsmRetainedProjectionState();
+    }
+    copyVsmRetainedProjectionState(this.committedProjState, this.batchRollbackProjScratch);
+    this.batchRollbackSnapshot = {
+      committedProjState: this.batchRollbackProjScratch,
+      committedFrameIndex: this.committedFrameIndex,
+      committedSubmissionSerial: this.committedSubmissionSerial,
+      committedClusterCfgKey: this.committedClusterCfgKey,
+      committedExternalShadowRev: this.committedExternalShadowRev,
+      committedWasRotatingUncached: this.committedWasRotatingUncached,
+      committedCameraHistoryKey: this.committedCameraHistoryKey,
+      poolRef: this.pool,
+      poolLastCommittedSerial: this.pool?.lastCommittedSerial ?? 0,
+      consumedWorldBoxes: [],
+      consumedCameraCut: false,
+      consumedBoundsOverflow: false,
+      consumedManualInvalidate: false,
+      consumedDirtyLevelMask: 0,
+      hadTentativeViewCommit: false,
+      poolMutatedInBatch: false,
+    };
+    return this.batchRollbackSnapshot;
+  }
+
+  private readCommittedLightDirection(): readonly [number, number, number] | null {
+    const p = this.readPublishedCommittedProjState();
+    if (!p.initialized) return null;
+    return [p.lightDirX, p.lightDirY, p.lightDirZ];
+  }
+
+  private readCommittedShadowLayerMask(): number | null {
+    const p = this.readPublishedCommittedProjState();
+    return p.initialized ? p.shadowLayerMask : null;
+  }
+
+  private readCommittedMiddleShadowLayerMask(): number | null {
+    const p = this.readPublishedCommittedProjState();
+    return p.initialized ? p.middleShadowLayerMask : null;
+  }
+
+  private readCommittedOuterShadowLayerMask(): number | null {
+    const p = this.readPublishedCommittedProjState();
+    return p.initialized ? p.outerShadowLayerMask : null;
+  }
+
+  beginFrameBatch(): void {
+    this.batchDepth += 1;
+    this.budgetFeedback.beginFrameBatch();
+  }
+
+  /** Publishes batch-staged VSM state and feedback tickets ONLY when the outermost frame batch succeeds. */
+  endFrameBatch(): void {
+    if (this.batchDepth === 0) return;
+    this.batchDepth -= 1;
+    this.budgetFeedback.endFrameBatch(true, this.assets, this.deviceEpoch);
+    if (this.batchDepth > 0) return;
+    const snap = this.batchRollbackSnapshot;
+    this.batchRollbackSnapshot = undefined;
+    if (snap !== undefined && (snap.hadTentativeViewCommit || snap.poolMutatedInBatch)) {
+      this.prepareEpoch += 1;
+    }
+    if (snap?.hadTentativeViewCommit && this.lastDiagnostics?.active) {
+      this.lastDiagnostics = {
+        ...this.lastDiagnostics,
+        dynamicBudget: this.budgetFeedback.snapshot(),
+        committedSubmissionSerial: this.committedSubmissionSerial,
+        committedProjectionGeneration: this.committedProjState.projectionGeneration,
+        committedLightDirection: this.readCommittedLightDirection(),
+        committedShadowLayerMask: this.readCommittedShadowLayerMask(),
+        committedMiddleShadowLayerMask: this.readCommittedMiddleShadowLayerMask(),
+        committedOuterShadowLayerMask: this.readCommittedOuterShadowLayerMask(),
+        submissionState: 'committed',
+      };
+    }
+  }
+
+  private restoreBatchRollbackSnapshot(snap: VsmBatchRollbackSnapshot): void {
+    copyVsmRetainedProjectionState(snap.committedProjState, this.committedProjState);
+    this.committedFrameIndex = snap.committedFrameIndex;
+    this.committedSubmissionSerial = snap.committedSubmissionSerial;
+    this.committedClusterCfgKey = snap.committedClusterCfgKey;
+    this.committedExternalShadowRev = snap.committedExternalShadowRev;
+    this.committedWasRotatingUncached = snap.committedWasRotatingUncached;
+    this.committedCameraHistoryKey = snap.committedCameraHistoryKey;
+    if (this.pool === snap.poolRef && !snap.poolMutatedInBatch) {
+      if (this.pool !== undefined) {
+        this.pool.lastCommittedSerial = snap.poolLastCommittedSerial;
+      }
+    } else {
+      resetVsmRetainedProjectionState(this.committedProjState);
+      if (this.pool !== undefined) {
+        this.pool.lastCommittedSerial = 0;
+      }
+      this.pendingManualInvalidate = true;
+    }
+    if (snap.consumedWorldBoxes.length > 0 && !this.pendingBoundsOverflow) {
+      const totalFloats = snap.consumedWorldBoxes.length + this.pendingWorldBoxes.length;
+      if (totalFloats > VSM_MAX_INVALID_BOXES * 6) {
+        this.pendingBoundsOverflow = true;
+        this.pendingWorldBoxes.length = 0;
+      } else {
+        this.pendingWorldBoxes.unshift(...snap.consumedWorldBoxes);
+      }
+    }
+    if (snap.consumedCameraCut) this.pendingCameraCut = true;
+    if (snap.consumedBoundsOverflow) this.pendingBoundsOverflow = true;
+    if (snap.consumedManualInvalidate) this.pendingManualInvalidate = true;
+    if (snap.consumedDirtyLevelMask !== 0) {
+      this.pendingDirtyLevelMask |= snap.consumedDirtyLevelMask;
+    }
+  }
+
+  /** Rolls back all uncommitted projections, dirty-box consumptions, and feedback tickets when a batch aborts or fails to flush. */
+  abortFrameBatch(): void {
+    this.batchDepth = 0;
+    this.prepareEpoch += 1;
+    const snap = this.batchRollbackSnapshot;
+    this.batchRollbackSnapshot = undefined;
+    const hadStaged = this.hasPreparedUncommittedFrame;
+    const hadTentative = snap?.hadTentativeViewCommit === true || snap?.poolMutatedInBatch === true;
+    if (snap !== undefined) {
+      this.restoreBatchRollbackSnapshot(snap);
+    }
+    copyVsmRetainedProjectionState(this.committedProjState, this.stagedProjState);
+    this.stagedFrameIndex = this.committedFrameIndex;
+    this.stagedClusterCfgKey = this.committedClusterCfgKey;
+    this.stagedExternalShadowRev = this.committedExternalShadowRev;
+    this.stagedWasRotatingUncached = this.committedWasRotatingUncached;
+    this.stagedCameraHistoryKey = this.committedCameraHistoryKey;
+    this.stagedConsumedCameraCut = false;
+    this.stagedConsumedBoxFloats = 0;
+    this.stagedConsumedOverflow = false;
+    this.stagedConsumedManual = false;
+    this.stagedConsumedDirtyLevelMask = 0;
+    this.stagedDynamicBudgetEnabled = false;
+    this.stagedDynamicLodBias = 0;
+    this.hasPreparedUncommittedFrame = false;
+    this.lastPlan = undefined;
+    this.budgetFeedback.abortFrameBatch(this.assets, this.deviceEpoch);
+    if ((hadStaged || hadTentative) && this.lastDiagnostics?.active) {
+      this.lastDiagnostics = {
+        ...this.lastDiagnostics,
+        dynamicBudget: this.budgetFeedback.snapshot(),
+        committedSubmissionSerial: this.committedSubmissionSerial,
+        committedProjectionGeneration: this.committedProjState.projectionGeneration,
+        committedLightDirection: this.readCommittedLightDirection(),
+        committedShadowLayerMask: this.readCommittedShadowLayerMask(),
+        committedMiddleShadowLayerMask: this.readCommittedMiddleShadowLayerMask(),
+        committedOuterShadowLayerMask: this.readCommittedOuterShadowLayerMask(),
+        submissionState: 'discarded',
+      };
+    }
+  }
+
+  private consumeStagedInvalidations(rollback: VsmBatchRollbackSnapshot | undefined): void {
+    if (this.stagedConsumedCameraCut) {
+      if (rollback !== undefined) rollback.consumedCameraCut = true;
+      this.pendingCameraCut = false;
+    }
+    if (this.stagedConsumedBoxFloats > 0) {
+      const removed = this.pendingWorldBoxes.splice(0, this.stagedConsumedBoxFloats);
+      if (rollback !== undefined) rollback.consumedWorldBoxes.push(...removed);
+    }
+    if (this.stagedConsumedOverflow) {
+      if (rollback !== undefined) rollback.consumedBoundsOverflow = true;
+      this.pendingBoundsOverflow = false;
+    }
+    if (this.stagedConsumedManual) {
+      if (rollback !== undefined) rollback.consumedManualInvalidate = true;
+      this.pendingManualInvalidate = false;
+    }
+    if (this.stagedConsumedDirtyLevelMask !== 0) {
+      if (rollback !== undefined) {
+        rollback.consumedDirtyLevelMask |= this.stagedConsumedDirtyLevelMask;
+      }
+      this.pendingDirtyLevelMask &= ~this.stagedConsumedDirtyLevelMask;
+    }
+    if (rollback !== undefined) rollback.hadTentativeViewCommit = true;
+    this.stagedConsumedCameraCut = false;
+    this.stagedConsumedBoxFloats = 0;
+    this.stagedConsumedOverflow = false;
+    this.stagedConsumedManual = false;
+    this.stagedConsumedDirtyLevelMask = 0;
+  }
+
+  private commitStagedBudgetFeedback(): void {
+    if (this.pool !== undefined && this.stagedDynamicBudgetEnabled) {
+      this.budgetFeedback.commitStagedOrIssue({
+        enabled: true,
+        assets: this.assets,
+        deviceEpoch: this.deviceEpoch,
+        poolBufferId: this.pool.countersBuffer,
+        poolCapacity: this.pool.maxPhysicalPages,
+        clipmapLevels: this.pool.clipmapLevels,
+        projectionGeneration: this.committedProjState.projectionGeneration,
+        committedFrameIndex: this.committedFrameIndex,
+        submittedLodBias: this.stagedDynamicLodBias,
+        onStaleDropped: () => {
+          this.droppedLateReadbacks += 1;
+        },
+      });
+      return;
+    }
+    this.budgetFeedback.abandonStaged(this.assets, this.deviceEpoch);
+    this.budgetFeedback.drainOrphanTickets(this.assets, this.deviceEpoch);
+  }
+
+  /** Commits staged projection state and consumes pending invalidations ONLY after `submitFrame` succeeds (deferred until outer batch flush when inside an open batch). */
+  commitPreparedFrame(): void {
+    if (!this.hasPreparedUncommittedFrame) return;
+    const rollback = this.batchDepth > 0 ? this.batchRollbackSnapshot : undefined;
+    copyVsmRetainedProjectionState(this.stagedProjState, this.committedProjState);
+    this.committedFrameIndex = this.stagedFrameIndex;
+    this.committedSubmissionSerial += 1;
+    this.prepareEpoch += 1;
+    if (this.pool !== undefined) this.pool.lastCommittedSerial = this.committedSubmissionSerial;
+    if (this.work !== undefined) this.work.usedInSubmittedFrame = true;
+    this.committedClusterCfgKey = this.stagedClusterCfgKey;
+    this.committedExternalShadowRev = this.stagedExternalShadowRev;
+    this.committedWasRotatingUncached = this.stagedWasRotatingUncached;
+    this.committedCameraHistoryKey = this.stagedCameraHistoryKey;
+    this.consumeStagedInvalidations(rollback);
+    this.hasPreparedUncommittedFrame = false;
+    this.commitStagedBudgetFeedback();
+    if (this.lastDiagnostics?.active) {
+      this.lastDiagnostics = {
+        ...this.lastDiagnostics,
+        dynamicBudget: this.budgetFeedback.snapshot(),
+        committedSubmissionSerial: this.readPublishedSubmissionSerial(),
+        committedProjectionGeneration: this.readPublishedCommittedProjState().projectionGeneration,
+        committedLightDirection: this.readCommittedLightDirection(),
+        committedShadowLayerMask: this.readCommittedShadowLayerMask(),
+        committedMiddleShadowLayerMask: this.readCommittedMiddleShadowLayerMask(),
+        committedOuterShadowLayerMask: this.readCommittedOuterShadowLayerMask(),
+        submissionState: rollback !== undefined ? 'prepared' : 'committed',
+      };
+    }
+  }
+
+  /** Preserves prior committed projection state and all pending AABB invalidations when a frame fails before GPU submit. */
+  discardPreparedFrame(): void {
+    this.prepareEpoch += 1;
+    copyVsmRetainedProjectionState(this.committedProjState, this.stagedProjState);
+    this.stagedFrameIndex = this.committedFrameIndex;
+    this.stagedClusterCfgKey = this.committedClusterCfgKey;
+    this.stagedExternalShadowRev = this.committedExternalShadowRev;
+    this.stagedWasRotatingUncached = this.committedWasRotatingUncached;
+    this.stagedCameraHistoryKey = this.committedCameraHistoryKey;
+    this.stagedConsumedCameraCut = false;
+    this.stagedConsumedBoxFloats = 0;
+    this.stagedConsumedOverflow = false;
+    this.stagedConsumedManual = false;
+    this.stagedConsumedDirtyLevelMask = 0;
+    this.stagedDynamicBudgetEnabled = false;
+    this.stagedDynamicLodBias = 0;
+    this.budgetFeedback.abandonStaged(this.assets, this.deviceEpoch);
+    const hadStaged = this.hasPreparedUncommittedFrame;
+    this.hasPreparedUncommittedFrame = false;
+    this.lastPlan = undefined;
+    if (hadStaged && this.lastDiagnostics?.active) {
+      this.lastDiagnostics = {
+        ...this.lastDiagnostics,
+        committedSubmissionSerial: this.readPublishedSubmissionSerial(),
+        committedProjectionGeneration: this.readPublishedCommittedProjState().projectionGeneration,
+        committedLightDirection: this.readCommittedLightDirection(),
+        committedShadowLayerMask: this.readCommittedShadowLayerMask(),
+        committedMiddleShadowLayerMask: this.readCommittedMiddleShadowLayerMask(),
+        committedOuterShadowLayerMask: this.readCommittedOuterShadowLayerMask(),
+        submissionState: 'discarded',
+      };
+    }
+  }
+
+  /** Drops stale GPU handles after WebGPU device loss and resets projection to cold start. */
+  recover(): void {
+    this.deviceEpoch += 1;
+    this.prepareEpoch += 1;
+    this.deviceRecoveryResets += 1;
+    this.pool = undefined;
+    this.work = undefined;
+    this.projectedReadback = undefined;
+    this.compiledShaders = undefined;
+    this.debugViewportShaders.clear();
+    this.rasterShaders.clear();
+    this.pendingWorldBoxes.length = 0;
+    this.pendingBoundsOverflow = false;
+    this.pendingManualInvalidate = false;
+    this.pendingDirtyLevelMask = 0;
+    this.committedClusterCfgKey = '';
+    this.stagedClusterCfgKey = '';
+    this.committedExternalShadowRev = undefined;
+    this.stagedExternalShadowRev = undefined;
+    this.committedWasRotatingUncached = false;
+    this.stagedWasRotatingUncached = false;
+    this.committedCameraHistoryKey = null;
+    this.stagedCameraHistoryKey = null;
+    this.pendingCameraCut = false;
+    this.stagedConsumedCameraCut = false;
+    this.stagedConsumedDirtyLevelMask = 0;
+    this.hasPreparedUncommittedFrame = false;
+    this.batchDepth = 0;
+    this.batchRollbackSnapshot = undefined;
+    this.stagedDynamicBudgetEnabled = false;
+    this.stagedDynamicLodBias = 0;
+    this.retirementQueue.dropOnDeviceRecovery();
+    this.budgetFeedback.dropOnDeviceRecovery();
+    this.lastPlan = undefined;
+    resetVsmRetainedProjectionState(this.committedProjState);
+    resetVsmRetainedProjectionState(this.stagedProjState);
+  }
+
+  dispose(): void {
+    this.batchDepth = 0;
+    this.batchRollbackSnapshot = undefined;
+    this.batchRollbackProjScratch = undefined;
+    this.retireAllResources(false, true);
+    this.retirementQueue.flushImmediate(this.assets, (isPool) => this.handleRetiredBatch(isPool));
+    this.budgetFeedback.reclaimAndReset(this.assets, this.deviceEpoch, false, true);
+    this.lastDiagnostics = undefined;
+    this.lastCompletedTelemetry = undefined;
+  }
+
+  private handleRetiredBatch(countAsPoolRetirement: boolean): void {
+    if (countAsPoolRetirement) this.poolRetirements += 1;
+    if (this.lastDiagnostics !== undefined) {
+      this.lastDiagnostics = {
+        ...this.lastDiagnostics,
+        retiringBufferBytes: this.retirementQueue.retiringBytes,
+        lifecycle: {
+          ...this.lastDiagnostics.lifecycle,
+          poolRetirements: this.poolRetirements,
+          pendingRetirements: this.retirementQueue.pendingCount,
+          retiringBufferBytes: this.retirementQueue.retiringBytes,
+        },
+      };
+    }
+  }
+
+  private recordDroppedLateReadback(): void {
+    this.droppedLateReadbacks += 1;
+    if (this.lastDiagnostics !== undefined) {
+      this.lastDiagnostics = {
+        ...this.lastDiagnostics,
+        lifecycle: {
+          ...this.lastDiagnostics.lifecycle,
+          droppedLateReadbacks: this.droppedLateReadbacks,
+        },
+      };
+    }
+  }
+
+  private captureCommittedReadbackContext() {
+    const p = this.pool;
+    if (
+      p === undefined ||
+      this.assets.readBuffer === undefined ||
+      this.hasPreparedUncommittedFrame ||
+      this.hasUnflushedBatchMutation() ||
+      this.committedSubmissionSerial === 0 ||
+      p.lastCommittedSerial !== this.committedSubmissionSerial
+    ) {
+      return undefined;
+    }
+    return {
+      pool: p,
+      epoch: this.deviceEpoch,
+      prepareEpoch: this.prepareEpoch,
+      serial: this.committedSubmissionSerial,
+      frameIndex: this.committedFrameIndex,
+      generation: this.committedProjState.projectionGeneration,
+    };
+  }
+
+  private isCommittedReadbackValid(
+    ctx: NonNullable<ReturnType<VirtualShadowMapController['captureCommittedReadbackContext']>>,
+  ): boolean {
+    return (
+      !this.hasPreparedUncommittedFrame &&
+      !this.hasUnflushedBatchMutation() &&
+      this.deviceEpoch === ctx.epoch &&
+      this.prepareEpoch === ctx.prepareEpoch &&
+      this.committedSubmissionSerial === ctx.serial &&
+      this.pool === ctx.pool &&
+      ctx.pool.lastCommittedSerial === ctx.serial
+    );
+  }
+
+  async readGpuOwnership(): Promise<VirtualShadowMapOwnershipSnapshot | undefined> {
+    const ctx = this.captureCommittedReadbackContext();
+    const readBuf = this.assets.readBuffer;
+    if (ctx === undefined || readBuf === undefined) return undefined;
+    const maxSlots = ctx.pool.maxPhysicalPages;
+    const ptByteLen = ctx.pool.pageTableBytes;
+    const tableEntries = ctx.pool.tableEntries;
+    const slotBytesLen = maxSlots * 16;
+    const [ptBytes, pfBytes, smBytes] = await Promise.all([
+      readBuf.call(this.assets, ctx.pool.pageTableBuffer, ptByteLen),
+      readBuf.call(this.assets, ctx.pool.pageFlagsBuffer, ptByteLen),
+      readBuf.call(this.assets, ctx.pool.slotMetaBuffer, slotBytesLen),
+    ]);
+    if (
+      ptBytes === undefined ||
+      pfBytes === undefined ||
+      smBytes === undefined ||
+      ptBytes.byteLength < ptByteLen ||
+      pfBytes.byteLength < ptByteLen ||
+      smBytes.byteLength < slotBytesLen
+    ) {
+      return undefined;
+    }
+    if (!this.isCommittedReadbackValid(ctx)) {
+      this.recordDroppedLateReadback();
+      return undefined;
+    }
+    return decodeVirtualShadowMapOwnership({
+      pageTableWords: new Uint32Array(ptBytes.buffer, ptBytes.byteOffset, tableEntries),
+      pageFlagsWords: new Uint32Array(pfBytes.buffer, pfBytes.byteOffset, tableEntries),
+      slotMetaWords: new Uint32Array(smBytes.buffer, smBytes.byteOffset, maxSlots * 4),
+      maxPhysicalPages: maxSlots,
+      frameIndex: ctx.frameIndex,
+      committedSubmissionSerial: ctx.serial,
+      projectionGeneration: ctx.generation,
+      clipmapLevels: ctx.pool.clipmapLevels,
+    });
+  }
+
+  async readGpuTelemetry(): Promise<VirtualShadowMapGpuTelemetry | undefined> {
+    const ctx = this.captureCommittedReadbackContext();
+    const readBuf = this.assets.readBuffer;
+    if (ctx === undefined || readBuf === undefined) return this.lastCompletedTelemetry;
+    const bytes = await readBuf.call(this.assets, ctx.pool.countersBuffer, VSM_COUNTERS_BYTES);
+    if (bytes === undefined || bytes.byteLength < VSM_COUNTERS_BYTES) return undefined;
+    if (!this.isCommittedReadbackValid(ctx)) {
+      this.recordDroppedLateReadback();
+      return this.lastCompletedTelemetry;
+    }
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, VSM_COUNTERS_WORDS);
+    const decoded = decodeVirtualShadowMapCounters(words, ctx.frameIndex, ctx.generation);
+    this.lastCompletedTelemetry = decoded;
+    if (this.lastDiagnostics !== undefined) {
+      this.lastDiagnostics = { ...this.lastDiagnostics, lastCompletedGpuTelemetry: decoded };
+    }
+    return decoded;
+  }
+
+  private summarizeClusterBatchSlices(plan: PreparedVirtualShadowMapPlan): {
+    readonly nearClusterInstanceCount: number;
+    readonly middleClusterInstanceCount: number;
+    readonly outerClusterInstanceCount: number;
+    readonly clusterBatchSlices: readonly {
+      readonly baseDrawOffsetU32: number;
+      readonly batchSize: number;
+      readonly levelIndex: 0 | 1 | 2;
+      readonly coarse: boolean;
+    }[];
+  } {
+    let nearClusterInstanceCount = 0;
+    let middleClusterInstanceCount = 0;
+    let outerClusterInstanceCount = 0;
+    const clusterBatchSlices = plan.clusterBatches.map((cb) => {
+      const u32 = new Uint32Array(cb.cullUniformBytes.buffer, cb.cullUniformBytes.byteOffset, 8);
+      const rawLevel = u32[7] ?? 0;
+      const levelIndex: 0 | 1 | 2 = rawLevel === 0 ? 0 : rawLevel === 1 ? 1 : 2;
+      if (levelIndex === 0) nearClusterInstanceCount += cb.batch.batchSize;
+      else if (levelIndex === 1) middleClusterInstanceCount += cb.batch.batchSize;
+      else outerClusterInstanceCount += cb.batch.batchSize;
+      return {
+        baseDrawOffsetU32: cb.baseDrawOffsetU32,
+        batchSize: cb.batch.batchSize,
+        levelIndex,
+        coarse: levelIndex === 2,
+      };
+    });
+    return {
+      nearClusterInstanceCount,
+      middleClusterInstanceCount,
+      outerClusterInstanceCount,
+      clusterBatchSlices,
+    };
+  }
+
+  private async fetchOptionalWorkBufferWords(
+    bufId: BufferId | undefined,
+    wordCount: number,
+  ): Promise<Uint32Array | undefined> {
+    const readBuf = this.assets.readBuffer;
+    if (!readBuf || !bufId || wordCount <= 0) return undefined;
+    const bytes = await readBuf.call(this.assets, bufId, wordCount * 4);
+    if (!bytes || bytes.byteLength < wordCount * 4) return undefined;
+    return new Uint32Array(bytes.buffer, bytes.byteOffset, wordCount);
+  }
+
+  private async fetchOptionalProjectedShadow(
+    plan: PreparedVirtualShadowMapPlan,
+  ): Promise<
+    { readonly width: number; readonly height: number; readonly rgba: Uint8Array } | undefined
+  > {
+    const readBuf = this.assets.readBuffer;
+    if (typeof readBuf !== 'function' || plan.projectedShadowReadbackBuffer === 0) return undefined;
+    const need = plan.projectedWidth * plan.projectedHeight * 4;
+    if (need <= 0) return undefined;
+    const raw = await readBuf.call(this.assets, plan.projectedShadowReadbackBuffer, need);
+    if (raw === undefined || raw.byteLength < need) return undefined;
+    return {
+      width: plan.projectedWidth,
+      height: plan.projectedHeight,
+      rgba: new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + need)),
+    };
+  }
+
+  async readGpuAttribution(): Promise<VirtualShadowMapAttributionSnapshot | undefined> {
+    const ctx = this.captureCommittedReadbackContext();
+    const plan = this.lastPlan;
+    const readBuf = this.assets.readBuffer;
+    if (ctx === undefined || plan === undefined || readBuf === undefined) return undefined;
+    const p = ctx.pool;
+    const winWords = (p.maxRasterWindows + VSM_WINDOW_LEVEL_TRAILER_COUNT) * 8;
+    const regWords = plan.regularCasterCount * (5 + p.maxRasterWindows);
+    const clWords =
+      plan.totalClusterWindowPairs > 0
+        ? VSM_CLUSTER_WIN_COUNTERS_HEADER_WORDS +
+          plan.totalClusterWindowPairs * VSM_CLUSTER_WIN_COUNTERS_SLOT_WORDS
+        : 0;
+    const [cBytes, wBytes, pfBytes, regularIndirectWords, clusterWinCountersWords] =
+      await Promise.all([
+        readBuf.call(this.assets, p.countersBuffer, VSM_COUNTERS_BYTES),
+        readBuf.call(this.assets, p.windowsBuffer, winWords * 4),
+        readBuf.call(this.assets, p.pageFlagsBuffer, p.pageTableBytes),
+        this.fetchOptionalWorkBufferWords(this.work?.regularIndirectArgsBuffer, regWords),
+        this.fetchOptionalWorkBufferWords(this.work?.clusterWindowCountersBuffer, clWords),
+      ]);
+    const validCore =
+      cBytes !== undefined &&
+      cBytes.byteLength >= VSM_COUNTERS_BYTES &&
+      wBytes !== undefined &&
+      wBytes.byteLength >= winWords * 4 &&
+      pfBytes !== undefined &&
+      pfBytes.byteLength >= p.pageTableBytes;
+    if (!validCore) return undefined;
+    const usedPoolWords = Math.min(
+      this.work?.clusterPoolWordsU32 ?? 0,
+      clusterWinCountersWords?.[4] ?? 0,
+      2_097_152,
+    );
+    const clusterWindowIndicesWords =
+      usedPoolWords > 0
+        ? await this.fetchOptionalWorkBufferWords(
+            this.work?.clusterWindowIndicesBuffer,
+            usedPoolWords,
+          )
+        : undefined;
+    if (!this.isCommittedReadbackValid(ctx)) {
+      this.recordDroppedLateReadback();
+      return undefined;
+    }
+    const projectedShadow = await this.fetchOptionalProjectedShadow(plan);
+    if (!this.isCommittedReadbackValid(ctx)) {
+      this.recordDroppedLateReadback();
+      return undefined;
+    }
+    const slices = this.summarizeClusterBatchSlices(plan);
+    return decodeVirtualShadowMapAttribution({
+      frameIndex: ctx.frameIndex,
+      projectionGeneration: ctx.generation,
+      clipmapLevels: p.clipmapLevels,
+      cacheMode: plan.cacheMode,
+      boundsConvergenceEnabled: plan.diagnostics.boundsConvergenceEnabled,
+      poolCapacityPages: p.maxPhysicalPages,
+      maxRasterWindows: p.maxRasterWindows,
+      regularCasterCount: plan.regularCasterCount,
+      nearClusterInstanceCount: slices.nearClusterInstanceCount,
+      middleClusterInstanceCount: slices.middleClusterInstanceCount,
+      outerClusterInstanceCount: slices.outerClusterInstanceCount,
+      clusterBatchSlices: slices.clusterBatchSlices,
+      countersWords: new Uint32Array(cBytes.buffer, cBytes.byteOffset, VSM_COUNTERS_WORDS),
+      windowsWords: new Uint32Array(wBytes.buffer, wBytes.byteOffset, winWords),
+      pageFlagsWords: new Uint32Array(pfBytes.buffer, pfBytes.byteOffset, p.tableEntries),
+      regularIndirectWords,
+      clusterWinCountersWords,
+      clusterWindowIndicesWords,
+      clusterWinCountersHeaderWords: VSM_CLUSTER_WIN_COUNTERS_HEADER_WORDS,
+      ...(projectedShadow !== undefined ? { projectedShadow } : {}),
+    });
+  }
+
+  private queryDeviceStorageLimitBytes(): number {
+    const lim = this.kernel.deviceLimits?.();
+    const maxStorage = lim?.maxStorageBufferBindingSize ?? DEFAULT_MAX_STORAGE_BINDING_BYTES;
+    const maxBuf = lim?.maxBufferSize ?? DEFAULT_MAX_STORAGE_BINDING_BYTES;
+    return Math.max(0, Math.min(maxStorage, maxBuf));
+  }
+
+  private queryStorageByteCeiling(explicitMaxBytes: number | undefined): number {
+    const devCap = this.queryDeviceStorageLimitBytes();
+    if (
+      explicitMaxBytes !== undefined &&
+      Number.isFinite(explicitMaxBytes) &&
+      explicitMaxBytes > 0
+    ) {
+      return Math.min(devCap, Math.trunc(explicitMaxBytes));
+    }
+    return devCap;
+  }
+
+  private resolvePoolPageBudget(opts: NormalizedVirtualShadowMapOptions): number {
+    const ceilingBytes = this.queryStorageByteCeiling(opts.maxPoolBytes);
+    const maxByBytes = Math.floor(ceilingBytes / VSM_PAGE_BYTES);
+    return Math.min(VSM_HARD_MAX_PHYSICAL_PAGES, maxByBytes, opts.maxPhysicalPages);
+  }
+
+  private retireBufferList(
+    buffers: readonly BufferId[],
+    bytes: number,
+    usedInSubmittedFrame: boolean,
+    countAsPoolRetirement: boolean,
+    forceImmediate = false,
+  ): void {
+    this.retirementQueue.retireBuffers({
+      kernel: this.kernel,
+      assets: this.assets,
+      deviceEpoch: this.deviceEpoch,
+      buffers,
+      bytes,
+      usedInSubmittedFrame: !forceImmediate && usedInSubmittedFrame,
+      countAsPoolRetirement,
+      onRetired: (isPool) => this.handleRetiredBatch(isPool),
+    });
+  }
+
+  private recordBatchPendingBeforeRetire(): void {
+    const snap = this.batchDepth > 0 ? this.batchRollbackSnapshot : undefined;
+    if (snap === undefined) return;
+    snap.poolMutatedInBatch = true;
+    if (this.pendingWorldBoxes.length > 0) {
+      snap.consumedWorldBoxes.push(...this.pendingWorldBoxes);
+    }
+    if (this.pendingBoundsOverflow) snap.consumedBoundsOverflow = true;
+    if (this.pendingManualInvalidate) snap.consumedManualInvalidate = true;
+    if (this.pendingDirtyLevelMask !== 0) {
+      snap.consumedDirtyLevelMask |= this.pendingDirtyLevelMask;
+    }
+  }
+
+  private retireAllResources(countAsPoolRetirement: boolean, forceImmediate = false): void {
+    this.prepareEpoch += 1;
+    this.recordBatchPendingBeforeRetire();
+    this.budgetFeedback.reclaimAndReset(this.assets, this.deviceEpoch, true, false);
+    if (this.pool !== undefined) {
+      const oldPool = this.pool;
+      this.pool = undefined;
+      this.retireBufferList(
+        [
+          oldPool.frameUniformBuffer,
+          oldPool.invalidRectsBuffer,
+          oldPool.pageTableBuffer,
+          oldPool.pageFlagsBuffer,
+          oldPool.slotMetaBuffer,
+          oldPool.depthPoolBuffer,
+          oldPool.countersBuffer,
+          oldPool.workListsBuffer,
+          oldPool.windowsBuffer,
+          oldPool.clearIndirectBuffer,
+        ],
+        oldPool.coreBytes,
+        oldPool.lastCommittedSerial > 0,
+        countAsPoolRetirement,
+        forceImmediate,
+      );
+    }
+    if (this.work !== undefined) {
+      const oldWork = this.work;
+      this.work = undefined;
+      this.retireBufferList(
+        [
+          oldWork.regularCastersBuffer,
+          oldWork.regularIndirectArgsBuffer,
+          oldWork.clusterWindowCountersBuffer,
+          oldWork.clusterWindowIndicesBuffer,
+          oldWork.clusterIndirectArgsBuffer,
+          oldWork.rasterDrawsBuffer,
+        ],
+        oldWork.regularBytes + oldWork.clusterBytes + oldWork.rasterDrawBytes,
+        oldWork.usedInSubmittedFrame,
+        false,
+        forceImmediate,
+      );
+    }
+    if (this.projectedReadback !== undefined) {
+      const oldProj = this.projectedReadback;
+      this.projectedReadback = undefined;
+      this.retireBufferList(
+        [oldProj.buffer],
+        oldProj.bytes,
+        oldProj.usedInSubmittedFrame,
+        false,
+        forceImmediate,
+      );
+    }
+    if (this.compiledShaders !== undefined) {
+      const sh = this.compiledShaders;
+      for (const id of [
+        sh.resetPages,
+        sh.applyInvalidations,
+        sh.shiftSlots,
+        sh.markPages,
+        sh.classifyResident,
+        sh.pairMissing,
+        sh.finalizeWindows,
+        sh.clearDirtySlots,
+        sh.cullRegularCasters,
+        sh.initClusterWindows,
+        sh.countClustersWindow,
+        sh.reserveClustersWindow,
+        sh.cullClustersWindow,
+        sh.finishClustersWindow,
+        sh.copyProjectedShadow,
+        sh.directionalProjection,
+      ]) {
+        if (id !== 0) this.assets.destroyShaderProgram(id);
+      }
+      this.compiledShaders = undefined;
+    }
+    for (const id of this.debugViewportShaders.values()) this.assets.destroyShaderProgram(id);
+    this.debugViewportShaders.clear();
+    for (const id of this.rasterShaders.values()) this.assets.destroyShaderProgram(id);
+    this.rasterShaders.clear();
+    this.pendingWorldBoxes.length = 0;
+    this.pendingBoundsOverflow = false;
+    this.pendingManualInvalidate = false;
+    this.pendingDirtyLevelMask = 0;
+    this.committedClusterCfgKey = '';
+    this.stagedClusterCfgKey = '';
+    this.committedExternalShadowRev = undefined;
+    this.stagedExternalShadowRev = undefined;
+    this.committedWasRotatingUncached = false;
+    this.stagedWasRotatingUncached = false;
+    this.stagedConsumedDirtyLevelMask = 0;
+    this.hasPreparedUncommittedFrame = false;
+    this.lastPlan = undefined;
+    resetVsmRetainedProjectionState(this.committedProjState);
+    resetVsmRetainedProjectionState(this.stagedProjState);
+  }
+
+  private createBuf(size: number, usage: number, label: string): BufferId | undefined {
+    const aligned = align16(size);
+    const res = this.assets.createBuffer({ size: aligned, usage, label }, new Uint8Array(aligned));
+    return res.ok ? res.value : undefined;
+  }
+
+  private ensurePoolBuffers(
+    clipmapLevels: VirtualShadowMapClipmapLevelCount,
+    maxPhysicalPages: number,
+    maxRasterWindows: number,
+  ): PoolBuffers | undefined {
+    const cur = this.pool;
+    if (
+      cur !== undefined &&
+      cur.clipmapLevels === clipmapLevels &&
+      cur.maxPhysicalPages === maxPhysicalPages &&
+      cur.maxRasterWindows === maxRasterWindows
+    ) {
+      return cur;
+    }
+    const oldActiveBytes = this.computeActiveBufferBytes();
+    const tableEntries = computeVsmTableEntries(clipmapLevels);
+    const pageTableBytes = computeVsmPageTableBytes(clipmapLevels);
+    const poolBytes = maxPhysicalPages * VSM_PAGE_BYTES;
+    const slotMetaBytes = align16(maxPhysicalPages * 16);
+    const workListsBytes = align16(computeVsmWorkListsWords(maxPhysicalPages, clipmapLevels) * 4);
+    const windowsBytes = align16(
+      (maxRasterWindows + VSM_WINDOW_LEVEL_TRAILER_COUNT) * VSM_WINDOW_STRIDE_BYTES,
+    );
+
+    const frameUbo = this.createBuf(
+      VSM_FRAME_UNIFORM_BYTES,
+      GPU_USAGE_UNIFORM_COPY_DST,
+      'vsm.frame-ubo',
+    );
+    const invRects = this.createBuf(
+      VSM_MAX_INVALID_RECTS * 16,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.invalid-rects',
+    );
+    const pageTable = this.createBuf(
+      pageTableBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.shadow-page-table',
+    );
+    const pageFlags = this.createBuf(
+      pageTableBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.shadow-page-flags',
+    );
+    const slotMeta = this.createBuf(slotMetaBytes, GPU_USAGE_STORAGE_COPY_DST_SRC, 'vsm.slot-meta');
+    const depthPool = this.createBuf(
+      poolBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.shadow-depth-pool',
+    );
+    const counters = this.createBuf(
+      VSM_COUNTERS_BYTES,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.counters',
+    );
+    const workLists = this.createBuf(
+      workListsBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.work-lists',
+    );
+    const windows = this.createBuf(
+      windowsBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.raster-windows',
+    );
+    const clearIndirect = this.createBuf(
+      16,
+      GPU_USAGE_STORAGE_INDIRECT_COPY_DST_SRC,
+      'vsm.clear-indirect',
+    );
+
+    const all = [
+      frameUbo,
+      invRects,
+      pageTable,
+      pageFlags,
+      slotMeta,
+      depthPool,
+      counters,
+      workLists,
+      windows,
+      clearIndirect,
+    ];
+    if (all.some((b) => b === undefined)) {
+      for (const b of all) if (b !== undefined) this.assets.destroyBuffer(b);
+      return undefined;
+    }
+
+    const coreBytes =
+      align16(VSM_FRAME_UNIFORM_BYTES) +
+      align16(VSM_MAX_INVALID_RECTS * 16) +
+      align16(pageTableBytes) * 2 +
+      slotMetaBytes +
+      align16(poolBytes) +
+      align16(VSM_COUNTERS_BYTES) +
+      workListsBytes +
+      windowsBytes +
+      16;
+
+    const priorRetiring = this.retirementQueue.retiringBytes;
+    if (oldActiveBytes > 0 || priorRetiring > 0) {
+      const transientPeak = oldActiveBytes + priorRetiring + coreBytes;
+      if (transientPeak > this.replacementPeakBytes) this.replacementPeakBytes = transientPeak;
+      if (transientPeak > this.peakBufferBytes) this.peakBufferBytes = transientPeak;
+    }
+    if (cur !== undefined) {
+      this.retireBufferList(
+        [
+          cur.frameUniformBuffer,
+          cur.invalidRectsBuffer,
+          cur.pageTableBuffer,
+          cur.pageFlagsBuffer,
+          cur.slotMetaBuffer,
+          cur.depthPoolBuffer,
+          cur.countersBuffer,
+          cur.workListsBuffer,
+          cur.windowsBuffer,
+          cur.clearIndirectBuffer,
+        ],
+        cur.coreBytes,
+        cur.lastCommittedSerial > 0,
+        true,
+      );
+      this.budgetFeedback.onPoolOrConfigReset(this.assets, this.deviceEpoch, () => {
+        this.droppedLateReadbacks += 1;
+      });
+      this.committedClusterCfgKey = '';
+      resetVsmRetainedProjectionState(this.committedProjState);
+      resetVsmRetainedProjectionState(this.stagedProjState);
+    }
+
+    this.poolAllocations += 1;
+    this.pool = {
+      clipmapLevels,
+      tableEntries,
+      pageTableBytes,
+      maxPhysicalPages,
+      maxRasterWindows,
+      frameUniformBuffer: frameUbo as BufferId,
+      invalidRectsBuffer: invRects as BufferId,
+      pageTableBuffer: pageTable as BufferId,
+      pageFlagsBuffer: pageFlags as BufferId,
+      slotMetaBuffer: slotMeta as BufferId,
+      depthPoolBuffer: depthPool as BufferId,
+      countersBuffer: counters as BufferId,
+      workListsBuffer: workLists as BufferId,
+      windowsBuffer: windows as BufferId,
+      clearIndirectBuffer: clearIndirect as BufferId,
+      poolBytes,
+      coreBytes,
+      lastCommittedSerial: 0,
+    };
+    this.prepareEpoch += 1;
+    return this.pool;
+  }
+
+  private ensureRegularWorkSlice(
+    cur: DynamicWorkBuffers | undefined,
+    needReg: number,
+    maxRasterWindows: number,
+  ):
+    | {
+        readonly reused: boolean;
+        readonly cap: number;
+        readonly maxWindows: number;
+        readonly castersBuf: BufferId;
+        readonly indirectBuf: BufferId;
+        readonly bytes: number;
+      }
+    | undefined {
+    const reused =
+      cur !== undefined &&
+      cur.regularCap >= needReg &&
+      cur.regularMaxWindows >= maxRasterWindows &&
+      cur.regularIndirectArgsBuffer !== 0;
+    if (reused && cur !== undefined) {
+      return {
+        reused: true,
+        cap: cur.regularCap,
+        maxWindows: cur.regularMaxWindows,
+        castersBuf: cur.regularCastersBuffer,
+        indirectBuf: cur.regularIndirectArgsBuffer,
+        bytes: cur.regularBytes,
+      };
+    }
+    let cap = cur?.regularCap ?? 16;
+    while (cap < needReg) cap *= 2;
+    const winCap = Math.max(cur?.regularMaxWindows ?? 0, maxRasterWindows);
+    const castersBytes = align16(cap * VSM_REGULAR_CASTER_STRIDE_BYTES);
+    const indirectBytes = align16(cap * (5 + winCap) * 4);
+    const castersBuf = this.createBuf(
+      castersBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.regular-casters',
+    );
+    const indirectBuf = this.createBuf(
+      indirectBytes,
+      GPU_USAGE_STORAGE_INDIRECT_COPY_DST_SRC,
+      'vsm.regular-indirect-args',
+    );
+    if (!castersBuf || !indirectBuf) {
+      if (castersBuf) this.assets.destroyBuffer(castersBuf);
+      if (indirectBuf) this.assets.destroyBuffer(indirectBuf);
+      return undefined;
+    }
+    return {
+      reused: false,
+      cap,
+      maxWindows: winCap,
+      castersBuf,
+      indirectBuf,
+      bytes: castersBytes + indirectBytes,
+    };
+  }
+
+  private computeBoundedClusterPoolWords(pairCap: number, perWindowIdxCap: number): number {
+    const devStorageLimit = this.queryDeviceStorageLimitBytes();
+    const maxPoolBytes = Math.max(
+      VSM_PAGE_BYTES,
+      Math.min(VSM_DEFAULT_MAX_WINDOW_INDEX_POOL_BYTES, devStorageLimit - 4096),
+    );
+    const maxPoolWords = Math.max(192, Math.floor(maxPoolBytes / 4));
+    const desiredWords = Math.max(192, pairCap * perWindowIdxCap);
+    return Math.min(desiredWords, maxPoolWords);
+  }
+
+  private ensureClusterWorkSlice(
+    cur: DynamicWorkBuffers | undefined,
+    needClusterPairs: number,
+    needIdxCap: number,
+  ):
+    | {
+        readonly reused: boolean;
+        readonly pairCap: number;
+        readonly poolWordsU32: number;
+        readonly countersBuf: BufferId;
+        readonly indicesBuf: BufferId;
+        readonly indirectBuf: BufferId;
+        readonly bytes: number;
+      }
+    | undefined {
+    let pairCap = cur?.clusterPairCap ?? 16;
+    while (pairCap < needClusterPairs) pairCap *= 2;
+    const targetPoolWords = this.computeBoundedClusterPoolWords(pairCap, needIdxCap);
+    const reused =
+      cur !== undefined &&
+      cur.clusterPairCap >= needClusterPairs &&
+      cur.clusterPoolWordsU32 >= targetPoolWords;
+    if (reused && cur !== undefined) {
+      return {
+        reused: true,
+        pairCap: cur.clusterPairCap,
+        poolWordsU32: cur.clusterPoolWordsU32,
+        countersBuf: cur.clusterWindowCountersBuffer,
+        indicesBuf: cur.clusterWindowIndicesBuffer,
+        indirectBuf: cur.clusterIndirectArgsBuffer,
+        bytes: cur.clusterBytes,
+      };
+    }
+    const poolWords = Math.max(cur?.clusterPoolWordsU32 ?? 0, targetPoolWords);
+    const countersBytes = align16(
+      (VSM_CLUSTER_WIN_COUNTERS_HEADER_WORDS + pairCap * VSM_CLUSTER_WIN_COUNTERS_SLOT_WORDS) * 4,
+    );
+    const indicesBytes = align16(poolWords * 4);
+    const indirectBytes = align16(pairCap * 20);
+    const countersBuf = this.createBuf(
+      countersBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.cluster-win-counters',
+    );
+    const indicesBuf = this.createBuf(
+      indicesBytes,
+      GPU_USAGE_STORAGE_INDEX_COPY_DST_SRC,
+      'vsm.cluster-win-indices',
+    );
+    const indirectBuf = this.createBuf(
+      indirectBytes,
+      GPU_USAGE_STORAGE_INDIRECT_COPY_DST_SRC,
+      'vsm.cluster-indirect-args',
+    );
+    if (!countersBuf || !indicesBuf || !indirectBuf) {
+      if (countersBuf) this.assets.destroyBuffer(countersBuf);
+      if (indicesBuf) this.assets.destroyBuffer(indicesBuf);
+      if (indirectBuf) this.assets.destroyBuffer(indirectBuf);
+      return undefined;
+    }
+    return {
+      reused: false,
+      pairCap,
+      poolWordsU32: poolWords,
+      countersBuf,
+      indicesBuf,
+      indirectBuf,
+      bytes: countersBytes + indicesBytes + indirectBytes,
+    };
+  }
+
+  private ensureRasterDrawUniformSlice(
+    cur: DynamicWorkBuffers | undefined,
+    needDraws: number,
+  ):
+    | {
+        readonly reused: boolean;
+        readonly drawCap: number;
+        readonly drawsBuf: BufferId;
+        readonly bytes: number;
+      }
+    | undefined {
+    const reused =
+      cur !== undefined && cur.rasterDrawCap >= needDraws && cur.rasterDrawsBuffer !== 0;
+    if (reused && cur !== undefined) {
+      return {
+        reused: true,
+        drawCap: cur.rasterDrawCap,
+        drawsBuf: cur.rasterDrawsBuffer,
+        bytes: cur.rasterDrawBytes,
+      };
+    }
+    let drawCap = cur?.rasterDrawCap ?? 32;
+    while (drawCap < needDraws) drawCap *= 2;
+    const bytes = align16(drawCap * VSM_RASTER_DRAW_UNIFORM_STRIDE);
+    const drawsBuf = this.createBuf(bytes, GPU_USAGE_UNIFORM_COPY_DST, 'vsm.raster-draws-ubo');
+    if (!drawsBuf) return undefined;
+    return { reused: false, drawCap, drawsBuf, bytes };
+  }
+
+  private rollbackFailedWorkSlices(
+    reg: ReturnType<VirtualShadowMapController['ensureRegularWorkSlice']>,
+    cl: ReturnType<VirtualShadowMapController['ensureClusterWorkSlice']>,
+    dr: ReturnType<VirtualShadowMapController['ensureRasterDrawUniformSlice']>,
+  ): void {
+    if (reg && !reg.reused) {
+      this.assets.destroyBuffer(reg.castersBuf);
+      this.assets.destroyBuffer(reg.indirectBuf);
+    }
+    if (cl && !cl.reused) {
+      this.assets.destroyBuffer(cl.countersBuf);
+      this.assets.destroyBuffer(cl.indicesBuf);
+      this.assets.destroyBuffer(cl.indirectBuf);
+    }
+    if (dr && !dr.reused) this.assets.destroyBuffer(dr.drawsBuf);
+  }
+
+  private destroyReplacedWorkSlices(
+    cur: DynamicWorkBuffers | undefined,
+    regReused: boolean,
+    clReused: boolean,
+    drReused: boolean,
+  ): void {
+    if (cur === undefined) return;
+    const retired: BufferId[] = [];
+    let retiredBytes = 0;
+    if (!regReused) {
+      retired.push(cur.regularCastersBuffer, cur.regularIndirectArgsBuffer);
+      retiredBytes += cur.regularBytes;
+    }
+    if (!clReused) {
+      retired.push(
+        cur.clusterWindowCountersBuffer,
+        cur.clusterWindowIndicesBuffer,
+        cur.clusterIndirectArgsBuffer,
+      );
+      retiredBytes += cur.clusterBytes;
+    }
+    if (!drReused) {
+      retired.push(cur.rasterDrawsBuffer);
+      retiredBytes += cur.rasterDrawBytes;
+    }
+    if (retired.length > 0) {
+      this.retireBufferList(retired, retiredBytes, cur.usedInSubmittedFrame, false);
+    }
+  }
+
+  private ensureProjectedReadbackBuffer(
+    enabled: boolean,
+    viewWidth: number,
+    viewHeight: number,
+  ): BufferId {
+    const w = Math.max(1, Math.trunc(viewWidth));
+    const h = Math.max(1, Math.trunc(viewHeight));
+    const cur = this.projectedReadback;
+    if (!enabled) {
+      if (cur !== undefined) {
+        this.projectedReadback = undefined;
+        this.retireBufferList([cur.buffer], cur.bytes, cur.usedInSubmittedFrame, false);
+      }
+      return 0 as BufferId;
+    }
+    const neededBytes = align16(w * h * 4);
+    if (cur !== undefined && cur.bytes >= neededBytes && cur.width === w && cur.height === h) {
+      return cur.buffer;
+    }
+    const oldActive = this.computeActiveBufferBytes();
+    const buf = this.createBuf(
+      neededBytes,
+      GPU_USAGE_STORAGE_COPY_DST_SRC,
+      'vsm.projected-shadow-readback',
+    );
+    if (buf === undefined) return 0 as BufferId;
+    const priorRetiring = this.retirementQueue.retiringBytes;
+    if (oldActive > 0 || priorRetiring > 0) {
+      const peak = oldActive + priorRetiring + neededBytes;
+      this.replacementPeakBytes = Math.max(this.replacementPeakBytes, peak);
+      this.peakBufferBytes = Math.max(this.peakBufferBytes, peak);
+    } else {
+      this.peakBufferBytes = Math.max(this.peakBufferBytes, neededBytes);
+    }
+    if (cur !== undefined) {
+      this.retireBufferList([cur.buffer], cur.bytes, cur.usedInSubmittedFrame, false);
+    }
+    this.projectedReadback = {
+      buffer: buf,
+      bytes: neededBytes,
+      width: w,
+      height: h,
+      usedInSubmittedFrame: false,
+    };
+    return buf;
+  }
+
+  private ensureDynamicWorkBuffers(
+    regularCount: number,
+    maxRasterWindows: number,
+    clusterInstanceCount: number,
+    windowIndexCapacityU32: number,
+  ): DynamicWorkBuffers | undefined {
+    const cur = this.work;
+    const oldActive = this.computeActiveBufferBytes();
+    const reg = this.ensureRegularWorkSlice(cur, Math.max(1, regularCount), maxRasterWindows);
+    const cl = reg
+      ? this.ensureClusterWorkSlice(
+          cur,
+          Math.max(1, clusterInstanceCount * maxRasterWindows),
+          Math.max(12, windowIndexCapacityU32),
+        )
+      : undefined;
+    const dr = cl
+      ? this.ensureRasterDrawUniformSlice(cur, Math.max(1, regularCount + clusterInstanceCount))
+      : undefined;
+    if (!reg || !cl || !dr) {
+      this.rollbackFailedWorkSlices(reg, cl, dr);
+      return undefined;
+    }
+
+    const newlyAllocatedBytes =
+      (reg.reused ? 0 : reg.bytes) + (cl.reused ? 0 : cl.bytes) + (dr.reused ? 0 : dr.bytes);
+    const priorRetiring = this.retirementQueue.retiringBytes;
+    if ((oldActive > 0 || priorRetiring > 0) && newlyAllocatedBytes > 0) {
+      const peak = oldActive + priorRetiring + newlyAllocatedBytes;
+      this.replacementPeakBytes = Math.max(this.replacementPeakBytes, peak);
+      this.peakBufferBytes = Math.max(this.peakBufferBytes, peak);
+    }
+    const allReused = reg.reused && cl.reused && dr.reused;
+    this.destroyReplacedWorkSlices(cur, reg.reused, cl.reused, dr.reused);
+
+    this.work = {
+      usedInSubmittedFrame: allReused ? (cur?.usedInSubmittedFrame ?? false) : false,
+      regularCap: reg.cap,
+      regularMaxWindows: reg.maxWindows,
+      regularCastersBuffer: reg.castersBuf,
+      regularIndirectArgsBuffer: reg.indirectBuf,
+      regularBytes: reg.bytes,
+      clusterPairCap: cl.pairCap,
+      clusterPoolWordsU32: cl.poolWordsU32,
+      clusterWindowCountersBuffer: cl.countersBuf,
+      clusterWindowIndicesBuffer: cl.indicesBuf,
+      clusterIndirectArgsBuffer: cl.indirectBuf,
+      clusterBytes: cl.bytes,
+      rasterDrawCap: dr.drawCap,
+      rasterDrawsBuffer: dr.drawsBuf,
+      rasterDrawBytes: dr.bytes,
+    };
+    return this.work;
+  }
+
+  private regCompute(
+    code: string,
+    entry: string,
+    bgl: readonly KernelBindGroupLayoutEntry[],
+    label: string,
+  ): ShaderProgramId | undefined {
+    const r = this.assets.registerShaderProgram({
+      code,
+      computeEntryPoint: entry,
+      layoutFamilyId: 0,
+      bindGroupLayouts: [bgl],
+      label,
+    });
+    return r.ok ? r.value : undefined;
+  }
+
+  private getOrCompileDebugViewportShader(
+    hdrFormat: GPUTextureFormat,
+  ): ShaderProgramId | undefined {
+    const cached = this.debugViewportShaders.get(hdrFormat);
+    if (cached !== undefined) return cached;
+    const dbgRes = this.assets.registerShaderProgram({
+      code: buildVsmDebugViewportWgsl(),
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_vsm_debug_viewport',
+      layoutFamilyId: 0,
+      bindGroupLayouts: [VSM_DEBUG_VIEWPORT_BGL],
+      colorFormats: [hdrFormat],
+      label: `vsm.debug-viewport.${hdrFormat}`,
+    });
+    if (!dbgRes.ok) return undefined;
+    this.debugViewportShaders.set(hdrFormat, dbgRes.value);
+    return dbgRes.value;
+  }
+
+  private compileCoreShaders():
+    | Omit<VsmShaderBundle, 'debugViewport' | 'resolveRasterShader'>
+    | undefined {
+    const prepCode = buildVsmPrepareAndInvalidateWgsl();
+    const allocCode = buildVsmAllocatePagesWgsl();
+    const clEmitCode = buildVsmCullClustersEmitWgsl();
+    const specs = [
+      ['resetPages', prepCode, 'cs_vsm_reset_pages', VSM_PREPARE_INVALIDATE_BGL, 'vsm.reset-pages'],
+      [
+        'applyInvalidations',
+        prepCode,
+        'cs_vsm_apply_invalidations',
+        VSM_PREPARE_INVALIDATE_BGL,
+        'vsm.apply-invalidations',
+      ],
+      ['shiftSlots', prepCode, 'cs_vsm_shift_slots', VSM_PREPARE_INVALIDATE_BGL, 'vsm.shift-slots'],
+      [
+        'markPages',
+        buildVsmMarkPagesWgsl(),
+        'cs_vsm_mark_pages',
+        VSM_MARK_PAGES_BGL,
+        'vsm.mark-pages',
+      ],
+      [
+        'classifyResident',
+        allocCode,
+        'cs_vsm_classify_resident',
+        VSM_ALLOCATE_PAGES_BGL,
+        'vsm.classify-resident',
+      ],
+      ['pairMissing', allocCode, 'cs_vsm_pair_missing', VSM_ALLOCATE_PAGES_BGL, 'vsm.pair-missing'],
+      [
+        'finalizeWindows',
+        allocCode,
+        'cs_vsm_finalize_windows',
+        VSM_ALLOCATE_PAGES_BGL,
+        'vsm.finalize-windows',
+      ],
+      [
+        'clearDirtySlots',
+        buildVsmClearDirtySlotsWgsl(),
+        'cs_vsm_clear_dirty_slots',
+        VSM_CLEAR_DIRTY_SLOTS_BGL,
+        'vsm.clear-dirty-slots',
+      ],
+      [
+        'cullRegularCasters',
+        buildVsmCullRegularCastersWgsl(),
+        'cs_vsm_cull_regular_casters',
+        VSM_CULL_REGULAR_CASTERS_BGL,
+        'vsm.cull-regular',
+      ],
+      [
+        'initClusterWindows',
+        clEmitCode,
+        'cs_vsm_init_cluster_windows',
+        VSM_CULL_CLUSTERS_EMIT_BGL,
+        'vsm.init-cluster-windows',
+      ],
+      [
+        'countClustersWindow',
+        clEmitCode,
+        'cs_vsm_count_clusters_window',
+        VSM_CULL_CLUSTERS_EMIT_BGL,
+        'vsm.count-clusters-window',
+      ],
+      [
+        'reserveClustersWindow',
+        clEmitCode,
+        'cs_vsm_reserve_clusters_window',
+        VSM_CULL_CLUSTERS_EMIT_BGL,
+        'vsm.reserve-clusters-window',
+      ],
+      [
+        'cullClustersWindow',
+        clEmitCode,
+        'cs_vsm_cull_clusters_window',
+        VSM_CULL_CLUSTERS_EMIT_BGL,
+        'vsm.cull-clusters-window',
+      ],
+      [
+        'finishClustersWindow',
+        buildVsmFinishClustersWindowWgsl(),
+        'cs_vsm_finish_clusters_window',
+        VSM_FINISH_CLUSTERS_WINDOW_BGL,
+        'vsm.finish-clusters-window',
+      ],
+      [
+        'copyProjectedShadow',
+        buildVsmCopyProjectedShadowWgsl(),
+        'cs_vsm_copy_projected',
+        VSM_COPY_PROJECTED_SHADOW_BGL,
+        'vsm.copy-projected-shadow',
+      ],
+    ] as const;
+
+    const compiled: Partial<Record<(typeof specs)[number][0], ShaderProgramId>> = {};
+    const createdIds: ShaderProgramId[] = [];
+    for (const [field, code, entry, bgl, label] of specs) {
+      const id = this.regCompute(code, entry, bgl, label);
+      if (id === undefined) {
+        for (const prev of createdIds) this.assets.destroyShaderProgram(prev);
+        return undefined;
+      }
+      compiled[field] = id;
+      createdIds.push(id);
+    }
+
+    const projRes = this.assets.registerShaderProgram({
+      code: buildVsmDirectionalProjectionWgsl(),
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_vsm_directional_projection',
+      layoutFamilyId: 0,
+      bindGroupLayouts: [VSM_DIRECTIONAL_PROJECTION_BGL],
+      colorFormats: ['rgba8unorm'],
+      label: 'vsm.directional-projection',
+    });
+    if (!projRes.ok) {
+      for (const prev of createdIds) this.assets.destroyShaderProgram(prev);
+      return undefined;
+    }
+
+    return {
+      ...(compiled as Required<typeof compiled>),
+      directionalProjection: projRes.value,
+    };
+  }
+
+  private ensureShaders(hdrFormat: GPUTextureFormat): VsmShaderBundle | undefined {
+    if (this.compiledShaders === undefined) {
+      this.compiledShaders = this.compileCoreShaders();
+      if (this.compiledShaders === undefined) return undefined;
+    }
+    const debugViewport = this.getOrCompileDebugViewportShader(hdrFormat);
+    if (debugViewport === undefined) return undefined;
+    return {
+      ...this.compiledShaders,
+      debugViewport,
+      resolveRasterShader: (spec) => this.getOrCompileRasterShader(spec),
+    };
+  }
+
+  private getOrCompileRasterShader(spec: VsmRasterMeshLayoutSpec): ShaderProgramId {
+    const cached = this.rasterShaders.get(spec.key);
+    if (cached !== undefined) return cached;
+
+    const res = this.assets.registerShaderProgram({
+      code: spec.masked ? buildVsmRasterMaskedWgsl() : buildVsmRasterOpaqueWgsl(spec.cluster),
+      vertexEntryPoint: spec.masked ? 'vs_vsm_raster_masked' : 'vs_vsm_raster_opaque',
+      fragmentEntryPoint: spec.masked ? 'fs_vsm_raster_masked' : 'fs_vsm_raster_opaque',
+      layoutFamilyId: 0,
+      ...(spec.cluster
+        ? {}
+        : spec.vertexStreamMask !== undefined
+          ? { vertexStreamMask: spec.vertexStreamMask }
+          : { maxVertexStreamCount: spec.maxVertexStreamCount ?? 1 }),
+      bindGroupLayouts: [
+        VSM_RASTER_SHARED_GROUP0_BGL,
+        spec.cluster
+          ? VSM_RASTER_CLUSTER_GROUP1_BGL
+          : spec.masked
+            ? VSM_RASTER_MASKED_GROUP1_BGL
+            : VSM_RASTER_OPAQUE_GROUP1_BGL,
+      ],
+      vertexBufferLayouts: spec.layouts,
+      colorTargets: [{ format: 'r8unorm', blendMode: 'none', writeMask: 0 }],
+      label: `vsm.raster.${spec.key}`,
+    });
+    if (!res.ok) return 0 as ShaderProgramId;
+    this.rasterShaders.set(spec.key, res.value);
+    return res.value;
+  }
+
+  private computeActiveBufferBytes(): number {
+    const poolCore = this.pool?.coreBytes ?? 0;
+    const workBytes =
+      this.work === undefined
+        ? 0
+        : this.work.regularBytes + this.work.clusterBytes + this.work.rasterDrawBytes;
+    const total = poolCore + workBytes;
+    const liveWithRetiring = total + this.retirementQueue.retiringBytes;
+    if (liveWithRetiring > this.peakBufferBytes) this.peakBufferBytes = liveWithRetiring;
+    if (liveWithRetiring > this.replacementPeakBytes) {
+      this.replacementPeakBytes = liveWithRetiring;
+    }
+    return total;
+  }
+
+  private buildCostAccounting(
+    active: boolean,
+    fineAttributionAtomicsActive: boolean,
+    backgroundReadbackActive: boolean,
+  ): VirtualShadowMapCostAccounting {
+    if (!active) {
+      return {
+        state: 'disabled',
+        residentCounterWords: 0,
+        residentCounterBytes: 0,
+        residentWindowTrailerBytes: 0,
+        fineAttributionAtomicsActive: false,
+        backgroundReadbackActive: false,
+      };
+    }
+    return {
+      state: fineAttributionAtomicsActive ? 'attributing' : 'enabled-unattributed',
+      residentCounterWords: VSM_COUNTERS_WORDS,
+      residentCounterBytes: align16(VSM_COUNTERS_BYTES),
+      residentWindowTrailerBytes: VSM_WINDOW_LEVEL_TRAILER_COUNT * VSM_WINDOW_STRIDE_BYTES,
+      fineAttributionAtomicsActive,
+      backgroundReadbackActive,
+    };
+  }
+
+  private buildInactiveDiagnostics(
+    enabled: boolean,
+    reason: VirtualShadowMapFallbackReason,
+    cpuPrepMs: number,
+    frameIndex: number,
+    clipmapLevels: VirtualShadowMapClipmapLevelCount = VSM_DEFAULT_CLIPMAP_LEVELS,
+  ): VirtualShadowMapFrameDiagnostics {
+    const activeBytes = this.computeActiveBufferBytes();
+    const retiringBytes = this.retirementQueue.retiringBytes;
+    const committedDir = this.readCommittedLightDirection();
+    const committedMask = this.readCommittedShadowLayerMask();
+    const committedMidMask = this.readCommittedMiddleShadowLayerMask();
+    const committedOuterMask = this.readCommittedOuterShadowLayerMask();
+    const diag: VirtualShadowMapFrameDiagnostics = {
+      enabled,
+      active: false,
+      fallbackReason: reason,
+      clipmapLevels,
+      levels: [],
+      selectionThresholds: {
+        nearMaxDistance: 0,
+        middleMaxDistance: 0,
+        effectiveLodBias: 0,
+        distanceMetric: 'radial-3d',
+      },
+      dynamicBudget: this.budgetFeedback.snapshot(),
+      cacheMode: 'uncached',
+      dirtyLevelMask: 0,
+      boundsConvergenceEnabled: true,
+      costAccounting: this.buildCostAccounting(false, false, false),
+      frameIndex,
+      committedSubmissionSerial: this.readPublishedSubmissionSerial(),
+      projectionGeneration: this.readPublishedCommittedProjState().projectionGeneration,
+      committedProjectionGeneration: this.readPublishedCommittedProjState().projectionGeneration,
+      submissionState: 'discarded',
+      lightDirection: committedDir ?? VSM_DEFAULT_NORMALIZED_LIGHT_DIR,
+      committedLightDirection: committedDir,
+      shadowLayerMask: committedMask ?? 0xffff_ffff,
+      committedShadowLayerMask: committedMask,
+      middleShadowLayerMask: committedMidMask ?? committedMask ?? 0xffff_ffff,
+      committedMiddleShadowLayerMask: committedMidMask,
+      outerShadowLayerMask: committedOuterMask ?? committedMask ?? 0xffff_ffff,
+      committedOuterShadowLayerMask: committedOuterMask,
+      resetReason: null,
+      fullWidth: 0,
+      middleFullWidth: 0,
+      outerFullWidth: 0,
+      worldPerTexel: 0,
+      worldPerPage: 0,
+      deltaPageX: 0,
+      deltaPageY: 0,
+      middleDeltaPageX: 0,
+      middleDeltaPageY: 0,
+      outerDeltaPageX: 0,
+      outerDeltaPageY: 0,
+      poolPages: this.pool?.maxPhysicalPages ?? 0,
+      poolBytes: this.pool?.poolBytes ?? 0,
+      activeBufferBytes: activeBytes,
+      retiringBufferBytes: retiringBytes,
+      peakBufferBytes: this.peakBufferBytes,
+      replacementPeakBytes: this.replacementPeakBytes,
+      csmFallbackBytes: 0,
+      invalidationReasons: [],
+      invalidRectCount: 0,
+      fullLayerInvalidated: false,
+      regularCasterCandidateCount: 0,
+      clusterInstanceCandidateCount: 0,
+      clusterInputCandidateCount: 0,
+      maxRasterWindows: 0,
+      cpuPrepMs,
+      gpuPassTimingsMs: null,
+      gpuTimingUnavailableReason: 'timestamp-query-not-enabled',
+      lifecycle: {
+        poolAllocations: this.poolAllocations,
+        poolRetirements: this.poolRetirements,
+        pendingRetirements: this.retirementQueue.pendingCount,
+        retiringBufferBytes: retiringBytes,
+        deviceRecoveryResets: this.deviceRecoveryResets,
+        droppedLateReadbacks: this.droppedLateReadbacks,
+      },
+      lastCompletedGpuTelemetry: this.lastCompletedTelemetry,
+    };
+    this.lastDiagnostics = diag;
+    this.lastPlan = undefined;
+    return diag;
+  }
+
+  private checkPreconditions(
+    input: PrepareVirtualShadowMapFrameInput,
+    clipmapLevels: VirtualShadowMapClipmapLevelCount,
+  ):
+    | {
+        readonly ok: true;
+        readonly dirLight: KernelStandardLightInput;
+        readonly masks: VsmActiveLevelLayerMasks;
+      }
+    | { readonly ok: false; readonly reason: VirtualShadowMapFallbackReason } {
+    if (!input.supportsCompute) return { ok: false, reason: 'compute-unsupported' };
+    if (!input.deferredPath) return { ok: false, reason: 'non-deferred-path' };
+    if (input.isMsaa) return { ok: false, reason: 'msaa-unsupported' };
+
+    const lim = this.kernel.deviceLimits?.();
+    if (
+      lim !== undefined &&
+      (lim.maxStorageBuffersPerShaderStage ?? 8) < MIN_STORAGE_BUFFERS_PER_STAGE
+    ) {
+      return { ok: false, reason: 'storage-limit-exceeded' };
+    }
+    if (this.queryDeviceStorageLimitBytes() < VSM_PAGE_BYTES) {
+      return { ok: false, reason: 'storage-limit-exceeded' };
+    }
+
+    const dirShadowCount = countDirectionalShadowLights(input.lights);
+    if (dirShadowCount === 0 || input.shadowLightIdx < 0) {
+      return { ok: false, reason: 'no-directional-shadow-light' };
+    }
+    if (dirShadowCount > 1) {
+      return { ok: false, reason: 'multiple-directional-shadow-lights' };
+    }
+    const dirLight = input.lights?.[input.shadowLightIdx];
+    if (dirLight === undefined) return { ok: false, reason: 'no-directional-shadow-light' };
+
+    const masks = resolveEffectiveVsmActiveLevelMasks(dirLight, clipmapLevels);
+    const unsupportedReason = findUnsupportedCasterReason(input, masks.unionMask);
+    if (unsupportedReason !== undefined) {
+      return { ok: false, reason: unsupportedReason };
+    }
+    return { ok: true, dirLight, masks };
+  }
+
+  private resolveRegularCasterMaterialState(
+    obj: DirectRowIndirectObjectInfo,
+    mat: CachedMaterialRecord,
+    input: PrepareVirtualShadowMapFrameInput,
+  ) {
+    const masked =
+      mat.masked || (obj.objFlags & OBJ_FLAG_MASKED) !== 0 || (mat.input.alphaCutoff ?? 0) > 0;
+    const p = mat.params;
+    return {
+      masked,
+      alphaCutoff: p[6] ?? mat.input.alphaCutoff ?? 0.5,
+      albedoAlpha: p[3] ?? mat.baseColor[3] ?? 1.0,
+      flipY: (Math.round(p[7] ?? 0) & 16) !== 0 || mat.input.flipYBaseColor === true,
+      baseColorTexId: mat.baseColorTexId ?? input.defaultWhiteTexture,
+      samplerId: mat.samplerId ?? input.defaultMaterialSampler,
+      uvTransform: mat.input.uvTransform ?? [1, 0, 0, 1, 0, 0],
+    };
+  }
+
+  private resolveRegularCasterSubmesh(mesh: CachedMeshRecord, submeshStart: number | undefined) {
+    const subIdx = Math.max(0, Math.min(mesh.submeshes.length - 1, submeshStart ?? 0));
+    return (
+      mesh.submeshes[subIdx] ?? {
+        firstIndex: 0,
+        indexCount: mesh.indexCount,
+        baseVertex: 0,
+        firstVertex: 0,
+        vertexCount: mesh.vertexCount,
+      }
+    );
+  }
+
+  private buildCandidateRegularCaster(
+    sceneRow: number,
+    obj: DirectRowIndirectObjectInfo,
+    input: PrepareVirtualShadowMapFrameInput,
+    proj: VsmProjectionResult,
+    levelAcceptMask = 7,
+  ): CandidateRegularCaster | undefined {
+    const mesh = input.meshesById.get(obj.meshId);
+    const mat = input.materialsById.get(obj.materialId);
+    const matMeta = input.materialMetaById.get(obj.materialId);
+    const isTransparent = mat?.transparent === true || (obj.objFlags & OBJ_FLAG_TRANSPARENT) !== 0;
+    if (!mesh || !mat || !matMeta || isTransparent) return undefined;
+
+    const wb = transformWorldAabb(obj.localBoundsMin, obj.localBoundsMax, obj.world, obj.offset);
+    if (
+      computeConservativeLightPageRect(
+        wb.min[0],
+        wb.min[1],
+        wb.min[2],
+        wb.max[0],
+        wb.max[1],
+        wb.max[2],
+        proj.cullLightVp,
+      ) === undefined
+    ) {
+      return undefined;
+    }
+
+    const sub = this.resolveRegularCasterSubmesh(mesh, obj.submeshStart);
+    if (sub.indexCount <= 0) return undefined;
+    const matState = this.resolveRegularCasterMaterialState(obj, mat, input);
+
+    return {
+      sceneRow,
+      levelAcceptMask,
+      meshId: obj.meshId,
+      isUint32Index: mesh.isUint32Index,
+      rasterLayout: resolveMeshRasterLayout(mesh, matState.masked),
+      renderStateBits: (matMeta.renderStateBits & VSM_RASTER_STATE_MASK) >>> 0,
+      firstIndex: sub.firstIndex,
+      indexCount: sub.indexCount,
+      baseVertex: sub.baseVertex,
+      vertexCount: sub.vertexCount,
+      worldMin: wb.min,
+      worldMax: wb.max,
+      ...matState,
+    };
+  }
+
+  private collectRegularCasters(
+    input: PrepareVirtualShadowMapFrameInput,
+    proj: VsmProjectionResult,
+    nearMask: number,
+    middleMask: number,
+    outerMask: number,
+    clusterHandledObjectIds: ReadonlySet<number>,
+  ): CandidateRegularCaster[] {
+    const rows = input.rowToObjectId;
+    if (rows === undefined) return [];
+    const hasMid = proj.clipmapLevels === 3;
+    const out: CandidateRegularCaster[] = [];
+    for (let sceneRow = 0; sceneRow < rows.length; sceneRow++) {
+      const objId = rows[sceneRow];
+      if (!objId || clusterHandledObjectIds.has(objId)) continue;
+      const obj = input.resolveObject(objId);
+      if (obj === undefined || (obj.objFlags & VISIBLE_SHADOW_CASTER) !== VISIBLE_SHADOW_CASTER) {
+        continue;
+      }
+      const levelAcceptMask =
+        ((obj.layerMask & nearMask) !== 0 ? 1 : 0) |
+        ((obj.layerMask & outerMask) !== 0 ? 2 : 0) |
+        (hasMid && (obj.layerMask & middleMask) !== 0 ? 4 : 0);
+      if (levelAcceptMask === 0) continue;
+      const candidate = this.buildCandidateRegularCaster(
+        sceneRow,
+        obj,
+        input,
+        proj,
+        levelAcceptMask,
+      );
+      if (candidate !== undefined) out.push(candidate);
+    }
+    return out;
+  }
+
+  private projectPendingInvalidRects(proj: VsmProjectionResult): VsmPageRect[] {
+    const rects: VsmPageRect[] = [];
+    for (let i = 0; i < this.pendingWorldBoxes.length; i += 6) {
+      const minX = this.pendingWorldBoxes[i] ?? 0;
+      const minY = this.pendingWorldBoxes[i + 1] ?? 0;
+      const minZ = this.pendingWorldBoxes[i + 2] ?? 0;
+      const maxX = this.pendingWorldBoxes[i + 3] ?? 0;
+      const maxY = this.pendingWorldBoxes[i + 4] ?? 0;
+      const maxZ = this.pendingWorldBoxes[i + 5] ?? 0;
+      const r = computeConservativeLightPageRect(minX, minY, minZ, maxX, maxY, maxZ, proj.lightVp);
+      if (r !== undefined) rects.push(r);
+      if (proj.clipmapLevels === 3) {
+        const mid = computeConservativeLightPageRect(
+          minX,
+          minY,
+          minZ,
+          maxX,
+          maxY,
+          maxZ,
+          proj.middleLightVp,
+        );
+        if (mid !== undefined) {
+          rects.push({
+            minPageX: mid.minPageX,
+            minPageY: VSM_PAGE_TABLE_DIM + mid.minPageY,
+            maxPageX: mid.maxPageX,
+            maxPageY: VSM_PAGE_TABLE_DIM + mid.maxPageY,
+          });
+        }
+      }
+      const scale = VSM_PAGE_TABLE_DIM / proj.coarseSide;
+      const coarse = computeConservativeLightPageRect(
+        minX,
+        minY,
+        minZ,
+        maxX,
+        maxY,
+        maxZ,
+        proj.coarseLightVp,
+        2 * scale,
+      );
+      if (coarse)
+        rects.push({
+          minPageX: Math.floor(coarse.minPageX / scale),
+          minPageY: proj.outerPageRow + Math.floor(coarse.minPageY / scale),
+          maxPageX: Math.floor(coarse.maxPageX / scale),
+          maxPageY: proj.outerPageRow + Math.floor(coarse.maxPageY / scale),
+        });
+    }
+    return rects;
+  }
+
+  private resolveStopRotationTransition(
+    fullReasonCode: number,
+    reasons: VirtualShadowMapInvalidationKind[],
+  ): {
+    readonly fullReasonCode: number;
+    readonly stopRebuildReason: VirtualShadowMapInvalidationKind | null;
+  } {
+    if (!this.committedWasRotatingUncached || fullReasonCode !== VSM_INVALIDATION_NONE) {
+      return { fullReasonCode, stopRebuildReason: null };
+    }
+    reasons.push('uncached-stop-rebuild');
+    return {
+      fullReasonCode: VSM_INVALIDATION_STOP_REBUILD,
+      stopRebuildReason: 'uncached-stop-rebuild',
+    };
+  }
+
+  private isUntrackedExternalShadowRevision(externalShadowRev: number | undefined): boolean {
+    return (
+      this.committedExternalShadowRev !== undefined &&
+      externalShadowRev !== undefined &&
+      externalShadowRev !== this.committedExternalShadowRev &&
+      this.pendingWorldBoxes.length === 0
+    );
+  }
+
+  private collectBaseFullInvalidation(
+    projResetReason: VirtualShadowMapInvalidationKind | undefined,
+    clusterCfgKey: string,
+    externalShadowRev: number | undefined,
+    reasons: VirtualShadowMapInvalidationKind[],
+  ): {
+    readonly fullReasonCode: number;
+    readonly primaryResetReason: VirtualShadowMapInvalidationKind | null;
+  } {
+    let fullReasonCode = VSM_INVALIDATION_NONE;
+    let primaryResetReason: VirtualShadowMapInvalidationKind | null = null;
+    if (projResetReason !== undefined) {
+      reasons.push(projResetReason);
+      fullReasonCode = resetReasonToCode(projResetReason);
+      primaryResetReason = projResetReason;
+    }
+    const cfgChanged =
+      this.committedClusterCfgKey !== '' && this.committedClusterCfgKey !== clusterCfgKey;
+    if (cfgChanged) {
+      if (!reasons.includes('config-changed')) reasons.push('config-changed');
+      if (fullReasonCode === VSM_INVALIDATION_NONE) {
+        fullReasonCode = VSM_INVALIDATION_CONFIG_CHANGED;
+        primaryResetReason = 'config-changed';
+      }
+    }
+    if (this.pendingManualInvalidate || this.isUntrackedExternalShadowRevision(externalShadowRev)) {
+      reasons.push('manual-invalidation');
+      if (fullReasonCode === VSM_INVALIDATION_NONE) {
+        fullReasonCode = VSM_INVALIDATION_MANUAL;
+        primaryResetReason = 'manual-invalidation';
+      }
+    }
+    if (this.pendingBoundsOverflow) {
+      reasons.push('bounds-history-overflow');
+      if (primaryResetReason === null) primaryResetReason = 'bounds-history-overflow';
+      fullReasonCode = VSM_INVALIDATION_BOUNDS_OVERFLOW;
+    }
+    return { fullReasonCode, primaryResetReason };
+  }
+
+  private evaluatePendingInvalidations(
+    proj: VsmProjectionResult,
+    clusterCfgKey: string,
+    externalShadowRev: number | undefined,
+  ): {
+    readonly reasons: readonly VirtualShadowMapInvalidationKind[];
+    readonly rects: readonly VsmPageRect[];
+    readonly fullReasonCode: number;
+    readonly primaryResetReason: VirtualShadowMapInvalidationKind | null;
+    readonly dirtyLevelMask: number;
+  } {
+    const reasons: VirtualShadowMapInvalidationKind[] = [];
+    const base = this.collectBaseFullInvalidation(
+      proj.resetReason,
+      clusterCfgKey,
+      externalShadowRev,
+      reasons,
+    );
+    const stopTrans = this.resolveStopRotationTransition(base.fullReasonCode, reasons);
+    const fullReasonCode = stopTrans.fullReasonCode;
+    const primaryResetReason = base.primaryResetReason ?? stopTrans.stopRebuildReason;
+
+    const isCached = fullReasonCode === VSM_INVALIDATION_NONE;
+    const allowedDirtyMask =
+      proj.clipmapLevels === 3
+        ? VSM_FRAME_FLAG_DIRTY_NEAR | VSM_FRAME_FLAG_DIRTY_MIDDLE | VSM_FRAME_FLAG_DIRTY_OUTER
+        : VSM_FRAME_FLAG_DIRTY_NEAR | VSM_FRAME_FLAG_DIRTY_OUTER;
+    const dirtyLevelMask = isCached ? this.pendingDirtyLevelMask & allowedDirtyMask : 0;
+    if (dirtyLevelMask !== 0 || (isCached && proj.middleLevelResetOnly)) {
+      reasons.push('level-dirty');
+    }
+
+    const rects =
+      isCached && this.pendingWorldBoxes.length > 0 ? this.projectPendingInvalidRects(proj) : [];
+    if (rects.length > 0) reasons.push('bounds-update');
+
+    this.stagedWasRotatingUncached = proj.resetReason === 'light-direction-changed';
+    this.stagedClusterCfgKey = clusterCfgKey;
+    this.stagedExternalShadowRev = externalShadowRev;
+    this.stagedConsumedBoxFloats = this.pendingWorldBoxes.length;
+    this.stagedConsumedOverflow = this.pendingBoundsOverflow;
+    this.stagedConsumedManual = this.pendingManualInvalidate;
+    this.stagedConsumedDirtyLevelMask = this.pendingDirtyLevelMask;
+    return {
+      reasons,
+      rects,
+      fullReasonCode,
+      primaryResetReason,
+      dirtyLevelMask,
+    };
+  }
+
+  private canReuseCasterUploads(work: DynamicWorkBuffers): boolean {
+    // Replacing any work slice clears usedInSubmittedFrame. Discard, batch rollback
+    // and device recovery clear lastPlan. A second prepare can supersede a pending one.
+    return (
+      work.usedInSubmittedFrame && this.lastPlan !== undefined && !this.hasPreparedUncommittedFrame
+    );
+  }
+
+  private packAllRasterDrawUniforms(
+    work: DynamicWorkBuffers,
+    maxRasterWindows: number,
+    regularDraws: readonly VsmPreparedRegularDraw[],
+    clusterBatches: readonly VsmPreparedClusterBatchWindow[],
+  ): number {
+    let totalDraws = regularDraws.length;
+    for (const cb of clusterBatches) totalDraws += cb.instanceDraws.length;
+    const upload = this.drawUpload;
+    upload.begin(totalDraws, this.canReuseCasterUploads(work));
+    let cursor = 0;
+    for (const rd of regularDraws) {
+      writeVsmRasterDrawUniform(
+        rd,
+        upload.u32,
+        upload.f32,
+        regularDraws.length * 5 + rd.casterIndex * maxRasterWindows,
+      );
+      upload.store(cursor++);
+    }
+    for (const cb of clusterBatches) {
+      for (const id of cb.instanceDraws) {
+        writeVsmRasterDrawUniform(
+          {
+            sceneRow: id.sceneRow,
+            positionStrideWords: id.positionStrideWords,
+            positionOffsetWords: id.positionOffsetWords,
+            alphaCutoff: 0,
+            albedoAlpha: 1,
+            flipY: false,
+            masked: false,
+          },
+          upload.u32,
+          upload.f32,
+        );
+        upload.store(cursor++);
+      }
+    }
+    upload.flush(this.assets, work.rasterDrawsBuffer, cursor);
+    return cursor;
+  }
+
+  private uploadCasterAndDrawUniformBuffers(
+    work: DynamicWorkBuffers,
+    maxRasterWindows: number,
+    regularCasters: readonly CandidateRegularCaster[],
+    clusterViews: readonly ClusterLodPreparedViewPlan[],
+    meshesById: ReadonlyMap<MeshId, CachedMeshRecord>,
+    windowIndexCapacityU32: number,
+  ): {
+    readonly regularDraws: readonly VsmPreparedRegularDraw[];
+    readonly clusterBatches: readonly VsmPreparedClusterBatchWindow[];
+    readonly totalClusterPairs: number;
+    readonly totalRasterDrawCount: number;
+  } {
+    const upload = this.casterUpload;
+    upload.begin(regularCasters.length, this.canReuseCasterUploads(work));
+    const { f32, u32 } = upload;
+    for (let i = 0; i < regularCasters.length; i++) {
+      const c = regularCasters[i] as CandidateRegularCaster;
+      f32[0] = c.worldMin[0];
+      f32[1] = c.worldMin[1];
+      f32[2] = c.worldMin[2];
+      u32[3] = c.levelAcceptMask >>> 0;
+      f32[4] = c.worldMax[0];
+      f32[5] = c.worldMax[1];
+      f32[6] = c.worldMax[2];
+      f32[7] = 0;
+      u32[8] = c.indexCount >>> 0;
+      u32[9] = c.firstIndex >>> 0;
+      u32[10] = c.baseVertex >>> 0;
+      u32[11] = c.vertexCount >>> 0;
+      upload.store(i);
+    }
+    upload.flush(this.assets, work.regularCastersBuffer, regularCasters.length);
+
+    const regularDraws: VsmPreparedRegularDraw[] = regularCasters.map((c, casterIndex) => ({
+      casterIndex,
+      meshId: c.meshId,
+      isUint32Index: c.isUint32Index,
+      rasterLayout: c.rasterLayout,
+      renderStateBits: c.renderStateBits,
+      masked: c.masked,
+      baseColorTexId: c.baseColorTexId,
+      samplerId: c.samplerId,
+      sceneRow: c.sceneRow,
+      alphaCutoff: c.alphaCutoff,
+      albedoAlpha: c.albedoAlpha,
+      flipY: c.flipY,
+      uvTransform: c.uvTransform,
+    }));
+
+    const clusterBatches: VsmPreparedClusterBatchWindow[] = [];
+    let baseDrawOffsetU32 = 0;
+    for (const clusterViewPlan of clusterViews) {
+      const byBatch = new Map<string, ClusterLodPreparedViewPlan['draws'][number][]>();
+      for (const draw of clusterViewPlan.draws) {
+        if (draw.fallbackOnly === true || draw.batchKey === undefined) continue;
+        const rows = byBatch.get(draw.batchKey);
+        if (rows) rows.push(draw);
+        else byBatch.set(draw.batchKey, [draw]);
+      }
+      for (const batch of clusterViewPlan.dispatches) {
+        const batchDraws = byBatch.get(batch.batchKey) ?? [];
+        const mesh = meshesById.get(batch.asset.meshId);
+        const stream = mesh?.hasSplitStreams ? mesh.vertexStreams?.[0] : undefined;
+        const attr = stream?.attributes.find((a) => a.shaderLocation === 0);
+        const positionOffsetWords = ((stream?.offset ?? 0) + (attr?.offset ?? 0)) / 4;
+        const instanceDraws = batchDraws.map((d) => ({
+          meshId: d.meshId,
+          sceneRow: d.sceneRow,
+          positionStrideWords: d.vertexStrideBytes / 4,
+          positionOffsetWords,
+          renderStateBits: (d.renderStateBits & VSM_RASTER_STATE_MASK) >>> 0,
+        }));
+        const levelIndex: 0 | 1 | 2 =
+          clusterViewPlan.viewKey === 'vsm-near-0'
+            ? 0
+            : clusterViewPlan.viewKey === 'vsm-middle-1'
+              ? 1
+              : 2;
+        clusterBatches.push({
+          batch,
+          cullUniformBytes: packVsmClusterWindowCullUniform({
+            levelIndex,
+            batchSize: batch.batchSize,
+            groupCount: batch.asset.tables.groupCount,
+            clusterCount: batch.asset.tables.clusterCount,
+            windowIndexCapacityU32,
+            maxRasterWindows,
+            baseDrawOffsetU32,
+          }),
+          baseDrawOffsetU32,
+          instanceDraws,
+        });
+        baseDrawOffsetU32 += batch.batchSize * maxRasterWindows;
+      }
+    }
+
+    const totalRasterDrawCount = this.packAllRasterDrawUniforms(
+      work,
+      maxRasterWindows,
+      regularDraws,
+      clusterBatches,
+    );
+    return {
+      regularDraws,
+      clusterBatches,
+      totalClusterPairs: baseDrawOffsetU32,
+      totalRasterDrawCount,
+    };
+  }
+
+  private snapshotSceneRows(raw: ArrayLike<number> | undefined): Uint32Array | undefined {
+    if (raw === undefined) return undefined;
+    const n = raw.length;
+    if (this.rowSnapshotScratch.length < n) {
+      this.rowSnapshotScratch = new Uint32Array(Math.max(256, n * 2));
+    }
+    for (let i = 0; i < n; i++) {
+      this.rowSnapshotScratch[i] = raw[i] ?? 0;
+    }
+    return this.rowSnapshotScratch.subarray(0, n);
+  }
+
+  private prepareSingleClusterViewSpec(
+    safeInput: PrepareVirtualShadowMapFrameInput,
+    proj: VsmProjectionResult,
+    spec: {
+      readonly viewKey: string;
+      readonly vp: Float32Array;
+      readonly resolution: number;
+      readonly layerMask: number;
+    },
+    storageLimit: number,
+  ): ClusterLodPreparedViewPlan {
+    const { vp, resolution } = spec;
+    const projYScale = Math.hypot(vp[1] ?? 0, vp[5] ?? 0, vp[9] ?? 0);
+    return safeInput.clusterController.prepareView(
+      {
+        enabled: true,
+        emitDebugMeta: false,
+        view: {
+          viewKey: spec.viewKey,
+          isShadow: true,
+          orthographicCutOnly: true,
+          viewProjMatrix: vp,
+          cullViewProjMatrix: proj.cullLightVp,
+          camWorldOrigin: proj.lightCameraPos,
+          camWorldForward: proj.lightDir,
+          projYScale: projYScale > 1e-8 ? projYScale : 1,
+          viewportWidth: resolution,
+          viewportHeight: resolution,
+          near: 0.1,
+          isOrthographic: true,
+          targetPixelsPerEdge: safeInput.clusterConfig.shadowTargetPixelsPerEdge,
+          maxShadowInstances: safeInput.clusterConfig.maxShadowInstances,
+        },
+        layerMask: spec.layerMask,
+        maxBatchByteBudgetOverride: safeInput.clusterConfig.maxBatchByteBudgetOverride,
+        tierSafetyMultiplier: safeInput.clusterConfig.tierSafetyMultiplier,
+        rowToObjectId: safeInput.rowToObjectId,
+        resolveObject: (objectId) => {
+          const o = safeInput.resolveObject(objectId);
+          if (!o || (o.objFlags & OBJ_FLAG_CAST_SHADOW) === 0) return undefined;
+          const mesh = safeInput.meshesById.get(o.meshId);
+          return mesh && canPullClusterPositions(mesh, storageLimit) ? o : undefined;
+        },
+        meshesById: safeInput.meshesById,
+        materialsById: safeInput.materialsById,
+        materialMetaById: safeInput.materialMetaById,
+      },
+      safeInput.supportsCompute,
+    );
+  }
+
+  private prepareClusterLodViews(
+    safeInput: PrepareVirtualShadowMapFrameInput,
+    proj: VsmProjectionResult,
+    nearMask: number,
+    middleMask: number,
+    outerMask: number,
+  ): {
+    readonly clusterViews: readonly ClusterLodPreparedViewPlan[];
+    readonly clusterHandledIds: ReadonlySet<number>;
+    readonly clusterInputCandidateCount: number;
+  } {
+    const clusterHandledIds = new Set<number>();
+    if (!safeInput.clusterConfig.enabled || !safeInput.clusterController.hasRegisteredAssets) {
+      return { clusterViews: [], clusterHandledIds, clusterInputCandidateCount: 0 };
+    }
+
+    const storageLimit = this.queryDeviceStorageLimitBytes();
+    const viewSpecs =
+      proj.clipmapLevels === 3
+        ? [
+            {
+              viewKey: 'vsm-outer-2',
+              vp: proj.coarseLightVp,
+              resolution: proj.coarseSide * 128,
+              layerMask: outerMask,
+            },
+            {
+              viewKey: 'vsm-middle-1',
+              vp: proj.middleLightVp,
+              resolution: 16384,
+              layerMask: middleMask,
+            },
+            {
+              viewKey: 'vsm-near-0',
+              vp: proj.lightVp,
+              resolution: 16384,
+              layerMask: nearMask,
+            },
+          ]
+        : [
+            {
+              viewKey: 'vsm-outer-1',
+              vp: proj.coarseLightVp,
+              resolution: proj.coarseSide * 128,
+              layerMask: outerMask,
+            },
+            {
+              viewKey: 'vsm-near-0',
+              vp: proj.lightVp,
+              resolution: 16384,
+              layerMask: nearMask,
+            },
+          ];
+    const clusterViews: ClusterLodPreparedViewPlan[] = [];
+    const fallbackIds = new Set<number>();
+    let clusterInputCandidateCount = 0;
+    for (const spec of viewSpecs) {
+      const plan = this.prepareSingleClusterViewSpec(safeInput, proj, spec, storageLimit);
+      if (!plan.active) {
+        if (plan.diagnostics.reason !== undefined || plan.failedObjectIds.length > 0) {
+          clusterHandledIds.clear();
+          return { clusterViews: [], clusterHandledIds, clusterInputCandidateCount: 0 };
+        }
+        continue;
+      }
+      clusterViews.push(plan);
+      for (const d of plan.draws) {
+        if (d.fallbackOnly === true) fallbackIds.add(d.objectId);
+        else clusterHandledIds.add(d.objectId);
+      }
+      for (const b of plan.dispatches) {
+        clusterInputCandidateCount += b.asset.tables.clusterCount * b.batchSize;
+      }
+    }
+    if (fallbackIds.size > 0) {
+      clusterHandledIds.clear();
+      return { clusterViews: [], clusterHandledIds, clusterInputCandidateCount: 0 };
+    }
+    return { clusterViews, clusterHandledIds, clusterInputCandidateCount };
+  }
+
+  private failPrepare(
+    reason: VirtualShadowMapFallbackReason,
+    t0: number,
+    nextFrameIndex: number,
+    retirePoolOnFallback: boolean,
+    clipmapLevels: VirtualShadowMapClipmapLevelCount = VSM_DEFAULT_CLIPMAP_LEVELS,
+  ): undefined {
+    this.discardPreparedFrame();
+    if (retirePoolOnFallback && this.hasRetainedState()) {
+      this.retireAllResources(true);
+    }
+    this.buildInactiveDiagnostics(
+      true,
+      reason,
+      performance.now() - t0,
+      nextFrameIndex,
+      clipmapLevels,
+    );
+    return undefined;
+  }
+
+  private writePreparedFrameUniformAndInvalidRects(args: {
+    readonly pool: PoolBuffers;
+    readonly proj: VsmProjectionResult;
+    readonly selection: ResolvedVsmLevelSelectionPlan;
+    readonly dirLight: KernelStandardLightInput;
+    readonly opts: NormalizedVirtualShadowMapOptions;
+    readonly debugMode: VirtualShadowMapDebugMode | undefined;
+    readonly inv: ReturnType<VirtualShadowMapController['evaluatePendingInvalidations']>;
+    readonly fullLayerInvalidated: boolean;
+    readonly effectiveProjectionGeneration: number;
+    readonly effectiveDeltaPageX: number;
+    readonly effectiveDeltaPageY: number;
+    readonly effectiveMiddleDeltaPageX: number;
+    readonly effectiveMiddleDeltaPageY: number;
+    readonly effectiveOuterDeltaPageX: number;
+    readonly effectiveOuterDeltaPageY: number;
+    readonly maxPhysicalPages: number;
+    readonly maxRasterWindows: number;
+    readonly nextFrameIndex: number;
+    readonly regularCasterCount: number;
+    readonly viewWidth: number;
+    readonly viewHeight: number;
+    readonly hasContactShadow: boolean;
+  }): void {
+    const { pool, proj, selection, dirLight, opts, inv, fullLayerInvalidated } = args;
+    if (inv.rects.length > 0) {
+      this.assets.writeBuffer(
+        pool.invalidRectsBuffer,
+        0,
+        packVsmInvalidRects(inv.rects, this.invalidRectsScratch).subarray(0, inv.rects.length * 16),
+      );
+    }
+    const fineAttributionActive = opts.attributionStatsEnabled || args.debugMode !== undefined;
+    const frameModeFlags =
+      inv.dirtyLevelMask |
+      (!fullLayerInvalidated && proj.middleLevelResetOnly ? VSM_FRAME_FLAG_RESET_MIDDLE_ONLY : 0) |
+      (opts.boundsConvergenceEnabled ? 0 : VSM_FRAME_FLAG_DISABLE_BOUNDS_CONVERGENCE) |
+      (fineAttributionActive ? VSM_FRAME_FLAG_ATTRIBUTION_STATS : 0);
+    const { filterProfile, marginTexels } = resolveFilterProfileAndMargin(dirLight.shadowFilter);
+    const biases = resolveStandardShadowBiases(dirLight, proj.lightVp);
+    const coarse: VsmProjectionResult = {
+      ...proj,
+      middleDeltaPageX: args.effectiveMiddleDeltaPageX,
+      middleDeltaPageY: args.effectiveMiddleDeltaPageY,
+      coarseDeltaX: args.effectiveOuterDeltaPageX,
+      coarseDeltaY: args.effectiveOuterDeltaPageY,
+    };
+    this.assets.writeBuffer(
+      pool.frameUniformBuffer,
+      0,
+      packVsmFrameUniform(
+        {
+          lightVp: proj.lightVp,
+          coarse,
+          worldPerTexel: proj.worldPerTexel,
+          depthSpan: proj.depthSpan,
+          constantBias: dirLight.shadowBiasMode === 'constant',
+          lightDir: proj.lightDir,
+          depthBias: biases.shadowBias,
+          normalBias: biases.shadowNormalBias,
+          filterMarginTexels: marginTexels,
+          maxPhysicalPages: args.maxPhysicalPages,
+          maxRasterWindows: args.maxRasterWindows,
+          frameIndex: args.nextFrameIndex,
+          projectionGeneration: args.effectiveProjectionGeneration,
+          deltaPageX: args.effectiveDeltaPageX,
+          deltaPageY: args.effectiveDeltaPageY,
+          projectionReset: fullLayerInvalidated,
+          fullInvalidationReasonCode: inv.fullReasonCode,
+          invalidRectCount: inv.rects.length,
+          regularCasterCount: args.regularCasterCount,
+          viewWidth: args.viewWidth,
+          viewHeight: args.viewHeight,
+          debugModeCode: resolveDebugModeCode(args.debugMode),
+          hasContactShadow: args.hasContactShadow,
+          filterProfile,
+          frameModeFlags,
+          nearMaxDistance: selection.nearMaxDistance,
+          middleMaxDistance: selection.middleMaxDistance,
+          effectiveLodBias: selection.effectiveLodBias,
+          selectionOrigin: selection.selectionOrigin,
+          distanceMetric: selection.distanceMetric,
+          clipToNearLightVp: selection.clipToNearLightVp,
+          feedbackEnabled: opts.dynamicBudget.enabled,
+        },
+        this.frameUboScratch,
+      ),
+    );
+  }
+
+  private summarizePreparedLevelDescriptors(
+    proj: VsmProjectionResult,
+    nearDx: number,
+    nearDy: number,
+    midDx: number,
+    midDy: number,
+    outerDx: number,
+    outerDy: number,
+  ) {
+    return proj.levels.map((l) => ({
+      level: l.level,
+      fullWidth: l.fullWidth,
+      worldPerPage: l.worldPerPage,
+      worldPerTexel: l.worldPerTexel,
+      pageDim: l.pageDim,
+      pageTableRowOffset: l.pageTableRowOffset,
+      pageTableEntryOffset: l.pageTableEntryOffset,
+      deltaPageX: l.level === 'near' ? nearDx : l.level === 'middle' ? midDx : outerDx,
+      deltaPageY: l.level === 'near' ? nearDy : l.level === 'middle' ? midDy : outerDy,
+    }));
+  }
+
+  private buildActiveFrameDiagnostics(args: {
+    readonly opts: NormalizedVirtualShadowMapOptions;
+    readonly debugMode: VirtualShadowMapDebugMode | undefined;
+    readonly proj: VsmProjectionResult;
+    readonly selection: ReturnType<typeof resolveVirtualShadowMapLevelSelection>;
+    readonly cacheMode: VirtualShadowMapCacheMode;
+    readonly inv: ReturnType<VirtualShadowMapController['evaluatePendingInvalidations']>;
+    readonly nextFrameIndex: number;
+    readonly effectiveProjectionGeneration: number;
+    readonly effectiveDeltaPageX: number;
+    readonly effectiveDeltaPageY: number;
+    readonly effectiveMiddleDeltaPageX: number;
+    readonly effectiveMiddleDeltaPageY: number;
+    readonly effectiveOuterDeltaPageX: number;
+    readonly effectiveOuterDeltaPageY: number;
+    readonly maxPhysicalPages: number;
+    readonly pool: PoolBuffers;
+    readonly fullLayerInvalidated: boolean;
+    readonly regularCasterCount: number;
+    readonly clusterInstanceCandidateCount: number;
+    readonly clusterInputCandidateCount: number;
+    readonly maxRasterWindows: number;
+    readonly cpuPrepMs: number;
+  }): VirtualShadowMapFrameDiagnostics {
+    const { opts, debugMode, proj, selection, inv, pool } = args;
+    const activeBufferBytes = this.computeActiveBufferBytes();
+    const retiringBufferBytes = this.retirementQueue.retiringBytes;
+    const fineAttributionActive = opts.attributionStatsEnabled || debugMode !== undefined;
+    const buffers: VirtualShadowMapInspectionBuffers = {
+      pageTableBuffer: pool.pageTableBuffer,
+      pageFlagsBuffer: pool.pageFlagsBuffer,
+      slotMetaBuffer: pool.slotMetaBuffer,
+      depthPoolBuffer: pool.depthPoolBuffer,
+      countersBuffer: pool.countersBuffer,
+      windowsBuffer: pool.windowsBuffer,
+      clearIndirectBuffer: pool.clearIndirectBuffer,
+    };
+    return {
+      enabled: true,
+      active: true,
+      ...(debugMode !== undefined ? { debugMode } : {}),
+      clipmapLevels: proj.clipmapLevels,
+      levels: this.summarizePreparedLevelDescriptors(
+        proj,
+        args.effectiveDeltaPageX,
+        args.effectiveDeltaPageY,
+        args.effectiveMiddleDeltaPageX,
+        args.effectiveMiddleDeltaPageY,
+        args.effectiveOuterDeltaPageX,
+        args.effectiveOuterDeltaPageY,
+      ),
+      selectionThresholds: {
+        nearMaxDistance: selection.nearMaxDistance,
+        middleMaxDistance: selection.middleMaxDistance,
+        effectiveLodBias: selection.effectiveLodBias,
+        distanceMetric: selection.distanceMetric,
+      },
+      dynamicBudget: this.budgetFeedback.snapshot(),
+      cacheMode: args.cacheMode,
+      dirtyLevelMask: inv.dirtyLevelMask,
+      boundsConvergenceEnabled: opts.boundsConvergenceEnabled,
+      costAccounting: this.buildCostAccounting(
+        true,
+        fineAttributionActive,
+        opts.dynamicBudget.enabled,
+      ),
+      frameIndex: args.nextFrameIndex,
+      committedSubmissionSerial: this.readPublishedSubmissionSerial(),
+      projectionGeneration: args.effectiveProjectionGeneration,
+      committedProjectionGeneration: this.readPublishedCommittedProjState().projectionGeneration,
+      submissionState: 'prepared',
+      lightDirection: proj.lightDir,
+      committedLightDirection: this.readCommittedLightDirection(),
+      shadowLayerMask: proj.shadowLayerMask,
+      committedShadowLayerMask: this.readCommittedShadowLayerMask(),
+      middleShadowLayerMask: proj.middleShadowLayerMask,
+      committedMiddleShadowLayerMask: this.readCommittedMiddleShadowLayerMask(),
+      outerShadowLayerMask: proj.outerShadowLayerMask,
+      committedOuterShadowLayerMask: this.readCommittedOuterShadowLayerMask(),
+      resetReason: inv.primaryResetReason,
+      fullWidth: proj.fullWidth,
+      middleFullWidth: proj.middleFullWidth,
+      outerFullWidth: proj.outerFullWidth,
+      worldPerTexel: proj.worldPerTexel,
+      worldPerPage: proj.worldPerPage,
+      deltaPageX: args.effectiveDeltaPageX,
+      deltaPageY: args.effectiveDeltaPageY,
+      middleDeltaPageX: args.effectiveMiddleDeltaPageX,
+      middleDeltaPageY: args.effectiveMiddleDeltaPageY,
+      outerDeltaPageX: args.effectiveOuterDeltaPageX,
+      outerDeltaPageY: args.effectiveOuterDeltaPageY,
+      poolPages: args.maxPhysicalPages,
+      poolBytes: pool.poolBytes,
+      activeBufferBytes,
+      retiringBufferBytes,
+      peakBufferBytes: this.peakBufferBytes,
+      replacementPeakBytes: this.replacementPeakBytes,
+      csmFallbackBytes: 0,
+      invalidationReasons: inv.reasons,
+      invalidRectCount: inv.rects.length,
+      fullLayerInvalidated: args.fullLayerInvalidated,
+      regularCasterCandidateCount: args.regularCasterCount,
+      clusterInstanceCandidateCount: args.clusterInstanceCandidateCount,
+      clusterInputCandidateCount: args.clusterInputCandidateCount,
+      maxRasterWindows: args.maxRasterWindows,
+      cpuPrepMs: args.cpuPrepMs,
+      gpuPassTimingsMs: null,
+      gpuTimingUnavailableReason: 'timestamp-query-not-enabled',
+      lifecycle: {
+        poolAllocations: this.poolAllocations,
+        poolRetirements: this.poolRetirements,
+        pendingRetirements: this.retirementQueue.pendingCount,
+        retiringBufferBytes,
+        deviceRecoveryResets: this.deviceRecoveryResets,
+        droppedLateReadbacks: this.droppedLateReadbacks,
+      },
+      buffers,
+      lastCompletedGpuTelemetry: this.lastCompletedTelemetry,
+    };
+  }
+
+  private resetOnDisabledOption(): undefined {
+    const hadRetained = this.hasRetainedState();
+    const shouldTrackBatch =
+      this.batchDepth > 0 &&
+      (hadRetained || this.committedSubmissionSerial > 0 || this.hasPendingInvalidationState());
+    const snap = shouldTrackBatch ? this.ensureBatchRollbackSnapshot() : undefined;
+    if (snap !== undefined) {
+      if (this.pendingCameraCut) snap.consumedCameraCut = true;
+      snap.poolMutatedInBatch = true;
+      snap.hadTentativeViewCommit = true;
+    }
+    this.hasPreparedUncommittedFrame = false;
+    this.stagedDynamicBudgetEnabled = false;
+    this.stagedDynamicLodBias = 0;
+    this.committedCameraHistoryKey = null;
+    this.stagedCameraHistoryKey = null;
+    this.pendingCameraCut = false;
+    this.stagedConsumedCameraCut = false;
+    this.budgetFeedback.reclaimAndReset(this.assets, this.deviceEpoch, true, false);
+    if (hadRetained) this.retireAllResources(true);
+    this.lastDiagnostics = undefined;
+    this.lastPlan = undefined;
+    return undefined;
+  }
+
+  private acquirePrepareResources(
+    input: PrepareVirtualShadowMapFrameInput,
+    opts: NormalizedVirtualShadowMapOptions,
+    t0: number,
+    nextFrameIndex: number,
+  ) {
+    if (opts.belowMinimumCoverageCapacity) {
+      this.failPrepare(
+        'below-minimum-coverage-capacity',
+        t0,
+        nextFrameIndex,
+        true,
+        opts.clipmapLevels,
+      );
+      return undefined;
+    }
+    const snapRows = this.snapshotSceneRows(input.rowToObjectId);
+    const safeInput =
+      snapRows === input.rowToObjectId ? input : { ...input, rowToObjectId: snapRows };
+    const pre = this.checkPreconditions(safeInput, opts.clipmapLevels);
+    if (!pre.ok) {
+      this.failPrepare(pre.reason, t0, nextFrameIndex, true, opts.clipmapLevels);
+      return undefined;
+    }
+    const maxPhysicalPages = this.resolvePoolPageBudget(opts);
+    if (maxPhysicalPages < 1) {
+      this.failPrepare('storage-limit-exceeded', t0, nextFrameIndex, true, opts.clipmapLevels);
+      return undefined;
+    }
+    const pool = this.ensurePoolBuffers(
+      opts.clipmapLevels,
+      maxPhysicalPages,
+      opts.maxRasterWindows,
+    );
+    const shaders = this.ensureShaders(input.hdrFormat);
+    if (pool === undefined || shaders === undefined) {
+      this.failPrepare('resource-allocation-failed', t0, nextFrameIndex, false, opts.clipmapLevels);
+      return undefined;
+    }
+    return {
+      safeInput,
+      dirLight: pre.dirLight,
+      masks: pre.masks,
+      maxPhysicalPages,
+      pool,
+      shaders,
+    };
+  }
+
+  private resolveEffectiveLevelDeltas(proj: VsmProjectionResult, fullLayerInvalidated: boolean) {
+    const resetMid = fullLayerInvalidated || proj.middleLevelResetOnly;
+    return {
+      effectiveDeltaPageX: fullLayerInvalidated ? 0 : proj.deltaPageX,
+      effectiveDeltaPageY: fullLayerInvalidated ? 0 : proj.deltaPageY,
+      effectiveMiddleDeltaPageX: resetMid ? 0 : proj.middleDeltaPageX,
+      effectiveMiddleDeltaPageY: resetMid ? 0 : proj.middleDeltaPageY,
+      effectiveOuterDeltaPageX: fullLayerInvalidated ? 0 : proj.coarseDeltaX,
+      effectiveOuterDeltaPageY: fullLayerInvalidated ? 0 : proj.coarseDeltaY,
+    };
+  }
+
+  private evaluatePressureDiscontinuity(
+    input: PrepareVirtualShadowMapFrameInput,
+    proj: VsmProjectionResult,
+    clusterCfgKey: string,
+  ): { readonly cameraHistoryKey: string; readonly hasDiscontinuity: boolean } {
+    const cameraHistoryKey = `${input.camera.viewHistoryKey ?? ''}:${input.camera.historyVersion ?? 0}`;
+    const cameraHistoryCut =
+      this.committedCameraHistoryKey !== null &&
+      this.committedCameraHistoryKey !== cameraHistoryKey;
+    const cameraTeleportCut =
+      proj.resetReason === 'depth-range-shift' ||
+      proj.cameraOriginDiscontinuity ||
+      (this.committedProjState.initialized &&
+        proj.resetReason === undefined &&
+        (Math.abs(proj.deltaPageX) >= VSM_PAGE_TABLE_DIM ||
+          Math.abs(proj.deltaPageY) >= VSM_PAGE_TABLE_DIM));
+    const clusterCfgChanged =
+      this.committedClusterCfgKey !== '' && this.committedClusterCfgKey !== clusterCfgKey;
+    const manualOrConfig =
+      this.pendingManualInvalidate ||
+      this.pendingBoundsOverflow ||
+      proj.resetReason === 'config-changed' ||
+      clusterCfgChanged ||
+      this.isUntrackedExternalShadowRevision(input.externalShadowCastersRevision);
+    return {
+      cameraHistoryKey,
+      hasDiscontinuity:
+        this.pendingCameraCut || cameraHistoryCut || cameraTeleportCut || manualOrConfig,
+    };
+  }
+
+  prepareFrame(input: PrepareVirtualShadowMapFrameInput): PreparedVirtualShadowMapPlan | undefined {
+    this.prepareEpoch += 1;
+    this.budgetFeedback.abandonStaged(this.assets, this.deviceEpoch);
+    const t0 = performance.now();
+    const opts = normalizeVirtualShadowMapOptions(input.options);
+    if (!opts.enabled) return this.resetOnDisabledOption();
+    if (this.batchDepth > 0) this.ensureBatchRollbackSnapshot();
+
+    const debugMode = input.debugModeOverride ?? opts.debugMode;
+    const nextFrameIndex = this.committedFrameIndex + 1;
+    const acq = this.acquirePrepareResources(input, opts, t0, nextFrameIndex);
+    if (acq === undefined) return undefined;
+    const { safeInput, maxPhysicalPages, pool, shaders, dirLight, masks } = acq;
+    const {
+      clipmapLevels,
+      maxRasterWindows,
+      maxWindowClusterIndices: windowIndexCapacityU32,
+    } = opts;
+
+    const cameraForward = extractCameraForward(input.camera);
+    copyVsmRetainedProjectionState(this.committedProjState, this.stagedProjState);
+    const proj = computeNearLayerVsmProjection(
+      {
+        cameraPos: input.camera.position,
+        cameraForward,
+        lightDir: dirLight.direction,
+        shadowLayerMask: masks.nearMask,
+        middleShadowLayerMask: masks.middleMask,
+        outerShadowLayerMask: masks.outerMask,
+        clipmapLevels,
+        firstLevelExtent: opts.firstLevelExtent,
+        ...(opts.middleLevelExtentExplicit ? { middleLevelExtent: opts.middleLevelExtent } : {}),
+        snapPages: opts.snapPages,
+        maxPhysicalPages,
+        shadowDistance: dirLight.shadowDistance,
+      },
+      this.stagedProjState,
+    );
+
+    const clusterCfgKey = `${input.clusterConfig.enabled ? 1 : 0}:${input.clusterConfig.shadowTargetPixelsPerEdge ?? ''}`;
+    const disc = this.evaluatePressureDiscontinuity(input, proj, clusterCfgKey);
+    if (disc.hasDiscontinuity && opts.dynamicBudget.enabled) {
+      this.budgetFeedback.onPressureDiscontinuity(this.assets, this.deviceEpoch, () => {
+        this.droppedLateReadbacks += 1;
+      });
+    }
+
+    const dynamicLodBias = this.budgetFeedback.pollBeforePrepare({
+      options: opts.dynamicBudget,
+      assets: this.assets,
+      deviceEpoch: this.deviceEpoch,
+      poolBufferId: pool.countersBuffer,
+      poolCapacity: maxPhysicalPages,
+      clipmapLevels,
+      committedGeneration: this.committedProjState.projectionGeneration,
+      currentFrameIndex: nextFrameIndex,
+      onStaleDropped: () => {
+        this.droppedLateReadbacks += 1;
+      },
+    });
+
+    const { marginTexels } = resolveFilterProfileAndMargin(dirLight.shadowFilter);
+    const selection = resolveVirtualShadowMapLevelSelection({
+      clipmapLevels: proj.clipmapLevels,
+      firstLevelExtent: proj.fullWidth,
+      middleLevelExtent: proj.middleFullWidth,
+      outerLevelExtent: proj.outerFullWidth,
+      snapPages: opts.snapPages,
+      shadowDistance: dirLight.shadowDistance ?? proj.fullWidth,
+      cameraPosition: input.camera.position,
+      cameraForward,
+      clipmapOrigin: proj.clipmapOrigin,
+      policy: opts.levelSelectionPolicy,
+      dynamicLodBias: opts.dynamicBudget.enabled ? dynamicLodBias : 0,
+      dynamicBudgetEnabled: opts.dynamicBudget.enabled,
+      filterMarginTexels: marginTexels,
+    });
+
+    const clPrep = this.prepareClusterLodViews(
+      safeInput,
+      proj,
+      masks.nearMask,
+      masks.middleMask,
+      masks.outerMask,
+    );
+    const regularCasters = this.collectRegularCasters(
+      safeInput,
+      proj,
+      masks.nearMask,
+      masks.middleMask,
+      masks.outerMask,
+      clPrep.clusterHandledIds,
+    );
+    const totalClusterInstances = clPrep.clusterViews.reduce(
+      (total, view) => view.dispatches.reduce((acc, d) => acc + d.batchSize, total),
+      0,
+    );
+
+    const projectedShadowReadbackBuffer = this.ensureProjectedReadbackBuffer(
+      opts.captureProjectedShadowEnabled,
+      input.viewWidth,
+      input.viewHeight,
+    );
+    const work = this.ensureDynamicWorkBuffers(
+      regularCasters.length,
+      maxRasterWindows,
+      totalClusterInstances,
+      windowIndexCapacityU32,
+    );
+    if (work === undefined) {
+      return this.failPrepare(
+        'resource-allocation-failed',
+        t0,
+        nextFrameIndex,
+        false,
+        clipmapLevels,
+      );
+    }
+
+    const inv = this.evaluatePendingInvalidations(
+      proj,
+      clusterCfgKey,
+      input.externalShadowCastersRevision,
+    );
+    const fullLayerInvalidated = inv.fullReasonCode !== VSM_INVALIDATION_NONE;
+    const cacheMode: VirtualShadowMapCacheMode = fullLayerInvalidated ? 'uncached' : 'cached';
+    if (fullLayerInvalidated && proj.resetReason === undefined) {
+      this.stagedProjState.projectionGeneration =
+        (this.stagedProjState.projectionGeneration + 1) >>> 0;
+    }
+    const effectiveProjectionGeneration = this.stagedProjState.projectionGeneration;
+    const {
+      effectiveDeltaPageX,
+      effectiveDeltaPageY,
+      effectiveMiddleDeltaPageX,
+      effectiveMiddleDeltaPageY,
+      effectiveOuterDeltaPageX,
+      effectiveOuterDeltaPageY,
+    } = this.resolveEffectiveLevelDeltas(proj, fullLayerInvalidated);
+
+    this.writePreparedFrameUniformAndInvalidRects({
+      pool,
+      proj,
+      selection,
+      dirLight,
+      opts,
+      debugMode,
+      inv,
+      fullLayerInvalidated,
+      effectiveProjectionGeneration,
+      effectiveDeltaPageX,
+      effectiveDeltaPageY,
+      effectiveMiddleDeltaPageX,
+      effectiveMiddleDeltaPageY,
+      effectiveOuterDeltaPageX,
+      effectiveOuterDeltaPageY,
+      maxPhysicalPages,
+      maxRasterWindows,
+      nextFrameIndex,
+      regularCasterCount: regularCasters.length,
+      viewWidth: input.viewWidth,
+      viewHeight: input.viewHeight,
+      hasContactShadow: input.hasContactShadow,
+    });
+
+    const uploaded = this.uploadCasterAndDrawUniformBuffers(
+      work,
+      maxRasterWindows,
+      regularCasters,
+      clPrep.clusterViews,
+      input.meshesById,
+      windowIndexCapacityU32,
+    );
+
+    const diagnostics = this.buildActiveFrameDiagnostics({
+      opts,
+      debugMode,
+      proj,
+      selection,
+      cacheMode,
+      inv,
+      nextFrameIndex,
+      effectiveProjectionGeneration,
+      effectiveDeltaPageX,
+      effectiveDeltaPageY,
+      effectiveMiddleDeltaPageX,
+      effectiveMiddleDeltaPageY,
+      effectiveOuterDeltaPageX,
+      effectiveOuterDeltaPageY,
+      maxPhysicalPages,
+      pool,
+      fullLayerInvalidated,
+      regularCasterCount: regularCasters.length,
+      clusterInstanceCandidateCount: clPrep.clusterHandledIds.size,
+      clusterInputCandidateCount: clPrep.clusterInputCandidateCount,
+      maxRasterWindows,
+      cpuPrepMs: performance.now() - t0,
+    });
+
+    this.stagedFrameIndex = nextFrameIndex;
+    this.stagedCameraHistoryKey = disc.cameraHistoryKey;
+    this.stagedConsumedCameraCut = this.pendingCameraCut;
+    this.stagedDynamicBudgetEnabled = opts.dynamicBudget.enabled;
+    this.stagedDynamicLodBias = opts.dynamicBudget.enabled ? dynamicLodBias : 0;
+    if (opts.dynamicBudget.enabled) {
+      this.budgetFeedback.stageBeforeSubmit({
+        enabled: true,
+        assets: this.assets,
+        deviceEpoch: this.deviceEpoch,
+        poolBufferId: pool.countersBuffer,
+        poolCapacity: maxPhysicalPages,
+        clipmapLevels,
+        submittedLodBias: this.stagedDynamicLodBias,
+        onStaleDropped: () => {
+          this.droppedLateReadbacks += 1;
+        },
+      });
+    }
+    const finalDiagnostics = opts.dynamicBudget.enabled
+      ? { ...diagnostics, dynamicBudget: this.budgetFeedback.snapshot() }
+      : diagnostics;
+    this.hasPreparedUncommittedFrame = true;
+    this.lastDiagnostics = finalDiagnostics;
+
+    const plan: PreparedVirtualShadowMapPlan = {
+      active: true,
+      clipmapLevels: proj.clipmapLevels,
+      tableEntries: proj.tableEntries,
+      uncachedFullReset: fullLayerInvalidated,
+      cacheMode,
+      debugMode,
+      maxPhysicalPages,
+      maxRasterWindows,
+      regularCasterCount: regularCasters.length,
+      totalClusterWindowPairs: uploaded.totalClusterPairs,
+      totalRasterDrawCount: uploaded.totalRasterDrawCount,
+      windowIndexCapacityU32,
+      hasContactShadow: input.hasContactShadow,
+      defaultWhiteTexture: input.defaultWhiteTexture,
+      defaultSampler: input.defaultMaterialSampler,
+      shaders,
+      frameUniformBuffer: pool.frameUniformBuffer,
+      invalidRectsBuffer: pool.invalidRectsBuffer,
+      pageTableBuffer: pool.pageTableBuffer,
+      pageFlagsBuffer: pool.pageFlagsBuffer,
+      slotMetaBuffer: pool.slotMetaBuffer,
+      depthPoolBuffer: pool.depthPoolBuffer,
+      countersBuffer: pool.countersBuffer,
+      workListsBuffer: pool.workListsBuffer,
+      windowsBuffer: pool.windowsBuffer,
+      clearIndirectBuffer: pool.clearIndirectBuffer,
+      regularCastersBuffer: work.regularCastersBuffer,
+      regularIndirectArgsBuffer: work.regularIndirectArgsBuffer,
+      clusterWindowCountersBuffer: work.clusterWindowCountersBuffer,
+      clusterWindowIndicesBuffer: work.clusterWindowIndicesBuffer,
+      clusterIndirectArgsBuffer: work.clusterIndirectArgsBuffer,
+      rasterDrawsBuffer: work.rasterDrawsBuffer,
+      projectedShadowReadbackBuffer,
+      projectedWidth: Math.max(1, Math.trunc(input.viewWidth)),
+      projectedHeight: Math.max(1, Math.trunc(input.viewHeight)),
+      regularDraws: uploaded.regularDraws,
+      clusterBatches: uploaded.clusterBatches,
+      clusterViews: clPrep.clusterViews,
+      diagnostics: finalDiagnostics,
+    };
+    this.lastPlan = plan;
+    return plan;
+  }
+}

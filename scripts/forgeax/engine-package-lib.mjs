@@ -113,23 +113,22 @@ export const ENGINE_RETIRED_PACKAGE_FILES = Object.freeze({
 });
 
 export const ENGINE_SOURCE_WASM = Object.freeze([
-  ...['2d', '3d'].map((dimension) =>
-    Object.freeze({
-      package: `@forgeax/engine-physics-rapier${dimension}`,
-      root: `packages/physics-rapier${dimension}/pkg`,
-      postinstallScripts: Object.freeze([]),
-      files: Object.freeze([
-        'rapier-native.mjs',
-        'rapier-native.d.mts',
-        ...(dimension === '3d' ? ['rapier-simd.mjs', 'rapier-simd.d.mts'] : []),
-        'rapier.wasm',
-        'rapier.mjs',
-        'rapier.d.mts',
-        'LICENSE',
-        'provenance.json',
-      ]),
-    }),
-  ),
+  Object.freeze({
+    package: '@forgeax/engine-physics-rapier3d',
+    root: 'packages/physics-rapier3d/pkg',
+    postinstallScripts: Object.freeze([]),
+    files: Object.freeze([
+      'rapier-native.mjs',
+      'rapier-native.d.mts',
+      'rapier-simd.mjs',
+      'rapier-simd.d.mts',
+      'rapier.wasm',
+      'rapier.mjs',
+      'rapier.d.mts',
+      'LICENSE',
+      'provenance.json',
+    ]),
+  }),
   Object.freeze({
     package: '@forgeax/engine-ui-blitz',
     root: 'packages/ui-blitz/pkg',
@@ -175,7 +174,13 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
     package: '@forgeax/modeling-kernel',
     root: 'packages/modeling-kernel/dist',
     postinstallScripts: Object.freeze([]),
-    files: Object.freeze(['modeling_kernel.wasm', 'provenance.json']),
+    files: Object.freeze([
+      'modeling_kernel.wasm',
+      'modeling_kernel.wasm.gz',
+      'modeling_kernel_poly.wasm',
+      'modeling_kernel_poly.wasm.gz',
+      'provenance.json',
+    ]),
   }),
 ]);
 
@@ -578,6 +583,9 @@ export const CONSUMER_EXCLUDED_SKILLS = new Set([
   'forgeax-engine-debug',
   'forgeax-engine-evolve',
   'forgeax-engine-performance',
+  'forgeax-engine-shader-optimization',
+  'forgeax-engine-vsthree',
+  'forgeax-engine-wechat',
   'forgeax-scriptable-pack-review',
 ]);
 

@@ -1,12 +1,31 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parentPort, workerData } from 'node:worker_threads';
 // Self-reference keeps one modeling module instance shared with the Pack under capture.
-import * as modeling from '@forgeax/engine-modeling';
+import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import { AssetGuid, resolvePackParameterValues } from '@forgeax/engine-pack/source';
 import { loadScriptablePack } from '@forgeax/engine-pack/source-node';
+import type { MeshAsset } from '@forgeax/engine-types';
 import { maxOf, minOf } from '../arrays';
+import { captureModels } from '../capture';
+import { type OverlayKind, projectOverlay } from '../diagnostics';
+import { evenOddFill, fromPlane, planeFrame, sectionSegments } from '../drawing';
+import { decodeSnapshot, encodeSnapshot } from '../fxem';
+import type { EditMesh } from '../mesh';
+import { model as createModel, type JournalEntry, type Model, type StepSnapshot } from '../model';
 import { definedProps, pickDefined } from '../model-helpers';
+import type { ValidateOptions, ValidationCode } from '../model-validation';
+import type { Point2 } from '../primitives';
+import type { Issue } from '../report';
+import type { Pose, Rig } from '../rig';
+import { type Domain, type EdgeSelector, type FaceSelector, Selector, sel } from '../selectors';
+import {
+  liftedFaceTriangles,
+  pickFaces,
+  synthesizeSelector,
+  transferSelection,
+} from '../synthesize';
 import { captureEnvironment } from './build-identity';
+import { evenOddHatch, explodeMesh, hatchSpacing } from './drawing-explode';
 import {
   type CaptureFailure,
   type CaptureReport,
@@ -18,6 +37,8 @@ import {
   HISTORY_LIMIT,
   ID_LIMIT,
   ISSUE_LIMIT,
+  type MeshOutputSummary,
+  type OutputSubmeshSummary,
   OVERLAY_VERTEX_LIMIT,
   type OverlayPayload,
   type PackMaterials,
@@ -92,7 +113,7 @@ function asFailure(error: unknown): CaptureFailure {
   );
 }
 
-function checkpoints(model: modeling.Model): CheckpointSummary[] {
+function checkpoints(model: Model): CheckpointSummary[] {
   return model.diagnostics().checkpoints.map((c) =>
     definedProps({
       name: c.name,
@@ -114,12 +135,8 @@ function elementIds(scalar: unknown, lists: readonly unknown[]): number[] {
   return [...new Set(values.filter((n): n is number => Number.isInteger(n) && n >= 0))];
 }
 
-/** Locate one validation issue on the session mesh and, through its face label, on source. */
-function finding(
-  model: modeling.Model,
-  issue: modeling.Issue<modeling.ValidationCode>,
-): ValidationFinding {
-  const mesh = model.editMesh;
+/** Locate one validation issue on a shared session snapshot and, through its face label, on source. */
+function finding(model: Model, mesh: EditMesh, issue: Issue<ValidationCode>): ValidationFinding {
   const detail = issue.detail as Record<string, unknown>;
   const faces = elementIds(detail.face, [detail.faces, detail.pairs])
     .filter((f) => mesh.isFaceAlive(f))
@@ -167,8 +184,8 @@ function finding(
  */
 function summarize(
   index: number,
-  model: modeling.Model,
-  options: modeling.ValidateOptions | undefined,
+  model: Model,
+  options: ValidateOptions | undefined,
   timing: { validateMs: number },
   rigOutput: string | undefined,
 ): SessionSummary {
@@ -202,20 +219,22 @@ function summarize(
  * assemblies), computed only for requests that ask for it.
  */
 function validation(
-  model: modeling.Model,
-  options: modeling.ValidateOptions,
+  model: Model,
+  options: ValidateOptions,
   timing: { validateMs: number },
 ): SessionValidation {
   const started = performance.now();
   const validation = model.validate(options);
   timing.validateMs += performance.now() - started;
   const journal = model.journal;
+  const limitedIssues = validation.issues.slice(0, ISSUE_LIMIT);
+  const mesh = limitedIssues.length > 0 ? model.readSnapshot() : undefined;
   return {
     pass: validation.pass,
     closed: validation.closed,
     volume: validation.volume,
     boundaryEdges: validation.boundaryEdges,
-    issues: validation.issues.slice(0, ISSUE_LIMIT).map((issue) => finding(model, issue)),
+    issues: mesh === undefined ? [] : limitedIssues.map((issue) => finding(model, mesh, issue)),
     issuesTruncated: validation.issues.length > ISSUE_LIMIT,
     operations: journal
       .filter((entry) => (entry.diagnostics?.length ?? 0) > 0)
@@ -231,7 +250,7 @@ function validation(
   };
 }
 
-function history(index: number, model: modeling.Model): SessionHistory {
+function history(index: number, model: Model): SessionHistory {
   const journal = model.journal;
   return definedProps({
     index,
@@ -260,7 +279,7 @@ function history(index: number, model: modeling.Model): SessionHistory {
 }
 
 /** The state right after operation `opIndex`: the last kept step snapshot at or before it. */
-function stateAfter(model: modeling.Model, opIndex: number): modeling.EditMesh | CaptureFailure {
+function stateAfter(model: Model, opIndex: number): EditMesh | CaptureFailure {
   const operations = model.journal.length;
   if (!Number.isInteger(opIndex) || opIndex < 0 || opIndex >= operations) {
     return failure(
@@ -271,7 +290,7 @@ function stateAfter(model: modeling.Model, opIndex: number): modeling.EditMesh |
     );
   }
   const steps = model.diagnostics().steps;
-  let found: modeling.StepSnapshot | undefined;
+  let found: StepSnapshot | undefined;
   for (const step of steps) if (step.opIndex <= opIndex) found = step;
   if (found === undefined) {
     return failure(
@@ -281,7 +300,7 @@ function stateAfter(model: modeling.Model, opIndex: number): modeling.EditMesh |
       { firstStep: steps[0]?.opIndex ?? null },
     );
   }
-  const decoded = modeling.decodeSnapshot(found.snapshot);
+  const decoded = decodeSnapshot(found.snapshot);
   if (!decoded.ok) return asFailure(decoded.error);
   if (decoded.value.faceCount === 0) {
     return failure(
@@ -295,10 +314,10 @@ function stateAfter(model: modeling.Model, opIndex: number): modeling.EditMesh |
 }
 
 function meshAt(
-  model: modeling.Model,
+  model: Model,
   checkpoint: string | undefined,
   step?: number,
-): modeling.EditMesh | CaptureFailure {
+): EditMesh | CaptureFailure {
   if (step !== undefined) return stateAfter(model, step);
   if (checkpoint === undefined) return model.editMesh;
   const found = model.diagnostics().checkpoints.find((c) => c.name === checkpoint);
@@ -310,7 +329,7 @@ function meshAt(
       { available: model.diagnostics().checkpoints.map((c) => c.name) },
     );
   }
-  const decoded = modeling.decodeSnapshot(found.snapshot);
+  const decoded = decodeSnapshot(found.snapshot);
   return decoded.ok ? decoded.value : asFailure(decoded.error);
 }
 
@@ -377,10 +396,10 @@ function targetSession(
   });
 }
 
-function parseSelector(expression: string): modeling.Selector<modeling.Domain> | CaptureFailure {
+function parseSelector(expression: string): Selector<Domain> | CaptureFailure {
   const parsed = parseSelectorExpression(expression, {
-    sel: modeling.sel,
-    Selector: modeling.Selector,
+    sel,
+    Selector,
   });
   if (!parsed.ok) {
     return failure(
@@ -390,11 +409,11 @@ function parseSelector(expression: string): modeling.Selector<modeling.Domain> |
       { selector: expression, reason: parsed.reason },
     );
   }
-  return parsed.value as modeling.Selector<modeling.Domain>;
+  return parsed.value as Selector<Domain>;
 }
 
 function select(
-  mesh: modeling.EditMesh,
+  mesh: EditMesh,
   session: number,
   request: CaptureRequest,
   expression: string,
@@ -424,7 +443,7 @@ function select(
       selector.domain === 'face'
         ? ids
         : selector.domain === 'edge'
-          ? (selector as modeling.EdgeSelector).toFaces().evaluate(mesh)
+          ? (selector as EdgeSelector).toFaces().evaluate(mesh)
           : [];
     const overlay = selectionOverlay(mesh, faces);
     if ('code' in overlay) return overlay;
@@ -446,7 +465,7 @@ const SELECTION_COLOR = [1, 0.62, 0.05, 1] as const;
 
 /** Selected faces as a triangle-list overlay lifted off the surface (preview highlight). */
 function selectionOverlay(
-  mesh: modeling.EditMesh,
+  mesh: EditMesh,
   faces: readonly number[],
 ): OverlayPayload | CaptureFailure {
   let extent = 0;
@@ -454,7 +473,7 @@ function selectionOverlay(
     const p = mesh.position(v);
     extent = Math.max(extent, Math.abs(p[0]), Math.abs(p[1]), Math.abs(p[2]));
   }
-  const positions = modeling.liftedFaceTriangles(mesh, faces, Math.max(extent * 2e-3, 1e-4));
+  const positions = liftedFaceTriangles(mesh, faces, Math.max(extent * 2e-3, 1e-4));
   const count = positions.length / 3;
   if (count > OVERLAY_VERTEX_LIMIT) {
     return failure(
@@ -499,15 +518,15 @@ function parameterRanges(
 
 /** Pick faces on the target state and synthesize the selector of the picks. */
 function synthesis(
-  mesh: modeling.EditMesh,
+  mesh: EditMesh,
   session: number,
   request: CaptureRequest,
   parameters: readonly ParameterRange[],
 ): SynthesisPayload | CaptureFailure {
   const spec = request.synthesize as NonNullable<CaptureRequest['synthesize']>;
-  const picked = modeling.pickFaces(mesh, spec.pick);
+  const picked = pickFaces(mesh, spec.pick);
   if (!picked.ok) return asFailure(picked.error);
-  const result = modeling.synthesizeSelector(
+  const result = synthesizeSelector(
     mesh,
     picked.value,
     spec.maxAtoms === undefined ? {} : { maxAtoms: spec.maxAtoms },
@@ -535,7 +554,7 @@ function synthesis(
     picked: picked.value,
     synthesis: result.value,
     highlight,
-    reference: modeling.encodeSnapshot(mesh),
+    reference: encodeSnapshot(mesh),
     faces: picked.value.map((f) => faceMap[f] as number),
     parameters,
   });
@@ -543,7 +562,7 @@ function synthesis(
 
 /** Score a selector on this build against picks carried over from the reference state. */
 function verify(
-  mesh: modeling.EditMesh,
+  mesh: EditMesh,
   session: number,
   spec: NonNullable<CaptureRequest['verify']>,
 ): VerifyPayload | CaptureFailure {
@@ -556,10 +575,10 @@ function verify(
       'pass a face selector',
     );
   }
-  const reference = modeling.decodeSnapshot(spec.reference);
+  const reference = decodeSnapshot(spec.reference);
   if (!reference.ok) return asFailure(reference.error);
   const { mesh: canonical, faceMap } = mesh.compact();
-  const carried = modeling.transferSelection(reference.value, spec.faces, canonical);
+  const carried = transferSelection(reference.value, spec.faces, canonical);
   const selected = selector.evaluate(mesh).map((f) => faceMap[f] as number);
   const expected = new Set(carried.faces);
   const common = selected.filter((f) => expected.has(f)).length;
@@ -574,11 +593,7 @@ function verify(
   };
 }
 
-function summarizeRig(
-  index: number,
-  rig: modeling.Rig,
-  sessions: readonly modeling.Model[],
-): RigSummary {
+function summarizeRig(index: number, rig: Rig, sessions: readonly Model[]): RigSummary {
   const parts = rig.parts();
   return definedProps({
     index,
@@ -628,13 +643,11 @@ function noPath(rig: number): CaptureFailure {
 
 /** Joint values of a pose request, the pose report and the parts in contact. */
 function poseOf(
-  rig: modeling.Rig,
+  rig: Rig,
   index: number,
   request: NonNullable<CaptureRequest['pose']>,
-):
-  | { values: modeling.Pose; report: PoseReport; highlight?: modeling.FaceSelector }
-  | CaptureFailure {
-  let values: modeling.Pose = (request.values ?? {}) as modeling.Pose;
+): { values: Pose; report: PoseReport; highlight?: FaceSelector } | CaptureFailure {
+  let values: Pose = (request.values ?? {}) as Pose;
   if (request.u !== undefined) {
     if (request.values !== undefined)
       return failure(
@@ -656,7 +669,7 @@ function poseOf(
   const touching = [
     ...new Set(hit.value.pairs.filter((p) => p.status !== 'designed').flatMap((p) => p.parts)),
   ].sort();
-  let highlight: modeling.FaceSelector | undefined;
+  let highlight: FaceSelector | undefined;
   for (const part of touching) {
     const faces = rig.partFaces(part);
     if (!faces.ok) return asFailure(faces.error);
@@ -687,7 +700,7 @@ function captureBuild(
   values: unknown,
   steps = false,
 ) {
-  return modeling.captureModels(
+  return captureModels(
     () =>
       (definition.build as (context: unknown) => unknown)(
         definedProps({
@@ -803,7 +816,11 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
   } = {
     build:
       built?.ok === true
-        ? { ok: true, outputs: Object.keys(built.value ?? {}) }
+        ? definedProps({
+            ok: true as const,
+            outputs: Object.keys(built.value ?? {}),
+            meshOutputs: summarizeMeshOutputs(built.value),
+          })
         : { ok: false, outputs: [], error: asFailure(built?.error) },
     sessions: sessions.map((model, index) =>
       summarize(
@@ -819,9 +836,7 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
   if (request.history === true) report.history = sessions.map((m, i) => history(i, m));
   const rigs = captured.value.rigs;
   if (rigs.length > 0) report.rigs = rigs.map((r, i) => summarizeRig(i, r, sessions));
-  let posed:
-    | { mesh: modeling.EditMesh; session: number; highlight?: modeling.FaceSelector }
-    | undefined;
+  let posed: { mesh: EditMesh; session: number; highlight?: FaceSelector } | undefined;
   if (request.pose !== undefined || request.scan !== undefined) {
     const which = targetRig(
       report.rigs ?? [],
@@ -829,7 +844,7 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
       report.build.ok,
     );
     if (typeof which !== 'number') return { ok: false, error: which };
-    const rig = rigs[which] as modeling.Rig;
+    const rig = rigs[which] as Rig;
     const session = sessions.indexOf(rig.source);
     if (request.scan !== undefined) {
       const path = rig.path;
@@ -847,7 +862,7 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
       report.pose = { ...pose.report, session };
       const snapshot = rig.posedSnapshot(pose.values, pickDefined(request.pose, ['limits']));
       if (!snapshot.ok) return fail(asFailure(snapshot.error));
-      const decoded = modeling.decodeSnapshot(snapshot.value);
+      const decoded = decodeSnapshot(snapshot.value);
       if (!decoded.ok) return fail(asFailure(decoded.error));
       posed = definedProps({ mesh: decoded.value, session, highlight: pose.highlight });
     }
@@ -866,11 +881,12 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
     };
     return { ok: true, value: report };
   };
+  const render = request.render === true || request.render === 'surface';
+  const needsMaterials = render || request.replay !== undefined;
   const needsSession =
     request.selector !== undefined ||
     (request.overlays?.length ?? 0) > 0 ||
-    request.render === true ||
-    request.replay !== undefined ||
+    needsMaterials ||
     request.snapshot === true ||
     request.synthesize !== undefined ||
     request.verify !== undefined;
@@ -878,7 +894,7 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
   const index = posed?.session ?? targetSession(report.sessions, request.session, report.build.ok);
   if (typeof index !== 'number') return { ok: false, error: index };
   report.session = index;
-  const model = sessions[index] as modeling.Model;
+  const model = sessions[index] as Model;
   const mesh = posed?.mesh ?? meshAt(model, request.checkpoint, request.step);
   if ('code' in mesh) return { ok: false, error: mesh };
   if (request.selector !== undefined) {
@@ -895,7 +911,7 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
     }
     report.overlays = overlays;
   }
-  if (request.render === true) {
+  if (render) {
     const rendered = renderPayload(
       mesh,
       index,
@@ -922,7 +938,7 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
     if ('code' in verified) return { ok: false, error: verified };
     report.verified = verified;
   }
-  if (request.render === true || request.replay !== undefined) {
+  if (needsMaterials) {
     const packed = packMaterials(
       built?.ok === true ? built.value : undefined,
       definition.packageId,
@@ -933,10 +949,96 @@ async function run(request: CaptureRequest): Promise<CaptureResponse> {
     report.state = definedProps({
       session: index,
       checkpoint: request.checkpoint,
-      snapshot: modeling.encodeSnapshot(mesh),
+      snapshot: encodeSnapshot(mesh),
     });
   }
   return finish();
+}
+
+function outputVertexCount(mesh: MeshAsset): number | undefined {
+  const posWindow = meshAttributeWindow(mesh, 'position');
+  return posWindow !== undefined &&
+    posWindow.components === 3 &&
+    Number.isInteger(posWindow.count) &&
+    posWindow.count >= 0 &&
+    (posWindow.count === 0 ||
+      posWindow.offset + (posWindow.count - 1) * posWindow.stride + 3 <= posWindow.data.length)
+    ? posWindow.count
+    : undefined;
+}
+
+function summarizeMeshOutputs(
+  outputs: Record<string, unknown> | undefined,
+): MeshOutputSummary[] | undefined {
+  if (outputs === undefined) return undefined;
+  const summaries: MeshOutputSummary[] = [];
+  for (const [key, asset] of Object.entries(outputs)) {
+    if (
+      asset === null ||
+      typeof asset !== 'object' ||
+      !('kind' in asset) ||
+      asset.kind !== 'mesh'
+    ) {
+      continue;
+    }
+    const mesh = asset as MeshAsset;
+    const vertices = outputVertexCount(mesh);
+    const indexed = mesh.indices !== undefined;
+    const rawBytes = mesh.vertices.byteLength + (mesh.indices?.byteLength ?? 0);
+    const attributes = Object.keys(mesh.attributes);
+    const materialSlots = mesh.materialSlots.map((s) => s.slotName);
+    const usedSlotSet = new Set<string>();
+    const submeshes: OutputSubmeshSummary[] = [];
+    let triangles = 0;
+    for (const sub of mesh.submeshes) {
+      const slotName = mesh.materialSlots[sub.materialSlot]?.slotName;
+      if (slotName !== undefined) usedSlotSet.add(slotName);
+      const span = indexed ? sub.indexCount : sub.vertexCount;
+      const subTriangles =
+        sub.topology === 'triangle-list'
+          ? Math.floor(span / 3)
+          : sub.topology === 'triangle-strip'
+            ? Math.max(0, span - 2)
+            : 0;
+      triangles += subTriangles;
+      submeshes.push(
+        definedProps({
+          materialSlot: sub.materialSlot,
+          slotName,
+          topology: sub.topology,
+          triangles: subTriangles,
+          indexCount: indexed ? sub.indexCount : undefined,
+          vertexCount: sub.vertexCount,
+        }),
+      );
+    }
+    const bounds =
+      mesh.aabb !== undefined && mesh.aabb.length === 6
+        ? ([
+            mesh.aabb[0] as number,
+            mesh.aabb[1] as number,
+            mesh.aabb[2] as number,
+            mesh.aabb[3] as number,
+            mesh.aabb[4] as number,
+            mesh.aabb[5] as number,
+          ] as const)
+        : undefined;
+    summaries.push(
+      definedProps({
+        key,
+        vertices,
+        triangles,
+        rawBytes,
+        indexed,
+        attributes,
+        bounds,
+        materialSlots,
+        usedSlots: [...usedSlotSet],
+        submeshes,
+      }),
+    );
+  }
+  return summaries.length === 0 ? undefined : summaries;
 }
 
 function packMaterials(
@@ -979,11 +1081,11 @@ function packMaterials(
 }
 
 function overlayPayload(
-  mesh: modeling.EditMesh,
-  kind: modeling.OverlayKind,
+  mesh: EditMesh,
+  kind: OverlayKind,
   bounds: readonly number[] | undefined,
 ): OverlayPayload | CaptureFailure {
-  const overlay = modeling.projectOverlay(mesh, kind, bounds);
+  const overlay = projectOverlay(mesh, kind, bounds);
   if (!overlay.ok) return asFailure(overlay.error);
   const asset = overlay.value.mesh;
   const positions = Array.from(asset.attributes.position as Float32Array);
@@ -1004,24 +1106,21 @@ function overlayPayload(
   };
 }
 
-function faceSelector(
-  view: modeling.Model,
-  expression: string,
-): modeling.FaceSelector | CaptureFailure | undefined {
+function faceSelector(view: Model, expression: string): FaceSelector | CaptureFailure | undefined {
   const selector = parseSelector(expression);
   if ('code' in selector) return selector;
   const faces =
     selector.domain === 'face'
-      ? (selector as modeling.FaceSelector)
+      ? (selector as FaceSelector)
       : selector.domain === 'edge'
-        ? (selector as modeling.EdgeSelector).toFaces()
+        ? (selector as EdgeSelector).toFaces()
         : undefined;
   return faces !== undefined && view.count(faces) > 0 ? faces : undefined;
 }
 
 /** Cut the view session at the plane and derive its even-odd cap, hatch and outline. */
 function section(
-  view: modeling.Model,
+  view: Model,
   request: SectionRequest,
 ): NonNullable<RenderPayload['section']> | CaptureFailure {
   const values = [...(request.point ?? []), ...(request.normal ?? [])];
@@ -1037,10 +1136,10 @@ function section(
   }
   const point = request.point as [number, number, number];
   const normal = request.normal as [number, number, number];
-  view.planeCut({ point, normal, keep: 'negative' });
+  view.cutPlane({ point, normal, keep: 'negative' });
   if (view.poisoned !== undefined) return asFailure(view.poisoned);
-  const frame = modeling.planeFrame(point, normal);
-  const segments = modeling.sectionSegments(view.editMesh, frame, view.tolerance * 10);
+  const frame = planeFrame(point, normal);
+  const segments = sectionSegments(view.editMesh, frame, view.tolerance * 10);
   if (segments.length === 0) {
     return failure(
       'model-selection-empty',
@@ -1049,12 +1148,12 @@ function section(
       { point, normal },
     );
   }
-  const filled = modeling.evenOddFill(segments);
+  const filled = evenOddFill(segments);
   if (!filled.ok) return asFailure(filled.error);
   const us = segments.flatMap(([a, b]) => [a[0], b[0]]);
   const vs = segments.flatMap(([a, b]) => [a[1], b[1]]);
   const extent = Math.max(maxOf(us) - minOf(us), maxOf(vs) - minOf(vs));
-  const spacing = request.spacing ?? modeling.hatchSpacing(segments);
+  const spacing = request.spacing ?? hatchSpacing(segments);
   if (!(spacing > 0) || !Number.isFinite(spacing)) {
     return failure(
       'tool-invalid-args',
@@ -1065,20 +1164,16 @@ function section(
       },
     );
   }
-  const hatched = modeling.evenOddHatch(segments, spacing, request.angle ?? 45);
+  const hatched = evenOddHatch(segments, spacing, request.angle ?? 45);
   if (!hatched.ok) return asFailure(hatched.error);
   // Lines sit just off the cap so they win the depth test against it.
   const lift = Math.max(extent * 1e-3, view.tolerance * 10);
-  const flat = (points: readonly modeling.Point2[], height: number) =>
-    points.flatMap((p) => modeling.fromPlane(frame, p, height));
+  const flat = (points: readonly Point2[], height: number) =>
+    points.flatMap((p) => fromPlane(frame, p, height));
   let area = 0;
   const cap = filled.value;
   for (let i = 0; i < cap.length; i += 3) {
-    const [a, b, c] = [cap[i], cap[i + 1], cap[i + 2]] as [
-      modeling.Point2,
-      modeling.Point2,
-      modeling.Point2,
-    ];
+    const [a, b, c] = [cap[i], cap[i + 1], cap[i + 2]] as [Point2, Point2, Point2];
     area += ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2;
   }
   return {
@@ -1092,60 +1187,7 @@ function section(
   };
 }
 
-/**
- * Export a session state for viewing: a fresh session holds an FXEM copy; X-ray
- * faces move to the xray slot and the selection (edges as their adjacent faces) to
- * the highlight slot; a section cuts the copy, an explode moves its parts apart;
- * a state without complete `uv0` or `uv1` gets a box projection of that channel so
- * export can run.
- */
-function renderPayload(
-  mesh: modeling.EditMesh,
-  session: number,
-  model: modeling.Model,
-  request: Pick<CaptureRequest, 'checkpoint' | 'selector' | 'xray' | 'explode' | 'section'>,
-  intermediate: boolean,
-  highlight?: modeling.FaceSelector,
-): RenderPayload | CaptureFailure {
-  let view = modeling.model();
-  view.append(modeling.encodeSnapshot(mesh));
-  let xrayFaces = 0;
-  if (request.xray !== undefined) {
-    const faces = faceSelector(view, request.xray);
-    if (faces !== undefined && 'code' in faces) return faces;
-    if (faces === undefined) {
-      return failure(
-        'model-selection-empty',
-        'the xray selector matches faces',
-        'try it with model.select',
-        {
-          xray: request.xray,
-        },
-      );
-    }
-    xrayFaces = view.count(faces);
-    view.assign(faces, XRAY_SLOT);
-  }
-  if (request.selector !== undefined) {
-    const faces = faceSelector(view, request.selector);
-    if (faces !== undefined && 'code' in faces) return faces;
-    if (faces !== undefined) view.assign(faces, HIGHLIGHT_SLOT);
-  }
-  if (highlight !== undefined && view.count(highlight) > 0) view.assign(highlight, HIGHLIGHT_SLOT);
-  let sectioned: RenderPayload['section'];
-  if (request.section !== undefined) {
-    const cut = section(view, request.section);
-    if ('code' in cut) return cut;
-    sectioned = cut;
-  }
-  let exploded: RenderPayload['explode'];
-  if (request.explode !== undefined) {
-    const moved = modeling.explodeMesh(view.editMesh, request.explode);
-    if (!moved.ok) return asFailure(moved.error);
-    view = modeling.model();
-    view.append(modeling.encodeSnapshot(moved.value.mesh));
-    exploded = { by: request.explode.by, parts: moved.value.parts };
-  }
+function exportView(view: Model, model: Model, intermediate: boolean) {
   // Checkpoints and steps precede finish-time sharp intent (markSharp usually runs
   // last), so they view with 35 degree auto-smoothing; the final state keeps intent.
   const options = intermediate
@@ -1162,17 +1204,81 @@ function renderPayload(
     exported = view.toMesh(options);
   }
   if (!exported.ok) return asFailure(exported.error);
-  const { mesh: asset, report } = exported.value;
+  return { value: exported.value, uvProjected };
+}
+
+/**
+ * Export a session state for viewing: a fresh session holds an FXEM copy; X-ray
+ * faces move to the xray slot and the selection (edges as their adjacent faces) to
+ * the highlight slot; a section cuts the copy, an explode moves its parts apart;
+ * a state without complete `uv0` or `uv1` gets a box projection of that channel so
+ * export can run.
+ */
+function renderPayload(
+  mesh: EditMesh,
+  session: number,
+  model: Model,
+  request: Pick<
+    CaptureRequest,
+    'checkpoint' | 'selector' | 'xray' | 'explode' | 'section' | 'render'
+  >,
+  intermediate: boolean,
+  highlight?: FaceSelector,
+): RenderPayload | CaptureFailure {
+  let view = createModel();
+  view.append(encodeSnapshot(mesh));
+  let xrayFaces = 0;
+  if (request.xray !== undefined) {
+    const faces = faceSelector(view, request.xray);
+    if (faces !== undefined && 'code' in faces) return faces;
+    if (faces === undefined) {
+      return failure(
+        'model-selection-empty',
+        'the xray selector matches faces',
+        'try it with model.select',
+        {
+          xray: request.xray,
+        },
+      );
+    }
+    xrayFaces = view.count(faces);
+    view.attributes(faces, { material: XRAY_SLOT });
+  }
+  if (request.selector !== undefined) {
+    const faces = faceSelector(view, request.selector);
+    if (faces !== undefined && 'code' in faces) return faces;
+    if (faces !== undefined) view.attributes(faces, { material: HIGHLIGHT_SLOT });
+  }
+  if (highlight !== undefined && view.count(highlight) > 0)
+    view.attributes(highlight, { material: HIGHLIGHT_SLOT });
+  let sectioned: RenderPayload['section'];
+  if (request.section !== undefined) {
+    const cut = section(view, request.section);
+    if ('code' in cut) return cut;
+    sectioned = cut;
+  }
+  let exploded: RenderPayload['explode'];
+  if (request.explode !== undefined) {
+    const moved = explodeMesh(view.editMesh, request.explode);
+    if (!moved.ok) return asFailure(moved.error);
+    view = createModel();
+    view.append(encodeSnapshot(moved.value.mesh));
+    exploded = { by: request.explode.by, parts: moved.value.parts };
+  }
+  const exported = exportView(view, model, intermediate);
+  if ('code' in exported) return exported;
+  const { mesh: asset, report, sidecar } = exported.value;
   const diagnostics = model.diagnostics();
   return definedProps({
     session,
     checkpoint: request.checkpoint,
     mesh: asset,
+    vertexDomain: request.render === 'surface' ? sidecar.vertexDomain : undefined,
     faces: report.faces,
     triangles: report.triangles,
     gpuVertices: report.gpuVertices,
     bounds: report.aabb,
-    uvProjected,
+    uvProjected: exported.uvProjected,
     drawing: {
       drawings: diagnostics.drawings,
       contours: diagnostics.contours,
@@ -1187,7 +1293,7 @@ function renderPayload(
 
 /** Render payloads of the requested operation states, each right after its operation. */
 function replayPayload(
-  model: modeling.Model,
+  model: Model,
   session: number,
   replay: readonly number[] | 'all',
 ): ReplayPayload | CaptureFailure {
@@ -1217,7 +1323,7 @@ function replayPayload(
     if ('code' in state) return state;
     const rendered = renderPayload(state, session, model, {}, true);
     if ('code' in rendered) return rendered;
-    const entry = journal[opIndex] as modeling.JournalEntry;
+    const entry = journal[opIndex] as JournalEntry;
     frames.push(
       definedProps({
         ...rendered,

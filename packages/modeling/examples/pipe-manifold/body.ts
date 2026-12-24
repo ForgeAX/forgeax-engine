@@ -1,4 +1,5 @@
 import { type Model, model, type OpReport, type Tuple3 } from '@forgeax/engine-modeling';
+import { buildPipeNetwork } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -107,13 +108,13 @@ function checked(report: OpReport): void {
 /** The manifold: each node type alone, then the connected network, box UVs last. */
 export function buildManifold(session: SessionFactory = () => model()): Model {
   const tee = session('tee');
-  checked(tee.pipeNetwork({ ...TEE, radius: C121.radius, ringSegments: C121.ringSegments }));
+  checked(buildPipeNetwork(tee, { ...TEE, radius: C121.radius, ringSegments: C121.ringSegments }));
   const cross = session('cross');
-  checked(cross.pipeNetwork({ ...CROSS, radius: C121.radius, ringSegments: C121.ringSegments }));
+  checked(buildPipeNetwork(cross, { ...CROSS, radius: C121.radius, ringSegments: C121.ringSegments }));
   const five = session('five-way');
-  checked(five.pipeNetwork({ ...FIVE, radius: C121.radius, ringSegments: C121.ringSegments }));
+  checked(buildPipeNetwork(five, { ...FIVE, radius: C121.radius, ringSegments: C121.ringSegments }));
   const m = session('manifold');
-  checked(m.pipeNetwork({ ...MANIFOLD, radius: C121.radius, ringSegments: C121.ringSegments }));
+  checked(buildPipeNetwork(m, { ...MANIFOLD, radius: C121.radius, ringSegments: C121.ringSegments }));
   m.uv.project({ mode: 'box', scale: 0.5 });
   return m;
 }

@@ -1,11 +1,5 @@
 import { type AudioClipAsset, AudioError } from '@forgeax/engine-types';
 import {
-  type AcousticEnvironment,
-  type AcousticRoutes,
-  validateAcousticEnvironment,
-  validateAcousticRoutes,
-} from './acoustic-regions';
-import {
   type AudioClipIdentity,
   audioClipKey,
   borrowAudioClip,
@@ -21,7 +15,6 @@ import type {
   BusName,
 } from './audio-backend';
 import { type AudioBus, prepareAudioBuses } from './audio-buses';
-import { type MusicCommand, musicFailure } from './music';
 
 export type AudioIntent =
   | { readonly kind: 'cancel-clip-preparation'; readonly requestId: string }
@@ -33,16 +26,6 @@ export type AudioIntent =
         readonly sourceKey: string;
         readonly bytes: Uint8Array;
       }[];
-    }
-  | { readonly kind: 'music'; readonly command: Exclude<MusicCommand, { kind: 'prepare' }> }
-  | {
-      readonly kind: 'set-acoustic-routes';
-      readonly entityId: number;
-      readonly routes: AcousticRoutes;
-    }
-  | {
-      readonly kind: 'set-acoustic-environment';
-      readonly environment: readonly AcousticEnvironment[];
     }
   | { readonly kind: 'set-bus-wet'; readonly bus: string; readonly wet: number }
   | {
@@ -98,18 +81,6 @@ const DISCONNECTED_AUDIO_STATE: AudioState = {
   lastError: null,
 };
 
-const EMPTY_MUSIC_STATE = {
-  epoch: 0,
-  phase: 'empty' as const,
-  bpm: 0,
-  beat: 0,
-  sampleRate: 0,
-  pending: 0,
-  nodes: 0,
-  pendingHighWater: 0,
-  nodeHighWater: 0,
-};
-
 function serializeAudioError(error: AudioError) {
   return {
     code: error.code,
@@ -134,7 +105,6 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
   let publishedBytes = 0;
   let lastError: AudioError | null = null;
   let rejectedPreparation: AudioPreparationReceipt | undefined;
-  let rejectedMusic: import('./music').MusicReceipt | undefined;
   let destroyed = false;
   const rejectPublication = (asset: AudioClipIdentity): void => {
     const key = audioClipKey(asset);
@@ -229,25 +199,6 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
         }
       };
     },
-    music(command) {
-      if (command.kind === 'prepare') {
-        rejectedMusic = {
-          requestId:
-            Number.isSafeInteger(command.requestId) && command.requestId > 0
-              ? command.requestId
-              : 0,
-          epoch: options.state?.()?.music?.epoch ?? 0,
-          status: 'rejected',
-          failure: musicFailure(
-            'invalid-command',
-            'prepare ordinary music clips in the Host consumer; Worker music intents contain controls only',
-          ),
-        };
-        return;
-      }
-      rejectedMusic = undefined;
-      emit({ kind: 'music', command });
-    },
     reportError: fail,
     setBusWet: (bus, wet) => emit({ kind: 'set-bus-wet', bus, wet }),
     setBusLowPass: (bus, owner, filter) =>
@@ -258,16 +209,6 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
         filter: filter === null ? null : { ...filter },
       }),
     setBusSendGain: (bus, target, gain) => emit({ kind: 'set-bus-send-gain', bus, target, gain }),
-    setAcousticRoutes(entityId, routes) {
-      const checked = validateAcousticRoutes(routes);
-      if (!checked.ok) fail(checked.error);
-      else emit({ kind: 'set-acoustic-routes', entityId, routes });
-    },
-    setAcousticEnvironment(environment) {
-      const checked = validateAcousticEnvironment(environment);
-      if (!checked.ok) fail(checked.error);
-      else emit({ kind: 'set-acoustic-environment', environment });
-    },
     play(entityId, assets, handle, playOptions): void {
       if (destroyed) return;
       let borrowed: ReturnType<typeof borrowAudioClip>;
@@ -353,20 +294,6 @@ export function createAudioIntentBackend(options: AudioIntentBackendOptions): Au
         ...state,
         ...(lastError ? { lastError } : {}),
         ...(rejectedPreparation ? { preparation: rejectedPreparation } : {}),
-        ...(rejectedMusic
-          ? {
-              music: {
-                ...EMPTY_MUSIC_STATE,
-                ...state.music,
-                receipts: [
-                  ...(state.music?.receipts ?? [])
-                    .filter((item) => item.requestId !== rejectedMusic?.requestId)
-                    .slice(-255),
-                  rejectedMusic,
-                ],
-              },
-            }
-          : {}),
       };
     },
     getActiveSourceCount: () => (options.state?.() ?? DISCONNECTED_AUDIO_STATE).activeSourceCount,

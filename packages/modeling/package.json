@@ -11,17 +11,21 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
-    "./poly": {
-      "types": "./dist/poly/index.d.ts",
-      "import": "./dist/poly/index.mjs"
+    "./bake": {
+      "types": "./dist/bake/index.d.ts",
+      "import": "./dist/bake/index.mjs"
     },
-    "./brep": {
-      "types": "./dist/brep/index.d.ts",
-      "import": "./dist/brep/index.mjs"
+    "./surface": {
+      "types": "./dist/surface/index.d.ts",
+      "import": "./dist/surface/index.mjs"
     },
     "./quad": {
       "types": "./dist/quad/index.d.ts",
       "import": "./dist/quad/index.mjs"
+    },
+    "./recipes": {
+      "types": "./dist/recipes/index.d.ts",
+      "import": "./dist/recipes/index.mjs"
     },
     "./tools": {
       "types": "./dist/tools/index.d.ts",
@@ -34,9 +38,8 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "!dist/**/*.map",
     "!dist/.tsbuildinfo",
-    "src",
-    "!src/**/__tests__/**",
     "README.md",
     "LICENSE"
   ],
@@ -45,8 +48,7 @@
     "test": "vitest run",
     "check:falsifiers": "vitest run src/__tests__/falsifiers",
     "mutation": "node scripts/mutation/run.ts",
-    "bench:assets": "tsup && node --experimental-strip-types scripts/asset-bench/run.ts",
-    "eval:quad": "node --experimental-strip-types scripts/quad-eval/run.ts --all --producer identity --out dist/quad-eval"
+    "bench:assets": "tsup && node --experimental-strip-types scripts/asset-bench/run.ts"
   },
   "dependencies": {
     "@forgeax/engine-animation": "workspace:*",

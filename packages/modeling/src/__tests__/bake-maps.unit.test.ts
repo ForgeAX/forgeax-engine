@@ -2,6 +2,7 @@ import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { type BakeOptions, bakeMaps, coverageIssue } from '../bake';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { textureFrom } from '../texture';
 import {
@@ -35,7 +36,7 @@ function bake(options: BakeOptions) {
 function hardBox(size: V3, resolution: number, center: V3 = [0, 0, 0]): Model {
   const m = model();
   m.box({ size, center });
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   expect(m.uv.auto({ resolution, padding: 4 }).status).toBe('ok');
   return m;
 }
@@ -112,7 +113,7 @@ describe('ORMH, position and 16-bit height', () => {
     base.uv.auto({ resolution: RES, padding: 2 });
     const detail = model();
     detail.append(base);
-    detail.assign(sel.inBox([0, -9, -9], [9, 9, 9], { by: 'centroid' }), 'steel');
+    detail.attributes(sel.inBox([0, -9, -9], [9, 9, 9], { by: 'centroid' }), { material: 'steel' });
     const r = bake({
       base,
       detail,
@@ -172,7 +173,11 @@ describe('ORMH, position and 16-bit height', () => {
     ramp.plane({ width: 0.2, height: 0.2, widthSegments: 4, heightSegments: 4 });
     for (const v of ramp.editMesh.vertices()) {
       const [x, y, z] = ramp.editMesh.position(v);
-      ramp.editMesh.setPosition(v, x, y, z + 0.02 * x);
+      ramp
+        .editSnapshot(ramp.readSnapshot(), (__draft) => {
+          __draft.setPosition(v, x, y, z + 0.02 * x);
+        })
+        .unwrap();
     }
     const flat = model();
     flat.plane({ width: 0.2, height: 0.2 });
@@ -305,7 +310,7 @@ describe('opacity with coverage-preserving mips (U48, V12): a wire mesh (gate)',
       wires.box({ size: [0.16, 0.0008, 0.0008], center: [0, i * 0.0073, 0.001] });
       wires.box({ size: [0.0008, 0.16, 0.0008], center: [i * 0.0073, 0, 0.0022] });
     }
-    wires.rotate(sel.all(), 'z', 23);
+    wires.transform(sel.all(), rotateMatrix('z', 23));
     const r = bake({
       base: plane,
       detail: wires,
@@ -347,19 +352,20 @@ describe('tileable bake: a rope crossing the tile border (gate)', () => {
     const P = 0.1;
     const base = model();
     base.plane({ width: P, height: P, widthSegments: 2, heightSegments: 2 });
-    const mesh = base.editMesh;
+    const mesh = base.readSnapshot().clone();
     for (const f of mesh.faces()) {
       for (const h of mesh.faceHalves(f)) {
         const [x, y] = mesh.position(mesh.hVert[h] as number);
         mesh.setCorner('uv0', h, [(x + P / 2) / P, (y + P / 2) / P]);
       }
     }
+    base.importMesh(mesh).unwrap();
     const high = model();
     high.append(base);
     const rope = model();
     rope.cylinder({ radiusTop: 0.004, radiusBottom: 0.004, height: 0.08, radialSegments: 24 });
-    rope.rotate(sel.all(), 'z', 90);
-    rope.translate(sel.all(), [-0.03, 0.01, 0.002]);
+    rope.transform(sel.all(), rotateMatrix('z', 90));
+    rope.transform(sel.all(), [1, 0, 0, -0.03, 0, 1, 0, 0.01, 0, 0, 1, 0.002]);
     high.append(rope);
     const strand = model();
     strand.cylinder({
@@ -414,7 +420,7 @@ describe('tileable bake: a rope crossing the tile border (gate)', () => {
     // the original's middle (C-405 method). Without the wrap the bands disagree.
     const shifted = model();
     shifted.append(high);
-    shifted.translate(sel.all(), [P / 2, 0, 0]);
+    shifted.transform(sel.all(), [1, 0, 0, P / 2, 0, 1, 0, 0, 0, 0, 1, 0]);
     const band = (wrap: BakeOptions['wrap']) => {
       const a = run(high, wrap).textures.normal as TextureAsset;
       const b = run(shifted, wrap).textures.normal as TextureAsset;
@@ -448,7 +454,7 @@ describe('cyclic uv: a cylinder whose u wraps around (gate)', () => {
       radialSegments: 32,
       openEnded: true,
     });
-    const mesh = low.editMesh;
+    const mesh = low.readSnapshot().clone();
     for (const f of mesh.faces()) {
       const halves = mesh.faceHalves(f);
       const turns = halves.map((h) => {
@@ -464,6 +470,7 @@ describe('cyclic uv: a cylinder whose u wraps around (gate)', () => {
         mesh.setCorner('uv0', h, [across && u < 0.5 ? u + 1 : u, y / 0.1 + 0.5]);
       }
     }
+    low.importMesh(mesh).unwrap();
     const high = model();
     high.cylinder({
       radiusTop: R,
@@ -477,7 +484,11 @@ describe('cyclic uv: a cylinder whose u wraps around (gate)', () => {
       const [x, y, z] = high.editMesh.position(v);
       const a = Math.atan2(z, x);
       const r = R + 0.003 * Math.sin(5 * a + 0.7);
-      high.editMesh.setPosition(v, r * Math.cos(a), y, r * Math.sin(a));
+      high
+        .editSnapshot(high.readSnapshot(), (__draft) => {
+          __draft.setPosition(v, r * Math.cos(a), y, r * Math.sin(a));
+        })
+        .unwrap();
     }
     const steps = (wrap: BakeOptions['wrap']) => {
       const r = bake({

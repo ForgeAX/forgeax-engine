@@ -3,14 +3,26 @@ import { World } from '@forgeax/engine-ecs';
 import { equirectContribution } from '@forgeax/engine-image';
 import { SkyboxBackground } from '@forgeax/engine-render';
 import { expect, it } from 'vitest';
-import { prepareExtractContext } from '../../../render/src/render-system-extract';
-import { extractFrame } from '../../../render/src/render-system-extract-tail';
 
 it('extracts the first bound environment and the real skybox count', () => {
   const assets = new AssetRegistry();
   assets.installDecoder(equirectContribution.kind, equirectContribution.decoder);
   const world = new World({ assets });
-  const extract = () => extractFrame(world, prepareExtractContext(world));
+  const extract = () => {
+    let skybox: { equirectHandle: unknown; mode: number } | undefined;
+    let skyboxCount = 0;
+    world
+      .query({ read: [SkyboxBackground] })
+      .unwrap()
+      .forEach((row) => {
+        skyboxCount += 1;
+        if (skybox === undefined) {
+          const sb = row.get(SkyboxBackground);
+          skybox = { equirectHandle: sb.equirect, mode: sb.mode };
+        }
+      });
+    return { skybox, skyboxCount };
+  };
   expect(extract()).toMatchObject({ skybox: undefined, skyboxCount: 0 });
   const equirect = () =>
     assets

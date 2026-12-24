@@ -2,18 +2,34 @@ import { type BlitzUi, createBlitzUi } from '@forgeax/engine-ui-blitz';
 import { type BrowserBenchAssets, createBenchResourceLoader } from '../harness/assets.ts';
 import type { BenchCase } from '../harness/types.ts';
 
+export interface CurtainDragOptions {
+  readonly handleEl?: HTMLElement;
+  readonly onHandleYChange?: (yPct: number) => void;
+}
+
 export function wireCurtainDrag(
   stackEl: HTMLElement,
   onPercentChange: (pct: number) => void,
+  options?: CurtainDragOptions,
 ): void {
   let dragging = false;
+  let draggingHandle = false;
+  const handleEl = options?.handleEl ?? null;
+  const onHandleYChange = options?.onHandleYChange;
 
-  const updateFromClientX = (clientX: number): void => {
+  const updateFromClient = (clientX: number, clientY: number): void => {
     const rect = stackEl.getBoundingClientRect();
     if (rect.width <= 1) return;
-    const raw = ((clientX - rect.left) / rect.width) * 100;
-    const clamped = Math.max(0, Math.min(100, Math.round(raw * 10) / 10));
-    onPercentChange(clamped);
+    const rawX = ((clientX - rect.left) / rect.width) * 100;
+    const clampedX = Math.max(0, Math.min(100, Math.round(rawX * 10) / 10));
+    onPercentChange(clampedX);
+    if (draggingHandle && onHandleYChange !== undefined && rect.height > 1) {
+      const margin = Math.min(20, Math.max(14, (handleEl?.offsetHeight ?? 28) * 0.5 + 4));
+      const minY = Math.min(45, (margin / rect.height) * 100);
+      const rawY = ((clientY - rect.top) / rect.height) * 100;
+      const clampedY = Math.max(minY, Math.min(100 - minY, Math.round(rawY * 10) / 10));
+      onHandleYChange(clampedY);
+    }
   };
 
   stackEl.style.cursor = 'ew-resize';
@@ -22,22 +38,27 @@ export function wireCurtainDrag(
 
   stackEl.addEventListener('pointerdown', (ev: PointerEvent) => {
     dragging = true;
+    draggingHandle =
+      handleEl !== null && (ev.target === handleEl || handleEl.contains(ev.target as Node | null));
+    handleEl?.classList.toggle('is-dragging', draggingHandle);
     try {
       stackEl.setPointerCapture(ev.pointerId);
     } catch {
       // Ignore synthetic pointer events without capture support.
     }
-    updateFromClientX(ev.clientX);
+    updateFromClient(ev.clientX, ev.clientY);
   });
 
   stackEl.addEventListener('pointermove', (ev: PointerEvent) => {
     if (!dragging) return;
-    updateFromClientX(ev.clientX);
+    updateFromClient(ev.clientX, ev.clientY);
   });
 
   const stop = (ev: PointerEvent): void => {
     if (!dragging) return;
     dragging = false;
+    draggingHandle = false;
+    handleEl?.classList.remove('is-dragging');
     try {
       if (stackEl.hasPointerCapture(ev.pointerId)) {
         stackEl.releasePointerCapture(ev.pointerId);

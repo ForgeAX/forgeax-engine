@@ -109,23 +109,46 @@ describe('surface-quality coverage and falsifiers', () => {
       { name: 'hood', surface: heightPatch([-1, 0], [-1, 1], () => 0) },
       { name: 'fender', surface: heightPatch([0, 1], [-1, 1], (x) => -0.3 * x) },
     ];
-    expectFalsifiable<Run, SurfaceQualityCode>(run, fairHalves, {
+    const runConstrained = (spec: Run) => {
+      const report = run(spec);
+      if (report.pass === undefined) {
+        throw new Error(
+          'expected explicit pass verdict on constrained surface-quality coverage case',
+        );
+      }
+      return { ...report, pass: report.pass };
+    };
+    expectFalsifiable<Run, SurfaceQualityCode>(runConstrained, fairHalves, {
       'surface-density': {
         input: {
           surfaces: [{ name: 'dense', surface: heightPatch([0, 1], [0, 1], paraboloid, 10) }],
         },
+        options: { maxNet: [8, 6] },
       },
-      'surface-continuity': { input: { surfaces: crease } },
-      'curve-inflection': { input: { curves: [{ name: 'waist', curve: wavy }] } },
-      'curve-spike': { input: { curves: [{ name: 'bump', curve: bumped }] } },
+      'surface-continuity': { input: { surfaces: crease }, options: { continuity: 'G1' } },
+      'curve-inflection': {
+        input: { curves: [{ name: 'waist', curve: wavy }] },
+        options: { fairness: { maxInflections: 0 } },
+      },
+      'curve-spike': {
+        input: { curves: [{ name: 'bump', curve: bumped }] },
+        options: { fairness: { spike: 0.5 } },
+      },
       'curve-curvature-rate': {
         input: { curves: [{ name: 'arch', curve: quarter }] },
         options: { fairness: { maxCurvatureRate: 5 } },
       },
-      'surface-fairness': { input: { surfaces: [{ name: 'hood', surface: rippled(0.002) }] } },
+      'surface-fairness': {
+        input: { surfaces: [{ name: 'hood', surface: rippled(0.002) }] },
+        options: { fairness: { maxInflections: 0, spike: 0.5 } },
+      },
       highlight: {
         input: { surfaces: halves(0.25) },
-        options: { highlights: reflection, isoparms: 0 },
+        options: {
+          highlights: reflection,
+          isoparms: 0,
+          fairness: { maxInflections: 0, spike: 0.5, maxRateRatio: 15 },
+        },
       },
       'nothing-checked': { input: {} },
     });

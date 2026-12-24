@@ -1,6 +1,6 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import { createBarrelDistortionMapping, readEditorAssistance } from '@forgeax/engine-render';
+import { readEditorAssistance } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { publishBrowserFrameSubmitted, retainBrowserFrameSubmitted } from '../browser-frame-signal';
@@ -19,7 +19,7 @@ function fixture() {
       frameId,
       deviceGeneration,
       worldIdentity: world.identity,
-      barrelDistortion: createBarrelDistortionMapping(128, 128, { strength: 0 }).unwrap(),
+      displayMapping: { width: 128, height: 128 },
       editorAssistance: {
         frameId,
         deviceGeneration,
@@ -90,6 +90,9 @@ it('uses only held submitted frames and rejects retired devices, extents and ful
     );
     f.canvas.width = 128;
     f.world.despawn(f.target).unwrap();
+    // Spawning a replacement reuses the freed slot index with an incremented generation.
+    const replacement = f.world.spawn({ component: Transform, data: {} }).unwrap();
+    expect(replacement).not.toBe(f.target);
     expect(() => f.pick(4, 2)).toThrowError(
       expect.objectContaining({ code: 'engine-workspace-frame-unavailable' }),
     );

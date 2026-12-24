@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { extname, resolve } from 'node:path';
+import { dirname, extname, resolve } from 'node:path';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import ts from 'typescript';
+import { PackageId } from './guid.js';
 import type { AnyScriptablePackDefinition, PackAuthoringError } from './pack-authoring.js';
 import { typeOnlyModuleSpecifiers } from './pack-authoring-literals.js';
 import type { ScriptablePackSourceClosureEntry } from './scriptable-pack.js';
@@ -47,6 +49,156 @@ export function createScriptablePackMetadataCache(maxEntries = 256): ScriptableP
     },
     clear() {
       entries.clear();
+    },
+  };
+}
+
+export interface PersistentScriptablePackMetadataCache extends ScriptablePackMetadataCache {
+  /** Atomically persist updated metadata entries to disk. */
+  flush(): void;
+}
+
+const PERSISTENT_METADATA_CACHE_VERSION = 1;
+
+function metadataOnlyStubBuild(): never {
+  throw new Error('Metadata-only cached ScriptablePack definition cannot execute build().');
+}
+
+function isJsonPlainValue(value: unknown, depth = 0): boolean {
+  if (depth > 16) return false;
+  if (value === null || value === undefined) return true;
+  const kind = typeof value;
+  if (kind === 'boolean' || kind === 'string') return true;
+  if (kind === 'number') return Number.isFinite(value);
+  if (kind !== 'object') return false;
+  if (Array.isArray(value)) return value.every((item) => isJsonPlainValue(item, depth + 1));
+  if (Object.getPrototypeOf(value) !== Object.prototype) return false;
+  return Object.values(value as Record<string, unknown>).every((item) =>
+    isJsonPlainValue(item, depth + 1),
+  );
+}
+
+function serializeMetadataDefinition(
+  definition: Readonly<AnyScriptablePackDefinition>,
+): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(definition)) {
+    if (key === 'build') continue;
+    if (key === 'packageId') {
+      out.packageId = PackageId.format(definition.packageId);
+      continue;
+    }
+    if (!isJsonPlainValue(value)) return undefined;
+    out[key] = value;
+  }
+  return out;
+}
+
+function deserializeMetadataDefinition(
+  raw: unknown,
+): Readonly<AnyScriptablePackDefinition> | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.packageId !== 'string') return undefined;
+  const parsedId = PackageId.parse(record.packageId);
+  if (!parsedId.ok) return undefined;
+  return Object.freeze({
+    ...record,
+    packageId: parsedId.value,
+    build: metadataOnlyStubBuild,
+  }) as unknown as Readonly<AnyScriptablePackDefinition>;
+}
+
+function loadPersistedMetadataEntries(
+  filePath: string,
+  namespace: string,
+  memory: ScriptablePackMetadataCache,
+  persisted: Map<string, Record<string, unknown>>,
+): void {
+  try {
+    if (!existsSync(filePath)) return;
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
+      readonly version?: unknown;
+      readonly namespace?: unknown;
+      readonly entries?: unknown;
+    };
+    if (
+      parsed.version !== PERSISTENT_METADATA_CACHE_VERSION ||
+      parsed.namespace !== namespace ||
+      !Array.isArray(parsed.entries)
+    )
+      return;
+    for (const row of parsed.entries) {
+      if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string') continue;
+      const definition = deserializeMetadataDefinition(row[1]);
+      if (definition === undefined) continue;
+      memory.set(row[0], definition);
+      persisted.set(row[0], row[1] as Record<string, unknown>);
+    }
+  } catch {
+    // Ignore corrupt or concurrently replaced cache files and rebuild cleanly.
+  }
+}
+
+/**
+ * File-backed `ScriptablePackMetadataCache` keyed by canonical source closure
+ * and an explicit host namespace (e.g. engine runtime + lockfile identity).
+ * Entries containing non-JSON values (such as function-valued parameter apply
+ * hooks) remain in-memory only and are never persisted.
+ */
+export function createPersistentScriptablePackMetadataCache(options: {
+  readonly filePath: string;
+  readonly namespace: string;
+  readonly maxEntries?: number;
+}): PersistentScriptablePackMetadataCache {
+  const maxEntries = options.maxEntries ?? 256;
+  const memory = createScriptablePackMetadataCache(maxEntries);
+  const persisted = new Map<string, Record<string, unknown>>();
+  let dirty = false;
+  loadPersistedMetadataEntries(options.filePath, options.namespace, memory, persisted);
+
+  return {
+    get(closureKey) {
+      return memory.get(closureKey);
+    },
+    set(closureKey, definition) {
+      memory.set(closureKey, definition);
+      const serialized = serializeMetadataDefinition(definition);
+      if (serialized === undefined) return;
+      persisted.delete(closureKey);
+      persisted.set(closureKey, serialized);
+      for (const oldest of persisted.keys()) {
+        if (persisted.size <= maxEntries) break;
+        persisted.delete(oldest);
+      }
+      dirty = true;
+    },
+    clear() {
+      memory.clear();
+      if (persisted.size > 0) {
+        persisted.clear();
+        dirty = true;
+      }
+    },
+    flush() {
+      if (!dirty) return;
+      dirty = false;
+      try {
+        mkdirSync(dirname(options.filePath), { recursive: true });
+        const tmp = `${options.filePath}.${process.pid}.${Date.now()}.tmp`;
+        writeFileSync(
+          tmp,
+          JSON.stringify({
+            version: PERSISTENT_METADATA_CACHE_VERSION,
+            namespace: options.namespace,
+            entries: [...persisted.entries()],
+          }),
+          'utf8',
+        );
+        renameSync(tmp, options.filePath);
+      } catch {
+        // Cache persistence is best-effort and never breaks Pack scanning.
+      }
     },
   };
 }

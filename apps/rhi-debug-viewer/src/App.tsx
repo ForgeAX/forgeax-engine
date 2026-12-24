@@ -1,4 +1,4 @@
-import type { V7Tape } from '@forgeax/engine-rhi-debug';
+import type { Tape } from '@forgeax/engine-rhi-debug';
 import { err } from '@forgeax/engine-types';
 import { Button, IconButton, Select } from '@forgeax/view-components';
 import {
@@ -62,7 +62,7 @@ import {
 
 interface ViewerPanelsProps {
   readonly model: ViewerModel;
-  readonly tape?: V7Tape | null;
+  readonly tape?: Tape | null;
   readonly inspectWork?: InspectWork;
   readonly readResource?: ReadResource;
   readonly artifactRef?: ViewerArtifactRef | null;
@@ -166,7 +166,7 @@ function ViewerGlobalBridge({
 
 interface DockviewWorkspaceProps {
   readonly model: ViewerModel | null;
-  readonly tape: V7Tape | null;
+  readonly tape: Tape | null;
   readonly inspectWork: InspectWork;
   readonly readResource: ReadResource;
   readonly artifactRef: ViewerArtifactRef | null;
@@ -609,7 +609,7 @@ type AppState =
   | {
       readonly status: 'loaded';
       readonly model: ViewerModel;
-      readonly tape: V7Tape;
+      readonly tape: Tape;
       readonly artifactRef: ViewerArtifactRef;
       readonly replay: ViewerReplay;
     }

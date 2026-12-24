@@ -17,12 +17,9 @@ import type {
 import type { KernelError, Result } from './errors.js';
 import type {
   BufferId,
-  CullId,
   DynamicTextureId,
-  LightId,
   MaterialId,
   MeshId,
-  RenderObjectId,
   SamplerId,
   ShaderProgramId,
   TextureId,
@@ -33,9 +30,24 @@ import type { SceneDeltaWriter } from './scene-delta.js';
 export type KernelBackendMode = 'wasm';
 export type KernelBackendKind = 'rust-wasm-rhi' | 'rust-wgpu-wasm' | 'rust-wgpu-native';
 
-export const CULL_FLAG_CULL_LIGHTS = 1 << 0;
-export const CULL_FLAG_COMPUTE_VISIBLE_BOUNDS = 1 << 1;
-export const CULL_FLAG_INCLUDE_SHADOW_ONLY = 1 << 2;
+// SRP and the executing host share one culling and receipt contract.
+import type {
+  FrameSubmitReceipt,
+  KernelCullParams,
+  KernelCullSummary,
+} from '@forgeax/engine-shader/kernel-srp';
+
+export type {
+  FrameSubmitReceipt,
+  KernelCullParams,
+  KernelCullSummary,
+  KernelVisibleLightSummary,
+} from '@forgeax/engine-shader/kernel-srp';
+export {
+  CULL_FLAG_COMPUTE_VISIBLE_BOUNDS,
+  CULL_FLAG_CULL_LIGHTS,
+  CULL_FLAG_INCLUDE_SHADOW_ONLY,
+} from '@forgeax/engine-shader/kernel-srp';
 
 export interface KernelSubmeshDesc {
   readonly firstIndex?: number;
@@ -64,10 +76,13 @@ export interface KernelMeshDesc {
   readonly label?: string;
 }
 
+/** Native-only storage image. R64Uint has no portable GPUTextureFormat equivalent. */
+export const TEXTURE_FORMAT_R64_UINT = 43;
+
 export interface KernelTextureDesc {
   readonly width: number;
   readonly height: number;
-  readonly format: TextureFormatCode;
+  readonly format: TextureFormatCode | typeof TEXTURE_FORMAT_R64_UINT;
   readonly usage?: number;
   readonly mipLevelCount?: number;
   readonly arrayLayerCount?: number;
@@ -200,11 +215,13 @@ export interface KernelBindGroupLayoutEntry {
     readonly viewDimension?: GPUTextureViewDimension;
     readonly multisampled?: boolean;
   };
-  readonly storageTexture?: {
-    readonly access?: GPUStorageTextureAccess;
-    readonly format: GPUTextureFormat;
-    readonly viewDimension?: GPUTextureViewDimension;
-  };
+  readonly storageTexture?:
+    | {
+        readonly access?: GPUStorageTextureAccess;
+        readonly format: GPUTextureFormat;
+        readonly viewDimension?: GPUTextureViewDimension;
+      }
+    | { readonly access: 'atomic'; readonly format: 'r64uint'; readonly viewDimension?: '2d' };
 }
 
 export interface KernelShaderProgramDesc {
@@ -313,55 +330,18 @@ export interface KernelMaterialDesc {
   readonly label?: string;
 }
 
-export interface KernelCullParams {
-  readonly viewProj: Float32Array;
-  readonly cameraPos: readonly [number, number, number];
-  readonly layerMask?: number;
-  readonly flags?: number;
-  readonly lodBias?: number;
+/** One outstanding native submission. Only its real receipt advances frame history.
+ * Call finish(true) before another draw can mutate the prepared frame. */
+export interface PendingFrameSubmission {
+  finish(wait: boolean): Result<FrameSubmitReceipt, KernelError> | undefined;
 }
 
-export interface KernelVisibleLightSummary {
-  readonly lightId: LightId;
-  readonly kind: 0 | 1 | 2;
-  readonly castShadow: boolean;
-  readonly cascadeCount: number;
-  readonly screenCoverage: number;
-}
-
-export interface KernelCullSummary {
-  readonly cullId: CullId;
-  readonly candidateCount: number;
-  readonly visibleOpaqueCount: number;
-  readonly visibleMaskedCount: number;
-  readonly visibleTransparentCount: number;
-  readonly visibleShadowCasterCount: number;
-  readonly visibleBoundsMin: readonly [number, number, number];
-  readonly visibleBoundsMax: readonly [number, number, number];
-  readonly visibleLights: readonly KernelVisibleLightSummary[];
-}
-
-export interface FrameSubmitReceipt {
-  readonly frameId: number;
-  readonly sceneRevision: number;
-  readonly status: 'ready' | 'pending-pipelines' | 'failed';
-  readonly submittedPassCount: number;
-  readonly mergedPassCount: number;
-  readonly executedPasses?: number | undefined;
-  readonly submittedDrawCount: number;
-  readonly submittedSceneDrawCount?: number | undefined;
-  readonly submittedTriangleCount?: number | undefined;
-  readonly submittedIndirectCount: number;
-  readonly pendingPipelineCount: number;
-  readonly firstMissingObjectId: RenderObjectId | 0;
-  readonly firstMissingSubmesh: number;
-  readonly poolTextureCount: number;
-  readonly poolAllocations: number;
-  readonly poolReuses: number;
-  /** Exact resolved physical command stream words emitted for this frame (for RHI replay & parity). */
-  readonly resolvedPhysicalCommands: Uint32Array;
-  /** Compact submission coverage bitmap (1 bit per scene row). */
-  readonly submittedBitmap: Uint32Array;
+/** An empty poll keeps the ticket live. Commit or discard each owner's history once. */
+export function pendingFrameSubmission(
+  read: PendingFrameSubmission['finish'],
+): PendingFrameSubmission {
+  let settled: Result<FrameSubmitReceipt, KernelError> | undefined;
+  return { finish: (wait) => (settled ??= read(wait)) };
 }
 
 /** Resources created and owned by the kernel, including native desktop devices. */
@@ -412,11 +392,27 @@ export interface KernelOwnedAssetApi {
     height: number,
     source: DynamicTextureUploadSource,
   ): Result<boolean, KernelError>;
+  /**
+   * Enqueues a non-blocking same-size dynamic texture upload in FIFO order without draining the
+   * render thread. Callers must only use this when dimensions match the existing texture; use
+   * `uploadDynamicTexture` on first upload or resize so View reallocation is observed.
+   */
+  uploadDynamicTextureAsync?(
+    id: DynamicTextureId,
+    revision: number,
+    width: number,
+    height: number,
+    source: DynamicTextureUploadSource,
+  ): Result<void, KernelError>;
   destroyDynamicTexture(id: DynamicTextureId): Result<void, KernelError>;
 
   createBuffer(desc: KernelBufferDesc, initialBytes?: Uint8Array): Result<BufferId, KernelError>;
   writeBuffer(id: BufferId, offset: number, bytes: Uint8Array): Result<void, KernelError>;
   destroyBuffer(id: BufferId): Result<void, KernelError>;
+  /** Starts a non-blocking async GPU->CPU buffer readback and returns a poll ticket (0-stall PreExposure). */
+  beginReadBuffer?(id: BufferId, size: number): number | undefined;
+  /** Non-blockingly polls a ticket from `beginReadBuffer`; returns bytes when ready or `undefined` while pending. */
+  pollReadBuffer?(ticketId: number): Uint8Array | undefined;
 
   createSampler(desc: KernelSamplerDesc): Result<SamplerId, KernelError>;
   destroySampler(id: SamplerId): Result<void, KernelError>;
@@ -443,6 +439,32 @@ export interface KernelSceneCulling {
   setIndirectDrawsEnabled(enabled: boolean): void;
   /** Bytes of the occluded draws' buffers; 0 while they are not enabled. */
   indirectDrawsBytes(): number;
+}
+
+export type KernelFrameReadbackUnavailableReason =
+  | 'none'
+  | 'missing-handle-api'
+  | 'missing-buffer-handle'
+  | 'create-failed'
+  | 'kernel-disposed';
+
+export interface KernelFrameReadbackPoolStats {
+  readonly maxSlots: number;
+  readonly totalSlots: number;
+  readonly availableSlots: number;
+  readonly stagedInFrameSlots: number;
+  readonly pendingMapSlots: number;
+  readonly mappedUnconsumedSlots: number;
+  readonly retiringSlots: number;
+  readonly residentBytes: number;
+  readonly peakInFlightSlots: number;
+  readonly buffersCreated: number;
+  readonly buffersDestroyed: number;
+  readonly mapAsyncCalls: number;
+  readonly saturatedDrops: number;
+  readonly allocationFailures: number;
+  readonly capabilityAvailable: boolean;
+  readonly unavailableReason: KernelFrameReadbackUnavailableReason;
 }
 
 export interface KernelAssetApi extends KernelOwnedAssetApi {
@@ -495,7 +517,10 @@ export interface KernelAssetApi extends KernelOwnedAssetApi {
   getSceneRowToObjectId?(): ArrayLike<number>;
   getHzbController?(): KernelHzbController | undefined;
   resetVisibleSurfaceHzb?(): void;
-  discardReadbackTicket?(ticketId: number): void;
+  discardReadbackTicket?(
+    ticketId: number,
+    options?: { readonly retireSlot?: boolean | undefined },
+  ): void;
   updateMaterialParams?(id: MaterialId, paramBytes: Uint8Array): Result<void, KernelError>;
 
   /** Uploads GPU skeletal joint palette matrices (64B mat4 per slot) for skinned 4-BGL meshes. */
@@ -522,6 +547,14 @@ export interface KernelAssetApi extends KernelOwnedAssetApi {
   ): Result<void, KernelError>;
   /** Reads bytes back from a GPU buffer (used by feature `readbacks`, e.g. Cloth/Flesh `observeVertex`). */
   readBuffer?(id: BufferId, size: number): Promise<Uint8Array | undefined>;
+  beginReadBuffer?(id: BufferId, size: number): number | undefined;
+  pollReadBuffer?(ticketId: number): Uint8Array | undefined;
+  scheduleFrameReadBuffer?(id: BufferId, size: number): number | undefined;
+  abandonStagedFrameReadBuffer?(ticketId: number): void;
+  trimIdleFrameReadbackPool?(): void;
+  releaseFrameReadbackPool?(): void;
+  getFrameReadbackPoolStats?(): KernelFrameReadbackPoolStats;
+  configureFrameReadbackPool?(options: { readonly maxSlots?: number | undefined }): void;
   /** The browser `GPUDevice` of a kernel that owns a WebGPU device. */
   nativeGpuDevice?(): GPUDevice | undefined;
   /**
@@ -689,6 +722,12 @@ export interface RenderKernelExecutionTarget {
   readonly supportsCompute?: boolean | (() => boolean);
   /** Whether this backend supports the fixed 4-BGL storage-buffer scene layout (`LAYOUT_FAMILY_SCENE_4BGL`). */
   readonly supportsScene4Bgl?: boolean | (() => boolean);
+  /** Prefer separate opaque programs for materials without physical layers. */
+  readonly prefersSpecializedOpaquePbr?: boolean;
+  /** The current device enabled WGSL shader-f16. */
+  readonly supportsShaderF16?: boolean;
+  /** False only for known empty scene probe and planar bindings. Unknown keeps the full path. */
+  readonly hasSceneReflectionBindings?: boolean | undefined;
   /** Whether this backend carries forward-extras bindings (`17..=21`: HZB, SSR history, SSAO mask, probes). */
   readonly supportsForwardExtras?: boolean | (() => boolean);
   /** Whether this backend carries extended-lighting bindings (`8..=13, 15`: light functions, cookies, IES, cloud shadow). */
@@ -703,8 +742,13 @@ export interface RenderKernelExecutionTarget {
   readonly rg16floatRenderable?: boolean | (() => boolean);
   readonly rgba16floatRenderable?: boolean | (() => boolean);
   readonly rgba32floatRenderable?: boolean | (() => boolean);
+  readonly supportsPrimitiveIndex?: boolean | (() => boolean);
+  /** The active native device can atomically update one packed depth and identity word. */
+  readonly supportsTextureAtomic64?: boolean;
   readonly maxColorAttachments?: number | (() => number);
   readonly maxColorAttachmentBytesPerSample?: number | (() => number);
+  deviceLimits?(): Readonly<Record<string, number>> | undefined;
+  peakMeshRetiringBytes?(): number | undefined;
   /** Whether this backend maintains a hardware-ray-traced scene TLAS (`BINDING_KIND_SCENE_TLAS`). */
   readonly supportsSceneAccel?: boolean | (() => boolean);
   /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
@@ -741,6 +785,11 @@ export interface RenderKernelExecutionTarget {
   ): Result<FrameRecorder, KernelError>;
   cull(params: KernelCullParams): Result<KernelCullSummary, KernelError>;
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError>;
+  /** Optional final display handoff. Other consumers keep synchronous receipts. */
+  enqueueFrame?(
+    recorder: FrameRecorder,
+    culls: readonly KernelCullParams[],
+  ): Result<PendingFrameSubmission, KernelError>;
   /**
    * Names GPU passes by the label id they begin with (index 0 is the unnamed pass), so a
    * frame capture shows graph pass names.

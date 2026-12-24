@@ -140,7 +140,7 @@ test('Host optimizer commit preserves live Renderer dependency bytes and HTTP im
       dependencies.some((dep) => dep.file.includes('pako')),
       'Renderer-owned dependency is present',
     );
-    const hostFile = 'packages/net/src/websocket/__tests__/connector-contract.browser.test.ts';
+    const hostFile = 'packages/input/src/__tests__/browser-edge-latch.browser.test.ts';
     host = await open('config/vitest.browser-host.config.ts', [hostFile], signal);
     await response(
       host.server,

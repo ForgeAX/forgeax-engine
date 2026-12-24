@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import test from 'node:test';
@@ -144,6 +152,83 @@ test('Source preparation restores the Engine pin without accessing unrelated pri
       assert.equal(existsSync(stale), false);
       assert.equal(existsSync(resolve(monorepo, 'packages/modeling/.git')), false);
       assert.equal(existsSync(resolve(monorepo, 'packages/modeling/package.json')), true);
+    },
+  );
+  await t.test(
+    'Actions workspace recovers pre-checkout submodule shallow.lock and index.lock while preserving active post-checkout locks',
+    () => {
+      // Simulate a shallow submodule clone whose previous cancelled job left shallow.lock & index.lock behind.
+      const shallowClone = resolve(temporary, 'shallow-actions-engine');
+      git(temporary, 'init', '-q', shallowClone);
+      git(shallowClone, 'config', 'user.name', 'CI test');
+      git(shallowClone, 'config', 'user.email', 'ci@example.invalid');
+      git(shallowClone, 'submodule', 'add', '--depth=1', `file://${source}`, 'third_party/wgpu');
+      git(shallowClone, 'submodule', 'add', '--depth=1', `file://${source}`, 'third_party/blitz');
+      git(shallowClone, 'add', '.gitmodules');
+      git(shallowClone, 'commit', '-qm', 'initial shallow pin');
+
+      const initialShallowPin = git(source, 'rev-parse', 'HEAD');
+      // Advance upstream and pin the new commit in parent without updating third_party/blitz.
+      writeFileSync(resolve(source, 'source.rs'), 'post-lock-recovery source\n');
+      git(source, 'commit', '-qam', 'advance for lock test');
+      const nextPin = git(source, 'rev-parse', 'HEAD');
+      git(shallowClone, 'update-index', '--cacheinfo', `160000,${nextPin},third_party/blitz`);
+      git(shallowClone, 'commit', '-qm', 'advance blitz pin');
+
+      const blitzGitDir = resolve(
+        shallowClone,
+        git(shallowClone, 'rev-parse', '--git-path', 'modules/third_party/blitz'),
+      );
+      const headMtimeSec = statSync(resolve(shallowClone, '.git/HEAD')).mtimeMs / 1000;
+      const shallowLock = resolve(blitzGitDir, 'shallow.lock');
+      const indexLock = resolve(blitzGitDir, 'index.lock');
+      writeFileSync(shallowLock, '');
+      writeFileSync(indexLock, '');
+      utimesSync(shallowLock, headMtimeSec - 30, headMtimeSec - 30);
+      utimesSync(indexLock, headMtimeSec - 30, headMtimeSec - 30);
+
+      // Outside GITHUB_ACTIONS, foreign/local locks are never deleted automatically.
+      const localFail = spawnSync(process.execPath, [script, 'third_party/blitz'], {
+        cwd: shallowClone,
+        env: { ...env, GITHUB_ACTIONS: 'false' },
+        encoding: 'utf8',
+      });
+      assert.notEqual(localFail.status, 0);
+      assert.equal(existsSync(shallowLock), true);
+
+      // Inside the current Actions workspace, pre-checkout locks are reaped and the new pin is fetched cleanly.
+      const actionsEnv = { ...env, GITHUB_ACTIONS: 'true', GITHUB_WORKSPACE: shallowClone };
+      const recovered = spawnSync(process.execPath, [script, 'third_party/blitz'], {
+        cwd: shallowClone,
+        env: actionsEnv,
+        encoding: 'utf8',
+      });
+      assert.equal(recovered.status, 0, recovered.stderr);
+      assert.match(recovered.stderr, /removed pre-checkout shallow\.lock path=third_party\/blitz/);
+      assert.match(recovered.stderr, /removed pre-checkout index\.lock path=third_party\/blitz/);
+      assert.equal(existsSync(shallowLock), false);
+      assert.equal(existsSync(indexLock), false);
+      assert.equal(git(shallowClone, '-C', 'third_party/blitz', 'rev-parse', 'HEAD'), nextPin);
+
+      // Active post-checkout lock (mtime strictly after checkout) is preserved rather than clobbered.
+      git(
+        shallowClone,
+        'update-index',
+        '--cacheinfo',
+        `160000,${initialShallowPin},third_party/blitz`,
+      );
+      git(shallowClone, 'commit', '-qm', 'rewind blitz pin for active lock check');
+      const activeLock = resolve(blitzGitDir, 'index.lock');
+      writeFileSync(activeLock, '');
+      const futureSec = statSync(resolve(shallowClone, '.git/index')).mtimeMs / 1000 + 120;
+      utimesSync(activeLock, futureSec, futureSec);
+      const activeRejected = spawnSync(process.execPath, [script, 'third_party/blitz'], {
+        cwd: shallowClone,
+        env: actionsEnv,
+        encoding: 'utf8',
+      });
+      assert.notEqual(activeRejected.status, 0);
+      assert.equal(existsSync(activeLock), true);
     },
   );
   assert.equal(existsSync(resolve(root, 'forgeax-engine-assets/.git')), false);

@@ -30,7 +30,7 @@ export function startupCacheSource(
   if (identity === undefined) return 'undefined';
   const { version, ...facts } = identity;
   return `(() => {
-    if (host !== undefined || !gamePage || query.has('forgeaxWorkspace') || !/^https?:$/.test(globalThis.location?.protocol ?? '')) return undefined;
+    if (host !== undefined || !gamePage || query.has('forgeaxWorkspace') || query.has('forgeaxBridgeOwner') || !/^https?:$/.test(globalThis.location?.protocol ?? '')) return undefined;
     const identity = ${JSON.stringify(facts).replaceAll('<', '\\u003c')};
     const versionLabels = ${JSON.stringify({ game: labels.game, engine: labels.engine }).replaceAll('<', '\\u003c')};
     const version = ${JSON.stringify(version)}, protocol = 'forgeax-startup-cache/1', retryKey = 'forgeax-startup-retry';
@@ -42,7 +42,11 @@ export function startupCacheSource(
     const retire = () => { complete = true; cancellation.abort(); globalThis.removeEventListener('pagehide', retire); };
     globalThis.addEventListener('pagehide', retire, { once: true });
     const withCombinedSignal = (${withCombinedSignal.toString()});
-    const withSignal = operation => withCombinedSignal([cancellation.signal, AbortSignal.timeout(10000)], operation);
+    const withSignal = operation => {
+      const timeout = new AbortController();
+      const timer = setTimeout(() => timeout.abort(Error('Startup request timed out')), 10000);
+      return Promise.resolve().then(() => withCombinedSignal([cancellation.signal, timeout.signal], operation)).finally(() => clearTimeout(timer));
+    };
     const read = (s, n) => { try { return globalThis[s]?.getItem(n); } catch { return null; } };
     const write = (s, n, v) => { try { globalThis[s]?.setItem(n, v); } catch {} };
     const remove = (s, n) => { try { globalThis[s]?.removeItem(n); } catch {} };

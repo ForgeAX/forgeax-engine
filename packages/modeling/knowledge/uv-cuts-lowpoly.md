@@ -7,11 +7,11 @@ overlapping parts, and what the checks mean. It matters before any bake
 ([baking-uv.md](baking-uv.md)) and before export. The API owners are
 [`reference/uv-bake.md`](../reference/uv-bake.md) (`uv.project`, `uv.unwrap`, `uv.pack`,
 `uv.auto`, `measureUv`), [`reference/voxels-remesh.md`](../reference/voxels-remesh.md)
-(`lowpoly`, `simplify`, `cleanup.*`, `remesh`) and [`reference/export.md`](../reference/export.md)
+(`buildLowpoly`, `simplify`, `cleanup.*`, `remesh`) and [`reference/export.md`](../reference/export.md)
 (normal modes, LODs, `lodTopologyReport`). Failure codes are in
 [`reference/validation.md`](../reference/validation.md).
 
-The complete chain (form, `uv.plan`, seam-preserving `lowpoly`, raster pack, auto cage) is in
+The complete chain (form, `uv.plan`, seam-preserving `buildLowpoly`, raster pack, auto cage) is in
 [game-asset-pipeline.md](game-asset-pipeline.md); this page explains the decisions inside it.
 
 ## Seams are a shading decision as much as a UV one
@@ -20,7 +20,7 @@ A hard (sharp) edge splits normals at export; a UV seam splits texture coordinat
 should coincide: if an edge is sharp but its uv0 is continuous, the baked normal map has to
 paint a discontinuity across a texel row, and the bake check `sharp-not-seam` reports it
 (`validate({ bake: { checks: ['sharp-not-seam'] } })`). So mark hard edges first
-(`markSharp(sel.edges.dihedral('>', 40))`) and let them be seams: `uv.unwrap({ seams: 'sharp' })`
+(`m.attributes(sel.edges.dihedral('>', 40), { sharp: true })`) and let them be seams: `uv.unwrap({ seams: 'sharp' })`
 and `uv.auto` (with `respectSharp`, default true) both do that.
 
 Further considerations for the rest of the cuts:
@@ -34,7 +34,7 @@ Further considerations for the rest of the cuts:
   edited copy reports `unpaired` and keeps its own texels). A mirrored island flips the tangent sign; export splits those corners, and the
   `tangent-seam` and `stack-conflict` bake checks tell you when the difference matters.
 - Mark a seam on a closed surface: an island with no boundary cannot be flattened and fails
-  `model-precondition` with the hint to mark one (`markSeam(selector)`).
+  `model-precondition` with the hint to mark one (`m.attributes(selector, { seam: true })`).
 
 ## Choosing a flattening method
 
@@ -84,7 +84,7 @@ while each chart stays a disk within the normal-spread limit (default 45 degrees
   panels can need a bigger budget (see the per-group `budget` in `examples/mech-gt`).
 
 Union once, then triangulate once, then unwrap and bake. Parts that merely overlap bake
-buried faces into the maps and waste texels, so combine them first with `m.lowpoly(rigid,
+buried faces into the maps and waste texels, so combine them first with `buildLowpoly(m, rigid,
 { targetFaces: <large>, quads: false })` (exact union, no reduction) and gate the result with
 `m.validate({ shells: { expected } })`: `shell-overlap` reports crossing shells (error,
 `reason: 'crossing'`) or an unexpected component count (warn, `reason: 'component-count'`).
@@ -128,9 +128,9 @@ on undersides, and keep one density across neighbouring parts of one object so s
 jump. Choose a per-group atlas resolution, then verify it with a density measurement, as the
 `texelDensity` helper in `examples/mech-gt` does.
 
-## Low-poly delivery: `lowpoly`, `simplify`, cleanup
+## Low-poly delivery: `buildLowpoly`, `simplify`, cleanup
 
-`m.lowpoly(faces?, { targetFaces, union, hardAngle, silhouette, quads, slivers, uv, tags })`
+`buildLowpoly(m, facesOrUndefined, { targetFaces, union, hardAngle, silhouette, quads, slivers, uv, tags })`
 composes union, simplification, quad pairing, optional UVs and bake-group tags into one
 game-ready shell.
 
@@ -176,8 +176,8 @@ adds `mesh/<key>/lod<n>` outputs under error budgets; sharp edges and UV seams l
 reduction. Verify without changing anything: `lodTopologyReport(lods)` returns, per LOD,
 `freeChains`, `nonManifoldEdges` and `boundarySetEqualsLod0`. A LOD passes when it has no
 non-manifold edge and its boundary set equals LOD0's designed boundary: a hole that LOD1
-opens is an error, and an opening that LOD0 designed must remain. Skinned LODs also need
-joint reduction (`reduceSkinForLod`, see [`reference/rig.md`](../reference/rig.md)).
+opens is an error, and an opening that LOD0 designed must remain. For a [skinned mesh](../reference/rig.md), compare the same
+joint poses across levels, especially at elbows and attachment points.
 
 Hard-surface bevel ribbons are the common UV trap: they are long, curved quad strips.
 Cutting them at sharp edges (via `uv.auto` or `seams: 'sharp'`) and flattening with `rectify`
@@ -191,8 +191,8 @@ import { model, sel } from '@forgeax/engine-modeling';
 // tire: a revolved section; first a box projection (overlapping "before" state)
 tire.uv.project({ mode: 'box', scale: 2 });
 // two opposite radial seams and the sidewall boundaries
-tire.markSeam(radialLine(1).or(radialLine(-1)));
-tire.markSeam(lowerWall.boundary().or(upperWall.boundary()));
+tire.attributes(radialLine(1).or(radialLine(-1)), { seam: true });
+tire.attributes(lowerWall.boundary().or(upperWall.boundary()), { seam: true });
 tire.uv.unwrap({ method: 'lscm' });                    // grooved/pocketed strips warn
 tire.uv.unwrap({ method: 'lscm', seams: 'sharp' });    // ribs and pockets become islands
 tire.uv.pack({ resolution: 1024, padding: 8 });

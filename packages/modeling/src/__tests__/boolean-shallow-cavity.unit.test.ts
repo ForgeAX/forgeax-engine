@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 function box(size: number, center: [number, number, number] = [0, 0, 0]): Model {
@@ -23,8 +24,8 @@ describe('boolean at a shallow angle between two faces', () => {
       it(`closes ${operation} of a cube and a copy rotated by ${deg} deg`, () => {
         const m = box(1);
         const tool = box(1, [0.5, 0, 0]);
-        tool.rotate(sel.all(), 'z', deg, [0.5, 0, 0]);
-        const r = m[operation](tool, { onPartial: 'error' });
+        tool.transform(sel.all(), rotateMatrix('z', deg, [0.5, 0, 0]), { pivot: [0.5, 0, 0] });
+        const r = m.boolean(operation, tool, { onPartial: 'error' });
         expect(r.status, r.error?.message).toBe('ok');
         const v = m.validate();
         expect(v.closed).toBe(true);
@@ -38,8 +39,8 @@ describe('boolean at a shallow angle between two faces', () => {
   it('keeps a clearly separate corner on its own side of a plane that cuts far from it', () => {
     const m = box(1);
     const tool = box(1, [0.5, 0, 0]);
-    tool.rotate(sel.all(), 'y', -0.05, [0.5, 0, 0]);
-    const r = m.difference(tool, { onPartial: 'error' });
+    tool.transform(sel.all(), rotateMatrix('y', -0.05, [0.5, 0, 0]), { pivot: [0.5, 0, 0] });
+    const r = m.boolean('difference', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().closed).toBe(true);
   });
@@ -47,8 +48,8 @@ describe('boolean at a shallow angle between two faces', () => {
   it('treats a rotation below the tolerance as no rotation', () => {
     const m = box(1);
     const tool = box(1, [0.5, 0, 0]);
-    tool.rotate(sel.all(), 'z', 1e-6, [0.5, 0, 0]);
-    const r = m.difference(tool, { onPartial: 'error' });
+    tool.transform(sel.all(), rotateMatrix('z', 1e-6, [0.5, 0, 0]), { pivot: [0.5, 0, 0] });
+    const r = m.boolean('difference', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(0.5, 6);
   });
@@ -57,14 +58,14 @@ describe('boolean at a shallow angle between two faces', () => {
 describe('boolean with a hollow tool', () => {
   it('a cube inside the cavity minus the hollow body is the cavity cube', () => {
     const m = box(0.8);
-    const r = m.difference(hollow(1, 0.5));
+    const r = m.boolean('difference', hollow(1, 0.5));
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(0.125, 6);
   });
 
   it('a cube across the wall united with the hollow body keeps the wall and the stub', () => {
     const m = box(0.3, [0.5, 0, 0]);
-    const r = m.union(hollow(1, 0.5), { onPartial: 'error' });
+    const r = m.boolean('union', hollow(1, 0.5), { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     const v = m.validate();
     expect(v.closed).toBe(true);
@@ -73,14 +74,14 @@ describe('boolean with a hollow tool', () => {
 
   it('intersection with the hollow body is the wall part of the cube', () => {
     const m = box(0.8);
-    const r = m.intersection(hollow(1, 0.5), { onPartial: 'error' });
+    const r = m.boolean('intersection', hollow(1, 0.5), { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(0.512 - 0.125, 6);
   });
 
   it('an island inside the cavity is a solid of its own, not part of the wall', () => {
     const m = box(0.8);
-    const r = m.difference(hollow(1, 0.5, 0.2), { onPartial: 'error' });
+    const r = m.boolean('difference', hollow(1, 0.5, 0.2), { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(0.125 - 0.008, 6);
   });
@@ -89,9 +90,9 @@ describe('boolean with a hollow tool', () => {
     const m = box(3, [0.5, 0, 0]);
     const tool = hollow(1, 0.5);
     const other = hollow(1, 0.5);
-    other.translate(sel.all(), [1.2, 0, 0]);
-    tool.union(other);
-    const r = m.difference(tool, { onPartial: 'error' });
+    other.transform(sel.all(), [1, 0, 0, 1.2, 0, 1, 0, 0, 0, 0, 1, 0]);
+    tool.boolean('union', other);
+    const r = m.boolean('difference', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(27 - 2 * 0.875, 6);
   });
@@ -99,15 +100,15 @@ describe('boolean with a hollow tool', () => {
   it('a hollow tool whose wall overlaps a hollow target removes only the shared wall', () => {
     const m = hollow(2, 1.5);
     const tool = hollow(1, 0.5);
-    tool.translate(sel.all(), [0.9, 0, 0]);
-    const r = m.difference(tool, { onPartial: 'error' });
+    tool.transform(sel.all(), [1, 0, 0, 0.9, 0, 1, 0, 0, 0, 0, 1, 0]);
+    const r = m.boolean('difference', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(8 - 3.375 - 0.1875, 6);
   });
 
   it('a target larger than the hollow tool keeps everything outside the tool', () => {
     const m = box(3);
-    const r = m.difference(hollow(1, 0.5), { onPartial: 'error' });
+    const r = m.boolean('difference', hollow(1, 0.5), { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(27 - 0.875, 6);
   });
@@ -115,8 +116,8 @@ describe('boolean with a hollow tool', () => {
   it('a hollow body inside the cavity of another gives each cavity to its own shell', () => {
     const m = box(3);
     const tool = hollow(2, 1.5);
-    tool.union(hollow(1, 0.5));
-    const r = m.difference(tool, { onPartial: 'error' });
+    tool.boolean('union', hollow(1, 0.5));
+    const r = m.boolean('difference', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(27 - 4.625 - 0.875, 6);
   });
@@ -127,7 +128,7 @@ describe('boolean with a hollow tool', () => {
     const tool = box(1);
     tool.box({ size: [0.5, 0.5, 0.5], center: [1.4, 0, 0], tag: 'inner' });
     tool.flip(sel.tag('inner'));
-    const r = m.intersection(tool, { onPartial: 'error' });
+    const r = m.boolean('intersection', tool, { onPartial: 'error' });
     expect(r.status).toBe('failed');
     expect(r.error?.detail).toMatchObject({ fault: 'orphan' });
   });
@@ -137,7 +138,7 @@ describe('boolean with a hollow tool', () => {
     const tool = box(1);
     tool.box({ size: [0.5, 0.5, 0.5], center: [0.25, 0, 0], tag: 'inner' });
     tool.flip(sel.tag('inner'));
-    const r = m.difference(tool, { onPartial: 'error' });
+    const r = m.boolean('difference', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
   });
 
@@ -161,9 +162,9 @@ describe('boolean with a hollow tool', () => {
         const m = box(1.5);
         const tool = box(2);
         tool.box({ size: [Math.SQRT2, Math.SQRT2, Math.SQRT2], tag: 'inner' });
-        tool.rotate(sel.tag('inner'), 'z', 45, [0, 0, 0]);
+        tool.transform(sel.tag('inner'), rotateMatrix('z', 45, [0, 0, 0]), { pivot: [0, 0, 0] });
         tool.flip(sel.tag('inner'));
-        const r = m[operation](tool, { onPartial: 'error' });
+        const r = m.boolean(operation, tool, { onPartial: 'error' });
         expect(r.status, operation).toBe('failed');
         expect(r.error?.code).toBe('model-precondition');
         expect(r.error?.detail).toMatchObject({ fault: 'touching' });
@@ -176,7 +177,7 @@ describe('boolean with a hollow tool', () => {
         const tool = box(2);
         tool.box({ size: [1, 1, 1], center: [0.5, -0.5, -0.5], tag: 'inner' });
         tool.flip(sel.tag('inner'));
-        const r = m[operation](tool, { onPartial: 'error' });
+        const r = m.boolean(operation, tool, { onPartial: 'error' });
         expect(r.status, operation).toBe('failed');
         expect(r.error?.detail).toMatchObject({ fault: 'touching' });
       });
@@ -185,7 +186,9 @@ describe('boolean with a hollow tool', () => {
     it('a duplicate cavity is not a shell/cavity decision and keeps its partial-result failure', () => {
       const m = model();
       m.box({ size: [1.2, 0.7, 0.9], center: [0.3, 0.1, 0] });
-      const r = m.difference(twoCavities(2, [0, 0, 0], [0, 0, 0], 1), { onPartial: 'error' });
+      const r = m.boolean('difference', twoCavities(2, [0, 0, 0], [0, 0, 0], 1), {
+        onPartial: 'error',
+      });
       expect(r.status).toBe('failed');
       expect(r.error?.code).toBe('model-partial');
     });
@@ -196,7 +199,7 @@ describe('boolean with a hollow tool', () => {
       tool.box({ size: [1, 1, 0.6], center: [0, 0, -0.2] });
       tool.box({ size: [0.5, 0.5, 0.2], center: [0, 0, -0.2], tag: 'deep' });
       tool.flip(sel.tag('deep'));
-      const r = m.difference(tool, { onPartial: 'error' });
+      const r = m.boolean('difference', tool, { onPartial: 'error' });
       expect(r.status).toBe('failed');
       expect(r.error?.detail).toMatchObject({ fault: 'nested' });
     });
@@ -208,7 +211,7 @@ describe('boolean with a hollow tool', () => {
       tool.box({ size: [1, 1, 1] });
       tool.box({ size: [0.5, 0.5, 0.5], tag: 'deep' });
       tool.flip(sel.tag('deep'));
-      const r = m.difference(tool, { onPartial: 'error' });
+      const r = m.boolean('difference', tool, { onPartial: 'error' });
       expect(r.status).toBe('failed');
       expect(r.error?.detail).toMatchObject({ fault: 'touching' });
     });
@@ -225,7 +228,7 @@ describe('boolean with a hollow tool', () => {
       tool.box({ size: [0.8, 0.8, 0.8], center: [cx, 0, 0], tag });
       tool.flip(sel.tag(tag));
     }
-    const r = m.intersection(tool, { onPartial: 'error' });
+    const r = m.boolean('intersection', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(0.872, 6);
   });
@@ -249,7 +252,7 @@ describe('boolean with a hollow tool', () => {
           [0, 0.8, -0.3],
         ],
       ]);
-      const r = m.union(tool, { onPartial: 'error' });
+      const r = m.boolean('union', tool, { onPartial: 'error' });
       expect(r.status).toBe('failed');
       expect(r.error?.code).toBe('model-precondition');
       expect(r.error?.detail).toMatchObject({ fault: 'crossing' });
@@ -270,7 +273,7 @@ describe('boolean with a hollow tool', () => {
       for (const operation of ['union', 'difference', 'intersection'] as const) {
         const m = model();
         m.box({ size: [0.8, 0.8, 0.4], center: [-0.3, -0.9, -0.9] });
-        const r = m[operation](tool, { onPartial: 'error' });
+        const r = m.boolean(operation, tool, { onPartial: 'error' });
         expect(r.status, operation).toBe('failed');
         expect(r.error?.detail, operation).toMatchObject({ fault: 'crossing' });
       }
@@ -285,7 +288,7 @@ describe('boolean with a hollow tool', () => {
           [0, 0.2, -0.3],
         ],
       ]);
-      const r = m.union(tool, { onPartial: 'error' });
+      const r = m.boolean('union', tool, { onPartial: 'error' });
       expect(r.status, r.error?.message).toBe('ok');
     });
   });
@@ -293,7 +296,7 @@ describe('boolean with a hollow tool', () => {
   it('a union of a hollow target with a hollow tool keeps the target void inside a tool cavity (M-5)', () => {
     const m = hollow(1.6, 0.5);
     const tool = hollow(2, 1);
-    const r = m.union(tool, { onPartial: 'error' });
+    const r = m.boolean('union', tool, { onPartial: 'error' });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().volume).toBeCloseTo(7.875, 6);
   });
@@ -309,9 +312,9 @@ describe('boolean with a hollow tool', () => {
     }
     const cut = box(1);
     const kept = box(1);
-    expect(cut.difference(tool, { onPartial: 'error' }).status).toBe('ok');
+    expect(cut.boolean('difference', tool, { onPartial: 'error' }).status).toBe('ok');
     expect(cut.validate().volume).toBeCloseTo(0.576, 6);
-    expect(kept.intersection(tool, { onPartial: 'error' }).status).toBe('ok');
+    expect(kept.boolean('intersection', tool, { onPartial: 'error' }).status).toBe('ok');
     expect(kept.validate().volume).toBeCloseTo(0.424, 6);
   });
 });

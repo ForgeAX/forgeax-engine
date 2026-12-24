@@ -1,17 +1,10 @@
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
-import {
-  Camera,
-  createRenderPublisher,
-  Materials,
-  MeshFilter,
-  MeshRenderer,
-  perspective,
-  renderPublicationTransfers,
-} from '@forgeax/engine-render';
+import { Camera, Materials, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import { worldRenderResources } from '../../../render/src/publication/resource-scope';
+import { worldRenderResources } from '../../../render/src/resource-scope';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 function value<T>(

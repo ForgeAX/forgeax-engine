@@ -35,8 +35,6 @@ function engineShaderGroups(eng: EngineShaderInputs) {
       eng.depthOfField,
       eng.depthOfFieldMsaa,
       eng.shadowCaster,
-      eng.sprite,
-      eng.spriteLit,
       eng.msdfText,
       eng.iblEquirectToCube,
       eng.iblPrefilter,

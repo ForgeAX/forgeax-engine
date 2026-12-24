@@ -33,7 +33,7 @@ function textureResource(
 
 function tape(bootstrap: readonly BootstrapResource[]): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
     bootstrap,
     events: [],
     blobs: [],

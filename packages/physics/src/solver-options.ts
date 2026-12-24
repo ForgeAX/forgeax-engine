@@ -1,6 +1,6 @@
 import { PhysicsError } from '@forgeax/engine-types';
 
-/** Startup configuration shared by the 2D and 3D physics plugins. */
+/** Startup configuration for 3D physics plugins. */
 export interface PhysicsOptions {
   /** Global solver iterations per fixed step. Integer [1,32]; defaults to 4. */
   readonly solverIterations?: number;
@@ -61,4 +61,61 @@ export function validateSolverIterations(value = 4): number {
       'set physics plugin solverIterations to an integer in [1,32], or omit it for 4',
     );
   return value;
+}
+
+const LEGACY_2D_STRING_VALUES = new Set(['2d', 'rapier2d', 'rapier-2d', 'dim2']);
+
+/**
+ * Reject legacy 2D physics configuration values explicitly so they are never silently
+ * interpreted as 3D physics (D45).
+ */
+export function assertNoLegacy2DPhysicsConfig(config: unknown): void {
+  if (config === undefined || config === null) return;
+  if (typeof config === 'string') {
+    if (LEGACY_2D_STRING_VALUES.has(config.toLowerCase())) {
+      throw PhysicsError.fromDetail(
+        'a 3D physics configuration (2D physics is retired)',
+        { code: 'invalid-body-config', field: 'physics', value: config },
+        '2D physics (rapier2d / World2D) was retired in Engine v5; migrate to 3D physics or remove the 2D configuration.',
+      );
+    }
+    return;
+  }
+  if (typeof config !== 'object') return;
+  const record = config as Record<string, unknown>;
+  for (const key of ['dim', 'dimension', 'mode', 'backend', 'physics'] as const) {
+    if (!(key in record)) continue;
+    const raw = record[key];
+    if (raw === 2 || (typeof raw === 'string' && LEGACY_2D_STRING_VALUES.has(raw.toLowerCase()))) {
+      throw PhysicsError.fromDetail(
+        'a 3D physics configuration (2D physics is retired)',
+        { code: 'invalid-body-config', field: key, value: raw },
+        '2D physics (rapier2d / World2D) was retired in Engine v5; migrate to 3D physics or remove the 2D configuration.',
+      );
+    }
+  }
+  if ('gravity' in record && record.gravity !== undefined) {
+    const g = record.gravity;
+    if (Array.isArray(g) && g.length === 2) {
+      throw PhysicsError.fromDetail(
+        'a 3D gravity vector [x, y, z] (2D gravity is retired)',
+        { code: 'invalid-body-config', field: 'gravity', value: g },
+        '2D physics was retired in Engine v5; provide a 3-component [x, y, z] gravity vector for 3D physics.',
+      );
+    }
+    if (
+      typeof g === 'object' &&
+      g !== null &&
+      !Array.isArray(g) &&
+      'x' in g &&
+      'y' in g &&
+      !('z' in g)
+    ) {
+      throw PhysicsError.fromDetail(
+        'a 3D gravity vector { x, y, z } (2D gravity is retired)',
+        { code: 'invalid-body-config', field: 'gravity', value: g },
+        '2D physics was retired in Engine v5; provide a 3D { x, y, z } gravity vector.',
+      );
+    }
+  }
 }

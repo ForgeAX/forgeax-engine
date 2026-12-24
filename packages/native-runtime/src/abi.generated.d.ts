@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x4d4a8effa05d276a
+// ABI_HASH: 0xdf21935e1a283569
 
 export interface ForgeaxNativeCAbiHost {
   readonly abiVersion: number;
@@ -36,6 +36,11 @@ export interface ForgeaxNativeCAbiHost {
     vertexBytes: Uint8Array,
     indexBytes: Uint8Array,
   ) => number;
+  readonly kernelSetMeshExternalVertexBuffer?: (
+    kernel: bigint,
+    id: number,
+    bufferId: number,
+  ) => void;
   readonly kernelUpdateMeshVertices?: (kernel: bigint, id: number, bytes: Uint8Array) => void;
   readonly kernelUpdateMeshIndices?: (
     kernel: bigint,
@@ -122,6 +127,16 @@ export interface ForgeaxNativeCAbiHost {
     cmdBytes: Uint8Array,
     uniformBytes: Uint8Array,
   ) => string;
+  readonly kernelEnqueueFrame?: (
+    kernel: bigint,
+    frameId: bigint,
+    width: number,
+    height: number,
+    cullsBytes: Uint8Array,
+    cmdBytes: Uint8Array,
+    uniformBytes: Uint8Array,
+  ) => void;
+  readonly kernelFinishFrameJson?: (kernel: bigint, wait: boolean) => string;
   readonly kernelSubmitPipelinedFrameAsync?: (
     kernel: bigint,
     frameId: bigint,
@@ -139,6 +154,8 @@ export interface ForgeaxNativeCAbiHost {
     offset: number,
     size: number,
   ) => Uint8Array;
+  readonly kernelBeginReadBuffer?: (kernel: bigint, bufId: number, size: number) => number;
+  readonly kernelPollReadBuffer?: (kernel: bigint, ticketId: number) => Uint8Array;
   readonly kernelReadbackTicket?: (kernel: bigint, ticketId: number) => Uint8Array;
   readonly kernelFlush?: (kernel: bigint) => void;
   readonly kernelTrimPoolTextures?: (kernel: bigint) => bigint;
@@ -284,4 +301,5 @@ export interface ForgeaxNativeCAbiHost {
   readonly physicsSnapshot: (world: bigint) => Uint8Array;
   readonly physicsRestore: (world: bigint, bytes: Uint8Array) => boolean;
   readonly physicsCapabilitiesJson: (world: bigint) => string;
+  readonly nagaCallJson: (requestJson: string) => string;
 }

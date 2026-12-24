@@ -1,56 +1,184 @@
-export * from './advanced-simulation.js';
-export * from './asset-decoder.js';
-export * from './async-buoyancy.js';
+export { waterAssetDecoderContributions } from './asset-decoder.js';
 export * from './body-geometry.js';
-export * from './body-spline.js';
-export * from './buoyancy.js';
 export {
-  createWaterCapabilityReport,
-  type WaterCapabilityReport,
-  type WaterCapabilityRequest,
-  type WaterCapabilitySelection,
-  type WaterCapabilityStatus,
-  type WaterConfiguration,
-  type WaterDeviceFacts,
-  type WaterQuality,
-  type WaterRendererFacts,
-  type WaterSubfeature,
-} from './capability-report.js';
-export * from './contracts.js';
-export * from './fluid-simulation.js';
-export * from './foam-input.js';
-export * from './material-family.js';
+  flattenSplineSegments,
+  interpolateWaterSplineRotation,
+  resolveWaterSplinePoints,
+  sampleSplineSegments,
+  type WaterSplineInterpolationMode,
+  type WaterSplinePoint,
+} from './body-spline.js';
+export {
+  computeWaterPontoonCoefficients,
+  rotateWaterVector,
+  sphericalCapVolumeM3,
+  stepWaterBuoyancy,
+  WATER_BUOYANCY_DEFAULTS,
+  type WaterBuoyancyCandidateTrace,
+  WaterBuoyancyCoefficientCache,
+  type WaterBuoyancyError,
+  type WaterBuoyancyErrorDetail,
+  type WaterBuoyancyFailure,
+  type WaterBuoyancyForceEvent,
+  type WaterBuoyancySettings,
+  type WaterBuoyancyStep,
+  type WaterPontoon,
+  type WaterPontoonCoefficientDiagnostic,
+  type WaterPontoonCoefficientPoint,
+  type WaterPontoonCoefficients,
+  type WaterPontoonTrace,
+  type WaterSplashWakeEvent,
+  waterPontoonContact,
+  waterWorldInertiaTorque,
+} from './buoyancy.js';
+export {
+  MAX_WATER_MESH_TREE_NODES,
+  snapshotWaterBakedQueryGrid,
+  type Vec2,
+  type Vec3,
+  WATER_BUOYANCY_RESOURCE,
+  WATER_MISSING_MATERIAL_ABI,
+  WATER_SYSTEM_RESOURCE,
+  WATER_VISUAL_CONTACTS_RESOURCE,
+  type WaterAsset,
+  type WaterBakedQueryGrid,
+  type WaterBakedQueryPublication,
+  type WaterBakedQuerySource,
+  type WaterBodyAsset,
+  type WaterBodySnapshot,
+  type WaterBodySourceAsset,
+  type WaterBodyType,
+  type WaterBuoyancyState,
+  type WaterDependencyLoadFailure,
+  type WaterDependencySnapshot,
+  type WaterError,
+  type WaterErrorCode,
+  type WaterExclusionVolumeSnapshot,
+  type WaterMaterialSlotName,
+  type WaterMaterialSlotStatus,
+  type WaterQueryField,
+  WaterQueryFlags,
+  type WaterQueryFlagsValue,
+  type WaterQueryInput,
+  type WaterQueryResult,
+  type WaterQuerySource,
+  type WaterSimulationRecipeAsset,
+  type WaterSimulationRecipeSourceAsset,
+  type WaterTerrainQuerySample,
+  type WaterVisualContact,
+  type WaterVisualContactState,
+  type WaterWaveQueryInfo,
+  type WaterWaveSetAsset,
+  type WaterWaveSetSourceAsset,
+  type WaterWaveSource,
+  type WaterZoneAsset,
+  type WaterZoneBinding,
+  type WaterZoneGroundQuerySnapshot,
+  type WaterZoneGroundSnapshot,
+  type WaterZoneSourceAsset,
+  type WaterZoneTerrainProviderInput,
+} from './contracts.js';
+export {
+  prepareWaterFluidFrame,
+  validWaterFluidConfiguration,
+  type WaterFluidActiveImpulse,
+  type WaterFluidDrawImpulse,
+  type WaterFluidError,
+  type WaterFluidErrorCode,
+  type WaterFluidFrame,
+  type WaterFluidImpulse,
+  type WaterFluidInstanceInput,
+  type WaterFluidQueuedImpulse,
+  type WaterFluidRecipe,
+  type WaterFluidRuntimeState,
+  WaterFluidSimulationSystem,
+  type WaterFluidStep,
+} from './fluid-simulation.js';
+export {
+  buildWaterMaterialFamily,
+  WATER_MATERIAL_FAMILY_KEYS,
+  WATER_SURFACE_PARAMETERS,
+  WATER_UNDERWATER_PARAMETERS,
+  type WaterMaterialFamily,
+  type WaterMaterialFamilyKey,
+  type WaterMaterialFamilyOptions,
+  type WaterMaterialFamilySlots,
+  waterMaterialFamilySlots,
+} from './material-family.js';
 export { waterInfoZoneTransformSupported } from './mesh-transforms.js';
-export * from './ocean-patch.js';
-export * from './pack-cook.js';
-export * from './physics-candidate.js';
+export {
+  buildWaterPackOutputs,
+  type WaterBodyInput,
+  type WaterPackCookOptions,
+  type WaterPackSourceEntry,
+  type WaterSplinePointInput,
+  type WaterWaveSetInput,
+  type WaterZoneInput,
+} from './pack-cook.js';
+export { buildWaterPhysicsCandidateInput, waterBodyQueryPrismParts } from './physics-candidate.js';
 export {
   queryWaterBodySnapshot,
   type WaterQueryBodySnapshot,
   waterQueryNeedsTerrain,
   waterSplineSample,
 } from './query.js';
-export * from './query-residual.js';
-export * from './resource-budget.js';
-export * from './river-bake.js';
-export * from './runtime-resources.js';
-export * from './surface-source.js';
-export * from './system.js';
-export * from './validate.js';
+export {
+  decodeWaterRiverBake,
+  encodeWaterRiverBakeTexture,
+  type WaterRiverBakeFormat,
+  type WaterRiverBakeGridSpec,
+  type WaterRiverBakeLoadedTexture,
+  type WaterRiverBakeLoadedTextures,
+} from './river-bake.js';
+export {
+  type WaterDependencyResolver,
+  type WaterMaterialReferenceResolver,
+  type WaterMaterialResolution,
+  WaterSystem,
+  type WaterTerrainQueryResolver,
+  type WaterZoneEnumerator,
+  type WaterZoneMeshPublication,
+  type WaterZoneResolver,
+  type WaterZoneSnapshot,
+} from './system.js';
+export {
+  cookWaterAsset,
+  SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS,
+  SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
+  SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
+  type SimpleGerstnerWaveGeneratorConfig,
+  validateWaterAsset,
+  validateWaterRuntimeAsset,
+  validateWaterRuntimeBody,
+  type WaterWaveGenerator,
+  type WaterWaveGeneratorInput,
+  waterQueryVolume,
+} from './validate.js';
 export {
   selectWaterView,
-  WATER_DEFAULT_UNDERWATER_TRACE_FILTER_MASK,
   type WaterIntersection,
-  type WaterViewCandidate,
   type WaterViewError,
   type WaterViewInput,
-  type WaterViewRejection,
   type WaterViewSelectionInput,
   type WaterViewState,
 } from './view-state.js';
-export * from './visual-contact.js';
 export * from './water-info.js';
-export * from './water-mesh.js';
+export {
+  buildWaterMeshView,
+  WATER_MESH_INSTANCE_LAYOUT_HASH,
+  type WaterMeshBodyInput,
+  type WaterMeshBucket,
+  type WaterMeshBuildInput,
+  type WaterMeshFrustumPlane,
+  type WaterMeshOwnerDraw,
+  type WaterMeshPolygon,
+  type WaterMeshTileInstance,
+  WaterMeshViewBuilder,
+  type WaterMeshViewInput,
+  type WaterMeshViewReceipt,
+  waterMeshFlatFarBoundaryMask,
+  waterMeshGridTemplate,
+} from './water-mesh.js';
 export {
   buildWaterWaveUploadBody,
   buildWaterWaveUploadPlan,
@@ -61,7 +189,6 @@ export {
   evaluateGerstnerWavesCpuSimple,
   evaluateGerstnerWavesGpuForward,
   type GerstnerEvaluation,
-  isWaterBakedSourceAvailable,
   WATER_BAKED_DESCRIPTOR_STRIDE_BYTES,
   WATER_BODY_DATA_STRIDE_BYTES,
   WATER_GERSTNER_WAVE_STRIDE_BYTES,
@@ -80,4 +207,9 @@ export {
   waterBodyWaveOriginXZ,
   waterWaveDepthAttenuation,
 } from './waves.js';
-export * from './zone-view-window.js';
+export {
+  createWaterZoneViewWindow,
+  WATER_LOCAL_TESSELLATION_EXTENT_M,
+  WATER_LOCAL_TESSELLATION_UPDATE_MARGIN_M,
+  type WaterZoneViewWindow,
+} from './zone-view-window.js';

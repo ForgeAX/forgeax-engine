@@ -1,5 +1,5 @@
 #define_import_path forgeax_view::fog
-#import forgeax_view::common::{View, view_atmosphere_aerial_enabled, view_atmosphere_fast_ap, view_atmosphere_affects_height_fog}
+#import forgeax_view::common::{View, view_atmosphere_aerial_enabled, view_atmosphere_affects_height_fog}
 #import forgeax_view::atmosphere::{view_atmosphere, view_solar_transmittance, view_distant_sky_light}
 
 struct FogViewParams {
@@ -56,7 +56,7 @@ fn mirror_fog_origin(v: View, worldPos: vec3<f32>) -> vec3<f32> {
   let eye = dot(plane, vec4<f32>(v.cameraPos, 1.0));
   let surface = dot(plane, vec4<f32>(worldPos, 1.0));
   // The mirrored eye lies behind the plane (eye < 0) and a drawn surface in front.
-  let t = clamp(eye / min(eye - surface, -1e-20), 0.0, 1.0);
+  let t = saturate(eye / min(eye - surface, -1e-20));
   return mix(v.cameraPos, worldPos, t);
 }
 
@@ -73,6 +73,12 @@ fn height_fog_with_source(v: View, worldPos: vec3<f32>, source:vec3<f32>) -> Fog
     origin = worldPos - forward * dot(worldPos - v.cameraPos, forward);
   } else if view_fog_starts_at_mirror(v) {
     origin = mirror_fog_origin(v, worldPos);
+  }
+  if v.fogSky.z < 0.0 {
+    let plane = -v.fogSky.z;
+    let depth = select((v.worldViewProj * vec4<f32>(worldPos, 1.0)).w, length(worldPos - origin), v.temporalProjection.z > 0.5);
+    if depth <= plane { return FogSample(vec3<f32>(0.0), 1.0); }
+    origin += (worldPos - origin) * (plane / depth);
   }
   let delta = worldPos - origin;
   let distance = length(delta);
@@ -94,10 +100,8 @@ fn height_fog(v:View, worldPos:vec3<f32>)->FogSample {
     // A fixed source preserves the analytic height integral. Ground solar
     // extinction is sampled once, independent of the segment midpoint.
     source+=view_distant_sky_light(v);
-    if !view_atmosphere_fast_ap(v) {
-      let ground=v.atmosphere.originRadius.xyz*1000.0+vec3<f32>(0.0,1.0,0.0);
-      source+=view_solar_transmittance(v,ground)*v.lightColor/(4.0*3.14159265359);
-    }
+    let ground=v.atmosphere.originRadius.xyz*1000.0+vec3<f32>(0.0,1.0,0.0);
+    source+=view_solar_transmittance(v,ground)*v.lightColor/(4.0*3.14159265359);
   }
   // Godot 4.6.2 analytic sun scatter: renderer_rd scene_forward_clustered.glsl L1044-1053.
   let towards=worldPos-v.cameraPos;let ray=towards/max(length(towards),0.00001);

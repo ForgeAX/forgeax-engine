@@ -12,12 +12,9 @@ import {
 import { summarizeGpuPassTimingIntervals } from '@forgeax/engine-render/internal';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import {
-  type BarrelRendererFixture,
-  createBarrelRendererFixture,
-} from './barrel-distortion-gpu-fixture';
 import { startGeneratedLodServer } from './generated-lod.server';
 import { testAssets } from './helpers/runtime-assets';
+import { createGpuRendererFixture, type GpuRendererFixture } from './post-process-gpu-fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const quantile = (values: number[], q: number) =>
@@ -26,9 +23,9 @@ it.skipIf(process.env.MESH_LOD_PERF !== '1')(
   'measures native GPU/CPU ABBA cost of generated LODs without a recorder',
   async () => {
     const server = await startGeneratedLodServer();
-    let fixture: BarrelRendererFixture | undefined;
+    let fixture: GpuRendererFixture | undefined;
     try {
-      fixture = await createBarrelRendererFixture({ width: 128, height: 128, gpuPassTiming: {} });
+      fixture = await createGpuRendererFixture({ width: 128, height: 128, gpuPassTiming: {} });
       const { renderer, assets } = fixture;
       assets.configurePackIndex(server.url);
       const meshes = await Promise.all(

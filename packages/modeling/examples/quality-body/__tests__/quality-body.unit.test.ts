@@ -1,4 +1,5 @@
-import { curveFairness, isoparm, model, type NurbsSurface, nurbs, sel } from '@forgeax/engine-modeling';
+import { curveFairness, isoparm, type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
+import { model, sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { BODY, buildRight, buildWrong, fittedPanels, fittedSingle, trace } from '../body';
 import { buildFromLayout } from '../layout';
@@ -12,7 +13,16 @@ import { foldTest, roughness } from '../views';
  * interpolated fails them, and its curvature ripples.
  */
 describe('C-114 surface quality, right way vs wrong way', () => {
-  const options = { surfaceQuality: true, edgeFlow: { tolerance: BODY.shoulderBlend } } as const;
+  const options = {
+    surfaceQuality: {
+      maxNet: [8, 6] as const,
+      fairness: { maxInflections: 0, spike: 0.5, maxRateRatio: 15 },
+    },
+    edgeFlow: {
+      tolerance: BODY.shoulderBlend,
+      coverage: 0.98,
+    },
+  } as const;
 
   it('right: fair lines, sparse nets, G2 blends, isoparm quads on the feature lines', { timeout: 30_000 }, () => {
     const m = buildRight();
@@ -59,7 +69,10 @@ describe('C-114 surface quality, right way vs wrong way', () => {
     const wrong = buildWrong();
     expect(wrong.poisoned).toBeUndefined();
     const checks = wrong
-      .validate(options)
+      .validate({
+        ...options,
+        edgeFlow: { ...options.edgeFlow, maxAspect: 4 },
+      })
       .issues.filter((i) => i.code === 'surface-quality' || i.code === 'edge-flow')
       .map((i) => i.detail.check);
     expect(checks).toContain('surface-density');

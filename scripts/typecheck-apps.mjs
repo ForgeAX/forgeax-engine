@@ -36,11 +36,7 @@ const CORE_NON_BEVY_TYPECHECK_APPS = [
   './apps/hello/physics',
   './apps/hello/audio',
   './apps/hello/multithreaded-execution',
-  './apps/learn-render/5.advanced-lighting/3.3.csm',
-  './apps/learn-render/5.advanced-lighting/8.deferred-shading',
-  './apps/learn-render/6.pbr/4.transmission-refraction',
-  './apps/showcase/tide-gate-09',
-  './apps/water/water-mesh',
+  './apps/water/*',
 ];
 
 const filterArgs = coreSubset

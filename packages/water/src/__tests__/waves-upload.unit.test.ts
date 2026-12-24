@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildWaterWaveUploadPlan,
+  cookGerstnerWaveSet,
   WATER_BODY_DATA_STRIDE_BYTES,
+  WATER_GERSTNER_WAVE_STRIDE_BYTES,
   WATER_WAVE_LWC_TILE_LENGTH_M,
   type WaterWaveUploadBody,
 } from '../waves.js';
@@ -30,7 +32,7 @@ const body: WaterWaveUploadBody = {
   meshEdgeOverlayEnabled: false,
 };
 
-describe('Water Body dynamic bounds upload', () => {
+describe('Water Body wave & dynamic bounds upload', () => {
   it('appends source bounds after the existing fields and leaves an unbound row disabled', () => {
     const bounds = [13, -9, 32, 48] as const;
     const plan = buildWaterWaveUploadPlan([
@@ -49,6 +51,42 @@ describe('Water Body dynamic bounds upload', () => {
     expect(plan.bodyBuffer.slice(240, 256)).toEqual(new Uint8Array(16));
   });
 
+  it('deduplicates shared Gerstner WaveSet ranges across multiple bodies', () => {
+    const cooked = cookGerstnerWaveSet({
+      kind: 'water-wave-set',
+      sourceMode: 'predefined',
+      inputDigest: 'waves-1',
+      depthMaskM: 8,
+      maxWaveHeightM: 1.5,
+      timeSource: 'scene-clock',
+      waves: [
+        { directionXZ: [1, 0], wavelengthM: 16, amplitudeM: 0.75, steepness: 0.4 },
+        { directionXZ: [0, 1], wavelengthM: 8, amplitudeM: 0.5, steepness: 0.3 },
+      ],
+    }).unwrap();
+    const plan = buildWaterWaveUploadPlan([
+      {
+        ...body,
+        bodyGuid: 'body-a',
+        waveSetGuid: 'ws-shared',
+        waveSet: cooked,
+        supportsWaves: true,
+      },
+      {
+        ...body,
+        bodyGuid: 'body-b',
+        waveSetGuid: 'ws-shared',
+        waveSet: cooked,
+        supportsWaves: true,
+      },
+    ]).unwrap();
+    expect(plan.waves).toHaveLength(2);
+    expect(plan.waveBuffer.byteLength).toBe(2 * WATER_GERSTNER_WAVE_STRIDE_BYTES);
+    expect(plan.bodyData[0]?.firstWave).toBe(0);
+    expect(plan.bodyData[1]?.firstWave).toBe(0);
+    expect(plan.bodyData[0]?.waveCount).toBe(2);
+  });
+
   it.each(
     [
       [0, 0, 0, 16],
@@ -64,5 +102,12 @@ describe('Water Body dynamic bounds upload', () => {
         { ...body, dynamicBoundsCenterExtentXZ: bounds } as unknown as WaterWaveUploadBody,
       ]),
     ).toMatchObject({ ok: false, error: { code: 'invalid-source' } });
+  });
+
+  it('rejects negative depthMaskM or zero-length World identity', () => {
+    expect(buildWaterWaveUploadPlan([{ ...body, worldIdentity: '' }])).toMatchObject({
+      ok: false,
+      error: { code: 'invalid-source' },
+    });
   });
 });

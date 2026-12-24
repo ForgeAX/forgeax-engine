@@ -1,7 +1,8 @@
 /** Open service vocabulary projected onto Cordis Context by capability packages. */
 import type { ToolApi } from '@forgeax/engine-tool-runtime';
+import type { CoreContextServices } from './core.js';
 
-export interface EngineContextServices {
+export interface EngineContextServices extends CoreContextServices {
   toolApi?: ToolApi;
 }
 
@@ -10,8 +11,6 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export * from '@deepseek-ai/cordis';
-export * from './asset.js';
-export { createContextCapabilityResolver } from './capability.js';
-export * from './register-tools.js';
-export * from './startup.js';
-export { createToolApiPlugin, TOOL_API_SERVICE } from './tool-api.js';
+export * from './asset-entry.js';
+export type { CoreContextServices } from './core.js';
+export * from './tools.js';

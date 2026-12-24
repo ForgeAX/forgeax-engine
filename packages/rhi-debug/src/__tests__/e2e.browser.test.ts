@@ -145,7 +145,6 @@ describe.skipIf(!GPU_AVAILABLE)('M4 browser capture and replay gate', () => {
   it('captures one raw v7 tape, indexes binding/work state, replays it on a fresh device, and reads a lit RT', async () => {
     const tape = await captureBrowserTape();
     const model = buildFrameModel(tape);
-    expect(tape.header.formatVersion).toBe(7);
     expect(tape.events.length).toBeGreaterThan(0);
     expect(model.works.some((work) => work.kind === 'draw' || work.kind === 'drawIndexed')).toBe(
       true,
@@ -225,7 +224,6 @@ describe.skipIf(!GPU_AVAILABLE)('M4 browser capture and replay gate', () => {
     device.destroy();
     expect(evidence, JSON.stringify(evidence.errorReceipts)).toMatchObject({
       status: 'available',
-      tapeFormatVersion: 7,
       resolveDestinationOffset: 256,
       originalQueryValues: expect.arrayContaining([expect.any(String), '0']),
       originalResultHalfWords: [15360, 0, 0, 15360, 0, 0, 0, 15360],

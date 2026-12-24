@@ -1,6 +1,6 @@
 // Full 3-layer live E2E test executed directly inside the standalone `forgeax-v8-host` binary
 // (ZERO Node.js, ZERO N-API):
-//   Layer 3: @forgeax/engine-platform-native/dist/index.mjs (createV8HostSpi + installNativeGlobals + NativePlatform)
+//   Layer 3: @forgeax/engine-platform-native/dist/index.mjs (createV8HostSpi + Player storage + NativePlatform)
 //   Layer 2: forgeax-v8-host + generated C++ binding_v8_generated.cc
 //   Layer 1: libforgeax_native.darwin-arm64.a (pure C-ABI Rust: wgpu Metal + Canvas2D FXC2 + UiDocument FXU1 + VFS + gzip)
 import {
@@ -11,14 +11,11 @@ import {
 } from '../../dist/batch.mjs';
 import {
   createNativePlatform,
+  createNativePreferenceStorage,
+  createNativeRecordStore,
   createV8HostSpi,
   NativeBridge,
 } from '../../../platform-native/dist/index.mjs';
-import {
-  createNativeIndexedDB,
-  installNativeGlobals,
-  NativeLocalStorage,
-} from '../../../platform-native/dist/web-compat.mjs';
 
 const t0 = performance.now();
 const native = globalThis.__forgeaxNative;
@@ -30,41 +27,24 @@ console.log(`[E2E 1/6 PASS] 3-Layer ABI hash matched: 0x${native.abiHash.toStrin
 
 // Mount temp VFS directories passed via --asset-root / --data-root (already mounted by host CLI)
 const spi = createV8HostSpi();
-const installed = installNativeGlobals({ spi, maxWorkers: 2 });
 
-// 2. Layer 3 localStorage + lossless binary IndexedDB -> Layer 2 __v8Serialize -> Layer 1 VFS atomic write
-const ls = new NativeLocalStorage(spi);
-ls.setItem('player', 'forgeax-v8');
-if (new NativeLocalStorage(spi).getItem('player') !== 'forgeax-v8') {
-  throw new Error('localStorage persistence failed');
+// 2. Layer 3 preference storage + atomic binary RecordStore -> Layer 1 VFS atomic write
+const prefs = createNativePreferenceStorage(spi, 'prefs/player.txt');
+await prefs.write('forgeax-v8');
+if ((await createNativePreferenceStorage(spi, 'prefs/player.txt').read()) !== 'forgeax-v8') {
+  throw new Error('preference persistence failed');
 }
 
-const idb = createNativeIndexedDB(spi);
-const db = await new Promise((resolve, reject) => {
-  const req = idb.open('e2e-db', 1);
-  req.onupgradeneeded = () => req.result.createObjectStore('l2');
-  req.onsuccess = () => resolve(req.result);
-  req.onerror = () => reject(req.error);
-});
-const sample = {
-  tag: 'sample-mesh-l2',
-  floats: new Float32Array([1.5, -2.25, 42.0]),
-  bytes: new Uint8Array([10, 20, 30, 40]),
-};
-await new Promise((resolve, reject) => {
-  const req = db.transaction('l2', 'readwrite').objectStore('l2').put(sample, 'k1');
-  req.onsuccess = () => resolve();
-  req.onerror = () => reject(req.error);
-});
-const loaded = await new Promise((resolve, reject) => {
-  const req = db.transaction('l2', 'readonly').objectStore('l2').get('k1');
-  req.onsuccess = () => resolve(req.result);
-  req.onerror = () => reject(req.error);
-});
-if (!(loaded.floats instanceof Float32Array) || loaded.floats[2] !== 42.0 || loaded.bytes[3] !== 40) {
-  throw new Error('Lossless binary IndexedDB roundtrip failed');
+const signal = new AbortController().signal;
+const records = createNativeRecordStore(spi, 'e2e-records');
+const payload = new Uint8Array([10, 20, 30, 40]);
+const replaced = await records.replace('k1', payload, signal);
+if (!replaced.ok) throw replaced.error;
+const readRes = await records.read('k1', signal);
+if (!readRes.ok || !readRes.value || readRes.value.byteLength !== 4 || readRes.value[3] !== 40) {
+  throw new Error('NativeRecordStore binary roundtrip failed');
 }
-console.log('[E2E 2/6 PASS] Layer 3 localStorage + binary IndexedDB -> Layer 2 __v8Serialize -> Layer 1 VFS');
+console.log('[E2E 2/6 PASS] Layer 3 preference storage + binary RecordStore -> Layer 1 VFS');
 
 // 3. Layer 1 FXC2 Canvas2DBatchEncoder -> Layer 2 C++ binding -> Rust Canvas2D -> zero-copy BackingStore
 const canvas = native.canvas2dCreate(32, 32);
@@ -131,6 +111,5 @@ console.log(`[E2E 5/6 PASS] Layer 3 NativeBridge + NativePlatform clock=${now.va
 const k = native.kernelCreate(2, '');
 const stats = JSON.parse(native.kernelStatsJson(k));
 native.kernelDispose(k);
-installed.dispose();
 console.log(`[E2E 6/6 PASS] Headless wgpu adapter=${stats.adapterName} backend=${stats.backendName}`);
 console.log(`[E2E] FULL 3-LAYER ZERO-NODE STACK PASSED in ${(performance.now() - t0).toFixed(2)} ms`);

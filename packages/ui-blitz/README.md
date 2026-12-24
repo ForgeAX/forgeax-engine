@@ -55,8 +55,8 @@ The output covers the requested physical dimensions: positive integers up to
 4096, with positive finite pixel ratio. GPU preparation retains paths, alpha
 coverage, glyphs, images, clipping and filtered layer order; the Renderer performs
 the raster work. The portable Vello feature adds no wgpu dependency to the UI WASM.
-The [shared data contract](../types/src/ui-paint.ts) is the public type authority;
-the native ABI records packed instance and shader bindings.
+The [shared data contract](../types/src/ui-paint.ts) is the public type authority,
+and [rust/gpu.rs](rust/gpu.rs) defines the native packed instance and shader bindings.
 
 Pass `{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }`
 as `RendererOptions.ui`. A CPU reference uses `{ kind: 'rgba', paint: time => ui.paint(time) }`.
@@ -236,8 +236,7 @@ source graph. Rust 1.99.0, wasm-bindgen 0.2.129, sequential style, default featu
 disabled except `blitz-dom/woff,raster,svg` and `blitz-paint/svg`, and `anyrender_vello_cpu` 0.18.0 define the current headless build.
 Release optimizes for size globally and uses `opt-level = 3` for `vello_common`'s
 CPU path/strip preparation. This changes compilation, not the portable GPU ABI
-or the renderer's ownership; measured scope and payload identity are recorded in
-the current consumer acceptance.
+or the renderer's ownership.
 
 ```sh
 pnpm --filter @forgeax/engine-ui-blitz build:wasm
@@ -281,16 +280,12 @@ terminal for that module realm. A different host cannot replace an adopted host.
 
 ## Verification
 
-The current consumer acceptance matrix
-maps the complete game guide and shared startup UI to retained core/browser
-evidence, ordinary-package simulator scenarios and remaining target/cost checks.
-
 | Gate | What it proves |
 | --- | --- |
 | `cargo +1.99.0 test --locked --manifest-path packages/ui-blitz/Cargo.toml` | Real core Grid pixels, mutations, collection, nested CSS/failures, companion PNG pixels and published Chinese WOFF2 coverage |
 | Package `pnpm test` | Real generated WASM: DOM/input, published WOFF2 and PNG, transport/decode failures, cancellation and late-result fencing |
 | Package `pnpm test:browser` or `dom.browser.test.ts` via the repository browser gate | Identical form/event/localized-guide operations and Grid rectangles against actual browser DOM; the focused gate requires no renderer shader/asset publication |
-| WeChat diagnostic | Native WXWebAssembly loading and the qualified simulator actions; separate from Engine composition |
+| [WeChat skill](../../skills/forgeax-engine-wechat/SKILL.md) | Native WXWebAssembly loading and qualified simulator actions; separate from Engine composition |
 
 The maintained fork's deterministic headless test prerequisites and fixes are
 recorded in [`FORGEAX.md`](../../third_party/blitz/FORGEAX.md). The licensed ASCII

@@ -6,6 +6,7 @@ export interface GridCell {
 }
 export interface SnakeState {
   readonly sessionId: number;
+  incarnationId?: number;
   direction: Direction;
   score: number;
   cells: GridCell[];
@@ -92,6 +93,7 @@ export function spawnFood(state: SnakeGameState): GridCell {
 }
 
 function respawn(state: SnakeGameState, snake: SnakeState): void {
+  snake.incarnationId = state.nextId++;
   snake.cells = spawnSnake(state);
   snake.direction = 'right';
   snake.respawnAt = null;

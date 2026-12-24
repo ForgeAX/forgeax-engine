@@ -10,7 +10,7 @@ const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../.
 
 describe('public engine facades', () => {
   it('forwards default only for physical targets that declare one', async () => {
-    const members = await publicEngineMembers(repositoryRoot, ['pack', 'physics', 'physics-rapier3d', 'physics-rapier2d', 'types']);
+    const members = await publicEngineMembers(repositoryRoot, ['pack', 'physics', 'physics-rapier3d', 'types']);
     const facades = publicEngineFacades(members);
     const rapier3d = facades.find(({ source }) => source === '@forgeax/engine-physics-rapier3d');
     const types = facades.find(({ source }) => source === '@forgeax/engine-types');

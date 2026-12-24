@@ -79,6 +79,8 @@ export interface ScaffoldMobileHostOptions {
   readonly version?: string;
   /** Optional path to a built `forgeax-runtime.aar` (Android) or `ForgeaxRuntime.xcframework` (iOS). */
   readonly runtimeArtifactPath?: string;
+  /** Optional staged Zero-WASM `game/` directory copied into Android `app/src/main/assets` or iOS `Resources/game`. */
+  readonly gameBundleDir?: string;
   /** Optional explicit template root override (defaults to `@forgeax/engine-platform-native/hosts`). */
   readonly templateRoot?: string;
 }
@@ -90,6 +92,7 @@ export interface ScaffoldedMobileHostReceipt {
   readonly appName: string;
   readonly version: string;
   readonly runtimeArtifactCopied: string | null;
+  readonly gameBundleCopied?: string | null;
 }
 
 async function resolveDefaultHostsRoot(): Promise<string | undefined> {
@@ -164,6 +167,7 @@ export async function scaffoldMobileCommercialHost(
   await cp(srcTemplate, outputDir, { recursive: true });
 
   let runtimeArtifactCopied: string | null = null;
+  let gameBundleCopied: string | null = null;
   if (options.platform === 'android') {
     const gradlePath = join(outputDir, 'app', 'build.gradle.kts');
     let gradle = await readFile(gradlePath, 'utf8');
@@ -188,6 +192,12 @@ export async function scaffoldMobileCommercialHost(
       await cp(resolve(options.runtimeArtifactPath), dst, { recursive: true });
       runtimeArtifactCopied = dst;
     }
+    if (options.gameBundleDir) {
+      const assetsDir = join(outputDir, 'app', 'src', 'main', 'assets');
+      await mkdir(assetsDir, { recursive: true });
+      await cp(resolve(options.gameBundleDir), assetsDir, { recursive: true });
+      gameBundleCopied = assetsDir;
+    }
   } else {
     const ymlPath = join(outputDir, 'project.yml');
     let yml = await readFile(ymlPath, 'utf8');
@@ -204,6 +214,12 @@ export async function scaffoldMobileCommercialHost(
       await cp(resolve(options.runtimeArtifactPath), dst, { recursive: true });
       runtimeArtifactCopied = dst;
     }
+    if (options.gameBundleDir) {
+      const gameDir = join(outputDir, 'Resources', 'game');
+      await mkdir(gameDir, { recursive: true });
+      await cp(resolve(options.gameBundleDir), gameDir, { recursive: true });
+      gameBundleCopied = gameDir;
+    }
   }
 
   return completeCommand({
@@ -213,6 +229,7 @@ export async function scaffoldMobileCommercialHost(
     appName,
     version,
     runtimeArtifactCopied,
+    ...(gameBundleCopied !== null ? { gameBundleCopied } : {}),
   });
 }
 

@@ -8,17 +8,28 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { AUTO_EXPOSURE_FRAGMENT_WGSL, AUTO_EXPOSURE_METER_WGSL } from '../embedded-wgsl.js';
+import { buildScaledForwardSsaoResolveWgsl } from '../kernel/ao-ssr-wgsl.js';
+import {
+  KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
+  KERNEL_STANDARD_MATERIAL_UNIFORM,
+  KERNEL_STANDARD_VIEW_UNIFORM,
+} from '../kernel/index.js';
 import {
   TSR_ANALYZE_FRAGMENT_WGSL,
   TSR_ANALYZE_WGSL,
   TSR_CLAMP_FRAGMENT_WGSL,
   TSR_CLAMP_WGSL,
+  TSR_CLEAR_PREV_WGSL,
+  TSR_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
+  TSR_COMPOSE_TRANSLUCENCY_WGSL,
+  TSR_DETECT_THIN_GEOMETRY_WGSL,
   TSR_DILATE_FRAGMENT_VELOCITY_WGSL,
   TSR_DILATE_FRAGMENT_WGSL,
   TSR_DILATE_VELOCITY_WGSL,
   TSR_DILATE_WGSL,
   TSR_FLICKER_LUMA_FRAGMENT_WGSL,
   TSR_FLICKER_LUMA_WGSL,
+  TSR_MEASURE_COVERAGE_WGSL,
   TSR_MEASURE_FRAGMENT_WGSL,
   TSR_MEASURE_WGSL,
   TSR_MOIRE_CLAMP_FRAGMENT_WGSL,
@@ -26,6 +37,7 @@ import {
   TSR_MOIRE_HISTORY_FRAGMENT_WGSL,
   TSR_MOIRE_HISTORY_WGSL,
   TSR_MOIRE_MEASURE_FRAGMENT_WGSL,
+  TSR_MOIRE_MEASURE_THIN_WGSL,
   TSR_MOIRE_MEASURE_WGSL,
   TSR_MOIRE_UPDATE_FRAGMENT_WGSL,
   TSR_MOIRE_UPDATE_WGSL,
@@ -51,6 +63,7 @@ import {
   TSR_RESURRECT_MEASURE_WGSL,
   TSR_SPATIAL_FRAGMENT_WGSL,
   TSR_SPATIAL_WGSL,
+  TSR_WEIGHT_RELAXATION_WGSL,
 } from '../tsr-source.js';
 
 interface Layout {
@@ -61,14 +74,10 @@ interface Layout {
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..');
 const roundUp = (align: number, value: number) => Math.ceil(value / align) * align;
 
-// Concatenated / __FX_TPL_N__ template sub-fragments externalized from render-kernel & render
-// are validated as composed programs by render-kernel Dawn/Naga suites rather than as standalone modules.
-const CONCATENATED_ASSET_DIRS = new Set(['__tests__', 'kernel', 'render-assets']);
-
 function wgslFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) return CONCATENATED_ASSET_DIRS.has(entry.name) ? [] : wgslFiles(path);
+    if (entry.isDirectory()) return entry.name === '__tests__' ? [] : wgslFiles(path);
     return entry.name.endsWith('.wgsl') ? [path] : [];
   });
 }
@@ -193,20 +202,30 @@ function createLayouter(source: string, modules: ReadonlyMap<string, string>) {
 }
 
 const composedStages: Readonly<Record<string, readonly string[]>> = {
+  'kernel/pipeline-assets/ao/hdrp/fs-ssao-upsample.wgsl': [buildScaledForwardSsaoResolveWgsl()],
   'auto-exposure-fragment.wgsl': [AUTO_EXPOSURE_FRAGMENT_WGSL],
   'auto-exposure-meter.wgsl': [AUTO_EXPOSURE_METER_WGSL],
+  'tsr-clear-prev.wgsl': [TSR_CLEAR_PREV_WGSL],
+  'tsr-compose-translucency.wgsl': [
+    TSR_COMPOSE_TRANSLUCENCY_WGSL,
+    TSR_COMPOSE_TRANSLUCENCY_FRAGMENT_WGSL,
+  ],
   'tsr-analyze.wgsl': [TSR_ANALYZE_WGSL],
   'tsr-analyze-fragment.wgsl': [TSR_ANALYZE_FRAGMENT_WGSL],
   'tsr-dilate.wgsl': [TSR_DILATE_WGSL, TSR_DILATE_VELOCITY_WGSL],
   'tsr-dilate-fragment.wgsl': [TSR_DILATE_FRAGMENT_WGSL, TSR_DILATE_FRAGMENT_VELOCITY_WGSL],
   'tsr-clamp.wgsl': [TSR_CLAMP_WGSL],
   'tsr-clamp-fragment.wgsl': [TSR_CLAMP_FRAGMENT_WGSL],
+  'tsr-measure-coverage.wgsl': [TSR_MEASURE_COVERAGE_WGSL],
+  'tsr-detect-thin-geometry.wgsl': [TSR_DETECT_THIN_GEOMETRY_WGSL],
+  'tsr-weight-relaxation.wgsl': [TSR_WEIGHT_RELAXATION_WGSL],
   'tsr-measure.wgsl': [TSR_MEASURE_WGSL],
   'tsr-measure-fragment.wgsl': [TSR_MEASURE_FRAGMENT_WGSL],
   'tsr-moire.wgsl': [TSR_MOIRE_WGSL],
   'tsr-moire-clamp.wgsl': [TSR_MOIRE_CLAMP_WGSL],
   'tsr-moire-clamp-fragment.wgsl': [TSR_MOIRE_CLAMP_FRAGMENT_WGSL],
   'tsr-moire-measure.wgsl': [TSR_MOIRE_MEASURE_WGSL],
+  'tsr-moire-measure-thin.wgsl': [TSR_MOIRE_MEASURE_THIN_WGSL],
   'tsr-moire-measure-fragment.wgsl': [TSR_MOIRE_MEASURE_FRAGMENT_WGSL],
   'tsr-moire-update.wgsl': [TSR_MOIRE_UPDATE_WGSL],
   'tsr-moire-update-fragment.wgsl': [TSR_MOIRE_UPDATE_FRAGMENT_WGSL],
@@ -236,6 +255,19 @@ const composedStages: Readonly<Record<string, readonly string[]>> = {
     TSR_RECONSTRUCT_FRAGMENT_VELOCITY_WGSL,
   ],
 };
+
+const KERNEL_PIPELINE_UNIFORM_HEADERS = [
+  'planar-reflection.wgsl',
+  'water-waves.wgsl',
+  'kernel/pipeline-assets/core/passes/temporal-group3-structs.wgsl',
+  'kernel/pipeline-assets/core/passes/ext-opaque-fog-expr.wgsl',
+  'kernel/pipeline-assets/lighting/baked-field/baked-view-struct.wgsl',
+  'kernel/pipeline-assets/lumen/common/shared-common.wgsl',
+  'kernel/pipeline-assets/lumen/surface-cache/direct-common.wgsl',
+  'kernel/pipeline-assets/material/decal/deferred-view-struct.wgsl',
+  'kernel/pipeline-assets/shadows/capsule/shadow-fallback-uniform.wgsl',
+  'kernel/pipeline-assets/post/motion-blur/uniform-header.wgsl',
+];
 
 describe('built-in shaders on WebGL2', () => {
   it('sizes duplicate type names in their defining module and follows explicit imports', () => {
@@ -272,7 +304,19 @@ describe('built-in shaders on WebGL2', () => {
     const unaligned: string[] = [];
     files.forEach((file, index) => {
       const name = relative(SRC, file);
-      const stages = composedStages[name] ?? [sources[index] ?? ''];
+      const resolveTpl = (wgsl: string) =>
+        wgsl.replace(/,\s*__FX_R?TPL_\d+__\s*>/g, ', 16>').replace(/__FX_R?TPL_\d+__/g, '');
+      const kernelPrelude =
+        name.startsWith('kernel/pipeline-assets/') || name.startsWith('render-assets/')
+          ? resolveTpl(
+              `${KERNEL_STANDARD_VIEW_UNIFORM}\n${KERNEL_STANDARD_MATERIAL_UNIFORM}\n${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}\n${KERNEL_PIPELINE_UNIFORM_HEADERS.map((rel) => readFileSync(join(SRC, rel), 'utf8')).join('\n')}\n`,
+            )
+          : '';
+      const stages = composedStages[name] ?? [
+        name.startsWith('kernel/pipeline-assets/') || name.startsWith('render-assets/')
+          ? kernelPrelude + resolveTpl(sources[index] ?? '')
+          : (sources[index] ?? ''),
+      ];
       for (const [variant, source] of stages.entries()) {
         const layout = createLayouter(source, modules);
         for (const match of stripNonCode(source).matchAll(/var<uniform>\s+(\w+)\s*:\s*([^;]+);/g)) {

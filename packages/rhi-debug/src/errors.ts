@@ -38,11 +38,6 @@ export interface TapeFailureDetail {
   readonly eventIndex?: number;
 }
 
-export interface TapeVersionDetail {
-  readonly foundVersion: number;
-  readonly expectedVersion: number;
-}
-
 export interface ReplayCapabilityFailureDetail {
   readonly stage: 'replay';
   readonly cause: string;
@@ -79,7 +74,6 @@ type RhiDebugDetailByCode = {
   'capture-snapshot-failed': CaptureFailureDetail;
   'capture-timeout': CaptureTimeoutDetail;
   'tape-invalid': TapeFailureDetail;
-  'tape-version-unsupported': TapeVersionDetail;
   'replay-capability-mismatch': ReplayCapabilityFailureDetail;
   'replay-event-failed': ReplayEventFailureDetail;
   'replay-position-invalid': ReplayPositionDetail;
@@ -99,7 +93,7 @@ export type RhiDebugError = {
 }[RhiDebugErrorCode];
 
 const EXPECTED_CAPTURE = 'a capture capability that can complete one bounded frame';
-const EXPECTED_TAPE = 'a valid v7 RHI debug tape';
+const EXPECTED_TAPE = 'a valid RHI debug tape';
 const EXPECTED_REPLAY = 'a fresh replay session with a valid workIndex';
 const EXPECTED_READBACK = 'a supported readback target';
 
@@ -109,7 +103,6 @@ const EXPECTED_BY_CODE: Readonly<Record<RhiDebugErrorCode, string>> = {
   'capture-snapshot-failed': EXPECTED_CAPTURE,
   'capture-timeout': EXPECTED_CAPTURE,
   'tape-invalid': EXPECTED_TAPE,
-  'tape-version-unsupported': EXPECTED_TAPE,
   'replay-capability-mismatch': EXPECTED_REPLAY,
   'replay-event-failed': EXPECTED_REPLAY,
   'replay-position-invalid': EXPECTED_REPLAY,
@@ -124,8 +117,6 @@ const HINT_BY_CODE: Readonly<Record<RhiDebugErrorCode, string>> = {
     'inspect the snapshot stage and capture again after fixing the resource',
   'capture-timeout': 'increase the bounded timeout or capture again after the device becomes idle',
   'tape-invalid': 'obtain complete bytes and retry strict decoding; do not continue to replay',
-  'tape-version-unsupported':
-    'use the source revision/tool that produced this tape, or capture again on the current revision',
   'replay-capability-mismatch': 'use a fresh device satisfying the recorded RHI capabilities',
   'replay-event-failed': 'inspect eventIndex, kind, stage, and cause; later work is not valid',
   'replay-position-invalid': 'choose a workIndex present in FrameModel.works',

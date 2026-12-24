@@ -1,7 +1,8 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, model, sel, type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type StandardMaterialOptions, studioEnvironment, type TextureSink } from '@forgeax/engine-modeling/bake';
 import type { MeshAsset } from '@forgeax/engine-types';
 import type { PNG } from 'pngjs';
 import { PNG as Png } from 'pngjs';
@@ -90,7 +91,7 @@ describe('C-100 S6c case evidence on the real renderer (Dawn)', () => {
     // The exterior's own slots fold onto the S6c set: the case renderer publishes every
     // cooked material program as JSON, and the full S6 plus S6c slot set overflows it.
     for (const [from, to] of Object.entries(S6_TO_GT)) {
-      if (exterior.count(sel.material(from)) > 0) exterior.assign(sel.material(from), to);
+      if (exterior.count(sel.material(from)) > 0) exterior.attributes(sel.material(from), { material: to });
     }
     const car = joined([exterior, details]);
     const slots = new Set([...used(details), ...(OUT === undefined ? [] : used(exterior))].filter((s) => s !== 'Default'));
@@ -138,7 +139,7 @@ describe('C-100 S6c case evidence on the real renderer (Dawn)', () => {
       const opened = joined([exterior]);
       for (const part of ['roof-front', 'roof-rear', 'windshield', 'door-l-outer', 'door-l-inner']) opened.delete(sel.tag(`part:${part}`));
       const inside = joined([buildS5Internals(), buildS3Mech(), buildS5JointsStowed()]);
-      for (const slot of inside.inspect().materials) if (inside.count(sel.material(slot)) > 0 && !slot.startsWith('gt-')) inside.assign(sel.material(slot), S6C_TO_GT[slot] ?? 'gt-frame');
+      for (const slot of inside.inspect().materials) if (inside.count(sel.material(slot)) > 0 && !slot.startsWith('gt-')) inside.attributes(sel.material(slot), { material: S6C_TO_GT[slot] ?? 'gt-frame' });
       for (const channel of ['uv0', 'uv1'] as const) inside.uv.project({ mode: 'box', scale: 1, channel });
       const cutaway = joined([opened, details, inside]);
       const cutawayMesh = exportOf(cutaway);

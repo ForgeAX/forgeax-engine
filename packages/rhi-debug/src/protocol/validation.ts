@@ -1,14 +1,12 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import { type createRhiDebugError, invalidTape } from '../errors';
 import { createdHandles, eventKinds, handleAccess, retiredHandles } from './event-semantics';
-import { isResourceKind, TAPE_FORMAT_VERSION, type TapeStructure } from './types';
+import { isResourceKind, type TapeStructure } from './types';
 
 type TapeValidation = ReturnType<typeof createRhiDebugError<'tape-invalid'>>;
 
 /** Structural validation; blob payload bytes are not read, so a streamed index validates too. */
 export function validateTape<T extends TapeStructure>(tape: T): Result<T, TapeValidation> {
-  if (tape.header.formatVersion !== TAPE_FORMAT_VERSION)
-    return invalidTape('format version is not 7');
   if (tape.header.eventCount !== tape.events.length || tape.header.blobCount !== tape.blobs.length)
     return invalidTape('header counts do not match payload counts');
   const declared = new Set<string>();
@@ -19,10 +17,11 @@ export function validateTape<T extends TapeStructure>(tape: T): Result<T, TapeVa
       return invalidTape(`unknown resource kind ${resource.kind}`);
     if (
       resource.seed !== undefined &&
-      (resource.seed !== 'omitted' || resource.initialData.length > 0)
+      ((resource.seed !== 'omitted' && resource.seed !== 'written') ||
+        resource.initialData.length > 0)
     )
       return invalidTape(
-        `bootstrap ${resource.handleId} seed must be 'omitted' with no initialData`,
+        `bootstrap ${resource.handleId} seed must be 'omitted' or 'written' with no initialData`,
       );
     declared.add(resource.handleId);
   }

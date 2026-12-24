@@ -2,13 +2,13 @@ import { readFileSync } from 'node:fs';
 import { freemem } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
+import { type Asset, type ByteCache, err, ok } from '@forgeax/engine-types';
 import type {
   AssetsJobError,
   MeshJobExecutor,
   MeshJobRequest,
   MeshJobSetResult,
-} from '@forgeax/engine-modeling';
-import { type Asset, type ByteCache, err, ok } from '@forgeax/engine-types';
+} from '../mesh-job';
 import { confineToRoot } from './confine';
 import type {
   MeshJobCacheMessage,

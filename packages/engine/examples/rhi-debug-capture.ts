@@ -4,12 +4,12 @@ import {
   decodeTape,
   openReplay,
   type ReplayBackend,
-  type V7Tape,
+  type Tape,
 } from '@forgeax/engine/rhi-debug';
 
 export async function captureAndInspectFirstWork(
   app: App,
-  createFreshBackend: (tape: V7Tape) => Promise<ReplayBackend>,
+  createFreshBackend: (tape: Tape) => Promise<ReplayBackend>,
 ) {
   if (!app.rhiCapture) return undefined;
   const captured = await app.rhiCapture.captureFrame();

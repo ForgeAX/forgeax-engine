@@ -18,17 +18,13 @@ const BASE_DEFINES = {
   TRANSMISSION_AVAILABLE: false,
   VERTEX_COLOR_AVAILABLE: false,
   VISIBLE_SURFACE_AVAILABLE: false,
-  WATER_INFO_RGBA16: false,
 } as const;
 
 it.each(
-  [false, true].flatMap((waterWavesAvailable) =>
-    [false, true].flatMap((sceneIndex) =>
-      [false, true].map((vertexColor) => ({ waterWavesAvailable, sceneIndex, vertexColor })),
-    ),
+  [false, true].flatMap((sceneIndex) =>
+    [false, true].map((vertexColor) => ({ sceneIndex, vertexColor })),
   ),
-)('compiles Standard PBR with Water=$waterWavesAvailable, scene-index=$sceneIndex, vertex-color=$vertexColor', async ({
-  waterWavesAvailable,
+)('compiles Standard PBR without parasitic Water bindings (scene-index=$sceneIndex, vertex-color=$vertexColor)', async ({
   sceneIndex,
   vertexColor,
 }) => {
@@ -37,7 +33,6 @@ it.each(
     ...BASE_DEFINES,
     GPU_DRIVEN_SCENE_INDEX_AVAILABLE: sceneIndex,
     VERTEX_COLOR_AVAILABLE: vertexColor,
-    WATER_WAVES_AVAILABLE: waterWavesAvailable,
   };
   const file = {
     ...engine.defaultStandardPbr,
@@ -49,7 +44,7 @@ it.each(
         defines,
         file,
         options: {
-          id: `standard-pbr-water-waves-${waterWavesAvailable}-scene-${sceneIndex}-color-${vertexColor}`,
+          id: `standard-pbr-scene-${sceneIndex}-color-${vertexColor}`,
           imports: engine.imports,
           defines,
         },
@@ -62,17 +57,7 @@ it.each(
   if (result?.ok !== true) return;
 
   expect(result.value.wgsl).toContain('fn vs_temporal');
-  if (waterWavesAvailable) {
-    // This default Standard root carries WaterMesh inputs; WPO requires a
-    // separately authored deformation slot, covered by the full-catalog cooker.
-    expect(result.value.wgsl).toContain('waterMeshTileVertex');
-    expect(result.value.wgsl).toContain('waterMeshCoverageContains');
-    expect(result.value.wgsl).toContain('waterMeshWireColor');
-    expect(result.value.wgsl).toContain('waterCoverageAndGridXZ');
-    expect(result.value.wgsl).toContain('waterMaterialDrawData');
-  } else {
-    expect(result.value.wgsl).not.toContain('waterMeshTileVertex');
-    expect(result.value.wgsl).not.toContain('waterMaterialDrawData');
-    expect(result.value.wgsl).not.toContain('waterCoverageAndGridXZ');
-  }
+  expect(result.value.wgsl).not.toContain('waterMeshTileVertex');
+  expect(result.value.wgsl).not.toContain('waterMaterialDrawData');
+  expect(result.value.wgsl).not.toContain('waterCoverageAndGridXZ');
 });

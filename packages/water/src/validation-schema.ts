@@ -1,44 +1,35 @@
-// Dynamic fields are read only behind object and closed-key schema checks.
 // biome-ignore lint/suspicious/noExplicitAny: closed-schema validation narrows dynamic records field by field
 export type ValidationRecord = Record<string, any>;
 export type ValidationRule = (value: unknown) => boolean;
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SHA256_RE = /^[0-9a-f]{64}$/i;
 
 export const asRecord = (value: unknown): ValidationRecord | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as ValidationRecord)
     : undefined;
+
 export const isRecord = (value: unknown): value is ValidationRecord =>
   asRecord(value) !== undefined;
-const keyListCache = new Map<string, readonly string[]>();
-function resolveKeyList(keys: readonly string[] | string): readonly string[] {
-  if (typeof keys !== 'string') return keys;
-  let cached = keyListCache.get(keys);
-  if (cached === undefined) {
-    cached = keys.split(' ').filter(Boolean);
-    keyListCache.set(keys, cached);
-  }
-  return cached;
-}
 
-export function closedKeys(
-  value: unknown,
-  keys: readonly string[] | string,
-): value is ValidationRecord {
-  const record = asRecord(value);
-  if (!record) return false;
-  const allowed = resolveKeyList(keys);
-  for (const key in record) {
-    if (Object.hasOwn(record, key) && !allowed.includes(key)) return false;
+export function mergeDefined(
+  ...sources: readonly (Readonly<Record<string, unknown>> | undefined)[]
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  for (const source of sources) {
+    if (!source) continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (value !== undefined) merged[key] = value;
+    }
   }
-  return true;
+  return merged;
 }
 
 export function fieldsOf(rule: ValidationRule, names: string): Record<string, ValidationRule> {
   const fields: Record<string, ValidationRule> = {};
-  for (const name of resolveKeyList(names)) fields[name] = rule;
+  for (const name of names.split(' ')) {
+    if (name) fields[name] = rule;
+  }
   return fields;
 }
 
@@ -50,7 +41,6 @@ export const gpuFinite = (value: unknown): value is number =>
   finite(value) && Number.isFinite(Math.fround(value));
 export const gpuPositive = (value: unknown): value is number =>
   gpuFinite(value) && Math.fround(value) > 0;
-export const gpuNonneg = (value: unknown): value is number => gpuFinite(value) && value >= 0;
 
 export const numRange =
   (min: number, max: number, openMin = false, openMax = false): ValidationRule =>
@@ -58,34 +48,28 @@ export const numRange =
     finite(value) &&
     (openMin ? value > min : value >= min) &&
     (openMax ? value < max : value <= max);
+
 export const intRange =
   (min: number, max: number): ValidationRule =>
   (value) =>
     typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+
 export const safeInt =
   (min = 0, max = Number.MAX_SAFE_INTEGER): ValidationRule =>
   (value) =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
+
 export const pow2 =
   (min: number, max: number): ValidationRule =>
   (value) =>
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= min &&
-    value <= max &&
-    (value & (value - 1)) === 0;
-export const u32: ValidationRule = intRange(0, 0xffffffff);
+    intRange(min, max)(value) && ((value as number) & ((value as number) - 1)) === 0;
 
+export const u32: ValidationRule = intRange(0, 0xffffffff);
 export const bool = (value: unknown): value is boolean => typeof value === 'boolean';
-export const str = (value: unknown): value is string => typeof value === 'string';
 export const hasText = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0;
-export const trimmedText = (value: unknown): value is string =>
-  typeof value === 'string' && value.trim().length > 0;
 export const guid = (value: unknown): value is string =>
   typeof value === 'string' && GUID_RE.test(value);
-export const sha256Hex = (value: unknown): value is string =>
-  typeof value === 'string' && SHA256_RE.test(value);
 export const lit =
   (expected: unknown): ValidationRule =>
   (value) =>
@@ -105,15 +89,16 @@ export const nullable =
 export const anyVal: ValidationRule = () => true;
 
 export function finiteVec(value: unknown, size: number): value is readonly number[] {
-  if (!Array.isArray(value) || value.length !== size) return false;
-  for (let index = 0; index < size; index++) if (!finite(value[index])) return false;
-  return true;
+  return Array.isArray(value) && value.length === size && value.every(finite);
 }
+
 export const vec =
   (size: number, item: ValidationRule = finite): ValidationRule =>
   (value) =>
     Array.isArray(value) && value.length === size && value.every(item);
+
 export const positiveVec2 = vec(2, positive);
+
 export const arr =
   (item: ValidationRule, min = 0, max = Number.POSITIVE_INFINITY): ValidationRule =>
   (value) =>
@@ -139,10 +124,12 @@ function recordSchema(
     return extra === undefined || extra(record);
   };
 }
+
 export const closedRecord = (
   fields: Readonly<Record<string, ValidationRule>>,
   extra?: (record: ValidationRecord) => boolean,
 ) => recordSchema(fields, true, extra);
+
 export const openRecord = (
   fields: Readonly<Record<string, ValidationRule>>,
   extra?: (record: ValidationRecord) => boolean,

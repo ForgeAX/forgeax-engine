@@ -36,6 +36,8 @@ pub const CMD_COPY_BUFFER: u16 = 0x31;
 pub const CMD_GENERATE_MIPS: u16 = 0x32;
 pub const CMD_REQUEST_READBACK: u16 = 0x33;
 pub const CMD_RASTER_NATIVE_UI: u16 = 0x34;
+/// `[atlas_size, default_card_shader_id, cam_x_bits, cam_y_bits, cam_z_bits, pre_exposure_bits, flags_and_custom_count, (queue, custom_shader_id)*]`.
+pub const CMD_PREPARE_SURFACE_CACHE: u16 = 0x35;
 pub const CMD_RHI_SET_PIPELINE: u16 = 0x40;
 pub const CMD_RHI_SET_BIND_GROUP: u16 = 0x41;
 pub const CMD_RHI_SET_VB: u16 = 0x42;
@@ -78,6 +80,8 @@ pub const PHYS_DRAW_OCCLUDED: u16 = 0x9b;
 /// `[source]`: binds scene group 3 to the frame's instance rows (0), the visible rows (1) or
 /// the retest rows (2).
 pub const PHYS_SET_ROWS_SOURCE: u16 = 0x9c;
+/// `[atlas_size, default_card_shader_id, cam_x_bits, cam_y_bits, cam_z_bits, pre_exposure_bits, flags_and_custom_count, (queue, custom_shader_id)*]`.
+pub const PHYS_PREPARE_SURFACE_CACHE: u16 = 0x9d;
 
 /// Handle bit flag distinguishing transient pool textures from persistent TextureIds in resolved stream.
 pub use crate::handles::TEMP_TEXTURE_TAG_BIT;
@@ -550,6 +554,16 @@ pub(crate) fn plan_and_lower_frame(
             CMD_RASTER_NATIVE_UI if word_len != 3 && word_len != 4 => {
                 return Err(PlanError::MalformedStream);
             }
+            CMD_PREPARE_SURFACE_CACHE => {
+                if word_len < 8 || ((word_len - 8) & 1) != 0 {
+                    return Err(PlanError::MalformedStream);
+                }
+                let custom_count = (input_cmds[cursor + 7] & 0xFFFF) as usize;
+                if word_len != 8 + custom_count * 2 {
+                    return Err(PlanError::MalformedStream);
+                }
+                pass_index += 1;
+            }
             CMD_GENERATE_MIPS | CMD_REQUEST_READBACK | CMD_RASTER_NATIVE_UI => {
                 if word_len >= 2 {
                     let tex = input_cmds[cursor + 1];
@@ -978,6 +992,11 @@ pub(crate) fn plan_and_lower_frame(
                     out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
                     out_phys_cmds.push(input_cmds[cursor + 2]);
                 }
+            }
+            CMD_PREPARE_SURFACE_CACHE => {
+                last_pass_sig = None;
+                out_phys_cmds.push(cmd_header(PHYS_PREPARE_SURFACE_CACHE, word_len as u16));
+                out_phys_cmds.extend_from_slice(&input_cmds[cursor + 1..cursor + word_len]);
             }
             CMD_REQUEST_READBACK => {
                 last_pass_sig = None;

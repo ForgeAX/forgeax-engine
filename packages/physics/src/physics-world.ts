@@ -1,11 +1,11 @@
 import { defineResource } from '@forgeax/engine-ecs';
 // @forgeax/engine-physics — PhysicsWorld Resource interface.
 //
-// The physics backend (RapierPhysicsWorld3D / RapierPhysicsWorld2D) implements
+// The 3D physics backend (RapierPhysicsWorld3D) implements
 // this interface and inserts it under PhysicsWorldResource.
 // AI users obtain it via `world.getResource(PhysicsWorldResource)`.
 
-import type { Vec2, Vec3 } from '@forgeax/engine-math';
+import type { Vec3 } from '@forgeax/engine-math';
 import type { Result } from '@forgeax/engine-types';
 import type { CollisionEventRecord } from './collision-event.js';
 import type {
@@ -39,7 +39,6 @@ import type {
   ManagedJointInput,
   ManagedPhysicsFailure,
 } from './managed-joints.js';
-import type { PhysicsSceneQueries2D } from './scene-query-2d.js';
 import type {
   SoftBodyClearKinematicTargetsDesc,
   SoftBodyClearKinematicTargetsInput,
@@ -64,6 +63,12 @@ import type {
   SoftBodyTrimeshDesc,
   SoftBodyVoidResult,
 } from './soft-body.js';
+import type {
+  StaticPhysicsGroup,
+  StaticPhysicsResidencyInspection,
+  StaticResidencyError,
+  StaticResidentMember,
+} from './static-residency.js';
 
 /**
  * Raycast hit result — returned by `PhysicsWorld.raycast()`.
@@ -95,6 +100,11 @@ export type MoveAndSlideOptions =
       readonly deltaTime?: number;
       /** Apply native contact impulses to dynamic bodies. Defaults to true. */
       readonly applyImpulsesToDynamicBodies?: boolean;
+      /**
+       * Local nonzero finite up direction for ground, slope, auto-step, snap and support checks.
+       * Normalized by the engine. Omit to use default Y-up `[0, 1, 0]`.
+       */
+      readonly up?: Vec3 | PhysicsVector;
     }
   | {
       /** Resolve current geometry without integrating other bodies' motion. */
@@ -103,6 +113,11 @@ export type MoveAndSlideOptions =
       readonly deltaTime?: never;
       /** Frozen movement never applies impulses to other bodies. */
       readonly applyImpulsesToDynamicBodies?: false;
+      /**
+       * Local nonzero finite up direction for ground, slope, auto-step and snap checks.
+       * Normalized by the engine. Omit to use default Y-up `[0, 1, 0]`.
+       */
+      readonly up?: Vec3 | PhysicsVector;
     };
 
 /** Synchronous 3D character handoff; gravity and stance decisions remain game-owned. */
@@ -155,9 +170,9 @@ export interface NativePhysicsStepTiming {
 }
 
 /**
- * PhysicsWorld Resource interface — the engine-side API surface for physics
- * operations. Backend implementations (RapierPhysicsWorld3D/2D) satisfy this
- * contract.
+ * PhysicsWorld Resource interface — the engine-side API surface for 3D physics
+ * operations. Backend implementations (such as RapierPhysicsWorld3D) satisfy
+ * this contract.
  *
  * Inserted under `PhysicsWorldResource` by `createApp` when `opts.physics`
  * is set. AI users retrieve via `world.getResource(PhysicsWorldResource)`.
@@ -349,6 +364,8 @@ export interface PhysicsWorld {
     entity: number,
     query: SoftBodyPickQuery,
   ) => Result<readonly SoftBodyParticleHit[], ManagedPhysicsFailure>;
+  /** Replace the live material on an ECS deformable entity without rebuilding topology. */
+  setDeformableMaterial?: (entity: number, material: SoftBodyMaterialDesc) => SoftBodyVoidResult;
   /** Set world-space kinematic particle targets on an ECS deformable entity. */
   setDeformableKinematicTargets?: (
     entity: number,
@@ -459,14 +476,20 @@ export interface PhysicsWorld {
    * impulses; desiredDelta already encodes active movement and is never scaled.
    * Omit it to use the World timestep. Split that interval across geometric
    * subdivisions; frozen correction legs consume no additional body-motion time.
+   * Supply `options.up` as a nonzero finite 3D vector to define this call's
+   * local up direction (normalized by the engine) for ground, slope, auto-step,
+   * snap and moving-support resolution; omit it to use or restore Y-up `[0, 1, 0]`.
+   * Zero-length or non-finite `options.up` throws `invalid-body-config` before
+   * any controller or body mutation.
    *
    * @param entity       the character entity (kinematic RigidBody + Collider + CharacterController).
    * @param desiredDelta the requested world-space displacement for this step.
-   * @param options      optional 3D producer time, body-motion and dynamic-body impulse policy.
+   * @param options      optional 3D producer time, body-motion, dynamic-body impulse and up-direction policy.
    * @returns the actual displacement applied after collision resolution.
    * @throws PhysicsError `body-not-found` if the entity has no Rapier body,
    *   `collider-not-found` if the body has no collider,
-   *   `controller-requires-kinematic` if the body is not kinematic.
+   *   `controller-requires-kinematic` if the body is not kinematic,
+   *   `invalid-body-config` if `options` contains an invalid mode, interval or `up` vector.
    */
   moveAndSlide(entity: number, desiredDelta: Vec3, options?: MoveAndSlideOptions): Vec3;
 
@@ -493,7 +516,7 @@ export interface PhysicsWorld {
   /**
    * Prepare a replacement set of local derived shapes without making it
    * queryable. The Rapier 3D implementation backs these shapes with one
-   * native world and one ECS body; 2D backends may omit this optional seam.
+   * native world and one ECS body.
    */
   prepareDerivedShapeCandidate?: (
     input: DerivedPhysicsCandidateInput,
@@ -557,77 +580,19 @@ export interface PhysicsWorld {
   getDerivedShapes?: (entity: number) => readonly DerivedShapeState[];
   /** Complete the fixed-step publication after ECS writeback/contact sync. */
   finalizeDerivedFixedStep?: () => void;
-}
-
-/** 2D raycast hit result. */
-export interface RaycastHit2D {
-  entity: number;
-  point: Vec2;
-  normal: Vec2;
-  timeOfImpact: number;
-}
-
-/** 2D PhysicsWorld Resource interface. */
-export interface PhysicsWorld2D extends PhysicsSceneQueries2D {
-  /** Release backend-native resources. Called by the owning physics plugin. */
-  dispose(): void;
   /**
-   * Started/stopped changes of who touches whom, oldest first, with a `sequence`
-   * greater than `after` (default 0: every retained record). Keep the last sequence
-   * handled and pass it on the next read; each reader then sees every record once,
-   * from Update or FixedUpdate. Records stay readable for one World update's fixed steps.
-   * `CollidingEntities` remains the read for who touches now.
+   * Optional static-group staging capability for level residency.
+   * Backends that omit this method do not support staged static physics groups; level assembly
+   * rejects a static group with colliders before publishing a changed level.
    */
-  collisionEvents(after?: number): readonly CollisionEventRecord[];
-  setGravity(gravity: Vec2): void;
-  getGravity(): Vec2;
-  raycast(
-    origin: Vec2,
-    direction: Vec2,
-    maxDist: number,
-    filterMask?: number,
-  ): RaycastHit2D | undefined;
-  /**
-   * Immediately place an existing body at a world-space
-   * 2D position and angle, synchronizing its colliders and ECS Transform.
-   * Kinematic bodies update their next step target; velocity is cleared.
-   * Call after `hasBody(entity)` reports readiness.
-   * @throws PhysicsError `body-not-found` or `invalid-body-config` for
-   *   non-finite inputs.
-   */
-  teleport(entity: number, position: Vec2, rotation: number): void;
-  /**
-   * Move a kinematic character with collision response, slope handling,
-   * auto-step, and ground-snap (2D variant of {@link PhysicsWorld.moveAndSlide}).
-   *
-   * Resolves `desiredDelta` against the world geometry, writes the resolved
-   * position back to the entity's `Transform` and `CharacterController.grounded`,
-   * and returns the actual 2D displacement. The entity must carry a
-   * `RigidBody({ type: 'kinematic' })`, a `Collider`, and a `CharacterController`.
-   *
-   * @param entity       the character entity (kinematic RigidBody + Collider + CharacterController).
-   * @param desiredDelta the requested world-space 2D displacement for this step.
-   * @returns the actual 2D displacement applied after collision resolution.
-   * @throws PhysicsError `body-not-found`, `collider-not-found`, or
-   *   `controller-requires-kinematic` (same contract as the 3D primitive).
-   */
-  moveAndSlide(entity: number, desiredDelta: Vec2): Vec2;
-  step(deltaTime: number): void;
-  getBodyCount(): number;
-
-  /**
-   * Check whether a Rapier 2D body exists for `entity`.
-   *
-   * See {@link PhysicsWorld.hasBody} for the full contract — the 2D variant
-   * follows the same semantics.
-   */
-  hasBody(entity: number): boolean;
-  /** Outcome of the entity's `Joint` at the last sync; undefined without an enabled `Joint`. */
-  getJointStatus(entity: number): import('./joint.js').JointStatus | undefined;
-  /** Every `Joint` failure of the last sync. */
-  getJointErrors(): readonly import('./joint.js').JointError[];
+  beginStaticResidency?: (
+    world: import('@forgeax/engine-ecs').World,
+    members: readonly StaticResidentMember[],
+    guard: () => Result<void, unknown>,
+    sourceParticipants?: number,
+  ) => Result<StaticPhysicsGroup, StaticResidencyError>;
+  /** Optional owner diagnostics for staged static physics groups. */
+  inspectStaticResidency?: () => StaticPhysicsResidencyInspection;
 }
 
 export const PhysicsWorldResource = defineResource<PhysicsWorld>('PhysicsWorld');
-
-export const PhysicsWorld2DResource = defineResource<PhysicsWorld2D>('PhysicsWorld2D');

@@ -463,6 +463,17 @@ class ExecutableQuery<
   }
 
   forEach(visit: (row: QueryRow<R, W, O>) => void): void {
+    // A never-matched structural query has no rows to borrow. Refresh the
+    // shared roster so a later spawn still enters the ordinary cursor path.
+    if (
+      !this.temporal &&
+      !this.active &&
+      !this.matchedTables.length &&
+      !this.matchedArchetypes.length
+    ) {
+      this.refreshMatches();
+      if (!this.matchedTables.length && !this.matchedArchetypes.length) return;
+    }
     let cursor = this.rowVisitor;
     if (cursor === undefined) cursor = this.rowVisitor = new ExecutableQuery.RowIterator(this);
     else cursor.reset();

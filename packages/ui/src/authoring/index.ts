@@ -1,6 +1,6 @@
 import { type ImportDiagnostic, ImportError } from '@forgeax/engine-types';
 import type { UiBrowserExtension } from '../asset.js';
-import { uiResourcePath } from '../resources.js';
+import { uiResourcePath } from '../resource-helpers.js';
 import { parseCssAuthoring } from './css.js';
 import { parseHtmlAuthoring } from './html.js';
 import { pickAuthoringCategory, type UiAuthoringCategory } from './profile.js';

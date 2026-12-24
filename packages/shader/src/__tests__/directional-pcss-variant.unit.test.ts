@@ -34,8 +34,6 @@ const FORWARD_STORAGE_ROW = {
   TRANSMISSION_AVAILABLE: false,
   VERTEX_COLOR_AVAILABLE: false,
   VISIBLE_SURFACE_AVAILABLE: false,
-  WATER_WAVES_AVAILABLE: false,
-  WATER_INFO_RGBA16: false,
 } as const;
 
 function rowKey(defines: Record<string, boolean>): string {

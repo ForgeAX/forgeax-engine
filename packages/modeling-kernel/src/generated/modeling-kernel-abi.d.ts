@@ -1,5 +1,5 @@
 // Generated from the modeling kernel Rust C ABI. Run pnpm build:wasm to update.
-export type ModelingKernelWasmTier = 'poly' | 'full';
+export type ModelingKernelWasmTier = 'poly' | 'partial' | 'full';
 
 export interface ModelingKernelPolyWasmExports {
   readonly memory: WebAssembly.Memory;

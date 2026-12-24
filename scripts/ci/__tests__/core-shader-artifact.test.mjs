@@ -209,6 +209,20 @@ test('missing PR association requires an independent matching commit association
   await assert.rejects(coreShaderArtifact(f.input, api, { waitMs: 0 }));
 });
 
+test('stacked non-main pull requests admit same-source workflow_dispatch core producers while rejecting main PRs', async () => {
+  const stacked = fixture();
+  stacked.pr.base = { ref: 'codex/water-stage0-clean' };
+  stacked.run.event = 'workflow_dispatch';
+  stacked.run.pull_requests = [];
+  assert.equal((await coreShaderArtifact(stacked.input, stacked.api)).artifactId, 33);
+
+  const mainTargeted = fixture();
+  mainTargeted.pr.base = { ref: 'main' };
+  mainTargeted.run.event = 'workflow_dispatch';
+  mainTargeted.run.pull_requests = [];
+  await assert.rejects(coreShaderArtifact(mainTargeted.input, mainTargeted.api, { waitMs: 0 }));
+});
+
 test('producer waiting is bounded without starting a source compiler', async () => {
   const f = fixture();
   f.job.status = 'in_progress';

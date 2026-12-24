@@ -1,4 +1,4 @@
-import type { RigJob } from '@forgeax/engine-modeling';
+import type { RigJob } from '@forgeax/engine-modeling/tools';
 import outputs from './s7.outputs.json' with { type: 'json' };
 import { buildS7, TIMING } from './s7-motion.ts';
 

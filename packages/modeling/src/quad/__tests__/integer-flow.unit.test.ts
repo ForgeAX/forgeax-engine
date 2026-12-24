@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { solveIntegerOffsets } from '../remesh';
+import { alignedPositionField } from './helpers/aligned-field';
 import {
   bracket,
-  brepSphere,
-  brepTorus,
   chamferBox,
   flangedTee,
   lumpy,
-} from '../../../examples/quad-field/models';
-import { alignedPositionField } from '../../../examples/quad-flow/aligned-field';
-import { solveIntegerOffsets } from '../remesh';
+  meshSphere,
+  meshTorus,
+} from './helpers/quad-field-models';
 import type { TriMesh } from './helpers/trimesh';
 
 function solve(mesh: TriMesh, flowDisabled = false) {
@@ -19,8 +19,8 @@ function solve(mesh: TriMesh, flowDisabled = false) {
 
 describe('QuadriFlow integer offset consistency', () => {
   const cases: readonly [string, () => TriMesh][] = [
-    ['sphere', brepSphere],
-    ['torus', brepTorus],
+    ['sphere', meshSphere],
+    ['torus', meshTorus],
     ['lumpy sphere', lumpy],
     ['chamfer box', chamferBox],
     ['bracket', bracket],
@@ -39,7 +39,7 @@ describe('QuadriFlow integer offset consistency', () => {
   }
 
   it('flow-disabled falsifier preserves nonzero triangle charge while flow eliminates it', () => {
-    const mesh = brepSphere();
+    const mesh = meshSphere();
     const input = alignedPositionField(mesh, 0.1, 0.037);
     const raw = solveIntegerOffsets(input, { flowDisabled: true });
     const fixed = solveIntegerOffsets(input, { maxCapacity: 64 });
@@ -52,7 +52,7 @@ describe('QuadriFlow integer offset consistency', () => {
   });
 
   it('returns structured partial for an insufficient capacity bound', () => {
-    const result = solveIntegerOffsets(alignedPositionField(brepTorus()), { maxCapacity: 1 });
+    const result = solveIntegerOffsets(alignedPositionField(meshTorus()), { maxCapacity: 1 });
     expect(result.ok).toBe(false);
     if (!result.ok)
       expect(result.error.detail).toMatchObject({ reason: 'integer-flow-capacity-range' });

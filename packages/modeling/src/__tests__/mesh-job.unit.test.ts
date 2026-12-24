@@ -52,14 +52,15 @@ const BOW: MeshJob<Record<string, never>> = {
   name: 'bow',
   build: () => {
     const m = model();
-    const mesh = m.editMesh;
-    const points: [number, number, number][] = [
-      [0, 0, 0],
-      [1, 1, 0],
-      [1, 0, 0],
-      [0, 1, 0],
-    ];
-    mesh.addFace(points.map((p) => mesh.addVertex(...p)));
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      const points: [number, number, number][] = [
+        [0, 0, 0],
+        [1, 1, 0],
+        [1, 0, 0],
+        [0, 1, 0],
+      ];
+      mesh.addFace(points.map((p) => mesh.addVertex(...p)));
+    });
     m.uv.project({ mode: 'box', scale: 1 });
     return m;
   },

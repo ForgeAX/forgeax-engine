@@ -3,11 +3,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/**
- * The TS kernel closure and the exact-stage guard (plan 1.5). Only `node:` builtins and
- * relative `.ts` imports, so `node scripts/check-exact-guard.ts` runs it without a build.
- */
-
 export const SRC = fileURLToPath(new URL('..', import.meta.url));
 
 /** Every TS backend module: their relative-import closure is the kernel the shared identity names. */
@@ -15,17 +10,12 @@ export const KERNEL_ENTRIES: readonly string[] = [
   'compute/boolean-ts.ts',
   'compute/bake-ts.ts',
   'compute/process-backend.ts',
-  'compute/skin-ts.ts',
+  'compute/skin-rust.ts',
   'compute/subdivide-ts.ts',
   'compute/uv-backend.ts',
 ].map((file) => join(SRC, file));
 
 export const DIGEST_FILE = join(SRC, 'compute/kernel-digest.ts');
-
-/** The exact stage's own closure root; its digest is a second, independent cache identity (plan 1.5). */
-export const BREP_ENTRIES: readonly string[] = [join(SRC, 'brep/index.ts')];
-
-export const BREP_DIGEST_FILE = join(SRC, 'brep/kernel-digest.ts');
 
 export type ReadSource = (file: string) => string;
 
@@ -63,11 +53,6 @@ export function kernelClosure(
     }
   }
   return files;
-}
-
-/** Source files of the exact stage: the static-import closure of `brep/index.ts`, its digest file excluded. */
-export function brepClosure(read: ReadSource = diskSource): Map<string, string> {
-  return kernelClosure(BREP_ENTRIES, read, BREP_DIGEST_FILE);
 }
 
 /** A closure key as `src`-relative path. */
@@ -140,66 +125,6 @@ export function closureViolations(files: ReadonlyMap<string, string>): ImportVio
     }
   }
   return out;
-}
-
-/**
- * The exact-stage closure must not reach `model.ts` (the dependency points one way: Model imports brep)
- * nor hide an import from the walk. Unlike the TS closure it may, and does, contain `brep/` itself.
- */
-export function brepViolations(files: ReadonlyMap<string, string>): ImportViolation[] {
-  const out: ImportViolation[] = [];
-  for (const [file, text] of files) {
-    const name = rel(file);
-    for (const [, spec] of text.matchAll(RELATIVE_IMPORT)) {
-      const target = rel(join(dirname(file), `${spec as string}.ts`));
-      if (target === 'model.ts' || target === rel(BREP_DIGEST_FILE)) {
-        out.push({ file: name, rule: 'imports-exact-stage', detail: `imports ${target}` });
-      }
-    }
-    const code = text
-      .split('\n')
-      .filter((line) => !/^\s*(\/\/|\/?\*)/.test(line))
-      .join('\n');
-    for (const [label, pattern] of UNFOLLOWED) {
-      if (new RegExp(pattern.source, pattern.flags).test(code)) {
-        out.push({ file: name, rule: 'unfollowed-import', detail: label });
-      }
-    }
-  }
-  return out;
-}
-
-/** The brep digest's own test: it shares the closure walk and follows the TS kernel, so it is regen machinery too. */
-const BREP_DIGEST_TEST = 'src/brep/__tests__/brep-digest.unit.test.ts';
-
-export interface DiffVerdict {
-  readonly exactStage: boolean;
-  readonly touched: readonly string[];
-}
-
-/** `src`-relative path of a repo-relative changed file, or undefined outside `src/`. */
-const srcRelative = (file: string) => (file.startsWith('src/') ? file.slice(4) : undefined);
-
-/**
- * A PR is exact-stage when it is declared so or touches `src/brep/` other than the generated brep digest
- * file or its test (a brep regen alone follows a TS kernel change and is not exact-stage work). Such a PR must not change the
- * digest file or any file of the closure (taken from the head tree and from the recorded base manifest,
- * so a deleted closure file still counts).
- */
-export function diffVerdict(
-  changed: readonly string[],
-  closureNames: ReadonlySet<string>,
-  declared = false,
-): DiffVerdict {
-  const exempt = [`src/${rel(BREP_DIGEST_FILE)}`, BREP_DIGEST_TEST];
-  const exactStage =
-    declared || changed.some((file) => file.startsWith('src/brep/') && !exempt.includes(file));
-  const digest = rel(DIGEST_FILE);
-  const touched = changed.filter((file) => {
-    const name = srcRelative(file);
-    return name !== undefined && (name === digest || closureNames.has(name));
-  });
-  return { exactStage, touched: exactStage ? touched : [] };
 }
 
 /** File names recorded in a `kernel-digest.ts` manifest (the closure at that revision). */

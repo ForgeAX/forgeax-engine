@@ -1158,10 +1158,16 @@ fn round_layout_incremental(
 
     let unrounded = state.get_unrounded_layout(node_id);
     let dom_id = crate::dom_node_id(node_id);
+    // Snap cumulative box edges to physical device pixels (matching Blink/Gecko/WebKit
+    // HiDPI pixel snapping) rather than whole CSS pixels, preventing +/-1 device-pixel
+    // rounding drift on fractional heights/line-heights at DPR > 1.
+    let scale = state.viewport.scale().max(1.0);
+    let snap = |v: f32| (v * scale).round() / scale;
     let round_sig = {
         let n = &state.nodes[dom_id];
         let mut h = 0xCBF29CE484222325u64 ^ n.paint_version;
         for v in [
+            scale.to_bits() as u64,
             cumulative_x.to_bits() as u64,
             cumulative_y.to_bits() as u64,
             unrounded.location.x.to_bits() as u64,
@@ -1196,30 +1202,30 @@ fn round_layout_incremental(
     let cumulative_x = cumulative_x + unrounded.location.x;
     let cumulative_y = cumulative_y + unrounded.location.y;
 
-    let rx = cumulative_x.round();
-    let ry = cumulative_y.round();
-    let r_end_x = (cumulative_x + unrounded.size.width).round();
-    let r_end_y = (cumulative_y + unrounded.size.height).round();
+    let rx = snap(cumulative_x);
+    let ry = snap(cumulative_y);
+    let r_end_x = snap(cumulative_x + unrounded.size.width);
+    let r_end_y = snap(cumulative_y + unrounded.size.height);
 
-    layout.location.x = rx - parent_x.round();
-    layout.location.y = ry - parent_y.round();
+    layout.location.x = rx - snap(parent_x);
+    layout.location.y = ry - snap(parent_y);
     layout.size.width = r_end_x - rx;
     layout.size.height = r_end_y - ry;
-    layout.scrollbar_size.width = unrounded.scrollbar_size.width.round();
-    layout.scrollbar_size.height = unrounded.scrollbar_size.height.round();
-    layout.border.left = (cumulative_x + unrounded.border.left).round() - rx;
-    layout.border.right = r_end_x - (cumulative_x + unrounded.size.width - unrounded.border.right).round();
-    layout.border.top = (cumulative_y + unrounded.border.top).round() - ry;
-    layout.border.bottom = r_end_y - (cumulative_y + unrounded.size.height - unrounded.border.bottom).round();
-    layout.padding.left = (cumulative_x + unrounded.padding.left).round() - rx;
-    layout.padding.right = r_end_x - (cumulative_x + unrounded.size.width - unrounded.padding.right).round();
-    layout.padding.top = (cumulative_y + unrounded.padding.top).round() - ry;
-    layout.padding.bottom = r_end_y - (cumulative_y + unrounded.size.height - unrounded.padding.bottom).round();
+    layout.scrollbar_size.width = snap(unrounded.scrollbar_size.width);
+    layout.scrollbar_size.height = snap(unrounded.scrollbar_size.height);
+    layout.border.left = snap(cumulative_x + unrounded.border.left) - rx;
+    layout.border.right = r_end_x - snap(cumulative_x + unrounded.size.width - unrounded.border.right);
+    layout.border.top = snap(cumulative_y + unrounded.border.top) - ry;
+    layout.border.bottom = r_end_y - snap(cumulative_y + unrounded.size.height - unrounded.border.bottom);
+    layout.padding.left = snap(cumulative_x + unrounded.padding.left) - rx;
+    layout.padding.right = r_end_x - snap(cumulative_x + unrounded.size.width - unrounded.padding.right);
+    layout.padding.top = snap(cumulative_y + unrounded.padding.top) - ry;
+    layout.padding.bottom = r_end_y - snap(cumulative_y + unrounded.size.height - unrounded.padding.bottom);
     layout.scrollable_overflow_rect = taffy::Rect {
-        left: (cumulative_x + unrounded.scrollable_overflow_rect.left).round() - rx,
-        right: (cumulative_x + unrounded.scrollable_overflow_rect.right).round() - rx,
-        top: (cumulative_y + unrounded.scrollable_overflow_rect.top).round() - ry,
-        bottom: (cumulative_y + unrounded.scrollable_overflow_rect.bottom).round() - ry,
+        left: snap(cumulative_x + unrounded.scrollable_overflow_rect.left) - rx,
+        right: snap(cumulative_x + unrounded.scrollable_overflow_rect.right) - rx,
+        top: snap(cumulative_y + unrounded.scrollable_overflow_rect.top) - ry,
+        bottom: snap(cumulative_y + unrounded.scrollable_overflow_rect.bottom) - ry,
     };
 
     let prev = *state.nodes[dom_id].final_layout();

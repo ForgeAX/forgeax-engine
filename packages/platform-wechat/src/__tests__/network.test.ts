@@ -1,14 +1,20 @@
 /// <reference types="node" />
-import { createServer } from 'node:net';
-import type { EndpointEvent, NetEndpoint, PeerId } from '@forgeax/engine-net';
-import { listenWebSocketEndpoint } from '@forgeax/engine-net/websocket/node';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createWechatSocketConnector,
+  isWechatSocketError,
+  type WechatSocket,
+  type WechatSocketCloseEvent,
+  type WechatSocketEvent,
   type WechatSocketOptions,
   type WechatSocketSource,
   type WechatSocketTask,
 } from '../network.js';
+import {
+  type LocalWsEvent,
+  type LocalWsServer,
+  startLocalWsServer,
+} from './support/local-ws-server.js';
 
 function nativeTask() {
   let open = () => {};
@@ -40,7 +46,7 @@ function nativeTask() {
     open: () => open(),
     message: (data: string | ArrayBuffer) => message({ data }),
     error: (cause: unknown) => error(cause),
-    close: () => close({ code: 1000, reason: 'server closed' }),
+    close: (code = 1000, reason = 'server closed') => close({ code, reason }),
   };
 }
 
@@ -53,54 +59,60 @@ async function connected(options: WechatSocketOptions = {}) {
     signal.signal,
   );
   native.open();
-  const endpoint = (await pending).unwrap();
-  const event = endpoint.poll()[0];
-  if (event?.kind !== 'peer-connected') throw new Error('Missing connected event');
+  const socket = (await pending).unwrap();
+  const event = socket.poll()[0];
+  if (event?.kind !== 'open') throw new Error('Missing open event');
   expect(remove).toHaveBeenCalledWith('abort', expect.any(Function));
-  return { native, source, signal, endpoint, peer: event.peerId };
+  return { native, source, signal, socket, attachmentId: event.attachmentId };
 }
 
-describe('native SocketTask NetEndpoint', () => {
-  it('disconnects only the selected peer and fences every late native callback', async () => {
-    const { native, endpoint, peer } = await connected();
-    expect(endpoint.disconnect((peer + 1) as PeerId)).toMatchObject({
-      ok: false,
-      error: { code: 'peer-not-found' },
+describe('native SocketTask host transport', () => {
+  it('closes once, notifies onClose callback once, and fences every late native callback', async () => {
+    const closeEvents: WechatSocketCloseEvent[] = [];
+    const { native, socket, attachmentId } = await connected({
+      onClose: (event) => closeEvents.push(event),
     });
-    expect(native.stop).not.toHaveBeenCalled();
-    expect(endpoint.send(peer, Uint8Array.of(1)).ok).toBe(true);
+    expect(socket.state).toBe('open');
+    expect(socket.send(Uint8Array.of(1)).ok).toBe(true);
     const outgoing = native.send.mock.calls[0]?.[0];
-    expect(endpoint.disconnect(peer).ok).toBe(true);
+    expect(socket.close().ok).toBe(true);
+    expect(socket.state).toBe('closed');
     native.message(Uint8Array.of(2).buffer);
     native.close();
     native.error({ errMsg: 'late error' });
     outgoing?.fail({ errMsg: 'late send' });
-    expect(endpoint.poll()).toEqual([{ kind: 'peer-disconnected', peerId: peer }]);
-    expect(endpoint.poll()).toEqual([]);
-    expect(endpoint.send(peer, Uint8Array.of(3))).toMatchObject({
+    expect(closeEvents).toHaveLength(1);
+    expect(closeEvents[0]).toMatchObject({ attachmentId, code: 1000 });
+    expect(socket.poll()).toEqual([
+      expect.objectContaining({ kind: 'close', attachmentId, code: 1000 }),
+    ]);
+    expect(socket.poll()).toEqual([]);
+    const sendAfterClose = socket.send(Uint8Array.of(3));
+    expect(sendAfterClose).toMatchObject({
       ok: false,
-      error: { code: 'connection-closed' },
+      error: { code: 'already-closed' },
     });
-    expect(endpoint.disconnect(peer)).toMatchObject({
+    expect(sendAfterClose.ok ? false : isWechatSocketError(sendAfterClose.error)).toBe(true);
+    expect(socket.close()).toMatchObject({
       ok: false,
-      error: { code: 'connection-closed' },
+      error: { code: 'already-closed' },
     });
     expect(native.stop).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps exact owned binary slices, order, and peer identity without browser WebSocket', async () => {
-    const { native, source, endpoint, peer, signal } = await connected({
+  it('keeps exact owned binary slices, order, and attachment identity without browser WebSocket', async () => {
+    const { native, source, socket, attachmentId, signal } = await connected({
       header: { Authorization: 'game-session' },
-      protocols: ['forgeax-v2'],
+      protocols: ['game-v1'],
     });
     expect(source.connectSocket).toHaveBeenCalledWith({
       url: 'wss://game.example',
       header: { Authorization: 'game-session' },
-      protocols: ['forgeax-v2'],
+      protocols: ['game-v1'],
       fail: expect.any(Function),
     });
     const original = Uint8Array.of(9, 1, 2, 9);
-    expect(endpoint.send(peer, original.subarray(1, 3)).ok).toBe(true);
+    expect(socket.send(original.subarray(1, 3)).ok).toBe(true);
     original.fill(8);
     const outgoing = native.send.mock.calls[0]?.[0];
     expect(new Uint8Array(outgoing?.data ?? new ArrayBuffer(0))).toEqual(Uint8Array.of(1, 2));
@@ -108,28 +120,21 @@ describe('native SocketTask NetEndpoint', () => {
     native.message(incoming.buffer);
     incoming.fill(8);
     native.message(Uint8Array.of(5).buffer);
-    expect(endpoint.poll()).toEqual([
-      { kind: 'message', peerId: peer, data: Uint8Array.of(3, 4) },
-      { kind: 'message', peerId: peer, data: Uint8Array.of(5) },
+    expect(socket.queuedBytes).toBe(3);
+    expect(socket.poll()).toEqual([
+      { kind: 'message', attachmentId, data: Uint8Array.of(3, 4) },
+      { kind: 'message', attachmentId, data: Uint8Array.of(5) },
     ]);
-    expect(endpoint.send((peer + 1) as PeerId, Uint8Array.of(7))).toMatchObject({
-      ok: false,
-      error: { code: 'peer-not-found' },
-    });
-    signal.abort(); // The signal cancels connection attempts, not accepted endpoints.
+    expect(socket.queuedBytes).toBe(0);
+    signal.abort(); // The signal cancels connection attempts, not accepted attachments.
     expect(native.stop).not.toHaveBeenCalled();
-    expect(endpoint.close().ok).toBe(true);
+    expect(socket.close().ok).toBe(true);
     native.message(Uint8Array.of(6).buffer);
     native.error({ errMsg: 'late' });
     native.close();
     outgoing?.fail({ errMsg: 'late send' });
-    expect(endpoint.poll()).toEqual([{ kind: 'peer-disconnected', peerId: peer }]);
-    expect(endpoint.poll()).toEqual([]);
-    expect(endpoint.send(peer, Uint8Array.of(7))).toMatchObject({
-      ok: false,
-      error: { code: 'already-closed' },
-    });
-    expect(endpoint.close()).toMatchObject({ ok: false, error: { code: 'already-closed' } });
+    expect(socket.poll()).toEqual([expect.objectContaining({ kind: 'close', attachmentId })]);
+    expect(socket.poll()).toEqual([]);
     expect(native.stop).toHaveBeenCalledTimes(1);
   });
 
@@ -193,7 +198,7 @@ describe('native SocketTask NetEndpoint', () => {
     expect(native.stop).toHaveBeenCalledTimes(2);
   });
 
-  it('cancels pending attempts, fences a late open, and gives replacements new peers', async () => {
+  it('cancels pending attempts, fences a late open, and gives replacements distinct attachment ids', async () => {
     const attempts: ReturnType<typeof nativeTask>[] = [];
     const source: WechatSocketSource = {
       connectSocket: () => {
@@ -224,11 +229,10 @@ describe('native SocketTask NetEndpoint', () => {
     const firstPending = connector.connect(new AbortController().signal);
     attempts[1]?.open();
     const first = (await firstPending).unwrap();
-    const firstPeer = first.poll()[0]?.peerId;
     const secondPending = connector.connect(new AbortController().signal);
     attempts[2]?.open();
     const second = (await secondPending).unwrap();
-    expect(second.poll()[0]?.peerId).not.toBe(firstPeer);
+    expect(second.attachmentId).not.toBe(first.attachmentId);
     first.close();
     expect(attempts[2]?.stop).not.toHaveBeenCalled();
     second.close();
@@ -292,9 +296,11 @@ describe('native SocketTask NetEndpoint', () => {
   });
 
   it('bounds pending bytes and zero-byte sends, releasing capacity once per native completion', async () => {
-    const { native, endpoint, peer } = await connected({ maxQueuedEvents: 2, maxBufferedBytes: 3 });
-    expect(endpoint.send(peer, Uint8Array.of(1, 2)).ok).toBe(true);
-    expect(endpoint.send(peer, Uint8Array.of(3, 4))).toMatchObject({
+    const { native, socket } = await connected({ maxQueuedEvents: 2, maxBufferedBytes: 3 });
+    expect(socket.send(Uint8Array.of(1, 2)).ok).toBe(true);
+    expect(socket.bufferedBytes).toBe(2);
+    expect(socket.pendingSends).toBe(1);
+    expect(socket.send(Uint8Array.of(3, 4))).toMatchObject({
       ok: false,
       error: { code: 'send-failed' },
     });
@@ -303,29 +309,34 @@ describe('native SocketTask NetEndpoint', () => {
     first?.success();
     first?.success();
     first?.fail({ errMsg: 'duplicate completion' });
-    expect(endpoint.send(peer, new Uint8Array()).ok).toBe(true);
-    expect(endpoint.send(peer, new Uint8Array()).ok).toBe(true);
-    expect(endpoint.send(peer, new Uint8Array())).toMatchObject({
+    expect(socket.bufferedBytes).toBe(0);
+    expect(socket.pendingSends).toBe(0);
+    expect(socket.send(new Uint8Array()).ok).toBe(true);
+    expect(socket.send(new Uint8Array()).ok).toBe(true);
+    expect(socket.send(new Uint8Array())).toMatchObject({
       ok: false,
       error: { code: 'send-failed' },
     });
     expect(native.stop).not.toHaveBeenCalled();
-    endpoint.close();
+    socket.close();
   });
 
   it.each([
     'throw',
     'sync',
     'async',
-  ] as const)('retains a native send %s failure and disconnects exactly once', async (mode) => {
-    const { native, endpoint, peer } = await connected();
+  ] as const)('retains a native send %s failure and closes exactly once', async (mode) => {
+    const closeEvents: WechatSocketCloseEvent[] = [];
+    const { native, socket, attachmentId } = await connected({
+      onClose: (event) => closeEvents.push(event),
+    });
     const cause = { errMsg: 'sendSocketMessage:fail network down' };
     if (mode === 'throw')
       native.send.mockImplementation(() => {
         throw cause;
       });
     if (mode === 'sync') native.send.mockImplementation((options) => options.fail(cause));
-    const result = endpoint.send(peer, Uint8Array.of(1));
+    const result = socket.send(Uint8Array.of(1));
     if (mode === 'async') {
       expect(result.ok).toBe(true);
       native.send.mock.calls[0]?.[0].fail(cause);
@@ -336,8 +347,9 @@ describe('native SocketTask NetEndpoint', () => {
       });
     native.close();
     native.error({ errMsg: 'later error' });
-    expect(endpoint.poll()).toEqual([{ kind: 'peer-disconnected', peerId: peer }]);
-    expect(endpoint.send(peer, Uint8Array.of(2))).toMatchObject({
+    expect(closeEvents).toHaveLength(1);
+    expect(socket.poll()).toEqual([expect.objectContaining({ kind: 'close', attachmentId })]);
+    expect(socket.send(Uint8Array.of(2))).toMatchObject({
       ok: false,
       error: { code: 'send-failed', detail: { cause: cause.errMsg } },
     });
@@ -349,7 +361,7 @@ describe('native SocketTask NetEndpoint', () => {
     'bytes',
     'text',
   ] as const)('fails closed on incoming %s violations while retaining accepted messages', async (mode) => {
-    const { native, endpoint, peer } = await connected({
+    const { native, socket, attachmentId } = await connected({
       maxQueuedEvents: mode === 'events' ? 1 : 8,
       maxQueuedBytes: 2,
     });
@@ -359,23 +371,37 @@ describe('native SocketTask NetEndpoint', () => {
     );
     native.message(Uint8Array.of(9).buffer);
     native.close();
-    expect(endpoint.poll()).toEqual([
-      { kind: 'message', peerId: peer, data: Uint8Array.of(1) },
-      { kind: 'peer-disconnected', peerId: peer },
+    expect(socket.poll()).toEqual([
+      { kind: 'message', attachmentId, data: Uint8Array.of(1) },
+      expect.objectContaining({ kind: 'close', attachmentId }),
     ]);
-    expect(endpoint.poll()).toEqual([]);
+    expect(socket.poll()).toEqual([]);
     expect(native.stop).toHaveBeenCalledTimes(1);
-    expect(endpoint.send(peer, Uint8Array.of(1))).toMatchObject({
+    expect(socket.send(Uint8Array.of(1))).toMatchObject({
       ok: false,
       error: { code: 'connection-failed' },
     });
   });
 
-  it('reports remote closure and native close failures without resurrecting the endpoint', async () => {
-    const remote = await connected();
-    remote.native.close();
-    expect(remote.endpoint.poll()).toEqual([{ kind: 'peer-disconnected', peerId: remote.peer }]);
-    expect(remote.endpoint.send(remote.peer, new Uint8Array())).toMatchObject({
+  it('reports remote closure and native close failures without resurrecting the attachment', async () => {
+    const closeEvents: WechatSocketCloseEvent[] = [];
+    const remote = await connected({ onClose: (event) => closeEvents.push(event) });
+    remote.native.close(1001, 'server restarting');
+    expect(closeEvents).toHaveLength(1);
+    expect(closeEvents[0]).toMatchObject({
+      attachmentId: remote.attachmentId,
+      code: 1001,
+      reason: 'server restarting',
+    });
+    expect(remote.socket.poll()).toEqual([
+      expect.objectContaining({
+        kind: 'close',
+        attachmentId: remote.attachmentId,
+        code: 1001,
+        reason: 'server restarting',
+      }),
+    ]);
+    expect(remote.socket.send(new Uint8Array())).toMatchObject({
       ok: false,
       error: { code: 'connection-closed' },
     });
@@ -384,12 +410,14 @@ describe('native SocketTask NetEndpoint', () => {
     local.native.stop.mockImplementation((options) =>
       options.fail({ errMsg: 'closeSocket:fail native failure' }),
     );
-    expect(local.endpoint.close()).toMatchObject({
+    expect(local.socket.close()).toMatchObject({
       ok: false,
       error: { code: 'already-closed', detail: { cause: 'closeSocket:fail native failure' } },
     });
-    expect(local.endpoint.poll()).toEqual([{ kind: 'peer-disconnected', peerId: local.peer }]);
-    expect(local.endpoint.close()).toMatchObject({
+    expect(local.socket.poll()).toEqual([
+      expect.objectContaining({ kind: 'close', attachmentId: local.attachmentId }),
+    ]);
+    expect(local.socket.close()).toMatchObject({
       ok: false,
       error: { detail: { cause: 'closeSocket:fail native failure' } },
     });
@@ -398,8 +426,10 @@ describe('native SocketTask NetEndpoint', () => {
   it('retains open-socket native errors and delayed local close failures', async () => {
     const failed = await connected();
     failed.native.error({ errMsg: 'socket disconnected from network' });
-    expect(failed.endpoint.poll()).toEqual([{ kind: 'peer-disconnected', peerId: failed.peer }]);
-    expect(failed.endpoint.send(failed.peer, new Uint8Array())).toMatchObject({
+    expect(failed.socket.poll()).toEqual([
+      expect.objectContaining({ kind: 'close', attachmentId: failed.attachmentId }),
+    ]);
+    expect(failed.socket.send(new Uint8Array())).toMatchObject({
       ok: false,
       error: {
         code: 'connection-failed',
@@ -407,9 +437,9 @@ describe('native SocketTask NetEndpoint', () => {
       },
     });
     const local = await connected();
-    expect(local.endpoint.close().ok).toBe(true);
+    expect(local.socket.close().ok).toBe(true);
     local.native.stop.mock.calls[0]?.[0].fail({ errMsg: 'closeSocket:fail delayed failure' });
-    expect(local.endpoint.close()).toMatchObject({
+    expect(local.socket.close()).toMatchObject({
       ok: false,
       error: {
         code: 'already-closed',
@@ -420,15 +450,7 @@ describe('native SocketTask NetEndpoint', () => {
 });
 
 it('carries ordered binary frames over a real local socket and retires both attachments', async () => {
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const address = reservation.address();
-  if (!address || typeof address === 'string') throw new Error('Missing TCP port');
-  const port = address.port;
-  await new Promise<void>((resolve, reject) =>
-    reservation.close((error) => (error ? reject(error) : resolve())),
-  );
-  const listener = (await listenWebSocketEndpoint({ port, host: '127.0.0.1' })).unwrap();
+  const server = await startLocalWsServer();
   const sockets: WebSocket[] = [];
   const source: WechatSocketSource = {
     connectSocket(options) {
@@ -443,7 +465,10 @@ it('carries ordered binary frames over a real local socket and retires both atta
             callback({ data: event.data as ArrayBuffer }),
           ),
         onError: (callback) => socket.addEventListener('error', callback),
-        onClose: (callback) => socket.addEventListener('close', callback),
+        onClose: (callback) =>
+          socket.addEventListener('close', (event) =>
+            callback({ code: event.code, reason: event.reason }),
+          ),
         send({ data, success, fail }) {
           try {
             socket.send(data);
@@ -462,34 +487,29 @@ it('carries ordered binary frames over a real local socket and retires both atta
       };
     },
   };
-  const connector = createWechatSocketConnector(source, `ws://127.0.0.1:${port}`);
-  const clients: NetEndpoint[] = [];
+  const connector = createWechatSocketConnector(source, server.url);
+  const clients: WechatSocket[] = [];
   try {
-    let previousPeer: PeerId | undefined;
+    let previousAttachmentId: number | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       const client = (await connector.connect(new AbortController().signal)).unwrap();
       clients.push(client);
-      const local = await eventOf(client, 'peer-connected');
-      const remote = await eventOf(listener, 'peer-connected');
-      expect(local.peerId).not.toBe(previousPeer);
-      previousPeer = local.peerId;
+      const local = await socketEventOf(client, 'open');
+      const remote = await serverEventOf(server, 'open');
+      expect(local.attachmentId).not.toBe(previousAttachmentId);
+      previousAttachmentId = local.attachmentId;
       for (const value of [0, 127, 255]) {
-        expect(
-          client.send(local.peerId, Uint8Array.of(9, value, attempt, 9).subarray(1, 3)).ok,
-        ).toBe(true);
-        const received = await eventOf(listener, 'message');
+        expect(client.send(Uint8Array.of(9, value, attempt, 9).subarray(1, 3)).ok).toBe(true);
+        const received = await serverEventOf(server, 'message');
         expect(received).toMatchObject({ kind: 'message', data: Uint8Array.of(value, attempt) });
-        expect(listener.send(remote.peerId, Uint8Array.of(value, attempt)).ok).toBe(true);
-        expect(await eventOf(client, 'message')).toMatchObject({
+        remote.client.sendBinary(Uint8Array.of(value, attempt));
+        expect(await socketEventOf(client, 'message')).toMatchObject({
           kind: 'message',
           data: Uint8Array.of(value, attempt),
         });
       }
-      if (attempt === 0) {
-        expect(client.disconnect(local.peerId).ok).toBe(true);
-        expect(await eventOf(client, 'peer-disconnected')).toMatchObject({ peerId: local.peerId });
-      } else client.close();
-      await eventOf(listener, 'peer-disconnected');
+      client.close();
+      await serverEventOf(server, 'close');
     }
     await expect
       .poll(() => sockets.every((socket) => socket.readyState === WebSocket.CLOSED))
@@ -497,18 +517,42 @@ it('carries ordered binary frames over a real local socket and retires both atta
   } finally {
     for (const client of clients) client.close();
     for (const socket of sockets) socket.close();
-    listener.close();
+    await server.close();
   }
 });
 
-async function eventOf(endpoint: NetEndpoint, kind: EndpointEvent['kind']): Promise<EndpointEvent> {
-  let found: EndpointEvent | undefined;
+async function socketEventOf<K extends WechatSocketEvent['kind']>(
+  socket: WechatSocket,
+  kind: K,
+): Promise<Extract<WechatSocketEvent, { readonly kind: K }>> {
+  let found: Extract<WechatSocketEvent, { readonly kind: K }> | undefined;
   await expect
     .poll(() => {
-      found ??= endpoint.poll().find((event) => event.kind === kind);
+      found ??= socket
+        .poll()
+        .find(
+          (event): event is Extract<WechatSocketEvent, { readonly kind: K }> => event.kind === kind,
+        );
       return found;
     })
     .toBeDefined();
-  if (!found) throw new Error(`Missing ${kind}`);
+  if (!found) throw new Error(`Missing socket event ${kind}`);
+  return found;
+}
+
+async function serverEventOf<K extends LocalWsEvent['kind']>(
+  server: LocalWsServer,
+  kind: K,
+): Promise<Extract<LocalWsEvent, { readonly kind: K }>> {
+  let found: Extract<LocalWsEvent, { readonly kind: K }> | undefined;
+  await expect
+    .poll(() => {
+      found ??= server
+        .poll()
+        .find((event): event is Extract<LocalWsEvent, { readonly kind: K }> => event.kind === kind);
+      return found;
+    })
+    .toBeDefined();
+  if (!found) throw new Error(`Missing server event ${kind}`);
   return found;
 }

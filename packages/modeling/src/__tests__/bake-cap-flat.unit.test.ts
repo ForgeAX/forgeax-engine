@@ -21,7 +21,7 @@ const TILT_OK = 5;
 function plate() {
   const base = model();
   base.box({ size: [1, 0.06, 1] });
-  base.markSharp(sel.edges.dihedral('>', 40));
+  base.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   base.uv.auto({ resolution: RES, padding: 2 });
   return base;
 }
@@ -79,10 +79,11 @@ describe('bake: flat cap over a slotted detail keeps no detail wall', () => {
     const tilts = tiltsOf(r.value.textures.normal as TextureAsset, frames);
     expect(Math.max(...tilts)).toBeLessThan(TILT_OK);
     expect(tilts.filter((t) => t > TILT_OK).length).toBe(0);
-    // Flat share above the stated share reports the group as a warning.
+    // Flat share is recorded directly on provenance.groups[0].branches without heuristic percentage warnings.
+    expect((b?.flat ?? 0) / (group?.samples ?? 1)).toBeGreaterThan(0.05);
     expect(
       r.value.issues.some((i) => i.code === 'ray-miss' && i.detail?.check === 'flat-fallback'),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it('must fail on the old path: without the normal decision, wall hits reach the map', () => {

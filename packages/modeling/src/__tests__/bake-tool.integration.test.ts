@@ -26,7 +26,7 @@ export default definePack({
     const plate = model();
     plate.plane({ width: 1, height: 1, widthSegments: 4, heightSegments: 4 });
     plate.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
-    plate.markSharp(sel.side([0, 0, 0], [1, 0, 0], { by: 'centroid' }).boundary());
+    plate.attributes(sel.side([0, 0, 0], [1, 0, 0], { by: 'centroid' }).boundary(), { sharp: true });
     return low.finish({ key: 'low' });
   },
 });
@@ -61,8 +61,9 @@ describe('model.bake', () => {
     const result = await bake({ base: 0, detail: 1, resolution: 64, out, compare: true });
     expect(result.ok).toBe(true);
     const report = result.value as ModelBakeReport;
-    expect(report.schema).toBe('forgeax.model.bake/1');
-    expect(report.pass).toBe(true);
+    expect(report.schema).toBe('forgeax.model.bake/2');
+    expect(report.issues).toEqual([]);
+    expect('pass' in report).toBe(false);
     expect(report.base.session).toBe(0);
     expect(report.base.output).toBe('mesh/low');
     expect(report.detail.session).toBe(1);
@@ -99,7 +100,7 @@ describe('model.bake', () => {
       checkpointSource,
       PACK.replace(
         "return low.finish({ key: 'low' });",
-        "low.checkpoint('receiver'); low.translate(sel.all(), [0, 5, 0]); return low.finish({ key: 'low' });",
+        "low.checkpoint('receiver'); low.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1, 0]); return low.finish({ key: 'low' });",
       ),
     );
     const result = await bake({
@@ -151,7 +152,7 @@ describe('model.bake', () => {
     const result = await bake({ base: 2, detail: 2, resolution: 32, maps: ['normal'] });
     expect(result.ok).toBe(true);
     const report = result.value as ModelBakeReport;
-    expect(report.pass).toBe(false);
+    expect('pass' in report).toBe(false);
     expect(report.issues[0]).toMatchObject({
       code: 'bake',
       detail: { check: 'sharp-not-seam', count: 4 },

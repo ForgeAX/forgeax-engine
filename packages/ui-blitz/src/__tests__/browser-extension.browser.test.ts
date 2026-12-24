@@ -3,16 +3,18 @@ import { expect, it } from 'vitest';
 import { createBlitzUi } from '../index.js';
 import { required } from './fixture.js';
 
-it('keeps the real Brotato browser blur and rejects its declaration before mutating a native document', async () => {
-  const pack = await (
-    await fetch(
-      new URL('../../../../apps/showcase/brotato-3d/assets/ui/hud.pack.json', import.meta.url),
-    )
-  ).json();
+const BROWSER_BLUR_HUD_PAYLOAD = {
+  browserExtensions: ['backdrop-filter'] as const,
+  html: '<section class="hud-overlay" aria-label="Status HUD"><section class="hud-card"><p class="hud-title">NEON HARVEST</p><div class="hud-score" data-ui-slot="score">00000</div></section></section>',
+  css: '.hud-overlay{position:absolute;inset:0;pointer-events:none;color:#eef7ff;font:500 14px/1.4 ui-sans-serif,system-ui,sans-serif}.hud-card{position:absolute;top:22px;left:22px;min-width:230px;padding:16px 18px;border:1px solid #5ee6ff66;border-radius:14px;background:linear-gradient(145deg,#08162ce8,#10182bd9);backdrop-filter:blur(10px)}.hud-title{margin:0 0 8px;color:#65e7ff;font-size:12px;letter-spacing:.18em;text-transform:uppercase}',
+  actions: {},
+};
+
+it('keeps browser-extension blur in DOM and rejects its declaration before mutating a native document', async () => {
   const loaded = createUiLoader().load({
-    guid: 'brotato-browser-hud',
+    guid: 'browser-blur-hud',
     sourcePath: 'hud.ui.html',
-    ...pack.assets['ui/hud'].payload,
+    ...BROWSER_BLUR_HUD_PAYLOAD,
   });
   if (!loaded.ok) throw loaded.error;
   const root = document.createElement('section');
@@ -55,9 +57,9 @@ it('keeps the real Brotato browser blur and rejects its declaration before mutat
   const mounted = mountUi(loaded.value, { root, layer: 1 });
   if (!mounted.ok) throw mounted.error;
   try {
-    const card = required(mounted.value.host.shadowRoot?.querySelector('.brotato3d-card'));
+    const card = required(mounted.value.host.shadowRoot?.querySelector('.hud-card'));
     expect(getComputedStyle(card).backdropFilter).toBe('blur(10px)');
-    expect(card.textContent).toContain('BROTATO 3D / NEON HARVEST');
+    expect(card.textContent).toContain('NEON HARVEST');
   } finally {
     mounted.value.dispose();
     ui.dispose();

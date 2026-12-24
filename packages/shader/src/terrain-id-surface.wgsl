@@ -8,7 +8,7 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
   let size = textureDimensions(terrainWeightTexture, 0);
   // Material controls stay at mip0 independently of geometry LOD. IDs are
   // discrete: neither hardware bilinear filtering nor mip averaging is legal.
-  let point = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(size - 1u);
+  let point = saturate(uv) * vec2<f32>(size - 1u);
   let cell = min(vec2<u32>(point), size - 2u);
   let local = point - vec2<f32>(cell);
   var offsets = array<vec2<u32>, 3>(vec2<u32>(0u), vec2<u32>(1u,0u), vec2<u32>(0u,1u));
@@ -60,7 +60,7 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
     }
   }
   normal = select(vec3<f32>(0.0,0.0,1.0),normalize(normal),dot(normal,normal)>1e-8);
-  return SurfaceData(color.rgb,applyTBN(input.vertexNormalWS,input.tangentWS,normal)*select(-1.0,1.0,input.frontFacing),clamp(orm.z,0.0,1.0),clamp(orm.y,0.04,1.0),emission,clamp(orm.x,0.0,1.0),clamp(color.a,0.0,1.0),0.0,0.0,
+  return SurfaceData(color.rgb,applyTBN(input.vertexNormalWS,input.tangentWS,normal)*select(-1.0,1.0,input.frontFacing),saturate(orm.z),clamp(orm.y,0.04,1.0),emission,saturate(orm.x),saturate(color.a),0.0,0.0,
 #ifdef EYE_SHADING_MODEL
   vec4f(0.0),
 #endif

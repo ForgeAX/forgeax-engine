@@ -9,10 +9,8 @@ import {
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { MeshFilter } from '../../components/mesh-filter';
-import { MeshRenderer } from '../../components/mesh-renderer';
-import { Materials } from '../../materials';
-import { EcsAssetSync } from '../ecs-asset-sync';
+import { EcsAssetBridge as EcsAssetSync } from '../../bridge/asset-bridge';
+import { Materials, MeshFilter, MeshRenderer } from '../../index';
 
 function buildMeshWithEmptyReservedSections() {
   return createMeshBuilder({
@@ -101,18 +99,24 @@ describe('empty reserved submesh sections', () => {
       destroyMesh: () => ok(undefined),
     };
 
-    const renderer: KernelStandardSceneRenderer = Object.assign(
-      Object.create(KernelStandardSceneRenderer.prototype),
-      {
-        assets: fakeAssets,
-        meshes: new Map(),
-        meshesById: new Map(),
-        recovery: { saveMesh: () => {} },
-        passes: { markShadowContentDirty: () => {} },
-        resolveSplitMeshVertexData: () => undefined,
-        resolveMeshLayoutId: () => 1,
-      },
-    );
+    const renderer = Object.create(KernelStandardSceneRenderer.prototype) as InstanceType<
+      typeof KernelStandardSceneRenderer
+    > & {
+      assets: unknown;
+      meshes: Map<unknown, unknown>;
+      meshesById: Map<unknown, unknown>;
+      recovery: { saveMesh: () => void };
+      passes: { markShadowContentDirty: () => void };
+      resolveSplitMeshVertexData: () => undefined;
+      resolveMeshLayoutId: () => number;
+    };
+    renderer.assets = fakeAssets;
+    renderer.meshes = new Map();
+    renderer.meshesById = new Map();
+    renderer.recovery = { saveMesh: () => {} };
+    renderer.passes = { markShadowContentDirty: () => {} };
+    renderer.resolveSplitMeshVertexData = () => undefined;
+    renderer.resolveMeshLayoutId = () => 1;
 
     const vertices = new Float32Array(4 * 12);
     const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);

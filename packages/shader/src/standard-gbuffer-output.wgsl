@@ -28,7 +28,7 @@ fn encodeStandardSubsurfaceRadius(subsurface : vec4<f32>) -> u32 {
   if (subsurface.a <= 0.1) { return 0u; }
   // Use explicit UNORM rounding for both source and native WebGPU backends.
   let bytes = vec4<u32>(floor(vec4<f32>(0.5) + 255.0 *
-    clamp(vec4<f32>(subsurface.rgb / 12.0, subsurface.a), vec4<f32>(0.0), vec4<f32>(1.0))));
+    saturate(vec4<f32>(subsurface.rgb / 12.0, subsurface.a))));
   return bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u);
 }
 
@@ -61,7 +61,7 @@ fn encodeStandardGBuffer(normal : vec3<f32>, receiverNormal : vec3<f32>, roughne
   let hasDiffuseTransmission = diffuseTransmission.a > 0.0;
   // One custom-data word per pixel, as in Unreal: a subsurface profile wins.
   let transmits = hasDiffuseTransmission && !subsurfaceActive;
-  let transmissionFactor = u32(round(clamp(diffuseTransmission.a, 0.0, 1.0) * 255.0));
+  let transmissionFactor = u32(round(saturate(diffuseTransmission.a) * 255.0));
   output.normal_roughness.y |= STANDARD_GBUFFER_SCREEN_TRACE_CLASSIFIED_BIT |
     select(0u, STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT, hasDiffuseTransmission || subsurfaceActive) |
     select(0u, transmissionFactor << STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT, transmits);
@@ -92,6 +92,6 @@ fn encodeCompactStandardGBuffer(normal : vec3<f32>, roughness : f32, baseColor :
   metallic : f32, dielectricF0 : f32, ao : f32, emissive : vec3<f32>, opacity : f32, receiver : vec4<u32>, customData : u32, objectFlags : u32, model : u32, diffuseTransmission : vec4<f32>) -> CompactGBufferOutput {
   let words = encodeCompactGBuffer(normal, metallic, dielectricF0, roughness, baseColor, ao, model, objectFlags);
   // Unreal Two-Sided Foliage: GBuffer D carries the transmission colour and opacity.
-  let d = select(customData, encodeStandardDiffuseTransmission(diffuseTransmission, true), model == COMPACT_TWO_SIDED_FOLIAGE);
+  let d = select(customData, encodeStandardDiffuseTransmission(diffuseTransmission, true), (model & 15u) == COMPACT_TWO_SIDED_FOLIAGE);
   return CompactGBufferOutput(vec4<f32>(emissive, opacity), words.x, words.y, words.z, d, receiver, vec4<u32>(0u));
 }

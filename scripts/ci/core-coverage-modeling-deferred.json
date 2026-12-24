@@ -15,11 +15,6 @@
     "reason": "Standing and folded S6b assemblies check authored member geometry. Engine core keeps material and host checks, nominal S6, and independent joint and rig operators."
   },
   {
-    "file": "packages/modeling/examples/mech-gt/__tests__/s7-motion.engine.integration.test.ts",
-    "retained": "packages/modeling/examples/transforming-limb/__tests__/limb.engine.integration.test.ts",
-    "reason": "The large car animation repeats Engine clip playback across many authored joints. Core keeps a representative articulated Engine playback integration."
-  },
-  {
     "file": "packages/modeling/examples/mech-gt/__tests__/proportions.tools.integration.test.ts",
     "retained": "packages/modeling/examples/mech-gt/__tests__/proportions.unit.test.ts",
     "reason": "The tools route builds and compares car proportion variants. Core retains the proportion rules and other authored tools-route oracles."
@@ -43,16 +38,6 @@
     "file": "packages/modeling/examples/mech-gt/__tests__/s3-rough.unit.test.ts",
     "retained": "packages/modeling/examples/mech-gt/__tests__/s6.unit.test.ts",
     "reason": "The intermediate rough-body rebuild checks example-specific limits already exercised during nominal full-body generation."
-  },
-  {
-    "file": "packages/modeling/examples/maid-whale/__tests__/g7-face.import.integration.test.ts",
-    "retained": "packages/modeling/examples/maid-whale/__tests__/g7-materials.unit.test.ts",
-    "reason": "The complete character import verifies its authored decals and materials. Core keeps the direct material and decal oracles and independent Import publication contracts."
-  },
-  {
-    "file": "packages/modeling/examples/maid-whale/__tests__/g6-faceted.import.integration.test.ts",
-    "retained": "packages/modeling/examples/joint-boot/__tests__/boot.import.integration.test.ts",
-    "reason": "The full character faceting fixture repeats deferred modeling mesh job publication. The boot import retains the real publication and missing-cooker failure path."
   },
   {
     "file": "packages/modeling/examples/wheel-rim/__tests__/wheel-rim.robustness.unit.test.ts",

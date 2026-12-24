@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { dispatch } from '../src/bridge.mjs';
 
 const calls = [];
-const owners = ['view.start', 'view.status', 'view.workspace.call', 'engine.asset.inspect', 'engine.scene.tree.get', 'engine.entity.inspect'];
+const owners = ['view.start', 'view.status', 'view.workspace.call', 'engine.asset.inspect', 'engine.scene.tree.get', 'engine.entity.inspect', 'engine.history.evidence.resolve', 'engine.history.compare'];
 const api = {
   list: () => owners.map(id => ({ callable: true, descriptor: { id },
     owner: { sourceId: id, providerId: id, generation: 1 } })),
@@ -64,6 +64,12 @@ assert.equal(calls.at(-1).id, 'engine.scene.tree.get');
 assert.equal(tree.error.code, 'engine-workspace-target-mismatch');
 await dispatch(api, '/game', 'engine.entity.inspect', { targetId: 'target-a', targetGeneration: 2, entityId: 'e1' });
 assert.equal(calls.at(-1).id, 'engine.entity.inspect');
+await dispatch(api, '/game', 'engine.history.evidence.resolve', { operationId: '0000000000000-00000000-0000-0000-0000-000000000000' });
+assert.equal(calls.at(-1).id, 'engine.history.evidence.resolve');
+assert.equal(calls.at(-1).args.root, '/game');
+await dispatch(api, '/game', 'engine.history.compare', { before: 'a', after: 'b' });
+assert.equal(calls.at(-1).id, 'engine.history.compare');
+assert.equal(calls.at(-1).args.root, '/game');
 const cancelled = await dispatch({ list: api.list,
   run: () => ({ terminal: Promise.resolve({ outcome: 'cancelled' }) }) }, '/game', 'view.status', {});
 assert.equal(cancelled.error.code, 'mcp-cancelled');

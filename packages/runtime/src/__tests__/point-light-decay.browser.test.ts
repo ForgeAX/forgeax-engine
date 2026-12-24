@@ -2,17 +2,16 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
   Camera,
-  createRenderPublisher,
   Materials,
   MeshFilter,
   MeshRenderer,
   PointLight,
   type RenderResult,
-  renderPublicationTransfers,
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
 import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';

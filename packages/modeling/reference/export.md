@@ -18,12 +18,12 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 `split: 'seams'` (any mode except `flat`, which rejects it with `model-invalid-argument`) is the
 seam-bounded split for baked assets: an edge the shading would harden stays smooth unless uv0 is
 discontinuous across it, so no hard edge lies inside a UV island and the baked normal map carries
-the crease. UV continuity decides, so an author `markSharp` edge (infinite crease) inside an
+the crease. UV continuity decides, so an author `m.attributes(edges, { sharp: true })` edge (infinite crease) inside an
 island exports smooth under `split: 'seams'`; keep such an edge as a seam to keep it hard.
 `edgeKinds(mesh, normals)` returns the derived per-edge `EDGE_KIND` bits (boundary, seam, hard,
 crease, smooth) for inspection and tests; export normal groups and the UV planners use its
 single-edge queries. Simplify, remesh and lowpoly run before any UV exists and read the author
-`markSharp` flag directly, so the table is observational for them. `uv.plan` / `uv.auto`
+`m.attributes(edges, { sharp: true })` flag directly, so the table is observational for them. `uv.plan` / `uv.auto`
 `respectSharp` is a boolean (author sharp flags) or a `NormalMode` (cut every edge that mode's
 shading hardens, e.g. an `autoSmooth` angle); other values fail with `model-invalid-argument`.
 
@@ -102,14 +102,14 @@ buffer independently and asserts the same three counts.
 (`@forgeax/engine/import/mesh-lod-generator`), which adds `mesh/<key>/lod<n>` outputs under
 per-level error budgets; sharp edges and UV seams limit hard-surface reduction.
 
-`lodTopologyReport(lods)` checks the result without changing it. Per LOD it welds bitwise-equal
+Import `lodTopologyReport` from `@forgeax/engine/modeling/recipes` and pass the base mesh followed by its LODs as one array. Per LOD it welds bitwise-equal
 positions (split normals, UVs and sections stay closed) and returns `freeChains` (connected
 boundary-edge chains), `nonManifoldEdges` (edges with more than two triangles) and
 `boundarySetEqualsLod0` (the boundary edges, by welded position pair, equal LOD0's designed
-set). A LOD passes when it has no non-manifold edge and its boundary set equals LOD0's.
+set).
 
-Skinned LODs reduce joints with `reduceSkinForLod` ([rig](rig.md)): a per-LOD joint budget, `keep` for
-sockets, merged weights renormalised and a reported pose displacement.
+For a [skinned export](rig.md), keep the joint paths, inverse bind matrices
+and vertex weights consistent across mesh levels. Check the result in a bent pose.
 
 ## Performance tiers
 
@@ -128,23 +128,22 @@ thread where Node reports it (wall time otherwise), so a loaded host rarely fail
 measures an over-budget case up to three times; the budgets are absolute, the report numbers
 host-dependent. `npx vitest bench bench/perf-tiers.bench.ts` runs the same cases interactively.
 
-`bench/scale-f1.mjs` measures large-assembly scale: it appends `--parts` (default 400) bevelled
-cylinders into one session (606 k triangles at the defaults), exports it and runs Import LOD
-generation plus `lodTopologyReport`, then writes `baselines/scale-<date>.json` with faces,
-triangles, per-phase milliseconds (build, export, lod, lodTopology), `peakRssMb`
-(`process.resourceUsage().maxRSS`), `peakHeapUsedMb` (sampled at phase boundaries; add
-`--expose-gc` to start from a collected heap), per-LOD triangles and a linear extrapolation to
-`--target-triangles` (default 750 000) with its factor stated. It needs a built `dist`
-(`npx tsup`), is a measurement with no threshold, fails only on an error, and uses a
-synthetic assembly rather than a finished form. `scale-f1.unit.test.ts` runs it on a tiny fixture.
+After `pnpm build`, run `node bench/scale-f1.mjs --fixture tiny` from this package
+for a six-part assembly. Use `--fixture f1` for 400 bevelled cylinders. Override
+`--parts`, `--radial` or `--height-segments` to measure another size directly.
+
+The script writes `.scratch/scale-<date>.json` by default. It records actual
+face, triangle and GPU vertex counts, triangle counts and boundary measurements
+for the base and two LODs, and times for build, export, LOD generation and topology.
+Peak RSS covers the process lifetime. Heap usage is sampled between phases.
+Use `--out` to keep multiple runs for comparison. The [CLI test](../src/__tests__/scale-f1.integration.test.ts)
+runs the built package and checks how the counts change with the number of parts.
 
 ## Reuse across Packs
 
-Design 10.1 names three ways to reuse modeling work. They are ordinary Pack mechanisms;
-modeling adds none. `examples/desk-lamp/` uses each one, and
-`examples/desk-lamp/__tests__/reuse.integration.test.ts` runs each one through the real
-Pack loader (`scanInventory` and `loadScriptablePack` in the isolated Worker, and the
-instance resolved through its parent).
+The [desk lamp](../examples/desk-lamp/) uses a shared function, a parameter
+variant and an exported mesh. Its [reuse test](../examples/desk-lamp/__tests__/reuse.integration.test.ts)
+runs all three through the Pack loader.
 
 | Path | Mechanism | Cache | Portable source | Keeps tags, labels, n-gons | Use for |
 |:--|:--|:--|:--|:--|:--|

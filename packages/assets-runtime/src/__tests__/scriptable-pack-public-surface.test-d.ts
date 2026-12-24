@@ -4,7 +4,6 @@ import type {
   AudioClipAsset,
   ParticleEffectAsset,
   RuntimeAssetError,
-  TilesetAsset,
 } from '@forgeax/engine-assets-runtime';
 import type { AssetHandle, Result } from '@forgeax/engine-types';
 import { expectTypeOf, it } from 'vitest';
@@ -16,7 +15,6 @@ it('loads a typed managed handle and reads its concrete payload through the runt
   expectTypeOf(graph).toEqualTypeOf<Result<AssetHandle<'animation-graph'>, RuntimeAssetError>>();
   if (graph.ok) expectTypeOf(assets.read(graph.value).unwrap()).toEqualTypeOf<AnimationGraph>();
   expectTypeOf<AnimationGraph['kind']>().toEqualTypeOf<'animation-graph'>();
-  expectTypeOf<TilesetAsset['kind']>().toEqualTypeOf<'tileset'>();
   expectTypeOf<AudioClipAsset['mediaType']>().toMatchTypeOf<`audio/${string}`>();
   expectTypeOf<ParticleEffectAsset['program']>().toMatchTypeOf<ParticleEffectAsset['program']>();
 });

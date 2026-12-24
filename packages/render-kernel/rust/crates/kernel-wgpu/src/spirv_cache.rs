@@ -53,6 +53,11 @@ pub const SPV_OPT_NO_FORWARD_EXTRAS: u32 = 1 << 8;
 /// Indicates that `@group(2) @binding(23) t_shadow_point` (`texture_depth_cube_array`) is absent
 /// from `bgl_mesh_scene` (adapter lacks `DownlevelFlags::CUBE_ARRAY_TEXTURES`).
 pub const SPV_OPT_NO_POINT_SHADOW: u32 = 1 << 9;
+/// Clears `Decoration::Invariant` on Fragment `StorageClass::Input` `BuiltIn::FragCoord` while
+/// preserving `Decoration::Invariant` on Vertex `StorageClass::Output` `BuiltIn::Position`
+/// (Khronos SPIR-V spec section 3.20 forbids `Invariant` on `Input` variables; Qualcomm Adreno
+/// `libllvm-qgl.so` crashes with SIGSEGV in `CreateQGLCShader` if `FragCoord` carries `Invariant`).
+pub const SPV_OPT_FRAGMENT_FRAGCOORD_NO_INVARIANT: u32 = 1 << 10;
 
 /// Device capability bits required by an AOT `.spvpack` archive.
 pub const SPV_CAP_NONE: u64 = 0;
@@ -130,7 +135,8 @@ impl SpirvTargetProfile {
                 | SPV_OPT_FORCE_LOOP_BOUNDING
                 | SPV_OPT_INT_DIV_CHECKS
                 | SPV_OPT_SCENE_4BGL
-                | SPV_OPT_COMPACT_4BGL_BINDINGS,
+                | SPV_OPT_COMPACT_4BGL_BINDINGS
+                | SPV_OPT_FRAGMENT_FRAGCOORD_NO_INVARIANT,
             required_capabilities: SPV_CAP_NONE,
         }
     }
@@ -999,7 +1005,7 @@ pub fn compile_wgsl_to_separate_spirv(
     use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
     use wgpu::naga::ShaderStage;
 
-    let module = naga_wgsl::parse_str(wgsl).map_err(|e| e.emit_to_string(wgsl))?;
+    let mut module = naga_wgsl::parse_str(wgsl).map_err(|e| e.emit_to_string(wgsl))?;
     // Pipeline-overridable constants require per-PSO specialization; fall back cleanly.
     if !module.overrides.is_empty() {
         return Ok(None);
@@ -1047,6 +1053,7 @@ pub fn compile_wgsl_to_separate_spirv(
         extended_lighting,
         forward_extras,
         point_shadow,
+        true, // Vulkan specialized Forward programs may gather raw CSM depths.
     );
     if !forward_extras || !point_shadow {
         let uses_omitted_group2_binding = module.global_variables.iter().any(|(_, var)| {
@@ -1108,8 +1115,25 @@ pub fn compile_wgsl_to_separate_spirv(
             shader_stage: ShaderStage::Fragment,
             entry_point: fs_ep.to_owned(),
         };
-        let Ok(words) = spv::write_vec(&module, &info, &options, Some(&fs_pipeline)) else {
-            return Ok(None);
+        let words = if clear_naga_fragment_position_invariant(&mut module) {
+            let Ok(words) = spv::write_vec(&module, &info, &options, Some(&fs_pipeline)) else {
+                return Ok(None);
+            };
+            words
+        } else if let Some(stripped) = strip_wgsl_invariant_attribute(wgsl) {
+            let fs_mod = naga_wgsl::parse_str(&stripped).map_err(|e| e.emit_to_string(&stripped))?;
+            let fs_info = Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&fs_mod)
+                .map_err(|e| e.emit_to_string(&stripped))?;
+            let Ok(words) = spv::write_vec(&fs_mod, &fs_info, &options, Some(&fs_pipeline)) else {
+                return Ok(None);
+            };
+            words
+        } else {
+            let Ok(words) = spv::write_vec(&module, &info, &options, Some(&fs_pipeline)) else {
+                return Ok(None);
+            };
+            words
         };
         Some(words)
     } else {
@@ -1117,6 +1141,149 @@ pub fn compile_wgsl_to_separate_spirv(
     };
 
     Ok(Some(CachedSpirvPair { vs_words, fs_words }))
+}
+
+/// Blanks WGSL `@invariant` attributes outside line/block comments with ASCII spaces while
+/// preserving line breaks and byte offsets. Used to build fragment-stage `ShaderModule`s on
+/// Vulkan and OpenGL ES without emitting illegal `Invariant` on `FragCoord` / `gl_FragCoord`.
+pub(crate) fn strip_wgsl_invariant_attribute(wgsl: &str) -> Option<String> {
+    if !wgsl.contains("invariant") {
+        return None;
+    }
+    let bytes = wgsl.as_bytes();
+    let mut out = bytes.to_vec();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < len {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_wgsl_block_comment(bytes, i);
+            continue;
+        }
+        if bytes[i] == b'@' {
+            let mut j = i + 1;
+            loop {
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+                    j += 2;
+                    while j < len && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                } else if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    j = skip_wgsl_block_comment(bytes, j);
+                } else {
+                    break;
+                }
+            }
+            const KW: &[u8] = b"invariant";
+            let end = j + KW.len();
+            let boundary_ok =
+                end <= len && (end == len || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_'));
+            if boundary_ok && &bytes[j..end] == KW {
+                for b in &mut out[i..end] {
+                    if *b != b'\n' && *b != b'\r' {
+                        *b = b' ';
+                    }
+                }
+                changed = true;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if changed {
+        String::from_utf8(out).ok()
+    } else {
+        None
+    }
+}
+
+fn skip_wgsl_block_comment(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < len && depth > 0 {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+#[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+fn clear_naga_fragment_position_invariant(module: &mut wgpu::naga::Module) -> bool {
+    use wgpu::naga::{Binding, BuiltIn, ShaderStage, Type, TypeInner};
+
+    let mut replacements: Vec<(wgpu::naga::Handle<Type>, Type)> = Vec::new();
+    for (handle, ty) in module.types.iter() {
+        let TypeInner::Struct { ref members, span } = ty.inner else {
+            continue;
+        };
+        let has_inv = members.iter().any(|m| {
+            matches!(
+                m.binding,
+                Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }))
+            )
+        });
+        if !has_inv {
+            continue;
+        }
+        let mut new_members = members.clone();
+        for member in &mut new_members {
+            if let Some(Binding::BuiltIn(BuiltIn::Position { ref mut invariant })) = member.binding {
+                *invariant = false;
+            }
+        }
+        replacements.push((
+            handle,
+            Type {
+                name: ty.name.clone(),
+                inner: TypeInner::Struct {
+                    members: new_members,
+                    span,
+                },
+            },
+        ));
+    }
+
+    for (_, ref new_ty) in &replacements {
+        if module.types.get(new_ty).is_some() {
+            return false;
+        }
+    }
+    for (handle, new_ty) in replacements {
+        module.types.replace(handle, new_ty);
+    }
+
+    for ep in &mut module.entry_points {
+        if ep.stage != ShaderStage::Fragment {
+            continue;
+        }
+        for arg in &mut ep.function.arguments {
+            if let Some(Binding::BuiltIn(BuiltIn::Position { ref mut invariant })) = arg.binding {
+                *invariant = false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1619,5 +1786,86 @@ struct Row { v: vec4<f32> };
                 .expect("base shader compile")
                 .expect("base shader should compile cleanly with !forward_extras");
         assert!(compiled_base.fs_words.is_some());
+    }
+
+    #[test]
+    fn strip_wgsl_invariant_preserves_byte_offsets_and_ignores_comments_and_identifiers() {
+        let src = r#"
+// @invariant in line comment
+/* outer /* @invariant */ nested */
+struct VsOut {
+    @builtin(position) @invariant clip: vec4<f32>,
+    @/* c */invariant @location(0) uv: vec2<f32>,
+};
+fn helper() -> i32 {
+    let invariant_count = 3;
+    return invariant_count;
+}
+"#;
+        let stripped = strip_wgsl_invariant_attribute(src).expect("must strip live @invariant");
+        assert_eq!(stripped.len(), src.len());
+        assert_eq!(stripped.lines().count(), src.lines().count());
+        assert!(stripped.contains("// @invariant in line comment"));
+        assert!(stripped.contains("/* outer /* @invariant */ nested */"));
+        assert!(stripped.contains("let invariant_count = 3;"));
+        assert!(!stripped.contains("@invariant clip"));
+        assert!(!stripped.contains("@/* c */invariant"));
+        assert_eq!(strip_wgsl_invariant_attribute("let invariant = 1; // @invariant"), None);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+    #[test]
+    fn naga_aot_preserves_vertex_position_invariant_and_strips_fragment_fragcoord_invariant() {
+        fn has_spirv_invariant_decoration(words: &[u32]) -> bool {
+            // SPIR-V header is 5 words; instructions encode (word_count << 16) | opcode.
+            // Official Khronos SPIR-V: OpDecorate = 71, Decoration::Invariant = 18.
+            const OP_DECORATE: u32 = 71;
+            const DECORATION_INVARIANT: u32 = 18;
+            let mut idx = 5usize;
+            while idx < words.len() {
+                let word0 = words[idx];
+                let count = (word0 >> 16) as usize;
+                let opcode = word0 & 0xffff;
+                if count == 0 || idx + count > words.len() {
+                    break;
+                }
+                if opcode == OP_DECORATE && count >= 3 && words[idx + 2] == DECORATION_INVARIANT {
+                    return true;
+                }
+                idx += count;
+            }
+            false
+        }
+
+        let wgsl = r#"
+struct VsOut {
+    @builtin(position) @invariant clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var out: VsOut;
+    out.clip = vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+    out.uv = vec2<f32>(0.5, 0.5);
+    return out;
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.uv, in.clip.z, 1.0);
+}
+"#;
+        let profile = SpirvTargetProfile::vulkan_portable_v1_3();
+        let compiled = compile_wgsl_to_separate_spirv(wgsl, "vs_main", Some("fs_main"), profile)
+            .expect("naga WGSL->SPIR-V compile")
+            .expect("expected valid separate SPIR-V pair");
+        let fs_words = compiled.fs_words.expect("fragment SPIR-V words");
+        assert!(
+            has_spirv_invariant_decoration(&compiled.vs_words),
+            "vertex SPIR-V must retain OpDecorate Position Invariant"
+        );
+        assert!(
+            !has_spirv_invariant_decoration(&fs_words),
+            "fragment SPIR-V must not emit illegal OpDecorate FragCoord Invariant"
+        );
     }
 }

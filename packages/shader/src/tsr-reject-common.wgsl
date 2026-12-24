@@ -73,7 +73,7 @@ struct TsrMeasureResult {
 // (clamped input, |input - clamped input|, clamped history) are read from the textures on demand:
 // TotalVariation3x3 = 1.125 C - 0.125 sum(3x3 C) and the (0.25, 0.5, 0.25) blur share one 3x3 loop.
 fn tsrMeasure(inputTex: texture_2d<f32>, clampedInputTex: texture_2d<f32>,
-  clampedHistoryTex: texture_2d<f32>, moireError: f32, pixel: vec2<i32>) -> TsrMeasureResult {
+  clampedHistoryTex: texture_2d<f32>, moireSample: vec2<f32>, pixel: vec2<i32>) -> TsrMeasureResult {
   let error = vec3<f32>(TSR_QUANTIZATION_ERROR);
   var filteredHistory = vec3<f32>(0.0);
   var filteredInput = vec3<f32>(0.0);
@@ -117,17 +117,119 @@ fn tsrMeasure(inputTex: texture_2d<f32>, clampedInputTex: texture_2d<f32>,
       inputHigh = max(inputHigh, centerC);
     }
   }
+  let moireError = moireSample.x;
   let inputBoxSize = inputHigh - inputLow;
   var clampError = max(error, variation);
   clampError = max(clampError, inputBoxSize * (TSR_FILTERING_WEIGHT * 0.25));
   clampError = clampError + error;
   boxLow = boxLow - clampError;
   boxHigh = boxHigh + clampError;
-  // The flicker error widens the box so a stable oscillation is not clamped (usf:570-594); the
-  // resurrected measure passes zero (usf:775).
   let moireSize = vec3<f32>(TSR_MOIRE_LUMA_TO_CHANNEL * moireError);
-  let clampedFiltered = tsrFastClamp(filteredHistory,
-    min(boxLow, boxHigh - moireSize), max(boxHigh, boxLow + moireSize));
+  let clampedFiltered = tsrFastClamp(
+    filteredHistory,
+    min(boxLow, boxHigh - moireSize),
+    max(boxHigh, boxLow + moireSize),
+  );
+  let clampedEnergy = abs(clampedFiltered - filteredHistory);
+  let energySum = clampedEnergy.x + clampedEnergy.y + clampedEnergy.z;
+  let energyAmount = select(vec3<f32>(0.0), clampedEnergy / energySum, energySum > 0.0);
+  var boxSize = inputBoxSize * TSR_FILTERING_WEIGHT + error * (2.0 * TSR_FILTERING_WEIGHT);
+  boxSize = max(boxSize, energyAmount * (TSR_FILTERING_WEIGHT * 3.0 * moireError));
+  let delta = max(abs(filteredInput - filteredHistory), boxSize);
+  let factor = saturate(vec3<f32>(1.0) - clampedEnergy / delta);
+  return TsrMeasureResult(vec4<f32>(clampedEnergy, tsrMin3(factor)), vec4<f32>(delta, 1.0));
+}
+
+
+fn tsrMeasureRelaxed(
+  inputTex: texture_2d<f32>,
+  clampedInputTex: texture_2d<f32>,
+  clampedHistoryTex: texture_2d<f32>,
+  moireErrorTex: texture_2d<f32>,
+  pixel: vec2<i32>,
+) -> TsrMeasureResult {
+  let moireSample = tsrLoadIn(moireErrorTex, pixel).rg;
+  let flags = tsrDecodeFeatureFlags(params.resurrection.z);
+  if (!flags.thinGeometry || moireSample.y <= (1.0 / 127.0)) {
+    return tsrMeasure(inputTex, clampedInputTex, clampedHistoryTex, moireSample, pixel);
+  }
+  let error = vec3<f32>(TSR_QUANTIZATION_ERROR);
+  var filteredHistory = vec3<f32>(0.0);
+  var filteredInput = vec3<f32>(0.0);
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let p = pixel + vec2<i32>(x, y);
+      let w = tsrBlurWeight(x, y);
+      filteredHistory += tsrLoadIn(clampedHistoryTex, p).rgb * w;
+      filteredInput += tsrLoadIn(clampedInputTex, p).rgb * w;
+    }
+  }
+  var variation = vec3<f32>(0.0);
+  var inputLow = vec3<f32>(1e30);
+  var inputHigh = vec3<f32>(-1e30);
+  var boxLow = vec3<f32>(1e30);
+  var boxHigh = vec3<f32>(-1e30);
+  for (var qy = -1; qy <= 1; qy++) {
+    for (var qx = -1; qx <= 1; qx++) {
+      let q = pixel + vec2<i32>(qx, qy);
+      var sumC = vec3<f32>(0.0);
+      var sumD = vec3<f32>(0.0);
+      var centerC = vec3<f32>(0.0);
+      var centerD = vec3<f32>(0.0);
+      for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+          let p = q + vec2<i32>(x, y);
+          let c = tsrLoadIn(clampedInputTex, p).rgb;
+          let d = abs(tsrSmcs(tsrLoadIn(inputTex, p).rgb) - c);
+          sumC += c;
+          sumD += d;
+          if (x == 0 && y == 0) { centerC = c; centerD = d; }
+        }
+      }
+      variation += min(abs(1.125 * centerD - 0.125 * sumD), abs(1.125 * centerC - 0.125 * sumC)) * tsrBlurWeight(qx, qy);
+      inputLow = min(inputLow, centerC);
+      inputHigh = max(inputHigh, centerC);
+
+      let qRaw = tsrLoadIn(moireErrorTex, q).y;
+      let qRelax = vec3<f32>(select(0.0, qRaw, qRaw > (1.0 / 127.0)));
+      var inMin = vec3<f32>(1e30); var inMax = vec3<f32>(-1e30);
+      var hiMin = vec3<f32>(1e30); var hiMax = vec3<f32>(-1e30);
+      var fhQ = vec3<f32>(0.0);
+      for (var ry = -1; ry <= 1; ry++) {
+        for (var rx = -1; rx <= 1; rx++) {
+          let r = q + vec2<i32>(rx, ry);
+          var bi = vec3<f32>(0.0);
+          var bh = vec3<f32>(0.0);
+          for (var sy = -1; sy <= 1; sy++) {
+            for (var sx = -1; sx <= 1; sx++) {
+              let w = tsrBlurWeight(sx, sy);
+              bi += tsrLoadIn(clampedInputTex, r + vec2<i32>(sx, sy)).rgb * w;
+              bh += tsrLoadIn(clampedHistoryTex, r + vec2<i32>(sx, sy)).rgb * w;
+            }
+          }
+          inMin = min(inMin, bi); inMax = max(inMax, bi);
+          hiMin = min(hiMin, bh); hiMax = max(hiMax, bh);
+          if (rx == 0 && ry == 0) { fhQ = bh; }
+        }
+      }
+      let lc = tsrFastClamp(fhQ, mix(inMin, hiMin, qRelax), mix(inMax, hiMax, qRelax));
+      boxLow = min(boxLow, lc);
+      boxHigh = max(boxHigh, lc);
+    }
+  }
+  let moireError = moireSample.x;
+  let inputBoxSize = inputHigh - inputLow;
+  var clampError = max(error, variation);
+  clampError = max(clampError, inputBoxSize * (TSR_FILTERING_WEIGHT * 0.25));
+  clampError = clampError + error;
+  boxLow = boxLow - clampError;
+  boxHigh = boxHigh + clampError;
+  let moireSize = vec3<f32>(TSR_MOIRE_LUMA_TO_CHANNEL * moireError);
+  let clampedFiltered = tsrFastClamp(
+    filteredHistory,
+    min(boxLow, boxHigh - moireSize),
+    max(boxHigh, boxLow + moireSize),
+  );
   let clampedEnergy = abs(clampedFiltered - filteredHistory);
   let energySum = clampedEnergy.x + clampedEnergy.y + clampedEnergy.z;
   let energyAmount = select(vec3<f32>(0.0), clampedEnergy / energySum, energySum > 0.0);
@@ -226,13 +328,34 @@ fn tsrReject(inputTex: texture_2d<f32>, historyTex: texture_2d<f32>, rawTex: tex
   let disoccluded = history.a < 0.5;
   let resurrection = tsrLoadIn(resurrectedTex, pixel);
   var resurrect = false;
-  if (params.resurrection.x != 0u && blend.rejection < 0.5 &&
+  if (params.resurrection.x != 0u &&
     tsrResurrectionCloser(inputTex, historyTex, resurrectedTex, pixel)) {
     let candidate = tsrRejectionBlend(resurrectedRawTex, resurrectedDeltaTex, pixel);
-    if (candidate.rejection - blend.rejection > 0.1) {
-      resurrect = true;
-      blend = candidate;
-      history = vec4<f32>(resurrection.rgb, history.a);
+    let prevQ = tsrHalf(blend.rejection);
+    let candQ = tsrHalf(candidate.rejection);
+    if (candQ - prevQ > tsrHalf(0.1)) {
+      var tileTriggered = prevQ < tsrHalf(0.5);
+      if (!tileTriggered) {
+        let vpMax = max(vec2<i32>(params.inputSize), vec2<i32>(1));
+        let tileMin = (pixel / vec2<i32>(16)) * vec2<i32>(16);
+        let tileMax = min(tileMin + vec2<i32>(16), vpMax);
+        for (var ty = tileMin.y; ty < tileMax.y; ty++) {
+          for (var tx = tileMin.x; tx < tileMax.x; tx++) {
+            if (tileTriggered) { break; }
+            let tp = vec2<i32>(tx, ty);
+            let tPrev = tsrHalf(tsrRejectionBlend(rawTex, deltaTex, tp).rejection);
+            if (tPrev < tsrHalf(0.5) && tsrResurrectionCloser(inputTex, historyTex, resurrectedTex, tp)) {
+              tileTriggered = true;
+            }
+          }
+          if (tileTriggered) { break; }
+        }
+      }
+      if (tileTriggered) {
+        resurrect = true;
+        blend = candidate;
+        history = vec4<f32>(resurrection.rgb, history.a);
+      }
     }
   }
   let rejection = blend.rejection;
@@ -251,8 +374,8 @@ fn tsrReject(inputTex: texture_2d<f32>, historyTex: texture_2d<f32>, rawTex: tex
   let freshHistory = disoccluded && !resurrect;
   let spatialAntiAlias = aliasingVisible && (rejection < 0.25 || freshHistory);
   // TheoricBlendFactor (cpp:3005); MaxHistorySampleCount = clamp(HistorySampleCount, 8, 32) = 16.
-  let ratio = params.inputSize.x / params.outputSize.x;
-  let theoric = 1.0 / (1.0 + TSR_HISTORY_SAMPLE_COUNT / (ratio * ratio));
+  let inputRatioS = tsrInputResolutionFraction(params);
+  let theoric = 1.0 / (1.0 + tsrDecodeMaxHistorySamples(params) / max(inputRatioS * inputRatioS, 1e-6));
   let total = select(saturate(1.0 - rejection * 4.0), 1.0, disoccluded);
   let blendFinal = max(max(theoric, 1.0 - rejection), total);
   let exposedInput = tsrAddPerceptionAdd(tsrGcsToLinear(input));

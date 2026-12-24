@@ -61,7 +61,7 @@ limitation; it does not patch the game's logic. The project's full solver and ev
 exhaustively tested by this gate.
 
 This sample does not establish complete r187 compatibility. See
-the package-wide contract for all remaining obligations.
+[`@forgeax/engine-three` README](../../README.md) for the package-wide compatibility contract and remaining boundaries.
 
 ## Measured result
 

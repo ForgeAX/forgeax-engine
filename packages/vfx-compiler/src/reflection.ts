@@ -480,7 +480,7 @@ export function reflectVfxRenderer(
     const renderer = candidate as ParticleRendererSourceV3;
     if (!Object.hasOwn(PARTICLE_RENDERER_SEMANTICS, renderer.kind))
       return rendererFailure(
-        'a billboard, mesh, ribbon, trail, or beam renderer kind',
+        'a billboard, mesh, ribbon, or trail renderer kind',
         'repair the renderer kind and recook',
         `renderers[${index}].kind`,
       );
@@ -505,13 +505,7 @@ export function reflectVfxRenderer(
       shaderInputs: [] as readonly string[],
     } satisfies Omit<
       ParticleRendererReflection,
-      | 'textureSheet'
-      | 'pivot'
-      | 'softParticle'
-      | 'sorting'
-      | 'stripKey'
-      | 'historyLength'
-      | 'endpointField'
+      'textureSheet' | 'pivot' | 'softParticle' | 'sorting' | 'stripKey' | 'historyLength'
     >;
     switch (renderer.kind) {
       case 'billboard': {
@@ -614,13 +608,6 @@ export function reflectVfxRenderer(
           historyLength: renderer.historyLength,
         });
         break;
-      case 'beam':
-        reflected.push({
-          ...base,
-          shaderInputs: Object.freeze(['endpoint']),
-          endpointField: renderer.endpointField,
-        });
-        break;
     }
   }
   return ok(Object.freeze(reflected));
@@ -631,7 +618,6 @@ const VEC3_TYPES: readonly string[] = ['vec3<f32>'];
 const VEC4_TYPES: readonly string[] = ['vec4<f32>'];
 const SEMANTIC_TYPES: Readonly<Record<string, readonly string[]>> = {
   position: VEC3_TYPES,
-  endpoint: VEC3_TYPES,
   scale: VEC3_TYPES,
   color: VEC4_TYPES,
   orientation: VEC4_TYPES,

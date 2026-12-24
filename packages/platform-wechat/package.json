@@ -21,8 +21,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],
@@ -36,7 +35,6 @@
     "@exodus/bytes": "1.16.0",
     "@forgeax/engine-audio": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
-    "@forgeax/engine-net": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-types": "workspace:*",

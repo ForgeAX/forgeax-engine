@@ -1,8 +1,8 @@
+import { type MeshAttributeWindow, meshAttributeWindow } from '@forgeax/engine-geometry';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { type ModelingError, modelingError } from './errors';
 import { polygonArea } from './polygon2d';
-import type { Issue } from './report';
 
 /** One exported mesh of an asset, identified by a stable part id. */
 export interface AssetPart {
@@ -11,154 +11,71 @@ export interface AssetPart {
 }
 
 export interface AssetStatsOptions {
-  /** Side of the square texel-centre grid used for UV coverage and overlap. Default 512. */
+  /**
+   * Optional square texel-centre grid resolution for on-demand UV analysis (`uvCoverage`,
+   * `uvOverlap`, `uvOutOfRange`, `texelSpread`, `uvDegenerateTriangles`, and per-material UV
+   * coverage/overlap). Omitted by default so `assetStats` reads O(parts + submeshes) counts and
+   * buffer sizes without scanning vertices or rasterizing UVs.
+   */
   readonly uvGridSize?: number;
+  /**
+   * Optional on-demand world-space degenerate triangle scan (`degenerateTriangles`).
+   * Omitted/false by default so `assetStats` stays O(parts + submeshes) without per-triangle scans.
+   */
+  readonly checkDegenerate?: boolean;
 }
 
 /**
- * UV facts of one material slot, namespaced per part as `${partId}/${slotName}`.
+ * Facts of one used material slot, namespaced per part as `${partId}/${slotName}`.
  *
- * The mesh alone cannot tell whether two slots share one atlas, so per-material overlap counts
- * only triangles of the same slot. Whole-asset numbers count every triangle together.
+ * When `options.uvGridSize` is requested, also carries per-slot `uvCoverage` and `uvOverlap`.
  */
 export interface AssetMaterialUv {
   readonly material: string;
   readonly triangles: number;
-  readonly uvCoverage: number;
-  readonly uvOverlap: number;
+  readonly uvCoverage?: number;
+  readonly uvOverlap?: number;
 }
 
 /**
  * Measured facts of a finished asset.
  *
- * - `triangles` / `vertices`: from each submesh range and the position stream of every part.
- * - `materials`: distinct material slots used by any submesh, namespaced per part (a slot shared
- *   by two parts counts twice), so it is a conservative upper bound on distinct draw materials.
+ * Lightweight by default (O(parts + submeshes), zero per-triangle allocation, works on plain,
+ * `interleaved`, `static-streams`, and `ArrayBuffer` attribute layouts via `meshAttributeWindow`):
+ * - `parts` / `triangles` / `vertices` / `materials` / `perMaterial`
+ * - `rawBytes`: real vertex and index buffers as stored.
+ *
+ * On-demand geometry scan (`checkDegenerate: true`, or alongside `uvGridSize`):
+ * - `degenerateTriangles`: world-space zero-area / collinear triangles only (never conflated with UV).
+ *
+ * On-demand UV rasterization (only computed when `options.uvGridSize` is passed):
  * - `uvCoverage`: fraction of texel centres of an N x N grid over [0,1]^2 hit by at least one UV
  *   triangle. In [0, 1].
  * - `uvOverlap`: texels hit by two or more triangles divided by texels hit by one or more; 0 when
  *   nothing is hit. Shared edges do not count (top-left fill rule).
  * - `uvOutOfRange`: fraction of the summed UV triangle area lying outside [0,1]^2. In [0, 1].
- * - `perMaterial`: the same coverage and overlap per material slot.
  * - `texelSpread`: max / min texel density over non-degenerate triangles, density being
  *   sqrt(uvArea / worldArea). 1 when no triangle is measurable.
- * - `degenerateTriangles`: triangles with zero (relative) area in world or UV space.
- * - `rawBytes`: real vertex and index buffers as stored.
- * - `quantizedBytes`: estimate for a compact GPU layout, see QUANTIZED_VERTEX_BYTES.
+ * - `uvDegenerateTriangles`: UV-space zero-area / collinear triangles only.
  */
 export interface AssetStats {
   readonly parts: number;
   readonly triangles: number;
   readonly vertices: number;
   readonly materials: number;
-  readonly uvCoverage: number;
-  readonly uvOverlap: number;
-  readonly uvOutOfRange: number;
   readonly perMaterial: readonly AssetMaterialUv[];
-  readonly texelSpread: number;
-  readonly degenerateTriangles: number;
   readonly rawBytes: number;
-  readonly quantizedBytes: number;
+  readonly degenerateTriangles?: number;
+  readonly uvCoverage?: number;
+  readonly uvOverlap?: number;
+  readonly uvOutOfRange?: number;
+  readonly texelSpread?: number;
+  readonly uvDegenerateTriangles?: number;
 }
-
-export type AssetBudgetCode =
-  | 'budget-triangles'
-  | 'budget-vertices'
-  | 'budget-materials'
-  | 'uv-coverage-low'
-  | 'uv-overlap'
-  | 'uv-out-of-range'
-  | 'budget-texel-spread'
-  | 'budget-degenerate'
-  | 'budget-texture-bytes';
-
-/**
- * Budget of one exported output form. It constrains what the asset is exported as, never the
- * source model: a B-rep or high-detail source is unconstrained, and each use case declares the
- * output profile its export must meet.
- *
- * The three UV limits apply only when `uniqueUv` is true. A profile for intentionally tiled UVs
- * sets it to false and then those limits are not checked.
- */
-export interface AssetOutputProfile {
-  readonly maxTriangles: number;
-  readonly maxVertices: number;
-  readonly maxMaterials: number;
-  /** Byte limit of the baked textures an output ships with; checked only when texture bytes are passed. */
-  readonly maxTextureBytes?: number;
-  readonly uniqueUv: boolean;
-  readonly minUvCoverage: number;
-  readonly maxUvOverlap: number;
-  readonly maxUvOutOfRange: number;
-  readonly maxTexelSpread: number;
-  readonly maxDegenerate: number;
-}
-
-export type AssetOutputProfileId =
-  | 'mobile-hero'
-  | 'mobile-prop'
-  | 'mobile-scenery'
-  | 'desktop-hero';
-
-/**
- * Initial estimates, not calibrated on devices or frame budgets. They are starting points for
- * the fixed bench and must be revised against measured device evidence before they gate anything.
- * Every built-in profile requires unique UVs; a tiling scenery output needs its own profile.
- */
-export const ASSET_OUTPUT_PROFILES: Readonly<Record<AssetOutputProfileId, AssetOutputProfile>> = {
-  'mobile-hero': {
-    maxTriangles: 30000,
-    maxVertices: 20000,
-    maxMaterials: 2,
-    maxTextureBytes: 12 * 1024 * 1024,
-    uniqueUv: true,
-    minUvCoverage: 0.2,
-    maxUvOverlap: 0.02,
-    maxUvOutOfRange: 0.01,
-    maxTexelSpread: 4,
-    maxDegenerate: 0,
-  },
-  'mobile-prop': {
-    maxTriangles: 8000,
-    maxVertices: 6000,
-    maxMaterials: 3,
-    maxTextureBytes: 12 * 1024 * 1024,
-    uniqueUv: true,
-    minUvCoverage: 0.1,
-    maxUvOverlap: 0.02,
-    maxUvOutOfRange: 0.01,
-    maxTexelSpread: 8,
-    maxDegenerate: 0,
-  },
-  'mobile-scenery': {
-    maxTriangles: 12000,
-    maxVertices: 9000,
-    maxMaterials: 4,
-    maxTextureBytes: 12 * 1024 * 1024,
-    uniqueUv: true,
-    minUvCoverage: 0.05,
-    maxUvOverlap: 0.02,
-    maxUvOutOfRange: 0.01,
-    maxTexelSpread: 16,
-    maxDegenerate: 0,
-  },
-  'desktop-hero': {
-    maxTriangles: 150000,
-    maxVertices: 200000,
-    maxMaterials: 8,
-    maxTextureBytes: 32 * 1024 * 1024,
-    uniqueUv: true,
-    minUvCoverage: 0.2,
-    maxUvOverlap: 0.02,
-    maxUvOutOfRange: 0.01,
-    maxTexelSpread: 4,
-    maxDegenerate: 0,
-  },
-};
 
 /**
  * Bytes of one baked map: RGBA8 texels, the packed mip chain counted with the same halving as the
- * texture writer. The bake builds exactly this layout, so the verdict can run before the bake.
+ * texture writer.
  */
 export function textureBytes(width: number, height: number, mips: boolean): number {
   let w = width;
@@ -172,15 +89,8 @@ export function textureBytes(width: number, height: number, mips: boolean): numb
   return texels * 4;
 }
 
-/**
- * Quantized estimate per vertex: position 3 x uint16 + pad (8 bytes), octahedral normal (4),
- * octahedral tangent (4, assumed), uv0 2 x uint16 (4). Indices are uint16 when a part has at
- * most 65535 vertices, uint32 otherwise. The layout is an estimate, not the engine's packing.
- */
-const QUANTIZED_VERTEX_BYTES = 20;
 /** Relative tolerance on a triangle's doubled area against its squared edge lengths. */
 const DEGENERATE_RELATIVE_AREA = 1e-12;
-const DEFAULT_UV_GRID_SIZE = 512;
 const MIN_UV_GRID_SIZE = 8;
 const MAX_UV_GRID_SIZE = 4096;
 
@@ -297,86 +207,105 @@ function gridCoverage(grid: Uint8Array): { readonly coverage: number; readonly o
 function invalid(reason: string, detail: Record<string, unknown> = {}): ModelingError {
   return modelingError(
     'model-invalid-argument',
-    'asset parts with finite position and uv0 streams, triangle topologies and in-range submeshes',
+    'asset parts with readable position streams, triangle topologies and in-range submeshes (and finite uv0 when uvGridSize is requested)',
     { reason, ...detail },
   );
 }
 
-interface MaterialRaster {
+interface MaterialAccumulator {
   triangles: number;
-  readonly grid: Uint8Array;
+  readonly grid?: Uint8Array;
 }
 
 interface Accumulator {
-  readonly gridSize: number;
-  readonly grid: Uint8Array;
-  readonly materials: Map<string, MaterialRaster>;
+  readonly gridSize?: number;
+  readonly grid?: Uint8Array;
+  readonly checkDegenerate: boolean;
+  readonly materials: Map<string, MaterialAccumulator>;
   triangles: number;
   uvArea: number;
   uvInsideArea: number;
   degenerate: number;
+  uvDegenerate: number;
   minDensity: number;
   maxDensity: number;
 }
 
-function vertexIndex(indices: MeshAsset['indices'], start: number, k: number, fallback: number) {
-  return indices === undefined ? fallback + k : (indices[start + k] ?? -1);
+function validFloatWindow(
+  attrView: MeshAttributeWindow | undefined,
+  expectedComponents: number,
+  expectedCount?: number,
+): attrView is MeshAttributeWindow & { readonly data: Float32Array } {
+  if (attrView === undefined) return false;
+  if (!(attrView.data instanceof Float32Array)) return false;
+  if (attrView.components !== expectedComponents) return false;
+  if (!Number.isInteger(attrView.count) || attrView.count <= 0) return false;
+  if (expectedCount !== undefined && attrView.count !== expectedCount) return false;
+  return (
+    attrView.offset + (attrView.count - 1) * attrView.stride + expectedComponents <=
+    attrView.data.length
+  );
 }
 
-function triangleTriples(
-  topology: string,
-  span: number,
-  indices: MeshAsset['indices'],
-  start: number,
-): number[][] | undefined {
-  const at = (k: number) => vertexIndex(indices, start, k, start);
-  if (topology === 'triangle-list') {
-    if (span % 3 !== 0) return undefined;
-    const out: number[][] = [];
-    for (let k = 0; k < span; k += 3) out.push([at(k), at(k + 1), at(k + 2)]);
-    return out;
+function allFiniteWindow(attrView: MeshAttributeWindow & { readonly data: Float32Array }): boolean {
+  const { data, offset, stride, components, count } = attrView;
+  for (let i = 0; i < count; i++) {
+    const base = offset + i * stride;
+    for (let c = 0; c < components; c++) {
+      if (!Number.isFinite(data[base + c])) return false;
+    }
   }
-  const out: number[][] = [];
-  for (let k = 0; k + 2 < span; k++) out.push([at(k), at(k + 1), at(k + 2)]);
-  return out;
+  return true;
 }
 
 function measureTriangle(
-  position: Float32Array,
-  uv: Float32Array,
-  t: readonly [number, number, number],
+  pos: MeshAttributeWindow & { readonly data: Float32Array },
+  uv: (MeshAttributeWindow & { readonly data: Float32Array }) | undefined,
+  ia: number,
+  ib: number,
+  ic: number,
   acc: Accumulator,
-  material: MaterialRaster,
+  material: MaterialAccumulator,
 ): void {
-  acc.triangles++;
-  material.triangles++;
-  const [ia, ib, ic] = t;
-  const pos = (i: number, axis: number) => position[3 * i + axis] ?? 0;
-  const e1 = [0, 1, 2].map((k) => pos(ib, k) - pos(ia, k));
-  const e2 = [0, 1, 2].map((k) => pos(ic, k) - pos(ia, k));
-  const cross = [
-    (e1[1] ?? 0) * (e2[2] ?? 0) - (e1[2] ?? 0) * (e2[1] ?? 0),
-    (e1[2] ?? 0) * (e2[0] ?? 0) - (e1[0] ?? 0) * (e2[2] ?? 0),
-    (e1[0] ?? 0) * (e2[1] ?? 0) - (e1[1] ?? 0) * (e2[0] ?? 0),
-  ];
-  const worldTwice = Math.sqrt(
-    square(cross[0] ?? 0) + square(cross[1] ?? 0) + square(cross[2] ?? 0),
-  );
+  const pd = pos.data;
+  const ba = pos.offset + ia * pos.stride;
+  const bb = pos.offset + ib * pos.stride;
+  const bc = pos.offset + ic * pos.stride;
+  const ax = pd[ba] as number;
+  const ay = pd[ba + 1] as number;
+  const az = pd[ba + 2] as number;
+  const e1x = (pd[bb] as number) - ax;
+  const e1y = (pd[bb + 1] as number) - ay;
+  const e1z = (pd[bb + 2] as number) - az;
+  const e2x = (pd[bc] as number) - ax;
+  const e2y = (pd[bc + 1] as number) - ay;
+  const e2z = (pd[bc + 2] as number) - az;
+  const cx = e1y * e2z - e1z * e2y;
+  const cy = e1z * e2x - e1x * e2z;
+  const cz = e1x * e2y - e1y * e2x;
+  const worldTwice = Math.sqrt(cx * cx + cy * cy + cz * cz);
   const worldSq =
-    square(e1[0] ?? 0) +
-    square(e1[1] ?? 0) +
-    square(e1[2] ?? 0) +
-    square(e2[0] ?? 0) +
-    square(e2[1] ?? 0) +
-    square(e2[2] ?? 0) +
-    square((e2[0] ?? 0) - (e1[0] ?? 0)) +
-    square((e2[1] ?? 0) - (e1[1] ?? 0)) +
-    square((e2[2] ?? 0) - (e1[2] ?? 0));
+    e1x * e1x +
+    e1y * e1y +
+    e1z * e1z +
+    e2x * e2x +
+    e2y * e2y +
+    e2z * e2z +
+    square(e2x - e1x) +
+    square(e2y - e1y) +
+    square(e2z - e1z);
 
-  const u = (i: number): Point => [uv[2 * i] ?? 0, uv[2 * i + 1] ?? 0];
-  const ua = u(ia);
-  const ub = u(ib);
-  const uc = u(ic);
+  const worldDegenerate = worldTwice <= DEGENERATE_RELATIVE_AREA * worldSq;
+  if (worldDegenerate) acc.degenerate++;
+  if (uv === undefined || acc.gridSize === undefined || acc.grid === undefined) return;
+
+  const ud = uv.data;
+  const uaBase = uv.offset + ia * uv.stride;
+  const ubBase = uv.offset + ib * uv.stride;
+  const ucBase = uv.offset + ic * uv.stride;
+  const ua: Point = [ud[uaBase] as number, ud[uaBase + 1] as number];
+  const ub: Point = [ud[ubBase] as number, ud[ubBase + 1] as number];
+  const uc: Point = [ud[ucBase] as number, ud[ucBase + 1] as number];
   const du0 = ub[0] - ua[0];
   const du1 = ub[1] - ua[1];
   const dv0 = uc[0] - ua[0];
@@ -388,111 +317,197 @@ function measureTriangle(
   acc.uvArea += uvTwice / 2;
   acc.uvInsideArea += clippedUnitArea(ua, ub, uc);
   rasterize(acc.grid, acc.gridSize, ua, ub, uc);
-  rasterize(material.grid, acc.gridSize, ua, ub, uc);
-  if (
-    worldTwice <= DEGENERATE_RELATIVE_AREA * worldSq ||
-    uvTwice <= DEGENERATE_RELATIVE_AREA * uvSq
-  ) {
-    acc.degenerate++;
-    return;
-  }
+  if (material.grid !== undefined) rasterize(material.grid, acc.gridSize, ua, ub, uc);
+  const uvDegenerate = uvTwice <= DEGENERATE_RELATIVE_AREA * uvSq;
+  if (uvDegenerate) acc.uvDegenerate++;
+  if (worldDegenerate || uvDegenerate) return;
   const density = Math.sqrt(uvTwice / worldTwice);
   if (density < acc.minDensity) acc.minDensity = density;
   if (density > acc.maxDensity) acc.maxDensity = density;
 }
 
-function allFinite(values: Float32Array): boolean {
-  for (const v of values) if (!Number.isFinite(v)) return false;
-  return true;
-}
-
-function measurePart(part: AssetPart, acc: Accumulator): ModelingError | undefined {
-  const { mesh } = part;
-  const position = mesh.attributes.position;
-  const uv = mesh.attributes.uv;
-  if (!(position instanceof Float32Array) || position.length === 0 || position.length % 3 !== 0) {
-    return invalid('position-stream', { part: part.id });
-  }
-  if (!allFinite(position)) return invalid('position-stream', { part: part.id });
-  const vertexCount = position.length / 3;
-  if (!(uv instanceof Float32Array) || uv.length !== vertexCount * 2 || !allFinite(uv)) {
-    return invalid('uv0-stream', { part: part.id });
-  }
-  if (mesh.submeshes.length === 0) return invalid('no-submeshes', { part: part.id });
-  for (const sub of mesh.submeshes) {
-    if (sub.topology !== 'triangle-list' && sub.topology !== 'triangle-strip') {
-      return invalid('topology', { part: part.id, topology: sub.topology });
+function scanTriangles(
+  part: AssetPart,
+  start: number,
+  span: number,
+  step: 1 | 3,
+  posWindow: MeshAttributeWindow & { readonly data: Float32Array },
+  uvWindow: (MeshAttributeWindow & { readonly data: Float32Array }) | undefined,
+  acc: Accumulator,
+  material: MaterialAccumulator,
+): ModelingError | undefined {
+  const { indices } = part.mesh;
+  const vertexCount = posWindow.count;
+  // Absolute area and UV coverage are independent of strip winding.
+  for (let k = start; k + 2 < start + span; k += step) {
+    const ia = indices === undefined ? k : indices[k];
+    const ib = indices === undefined ? k + 1 : indices[k + 1];
+    const ic = indices === undefined ? k + 2 : indices[k + 2];
+    if (
+      ia === undefined ||
+      ib === undefined ||
+      ic === undefined ||
+      !(ia >= 0 && ia < vertexCount && ib >= 0 && ib < vertexCount && ic >= 0 && ic < vertexCount)
+    ) {
+      return invalid('index-out-of-range', { part: part.id });
     }
-    const slot = mesh.materialSlots[sub.materialSlot];
-    if (slot === undefined) return invalid('material-slot', { part: part.id });
-    const key = `${part.id}/${slot.slotName}`;
-    let material = acc.materials.get(key);
-    if (material === undefined) {
-      material = { triangles: 0, grid: new Uint8Array(acc.gridSize * acc.gridSize) };
-      acc.materials.set(key, material);
-    }
-    const indexed = mesh.indices !== undefined;
-    const span = indexed ? sub.indexCount : sub.vertexCount;
-    const start = indexed ? sub.indexOffset : 0;
-    const total = indexed ? (mesh.indices?.length ?? 0) : vertexCount;
-    if (start + span > total) return invalid('submesh-range', { part: part.id });
-    const triples = triangleTriples(sub.topology, span, mesh.indices, start);
-    if (triples === undefined) return invalid('triangle-list-count', { part: part.id });
-    for (const t of triples) {
-      if (t.some((v) => !(v >= 0 && v < vertexCount))) {
-        return invalid('index-out-of-range', { part: part.id });
-      }
-      measureTriangle(position, uv, t as [number, number, number], acc, material);
-    }
+    measureTriangle(posWindow, uvWindow, ia, ib, ic, acc, material);
   }
   return undefined;
 }
 
+function measureSubmeshes(
+  part: AssetPart,
+  acc: Accumulator,
+  posWindow: MeshAttributeWindow & { readonly data: Float32Array },
+  uvWindow: (MeshAttributeWindow & { readonly data: Float32Array }) | undefined,
+): Result<number, ModelingError> {
+  const { mesh } = part;
+  const vertexCount = posWindow.count;
+  const indexed = mesh.indices !== undefined;
+  const total = mesh.indices?.length ?? vertexCount;
+  let runningVertexOffset = 0;
+
+  for (const sub of mesh.submeshes) {
+    if (sub.topology !== 'triangle-list' && sub.topology !== 'triangle-strip') {
+      return err(invalid('topology', { part: part.id, topology: sub.topology }));
+    }
+    const slot = mesh.materialSlots[sub.materialSlot];
+    if (slot === undefined) return err(invalid('material-slot', { part: part.id }));
+    const key = `${part.id}/${slot.slotName}`;
+    let material = acc.materials.get(key);
+    if (material === undefined) {
+      material =
+        acc.gridSize === undefined
+          ? { triangles: 0 }
+          : { triangles: 0, grid: new Uint8Array(acc.gridSize * acc.gridSize) };
+      acc.materials.set(key, material);
+    }
+    const span = indexed ? sub.indexCount : sub.vertexCount;
+    const start = indexed ? sub.indexOffset : runningVertexOffset;
+    if (!indexed) runningVertexOffset += span;
+    if (!validSubmeshRange(start, span, total)) {
+      return err(invalid('submesh-range', { part: part.id }));
+    }
+    if (sub.topology === 'triangle-list' && span % 3 !== 0) {
+      return err(invalid('triangle-list-count', { part: part.id }));
+    }
+    const subTriangles = sub.topology === 'triangle-list' ? span / 3 : Math.max(0, span - 2);
+    acc.triangles += subTriangles;
+    material.triangles += subTriangles;
+    if (acc.checkDegenerate || acc.gridSize !== undefined) {
+      const issue = scanTriangles(
+        part,
+        start,
+        span,
+        sub.topology === 'triangle-list' ? 3 : 1,
+        posWindow,
+        uvWindow,
+        acc,
+        material,
+      );
+      if (issue !== undefined) return err(issue);
+    }
+  }
+  return ok(vertexCount);
+}
+
+function validSubmeshRange(start: number, span: number, total: number): boolean {
+  return (
+    Number.isInteger(start) &&
+    Number.isInteger(span) &&
+    start >= 0 &&
+    span >= 0 &&
+    start + span <= total
+  );
+}
+
+function measurePart(part: AssetPart, acc: Accumulator): Result<number, ModelingError> {
+  const { mesh } = part;
+  const posWindow = meshAttributeWindow(mesh, 'position');
+  if (!validFloatWindow(posWindow, 3)) {
+    return err(invalid('position-stream', { part: part.id }));
+  }
+  const vertexCount = posWindow.count;
+  const needTriangleScan = acc.checkDegenerate || acc.gridSize !== undefined;
+  if (needTriangleScan && !allFiniteWindow(posWindow)) {
+    return err(invalid('position-stream', { part: part.id }));
+  }
+  let uvWindow: (MeshAttributeWindow & { readonly data: Float32Array }) | undefined;
+  if (acc.gridSize !== undefined) {
+    const rawUv = meshAttributeWindow(mesh, 'uv');
+    if (!validFloatWindow(rawUv, 2, vertexCount) || !allFiniteWindow(rawUv)) {
+      return err(invalid('uv0-stream', { part: part.id }));
+    }
+    uvWindow = rawUv;
+  }
+  if (mesh.submeshes.length === 0) return err(invalid('no-submeshes', { part: part.id }));
+  return measureSubmeshes(part, acc, posWindow, uvWindow);
+}
+
 /**
- * Measures a finished asset made of one or more exported parts. Fails closed with a Result err
- * for anything it cannot measure exactly: missing or non-finite streams, unsupported topologies,
- * submesh ranges outside the index buffer, out-of-range indices, or an invalid UV grid size.
+ * Measures a finished asset made of one or more exported parts.
+ *
+ * Lightweight by default: O(parts + submeshes) with zero per-triangle allocation, reading counts
+ * directly through `meshAttributeWindow` (supports plain, `interleaved`, `static-streams`, and
+ * `ArrayBuffer` layouts). Pass `{ checkDegenerate: true }` for on-demand streaming world-space
+ * degeneracy counts, or `{ uvGridSize }` for on-demand UV coverage/overlap/outOfRange/texelSpread
+ * and separate `uvDegenerateTriangles` analysis.
  */
 export function assetStats(
   parts: readonly AssetPart[],
   options: AssetStatsOptions = {},
 ): Result<AssetStats, ModelingError> {
-  const gridSize = options.uvGridSize ?? DEFAULT_UV_GRID_SIZE;
-  if (!Number.isInteger(gridSize) || gridSize < MIN_UV_GRID_SIZE || gridSize > MAX_UV_GRID_SIZE) {
+  const gridSize = options.uvGridSize;
+  if (
+    gridSize !== undefined &&
+    (!Number.isInteger(gridSize) || gridSize < MIN_UV_GRID_SIZE || gridSize > MAX_UV_GRID_SIZE)
+  ) {
     return err(invalid('uv-grid-size', { value: gridSize }));
   }
   if (parts.length === 0) return err(invalid('no-parts'));
+  const checkDegenerate = options.checkDegenerate === true;
   const acc: Accumulator = {
-    gridSize,
-    grid: new Uint8Array(gridSize * gridSize),
-    materials: new Map<string, MaterialRaster>(),
+    ...(gridSize === undefined ? {} : { gridSize, grid: new Uint8Array(gridSize * gridSize) }),
+    checkDegenerate,
+    materials: new Map<string, MaterialAccumulator>(),
     triangles: 0,
     uvArea: 0,
     uvInsideArea: 0,
     degenerate: 0,
+    uvDegenerate: 0,
     minDensity: Number.POSITIVE_INFINITY,
     maxDensity: 0,
   };
   let vertices = 0;
   let rawBytes = 0;
-  let quantizedBytes = 0;
   for (const part of parts) {
-    const before = acc.triangles;
-    const failure = measurePart(part, acc);
-    if (failure !== undefined) return err(failure);
-    const partVertices = (part.mesh.attributes.position as Float32Array).length / 3;
-    const partTriangles = acc.triangles - before;
-    const indexBytes = partVertices <= 0xffff ? 2 : 4;
-    vertices += partVertices;
+    const partResult = measurePart(part, acc);
+    if (!partResult.ok) return partResult;
+    vertices += partResult.value;
     rawBytes += part.mesh.vertices.byteLength + (part.mesh.indices?.byteLength ?? 0);
-    quantizedBytes += partVertices * QUANTIZED_VERTEX_BYTES + partTriangles * 3 * indexBytes;
+  }
+  if (acc.grid === undefined) {
+    const perMaterial: AssetMaterialUv[] = [...acc.materials].map(([material, entry]) => ({
+      material,
+      triangles: entry.triangles,
+    }));
+    return ok({
+      parts: parts.length,
+      triangles: acc.triangles,
+      vertices,
+      materials: acc.materials.size,
+      perMaterial,
+      rawBytes,
+      ...(checkDegenerate ? { degenerateTriangles: acc.degenerate } : {}),
+    });
   }
   const texelSpread =
     acc.maxDensity > 0 && acc.minDensity > 0 ? acc.maxDensity / acc.minDensity : 1;
   const whole = gridCoverage(acc.grid);
   const outside = acc.uvArea > 0 ? (acc.uvArea - acc.uvInsideArea) / acc.uvArea : 0;
   const perMaterial: AssetMaterialUv[] = [...acc.materials].map(([material, raster]) => {
-    const own = gridCoverage(raster.grid);
+    const own = gridCoverage(raster.grid as Uint8Array);
     return {
       material,
       triangles: raster.triangles,
@@ -511,89 +526,7 @@ export function assetStats(
     perMaterial,
     texelSpread,
     degenerateTriangles: acc.degenerate,
+    uvDegenerateTriangles: acc.uvDegenerate,
     rawBytes,
-    quantizedBytes,
   });
-}
-
-/**
- * Next step for each failing code. Every hint points at the output, never at the source model:
- * the same source can be exported at a lower tessellation tolerance, lowpoly or as an LOD.
- */
-const OUTPUT_HINTS: Readonly<Record<AssetBudgetCode, string>> = {
-  'budget-triangles':
-    'derive a lighter output from the same source: lower the tessellation tolerance, or export a lowpoly or LOD variant',
-  'budget-vertices':
-    'derive a lighter output from the same source: lower the tessellation tolerance, or export a lowpoly or LOD variant',
-  'budget-materials':
-    'merge material slots in the output, or export a variant that uses fewer material slots',
-  'uv-coverage-low':
-    'repack the output UVs so islands fill more of the unit square; very low coverage wastes texel space',
-  'uv-overlap':
-    're-unwrap or repack the output UVs so islands do not stack; check perMaterial to see whether one slot overlaps itself',
-  'uv-out-of-range':
-    'move the output UVs into the unit square by re-unwrapping or repacking; intentionally tiled UVs need a profile with uniqueUv false',
-  'budget-texel-spread':
-    'equalize texel density in the output UVs (uv.auto or a per-island scale), not the source geometry',
-  'budget-texture-bytes':
-    'lower the bake resolution or the number of baked maps, or ship the map at a smaller size for this profile',
-  'budget-degenerate':
-    'remove zero-area triangles from the output with the export cleanup, then re-export',
-};
-
-/**
- * Compares measured stats with one output profile, given by id or as a caller-declared object.
- * Each violated limit yields one error issue carrying the measured value, the limit and a hint
- * that points at the output; `ok` is true only when no limit is violated.
- */
-export function checkAssetBudget(
-  stats: AssetStats,
-  profile: AssetOutputProfileId | AssetOutputProfile,
-  textures?: { readonly bytes: number },
-): { readonly ok: boolean; readonly issues: readonly Issue<AssetBudgetCode>[] } {
-  const limits = typeof profile === 'string' ? ASSET_OUTPUT_PROFILES[profile] : profile;
-  const issues: Issue<AssetBudgetCode>[] = [];
-  const fail = (code: AssetBudgetCode, detail: Record<string, unknown>): void => {
-    issues.push({
-      code,
-      severity: 'error',
-      detail: {
-        profile: typeof profile === 'string' ? profile : 'custom',
-        hint: OUTPUT_HINTS[code],
-        ...detail,
-      },
-    });
-  };
-  if (stats.triangles > limits.maxTriangles) {
-    fail('budget-triangles', { measured: stats.triangles, limit: limits.maxTriangles });
-  }
-  if (stats.vertices > limits.maxVertices) {
-    fail('budget-vertices', { measured: stats.vertices, limit: limits.maxVertices });
-  }
-  if (stats.materials > limits.maxMaterials) {
-    fail('budget-materials', { measured: stats.materials, limit: limits.maxMaterials });
-  }
-  if (limits.uniqueUv) {
-    if (stats.uvCoverage < limits.minUvCoverage) {
-      fail('uv-coverage-low', { measured: stats.uvCoverage, limit: limits.minUvCoverage });
-    }
-    if (stats.uvOverlap > limits.maxUvOverlap) {
-      fail('uv-overlap', { measured: stats.uvOverlap, limit: limits.maxUvOverlap });
-    }
-    if (stats.uvOutOfRange > limits.maxUvOutOfRange) {
-      fail('uv-out-of-range', { measured: stats.uvOutOfRange, limit: limits.maxUvOutOfRange });
-    }
-  }
-  if (stats.texelSpread > limits.maxTexelSpread) {
-    fail('budget-texel-spread', { measured: stats.texelSpread, limit: limits.maxTexelSpread });
-  }
-  if (stats.degenerateTriangles > limits.maxDegenerate) {
-    fail('budget-degenerate', { measured: stats.degenerateTriangles, limit: limits.maxDegenerate });
-  }
-  if (textures !== undefined && limits.maxTextureBytes !== undefined) {
-    if (textures.bytes > limits.maxTextureBytes) {
-      fail('budget-texture-bytes', { measured: textures.bytes, limit: limits.maxTextureBytes });
-    }
-  }
-  return { ok: issues.length === 0, issues };
 }

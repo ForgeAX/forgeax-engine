@@ -15,7 +15,12 @@ const right = (gap: number) => grid((a, b) => [0.4 + gap + 0.4 * a, 0.4 * b, 0])
 const run = (surfaces: { name: string; surface: NurbsSurface }[], reach?: number) => {
   const r = checkSurfaceQuality(
     { surfaces },
-    { isoparms: 5, maxNet: [24, 24], ...(reach === undefined ? {} : { reach }) },
+    {
+      continuity: 'G1',
+      isoparms: 5,
+      maxNet: [24, 24],
+      ...(reach === undefined ? {} : { reach }),
+    },
   );
   if (!r.ok) throw r.error;
   return r.value;
@@ -76,7 +81,7 @@ describe('seam gap wider than adjacency (S-R1)', () => {
       ],
       chord: 0.002,
     });
-    const v = m.validate({ surfaceQuality: { maxNet: [24, 24] }, strict: true });
+    const v = m.validate({ surfaceQuality: { continuity: 'G1', maxNet: [24, 24] }, strict: true });
     expect(v.pass).toBe(false);
     expect(
       v.issues.some((i) => i.code === 'surface-quality' && i.detail.check === 'surface-continuity'),

@@ -61,12 +61,8 @@ import {
   TONEMAP_REINHARD,
   TONEMAP_REINHARD_EXTENDED,
 } from '@forgeax/engine-render';
-import {
-  GlyphText,
-  SpriteAnimation,
-  SpriteRegionOverride,
-  Tilemap,
-} from '@forgeax/engine-render/authoring';
+import { GlyphText } from '@forgeax/engine-render/authoring';
+import { extractWorldToKernelFrame } from '@forgeax/engine-render/kernel';
 import * as SceneOwner from '@forgeax/engine-scene';
 import {
   ChildOf,
@@ -79,14 +75,6 @@ import type { SceneAsset, SceneEntity } from '@forgeax/engine-types';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { tonemapFromF32 } from '../../../render/src/components/camera';
 import { skyboxModeFromF32 } from '../../../render/src/components/skybox-background';
-import {
-  SPRITE_PLAYBACK_MODE_CLAMP,
-  SPRITE_PLAYBACK_MODE_LOOP,
-  type SpritePlaybackMode,
-  spritePlaybackModeFromU32,
-} from '../../../render/src/components/sprite-playback-mode';
-import { prepareExtractContext } from '../../../render/src/render-system-extract';
-import { extractFrame } from '../../../render/src/render-system-extract-tail';
 
 {
   // --- from children.test.ts ---
@@ -244,16 +232,20 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       // feat-20260709 M2: direction/color collapsed from 6 per-axis scalars to
       // two array<f32,3> columns (3 light fields: direction + color + intensity).
       expect(DirectionalLight.name).toBe('DirectionalLight');
-      expect(Object.keys(componentSchema(DirectionalLight)).length).toBe(29);
+      expect(Object.keys(componentSchema(DirectionalLight)).length).toBe(31);
       expect(componentSchema(DirectionalLight).lightingChannels).toBe('f64');
       expect(componentSchema(DirectionalLight).perPixelAtmosphereTransmittance).toBe('bool');
       expect(componentSchema(DirectionalLight).staggerCascades).toBe('bool');
       expect(componentDefinition(DirectionalLight).defaults?.staggerCascades).toBe(false);
       expect(componentDefinition(DirectionalLight).defaults?.staticShadowCache).toBe(false);
       expect(componentSchema(DirectionalLight).contactShadowLength).toBe('f32');
-      // 3 light fields
+      // light fields
       expect(componentSchema(DirectionalLight).direction).toBe('array<f32, 3>');
       expect(componentSchema(DirectionalLight).color).toBe('array<f32, 3>');
+      expect(componentSchema(DirectionalLight).useTemperature).toBe('bool');
+      expect(componentSchema(DirectionalLight).temperature).toBe('f32');
+      expect(componentDefinition(DirectionalLight).defaults?.useTemperature).toBe(false);
+      expect(componentDefinition(DirectionalLight).defaults?.temperature).toBe(6500);
       expect(componentSchema(DirectionalLight).intensity).toBe('f32');
       // shadow gate + merged shadow quality and cadence fields
       expect(componentSchema(DirectionalLight).castShadow).toBe('bool');
@@ -1109,21 +1101,16 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
 {
   // Direct and graph playback share one schema; masks are World-local bindings.
   describe('AnimationPlayer schema', () => {
-    it('registers the fourteen playback, graph, layer and loop fields', () => {
+    it('registers the nine playback, mask, layer and loop fields', () => {
       expect(AnimationPlayer.name).toBe('AnimationPlayer');
       const schema = componentSchema(AnimationPlayer) as Record<string, unknown>;
-      expect(Object.keys(schema).length).toBe(14);
+      expect(Object.keys(schema).length).toBe(9);
       expect(schema).toEqual({
         clips: 'array<asset<animation-clip>>',
         times: 'array<f64>',
         weights: 'array<f32>',
         speeds: 'array<f32>',
         masks: 'array<shared<AnimationMask>>',
-        graph: 'asset<animation-graph>',
-        nodeWeights: 'array<f32>',
-        nodeTimes: 'array<f64>',
-        nodeSpeeds: 'array<f32>',
-        nodeMasks: 'array<shared<AnimationMask>>',
         paused: 'bool',
         looping: 'bool',
         layers: 'array<u8>',
@@ -1161,30 +1148,6 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
 
     it('componentSchema(AnimationPlayer).looping is bool', () => {
       expect((componentSchema(AnimationPlayer) as Record<string, unknown>).looping).toBe('bool');
-    });
-
-    it('componentSchema(AnimationPlayer).graph is asset<animation-graph> (M3 / w24 graph handle)', () => {
-      expect((componentSchema(AnimationPlayer) as Record<string, unknown>).graph).toBe(
-        'asset<animation-graph>',
-      );
-    });
-
-    it('componentSchema(AnimationPlayer).nodeWeights is variable array<f32> (M3 / w24 per-node knob)', () => {
-      expect((componentSchema(AnimationPlayer) as Record<string, unknown>).nodeWeights).toBe(
-        'array<f32>',
-      );
-    });
-
-    it('componentSchema(AnimationPlayer).nodeTimes is variable array<f64> (M3 / w24 per-node seek time)', () => {
-      expect((componentSchema(AnimationPlayer) as Record<string, unknown>).nodeTimes).toBe(
-        'array<f64>',
-      );
-    });
-
-    it('componentSchema(AnimationPlayer).nodeSpeeds is variable array<f32> (M3 / w24 per-node speed)', () => {
-      expect((componentSchema(AnimationPlayer) as Record<string, unknown>).nodeSpeeds).toBe(
-        'array<f32>',
-      );
     });
 
     it('old field clip is absent from schema (AC-02 type-level error)', () => {
@@ -2235,286 +2198,6 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
 }
 
 {
-  // --- from sprite-components-schema.test.ts ---
-  // feat-20260521-sprite-atlas-animation / M2 / T-10.
-  //
-  // TDD red phase: this runtime suite exercises `world.spawn` + `world.get`
-  // round-trips for the two new sprite-only ECS components — both of which
-  // land in T-11 (SpriteRegionOverride) + T-12 (SpriteAnimation). Before
-  // those impl tasks land the imports `../sprite-region-override` /
-  // `../sprite-animation` fail to resolve and the suite stays red. After
-  // T-11 + T-12 the imports resolve, `defineComponent` accepts the schema
-  // keywords (no `SchemaUnsupportedFieldError` / `ManagedArrayElementType-
-  // NotAllowedError`), and the spawn / get assertions turn green.
-  //
-  // Why a runtime test on top of the T-08 / T-09 type-d coverage?
-  // Plan-strategy section 4 risk R-SCHEMA-1 + R-SCHEMA-2 explicitly cite the
-  // ECS schema whitelist (`SchemaFieldType`) as the structural failure mode:
-  // the type-d files prove the literals look right at TS edge, but the
-  // runtime `defineComponent` call still has to walk the schema and accept
-  // `'array<f32, 4>'` (fixed-length) + `'array<f32>'` (variable) + the
-  // scalar `'u32'` / `'f32'` quartet without throwing. T-10 is the
-  // behavioural witness for those two risks.
-  //
-  // Default-value coverage (component-default-fallback layer-3, AC-02 +
-  // requirements section 2.3 defaults column):
-  //   - `currentFrame: 'u32'`   -> 0   (scalar layer-3 fallback)
-  //   - `accumDt: 'f32'`        -> 0   (scalar layer-3 fallback)
-  //   - `playbackMode: 'u32'`   -> 0   (= SPRITE_PLAYBACK_MODE_LOOP, the
-  //                                     default playbackMode per AC-02 +
-  //                                     requirements section 2.3 footnote
-  //                                     "default 'loop'")
-  // The spawn payload thus only needs to carry frameCount / frameDuration /
-  // regions for an entity to be observable; AI users get a meaningful
-  // 4-step minimal walk-cycle by passing one Float32Array of length
-  // frameCount * 4.
-  //
-  // Anchors: plan-tasks.json T-10 (acceptanceCheck: T-11 + T-12 land then
-  // region round-trip + 6-field default-value + length round-trip + no
-  // SchemaUnsupportedFieldError); plan-strategy section 4 R-SCHEMA-1 + R-
-  // SCHEMA-2 reaction; research F-5; requirements section AC-01 + AC-02 +
-  // section 2.3 (defaults column) + section 2.4; charter F1 + P3.
-
-  describe('SpriteRegionOverride — defineComponent does not throw (R-SCHEMA-2)', () => {
-    it("name + schema lock match the M2 D-6 contract (region: 'array<f32, 4>')", () => {
-      expect(SpriteRegionOverride.name).toBe('SpriteRegionOverride');
-      expect(Object.keys(componentSchema(SpriteRegionOverride)).length).toBe(1);
-      expect((componentSchema(SpriteRegionOverride) as Record<string, unknown>).region).toBe(
-        'array<f32, 4>',
-      );
-    });
-  });
-
-  describe('SpriteRegionOverride — spawn + get round-trip (AC-01 + AC-03 producer)', () => {
-    it('region [0.5, 0, 0.5, 1] round-trips byte-for-byte', () => {
-      const world = new World();
-      const region = new Float32Array([0.5, 0, 0.5, 1]);
-      const e = world.spawn({ component: SpriteRegionOverride, data: { region } }).unwrap();
-      const snap = world.get(e, SpriteRegionOverride).unwrap();
-      expect(snap.region).toBeInstanceOf(Float32Array);
-      expect(snap.region.length).toBe(4);
-      expect(snap.region[0]).toBeCloseTo(0.5, 6);
-      expect(snap.region[1]).toBeCloseTo(0, 6);
-      expect(snap.region[2]).toBeCloseTo(0.5, 6);
-      expect(snap.region[3]).toBeCloseTo(1, 6);
-    });
-
-    it('region overwrite via world.set updates the snapshot', () => {
-      const world = new World();
-      const e = world
-        .spawn({
-          component: SpriteRegionOverride,
-          data: { region: new Float32Array([0, 0, 1, 1]) },
-        })
-        .unwrap();
-
-      world
-        .set(e, SpriteRegionOverride, { region: new Float32Array([0.25, 0.25, 0.5, 0.5]) })
-        .unwrap();
-
-      const snap = world.get(e, SpriteRegionOverride).unwrap();
-      expect(snap.region.length).toBe(4);
-      expect(snap.region[0]).toBeCloseTo(0.25, 6);
-      expect(snap.region[2]).toBeCloseTo(0.5, 6);
-    });
-  });
-
-  describe('SpriteAnimation — defineComponent does not throw (R-SCHEMA-1)', () => {
-    it('name + schema lock match the M2 D-5 + D-6 contract (6 fields)', () => {
-      expect(SpriteAnimation.name).toBe('SpriteAnimation');
-
-      const schema = componentSchema(SpriteAnimation) as Record<string, unknown>;
-      expect(Object.keys(schema).length).toBe(6);
-      expect(schema.frameCount).toBe('u32');
-      expect(schema.frameDuration).toBe('f32');
-      expect(schema.currentFrame).toBe('u32');
-      expect(schema.accumDt).toBe('f32');
-      expect(schema.regions).toBe('array<f32>');
-      expect(schema.playbackMode).toBe('u32');
-    });
-  });
-
-  describe('SpriteAnimation — spawn + get round-trip (AC-02 + section 2.3)', () => {
-    it('4-frame walk cycle round-trips through ECS columns', () => {
-      const world = new World();
-      const frameCount = 4;
-      const regions = new Float32Array(frameCount * 4);
-      for (let i = 0; i < frameCount; i++) {
-        regions[i * 4 + 0] = i * 0.25;
-        regions[i * 4 + 1] = 0;
-        regions[i * 4 + 2] = 0.25;
-        regions[i * 4 + 3] = 1;
-      }
-      const e = world
-        .spawn({
-          component: SpriteAnimation,
-          data: {
-            frameCount,
-            frameDuration: 0.1,
-            currentFrame: 0,
-            accumDt: 0,
-            regions,
-            playbackMode: SPRITE_PLAYBACK_MODE_LOOP,
-          },
-        })
-        .unwrap();
-      const snap = world.get(e, SpriteAnimation).unwrap();
-      expect(snap.frameCount).toBe(frameCount);
-      expect(snap.frameDuration).toBeCloseTo(0.1, 6);
-      expect(snap.currentFrame).toBe(0);
-      expect(snap.accumDt).toBeCloseTo(0, 6);
-      expect(snap.regions).toBeInstanceOf(Float32Array);
-      expect(snap.regions.length).toBe(frameCount * 4);
-      expect(snap.regions[2 * 4 + 0]).toBeCloseTo(0.5, 6);
-      expect(snap.playbackMode).toBe(SPRITE_PLAYBACK_MODE_LOOP);
-    });
-
-    it('clamp playback mode encodes as numeric 1 in the column', () => {
-      const world = new World();
-      const e = world
-        .spawn({
-          component: SpriteAnimation,
-          data: {
-            frameCount: 3,
-            frameDuration: 0.1,
-            regions: new Float32Array(3 * 4),
-            playbackMode: SPRITE_PLAYBACK_MODE_CLAMP,
-          },
-        })
-        .unwrap();
-      const snap = world.get(e, SpriteAnimation).unwrap();
-      expect(snap.playbackMode).toBe(1);
-      expect(snap.playbackMode).toBe(SPRITE_PLAYBACK_MODE_CLAMP);
-    });
-
-    it('layer-3 defaults fill currentFrame=0 / accumDt=0 / playbackMode=0 when omitted', () => {
-      const world = new World();
-      const e = world
-        .spawn({
-          component: SpriteAnimation,
-          data: {
-            frameCount: 2,
-            frameDuration: 0.05,
-            regions: new Float32Array([0, 0, 0.5, 1, 0.5, 0, 0.5, 1]),
-          },
-        })
-        .unwrap();
-      const snap = world.get(e, SpriteAnimation).unwrap();
-      expect(snap.currentFrame).toBe(0);
-      expect(snap.accumDt).toBeCloseTo(0, 6);
-      expect(snap.playbackMode).toBe(SPRITE_PLAYBACK_MODE_LOOP);
-      expect(snap.regions.length).toBe(2 * 4);
-    });
-
-    it('variable regions length round-trip — frameCount * 4 invariant is data not schema', () => {
-      // Schema does not constrain regions.length; the M4 sprite-animation-tick
-      // system enforces `regions.length === frameCount * 4` at first
-      // observation (D-1 fail-fast path). This test only locks the bytes
-      // round-trip — feeding 12 floats with frameCount === 3 returns 12 floats.
-      const world = new World();
-      const regions = new Float32Array([0, 0, 0.33, 1, 0.33, 0, 0.33, 1, 0.66, 0, 0.34, 1]);
-      const e = world
-        .spawn({
-          component: SpriteAnimation,
-          data: {
-            frameCount: 3,
-            frameDuration: 0.2,
-            regions,
-          },
-        })
-        .unwrap();
-      const snap = world.get(e, SpriteAnimation).unwrap();
-      expect(snap.regions.length).toBe(12);
-      expect(snap.regions[4]).toBeCloseTo(0.33, 6);
-    });
-  });
-}
-
-{
-  // --- from sprite-playback-mode.test.ts ---
-  // feat-20260521-sprite-atlas-animation / M1 / T-06.
-  //
-  // TDD red phase: packages/runtime/src/components/sprite-playback-mode.ts
-  // does not yet exist — these constant + mapper assertions stay red until
-  // T-07 lands the SSOT (plan-strategy section 2 D-5 / requirements
-  // section AC-02 + section 2.3).
-  //
-  // The shape mirrors `packages/render/src/components/camera.ts:72-90`
-  // Tonemap block (TONEMAP_NONE = 0 / TONEMAP_REINHARD_EXTENDED = 1 +
-  // `type Tonemap = 'none' | 'reinhard-extended'` + `tonemapFromF32`)
-  // because ECS schema whitelist SchemaFieldType does not accept string-
-  // literal unions for `playbackMode` (research F-2 + F-5). The mapper
-  // pattern lets the ECS column stay `'u32'` while AI users still consume
-  // `'loop' | 'clamp'` literal-union narrowing in TS land.
-  //
-  // Anchors: plan-strategy section 2 D-5 + section 3.1 PR block SPM (sprite-
-  //          playback-mode) + section 4 risk R-SCHEMA-1 reaction; research
-  //          F-2 + F-5; requirements section AC-02 + section 2.3 playbackMode
-  //          row; charter P4 consistent abstraction (same shape as M1
-  //          tonemap-encoding so AI users keep one mental model).
-
-  describe('sprite-playback-mode SSOT — constants', () => {
-    it('SPRITE_PLAYBACK_MODE_LOOP === 0 (u32 column encoding)', () => {
-      expect(SPRITE_PLAYBACK_MODE_LOOP).toBe(0);
-    });
-
-    it('SPRITE_PLAYBACK_MODE_CLAMP === 1 (u32 column encoding)', () => {
-      expect(SPRITE_PLAYBACK_MODE_CLAMP).toBe(1);
-    });
-
-    it('constants are typed as numeric literals (not widened to number)', () => {
-      expectTypeOf(SPRITE_PLAYBACK_MODE_LOOP).toEqualTypeOf<0>();
-      expectTypeOf(SPRITE_PLAYBACK_MODE_CLAMP).toEqualTypeOf<1>();
-    });
-  });
-
-  describe('sprite-playback-mode SSOT — SpritePlaybackMode type', () => {
-    it("SpritePlaybackMode is exactly 'loop' | 'clamp'", () => {
-      expectTypeOf<SpritePlaybackMode>().toEqualTypeOf<'loop' | 'clamp'>();
-    });
-
-    it("'loop' is assignable to SpritePlaybackMode", () => {
-      const mode: SpritePlaybackMode = 'loop';
-      expect(mode).toBe('loop');
-    });
-
-    it("'clamp' is assignable to SpritePlaybackMode", () => {
-      const mode: SpritePlaybackMode = 'clamp';
-      expect(mode).toBe('clamp');
-    });
-  });
-
-  describe('spritePlaybackModeFromU32 — u32 to string-literal translator', () => {
-    it('spritePlaybackModeFromU32(0) === "loop"', () => {
-      expect(spritePlaybackModeFromU32(0)).toBe('loop');
-    });
-
-    it('spritePlaybackModeFromU32(1) === "clamp"', () => {
-      expect(spritePlaybackModeFromU32(1)).toBe('clamp');
-    });
-
-    it('out-of-range numerics fall back to "loop" (charter P4 no silent exception)', () => {
-      // Mirror cameraProjectionFromF32 / tonemapFromF32: defensive default
-      // for uninitialised / stale numeric values. The schema layer already
-      // guarantees the column carries a u32, but AI users may pass through a
-      // hand-set numeric that escapes the [0, 1] range.
-      expect(spritePlaybackModeFromU32(2)).toBe('loop');
-      expect(spritePlaybackModeFromU32(-1)).toBe('loop');
-      expect(spritePlaybackModeFromU32(NaN)).toBe('loop');
-    });
-
-    it('return type narrows to SpritePlaybackMode (string-literal union)', () => {
-      expectTypeOf(spritePlaybackModeFromU32(0)).toEqualTypeOf<SpritePlaybackMode>();
-    });
-
-    it('round-trip: SPRITE_PLAYBACK_MODE_LOOP -> "loop" / SPRITE_PLAYBACK_MODE_CLAMP -> "clamp"', () => {
-      expect(spritePlaybackModeFromU32(SPRITE_PLAYBACK_MODE_LOOP)).toBe('loop');
-      expect(spritePlaybackModeFromU32(SPRITE_PLAYBACK_MODE_CLAMP)).toBe('clamp');
-    });
-  });
-}
-
-{
   // --- from transform.test.ts ---
   // feat-20260525-boilerplate-reduction-pod-defaults-factories / M1 / w1.
   //
@@ -2653,8 +2336,9 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       // The renderable may be empty (material resolves to 0 passes with mock
       // ShaderRegistry) but the key assertion: no crash and count-mismatch
       // error is NOT triggered.
-      const frame = extractFrame(world, prepareExtractContext(world, { assets }));
-      expect(frame.renderables).toBeDefined();
+      void assets;
+      const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+      expect(frame.objects).toBeDefined();
     });
 
     it('materials: [] with submeshes: [1] routes through D-Q7 case B mid-grey default (preserves legacy single-mesh-no-material path)', () => {
@@ -2692,8 +2376,9 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       // -- count-mismatch only applies to non-empty materials whose length
       // disagrees with submeshes.length. Backward-compat preserved for legacy
       // `data: {}` spawn shape (charter P5 consistent abstraction).
-      const frame = extractFrame(world, prepareExtractContext(world, { assets }));
-      expect(frame.renderables.length).toBe(1);
+      void assets;
+      const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+      expect(frame.objects.length).toBe(1);
     });
 
     it('materials overflow emits a diagnostic and ignores the extra override', () => {
@@ -2734,10 +2419,11 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         { component: MeshRenderer, data: { materials: [matHandle, matHandle] } },
       );
 
-      const frame = extractFrame(world, prepareExtractContext(world, { assets }));
+      void assets;
+      const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
       // Owner validation is diagnostic and non-fatal: the malformed extra
       // override is ignored while the valid first material still renders.
-      expect(frame.renderables).toHaveLength(1);
+      expect(frame.objects).toHaveLength(1);
     });
   });
 
@@ -2763,13 +2449,6 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
       expect(Array.from(GlyphText.fields.color.default as Float32Array)).toEqual([1, 1, 1, 1]);
     });
 
-    it('Tilemap.tileSize is array<f32,2> with explicit layer-2 default [1,1]; per-axis scalars gone', () => {
-      expect(componentSchema(Tilemap).tileSize).toBe('array<f32, 2>');
-      expect('tileSizeX' in componentSchema(Tilemap)).toBe(false);
-      expect('tileSizeY' in componentSchema(Tilemap)).toBe(false);
-      expect(Array.from(Tilemap.fields.tileSize.default as Float32Array)).toEqual([1, 1]);
-    });
-
     it('E1: Camera spawned with clearColor omitted resolves to [0,0,0,0]', () => {
       const world = new World();
       const e = world
@@ -2786,13 +2465,6 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         .unwrap();
       const row = world.get(e, GlyphText).unwrap();
       expect(Array.from(row.color)).toEqual([1, 1, 1, 1]);
-    });
-
-    it('E1: Tilemap spawned with tileSize omitted resolves to [1,1] (equal to old scalar default)', () => {
-      const world = new World();
-      const e = world.spawn({ component: Tilemap, data: { cols: 4, rows: 4 } }).unwrap();
-      const row = world.get(e, Tilemap).unwrap();
-      expect(Array.from(row.tileSize)).toEqual([1, 1]);
     });
 
     it('E9: perspective() / orthographic() factories flow the new clearColor array default through cameraPodFromDefaults() (zero signature change)', () => {

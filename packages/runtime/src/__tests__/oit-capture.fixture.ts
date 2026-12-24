@@ -6,7 +6,7 @@ import {
   openReplay,
   type ReplayBackend,
   summarizeFrame,
-  type V7Tape,
+  type Tape,
 } from '@forgeax/engine-rhi-debug';
 import { assert, expect } from 'vitest';
 import { oitAccumulation } from '../../../render/src/__tests__/oit-reference.fixture';
@@ -43,7 +43,7 @@ function fragmentEntry(work: {
 }
 
 /** view id -> texture id over bootstrap and frame events. */
-function viewTextures(tape: V7Tape) {
+function viewTextures(tape: Tape) {
   const map = new Map<string, string>();
   const visit = (event: unknown) => {
     const e = event as { kind?: string; resultHandleId?: string; sourceHandleId?: string };
@@ -80,7 +80,7 @@ function pixel(result: { bytes: Uint8Array; format?: string; width?: number }, p
 }
 
 function inspectCompositeTarget(
-  tape: V7Tape,
+  tape: Tape,
   work: ReturnType<typeof buildFrameModel>['works'][number],
   msaa: boolean,
 ) {

@@ -8,9 +8,9 @@ import type {
 import {
   isOwnedRenderFeatureProgramData,
   ownRenderFeatureProgramData,
+  RenderFeatureStageFailedError,
 } from '@forgeax/engine-render/internal';
 import type { MaterialAsset, MeshAsset, Result } from '@forgeax/engine-types';
-import { RenderFeatureStageFailedError } from '../../../../render/src/errors/render';
 import type {
   ParticleRendererSourceV3,
   VfxGpuTickIntent as SourceVfxGpuTickIntent,

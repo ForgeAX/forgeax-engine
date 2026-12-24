@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
-import { measureUv, type Model, model, sel } from '@forgeax/engine-modeling';
+import { measureUv } from '@forgeax/engine-modeling/recipes';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
 import { CASE_FOV, CHECKER_SLOT, checkerMesh, checkerTexture, createCaseRenderer, layoutView, type Rgb, uvLayoutMesh } from '../../case/render';
 import { buildTurretAsset, UV_ATLAS, unwrapLow } from '../asset';
 import { fitView, meshPositions, TURRET_AMBIENT } from '../frame';
@@ -49,11 +50,11 @@ const VARIANTS: readonly Variant[] = [
     name: 'D-hidden-dropped-seam-plan',
     run: (low) => {
       check(low.delete(sel.hidden()), 'drop hidden faces');
-      check(low.markSharp(sel.edges.sharp(), false), 'clear sharp');
-      check(low.markSharp(sel.edges.dihedral('>', 75)), 'mark sharp 75');
+      check(low.attributes(sel.edges.sharp(), { sharp: false }), 'clear sharp');
+      check(low.attributes(sel.edges.dihedral('>', 75), { sharp: true }), 'mark sharp 75');
       for (let round = 0; round < 3; round++) {
         if (low.count(sel.edges.smallGroupBorder(8)) === 0) break;
-        check(low.markSharp(sel.edges.smallGroupBorder(8), false), 'absorb small groups');
+        check(low.attributes(sel.edges.smallGroupBorder(8), { sharp: false }), 'absorb small groups');
       }
       check(low.uv.auto(AUTO), 'uv.auto planned seams');
     },
@@ -62,7 +63,7 @@ const VARIANTS: readonly Variant[] = [
     name: 'E-seam-planner',
     run: (low) => {
       check(low.delete(sel.hidden()), 'drop hidden faces');
-      check(low.markSharp(sel.edges.sharp(), false), 'clear sharp');
+      check(low.attributes(sel.edges.sharp(), { sharp: false }), 'clear sharp');
       check(low.uv.plan({ hardAngle: 75, smallGroup: 8, maxStretch: 1.6, refine: 'slim' }), 'uv.plan');
       check(low.uv.pack({ ...UV_ATLAS, method: 'raster' }), 'uv.pack');
     },

@@ -1,3 +1,35 @@
+import {
+  buildKernelUniformPbrOitWgsl,
+  WGSL_KERNEL_UNIFORM_PBR_SKINNED_OIT,
+} from '@forgeax/engine-shader';
+import type {
+  KernelStandardCameraInput,
+  KernelStandardFrameInput,
+  KernelStandardPipelineFrame,
+  KernelUniformFallbackDraw,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addOpaqueScenePass,
+  addStandardTypedShadowPasses,
+  buildStandardTopologyKey,
+  createForwardDirectionalShadowRouteAShaders,
+  createForwardScreenDataShaders,
+  createKernelDeferredSsrShaders,
+  createKernelDepthPyramidShaders,
+  createOpaqueFogShaderCache,
+  FALLBACK_SCENE_DIRECT_OFFSET,
+  FALLBACK_SCENE_PCSS_OFFSET,
+  FALLBACK_SCENE_UBO_FLOATS,
+  FORWARD_SCREEN_SURFACE_EXTRA_KEY,
+  KernelTypedShadowArrayCache,
+  KernelTypedShadowArrayPool,
+  packFallbackSceneUniform,
+  packSkinUniformTaskBytes,
+  packStandardViewTailUniforms,
+  partitionFallbackTransparentOitDraws,
+  SKIN_UNIFORM_TASK_BYTE_LENGTH,
+  SKIN_UNIFORM_TASK_MAX_JOINTS,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
 import type { KernelAssetApi, KernelShaderProgramDesc, KernelTextureDesc } from '../contract.js';
 import { ok } from '../errors.js';
@@ -18,75 +50,33 @@ import type {
   TextureId,
 } from '../handles.js';
 import * as renderKernelIndex from '../index.js';
-import { createOpaqueFogShaderCache } from '../pipeline/analytic-fog-pass.js';
-import { createKernelDepthPyramidShaders } from '../pipeline/depth-pyramid.js';
 import {
   ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY,
   ATMOSPHERE_EXTRAS_KEY,
   ATMOSPHERE_SKY_FEATURE_NAME,
   type KernelGraphAtmosphereBundle,
 } from '../pipeline/features/atmosphere-sky-feature.js';
+import { createKernelHdrpAoShaders } from '../pipeline/features/gtao-feature.js';
 import {
   OIT_ACCUM_TARGET_NAME,
   OIT_ACCUMULATE_PASS_NAME,
   OIT_COMPOSITE_PASS_NAME,
   OIT_WEIGHT_TARGET_NAME,
 } from '../pipeline/features/oit-composite-feature.js';
-import {
-  SMAA_DEFER_BLEND_EXTRA_KEY,
-  SMAA_WEIGHTS_EXTRA_KEY,
-} from '../pipeline/features/smaa-feature.js';
 import { SUBSURFACE_SCATTER_FEATURE_NAME } from '../pipeline/features/subsurface-scatter-feature.js';
-import {
-  createForwardScreenDataShaders,
-  FORWARD_SCREEN_SURFACE_EXTRA_KEY,
-} from '../pipeline/forward-screen-data.js';
-import { createForwardDirectionalShadowRouteAShaders } from '../pipeline/forward-screen-shadow.js';
-import { createKernelHdrpAoShaders } from '../pipeline/hdrp-ao.js';
-import { createKernelDeferredSsrShaders } from '../pipeline/hzb-ssr.js';
-import {
-  buildKernelUniformPbrOitWgsl,
-  WGSL_KERNEL_UNIFORM_PBR_SKINNED_OIT,
-} from '../pipeline/oit-pbr-shaders.js';
 import * as kernelShaders from '../pipeline/shaders.js';
-import { KernelTypedShadowArrayCache } from '../pipeline/shadow-cache.js';
 import {
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
 } from '../pipeline/shared-shaders.js';
 import {
-  FALLBACK_SCENE_DIRECT_OFFSET,
-  FALLBACK_SCENE_PCSS_OFFSET,
-  FALLBACK_SCENE_UBO_FLOATS,
-  packFallbackSceneUniform,
-  packSkinUniformTaskBytes,
-  SKIN_UNIFORM_TASK_BYTE_LENGTH,
-  SKIN_UNIFORM_TASK_MAX_JOINTS,
-} from '../pipeline/standard-fallback-uniforms.js';
-import {
   createKernelStandardPipeline,
   type KernelStandardGraphTopology,
 } from '../pipeline/standard-graph.js';
-import { addOpaqueScenePass } from '../pipeline/standard-graph-passes.js';
-import { partitionFallbackTransparentOitDraws } from '../pipeline/standard-oit-passes.js';
-import {
-  buildStandardTopologyKey,
-  packStandardViewTailUniforms,
-} from '../pipeline/standard-renderer-helpers.js';
 import {
   buildUniformPbrBindGroupLayouts,
   createStandardResources,
 } from '../pipeline/standard-renderer-resources.js';
-import {
-  addStandardTypedShadowPasses,
-  KernelTypedShadowArrayPool,
-} from '../pipeline/standard-shadow-array-passes.js';
-import type {
-  KernelStandardCameraInput,
-  KernelStandardFrameInput,
-  KernelStandardPipelineFrame,
-  KernelUniformFallbackDraw,
-} from '../pipeline/types.js';
 
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
@@ -277,7 +267,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(defGbuf?.colorAttachments?.[0]?.loadOp).toBe('load');
   });
 
-  it('Wave C: routes StandardOutputV2 Cases A (direct-grade), B (grade->final FXAA), and C (linear-LDR SMAA defer-blend -> smaa-blend) without legacy bloom-composite/present-copy/ldr-color', () => {
+  it('Wave C: routes StandardOutputV2 Cases A (direct-grade), B (grade->final FXAA), and C (linear-LDR readback -> standard-encode) and rejects retired kernel.smaa explicitly', () => {
     // Case A: default single-pass standard-grade directly onto surface
     const caseA = compileKernelRenderPipeline(
       createKernelStandardPipeline(
@@ -318,42 +308,36 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(namesB.indexOf('standard-grade')).toBeLessThan(namesB.indexOf('standard-final'));
     expect(namesB).not.toContain('standard-fxaa');
 
-    // Case C: Linear-LDR seam with SMAA defer-blend -> smaa-blend (fs_smaa_encode)
-    let sawDeferBlend = false;
-    const mockSmaa: KernelRenderFeature<KernelStandardPipelineFrame> = {
-      name: 'kernel.smaa',
-      stage: 'after-tonemap',
-      install(builder, t) {
-        sawDeferBlend = t.extras[SMAA_DEFER_BLEND_EXTRA_KEY] !== undefined;
-        const wRes = builder.createTexture('smaa-weights-tex', { format: 'rgba8unorm' });
-        if (!wRes.ok) return wRes;
-        t.setExtra(SMAA_WEIGHTS_EXTRA_KEY, wRes.value);
-        const e = builder.addRasterPass('smaa-edges', {
-          reads: [t.currentColor],
-          colorAttachments: [
-            { target: wRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-          ],
-          encode() {},
-        });
-        if (!e.ok) return e;
-        return builder.addRasterPass('smaa-weights', {
-          reads: [t.currentColor],
-          colorAttachments: [{ target: wRes.value, loadOp: 'load', storeOp: 'store' }],
-          encode() {},
-        });
-      },
-    };
+    // Case C: Linear-LDR seam with LDR readback -> standard-encode
     const caseC = compileKernelRenderPipeline(
-      createKernelStandardPipeline(makeBaseTopology({ headless: true })),
-      [mockSmaa],
+      createKernelStandardPipeline(makeBaseTopology({ headless: true, hasLdrReadback: true })),
+      [],
       { surfaceSize: { width: 1280, height: 720 } },
     );
     expect(caseC.ok).toBe(true);
     if (!caseC.ok) return;
-    expect(sawDeferBlend).toBe(true);
     const namesC = caseC.value.inspect().passes.map((p) => p.name);
-    expect(namesC.indexOf('standard-grade')).toBeLessThan(namesC.indexOf('smaa-edges'));
-    expect(namesC.indexOf('smaa-weights')).toBeLessThan(namesC.indexOf('smaa-blend'));
+    expect(namesC.indexOf('standard-grade')).toBeLessThan(namesC.indexOf('standard-ldr-readback'));
+    expect(namesC.indexOf('standard-ldr-readback')).toBeLessThan(namesC.indexOf('standard-encode'));
+
+    // Retired SMAA 1x feature must fail explicitly without silent fallback.
+    const retiredSmaa: KernelRenderFeature<KernelStandardPipelineFrame> = {
+      name: 'kernel.smaa',
+      stage: 'after-tonemap',
+      install() {
+        return ok(undefined);
+      },
+    };
+    const rejected = compileKernelRenderPipeline(
+      createKernelStandardPipeline(makeBaseTopology({ headless: true })),
+      [retiredSmaa],
+      { surfaceSize: { width: 1280, height: 720 } },
+    );
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.error.code).toBe('kernel-capability-unsupported');
+      expect(rejected.error.hint).toContain('SMAA');
+    }
   });
 
   it('Wave B + D: emits exact Deferred Lane order (GBuffer -> Decals -> Shared HZB -> GTAO -> Lighting -> SSS pre-SSR -> tsr-measure-opaque -> Deferred SSR -> forward-only -> Opaque Fog -> Clouds -> Deferred SLW -> OIT -> Transparents -> Volumetric Fog)', () => {
@@ -641,7 +625,38 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(sawRouteBSurface).toBe(true);
     const namesB = routeB.value.inspect().passes.map((p) => p.name);
     expect(namesB.some((n) => n.includes('forward-screen'))).toBe(true);
+    // Contact and decal projection use the depth texture directly.
+    expect(namesB.some((n) => n.includes('hzb'))).toBe(false);
+    expect(
+      routeB.value.inspect().resources.find((r) => r.name === 'forward-screen-data'),
+    ).toMatchObject({
+      width: 2560,
+      height: 1440,
+      format: 'rgba16float',
+    });
 
+    const traced = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        makeBaseTopology({
+          headless: true,
+          forwardScreenRoute: 'route-b',
+          hasContactShadow: true,
+          hwrtDirectionalShadow: true,
+        }),
+        { forwardRouteBShaders: routeBShaders.value },
+      ),
+      [observer],
+      { surfaceSize: { width: 1280, height: 720 } },
+    )
+      .unwrap()
+      .inspect();
+    const tracedNames = traced.passes.map((p) => p.name);
+    expect(tracedNames).not.toContain('forward-contact-shadow');
+    expect(tracedNames).toContain('standard-hwrt-dir-shadow-trace');
+    expect(tracedNames).toContain('standard-hwrt-dir-shadow-filter');
+    expect(tracedNames.indexOf('forward-screen-compose')).toBeGreaterThan(
+      tracedNames.indexOf('standard-hwrt-dir-shadow-filter'),
+    );
     // Wave A CI guard: compositeOnly / hasExternalDepthTarget disable forward screen pass & contact mask
     const guarded = compileKernelRenderPipeline(
       createKernelStandardPipeline(
@@ -883,6 +898,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
             rg16floatRenderable: false,
             forwardScreenRoute: 'route-b',
             hasContactShadow: true,
+            aoEnabled: true,
             oitEnabled: true,
             hasTransparent: true,
             bloomEnabled: true,
@@ -891,6 +907,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
           {
             depthPyramidShaders: webgl2DepthPyramid.value,
             forwardRouteBShaders: webgl2RouteB.value,
+            hdrpAoShaders: webgl2Ao.value,
           },
         ),
         [],

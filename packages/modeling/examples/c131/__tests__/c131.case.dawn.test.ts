@@ -39,7 +39,7 @@ function shown(m: Model): MeshAsset {
   view.append(m.snapshot());
   for (const l of m.inspect().labels) {
     for (const role of ['node', 'strut', 'cap', 'weld']) {
-      if ((l.roles[role] ?? 0) > 0) view.assign(sel.createdBy(l.label, role), role);
+      if ((l.roles[role] ?? 0) > 0) view.attributes(sel.createdBy(l.label, role), { material: role });
     }
   }
   view.uv.project({ mode: 'box', scale: 0.5 });

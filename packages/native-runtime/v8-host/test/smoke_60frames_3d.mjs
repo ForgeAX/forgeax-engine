@@ -1,8 +1,10 @@
 // 60-completed-frame full-stack 3D Metal + UI Blitz + Canvas2D + platform-native GPU smoke
 // running 100% natively inside `forgeax-v8-host` (ZERO Node.js, ZERO N-API, ZERO `node:*`).
 import { createCabiNativeAddon } from '../../dist/cabi.mjs';
-import { createV8HostSpi } from '../../../platform-native/dist/index.mjs';
-import { installNativeGlobals } from '../../../platform-native/dist/web-compat.mjs';
+import {
+  createNativePreferenceStorage,
+  createV8HostSpi,
+} from '../../../platform-native/dist/index.mjs';
 import { createNativeRenderKernel } from '../../../render-kernel/dist/native-cabi.mjs';
 
 function assert(cond, msg) {
@@ -12,7 +14,7 @@ function assert(cond, msg) {
 async function run() {
   const t0 = performance.now();
   const spi = createV8HostSpi();
-  const globals = installNativeGlobals({ spi, maxWorkers: 4 });
+  const prefs = createNativePreferenceStorage(spi, 'smoke60/last-frame.txt');
   const addon = createCabiNativeAddon();
 
   const kernel = createNativeRenderKernel({ maxInFlight: 2 }).unwrap();
@@ -79,13 +81,12 @@ async function run() {
   assert(px[0] === 255 && px[1] >= 62 && px[1] <= 66 && px[2] >= 189 && px[2] <= 193 && px[3] === 255, `Unexpected frame-60 pixel: ${px}`);
 
   // Verify Layer 3 storage persistence roundtrip during frame session
-  localStorage.setItem('smoke60.lastFrame', String(finalStats.completedFrames));
-  assert(localStorage.getItem('smoke60.lastFrame') === String(finalStats.completedFrames), 'localStorage mismatch');
+  await prefs.write(String(finalStats.completedFrames));
+  assert((await prefs.read()) === String(finalStats.completedFrames), 'preference storage mismatch');
 
   doc.free();
   canvas.dispose();
   kernel.dispose();
-  globals.dispose();
 
   const sorted = [...frameTimes].sort((a, b) => a - b);
   const p50 = sorted[Math.floor(sorted.length * 0.5)];

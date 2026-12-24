@@ -1,4 +1,5 @@
-import { type Model, sel, TriangleBvh, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { TriangleBvh } from '@forgeax/engine-modeling/recipes';
 
 /**
  * Case C-100 criterion 14 (code name mech-gt): car-form closure. Two gates on a car-form

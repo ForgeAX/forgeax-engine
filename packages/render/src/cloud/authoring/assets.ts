@@ -16,7 +16,7 @@ import {
   err,
   ok,
   type Result,
-  type TextureAsset,
+  type SampledTextureAsset,
 } from '@forgeax/engine-types';
 import {
   CLOUD_REFERENCE_TEXTURE_ROLES,
@@ -66,6 +66,11 @@ export interface CloudCookOptions {
       readonly sourcePaths: readonly string[];
     };
   }>;
+  /**
+   * Optional pre-cook digest of external WGSL files reachable by `loadSource`.
+   * When provided, `cloud-material` opts into Pack-level DDC reuse.
+   */
+  readonly sourceIdentity?: () => string | Promise<string>;
   readonly compilerIdentity: () => Promise<string>;
   readonly compile: (
     source: string,
@@ -190,7 +195,7 @@ function validCloudBindings(
 
 /** Fixed Standard reference programs only use this owner-provided ABI adapter. */
 const REFERENCE_PROBE_MARKER = '// ForgeaX canonical reference density probe.';
-const REFERENCE_PROBE_WGSL = RENDER_WGSL_ASSETS['cloud__authoring__assets/001'];
+const REFERENCE_PROBE_WGSL = RENDER_WGSL_ASSETS['cloud/authoring/reference-probe'];
 
 function referenceProbeParameters(parameters: Readonly<Record<string, CloudParameter>>): boolean {
   const scalars = [
@@ -314,7 +319,9 @@ async function cookProductionRenderer(
       'cloud-program-invalid',
       program.location,
       'renderer',
-      JSON.stringify(production.error),
+      production.error instanceof Error
+        ? production.error.message
+        : JSON.stringify(production.error),
     );
   const artifact = `renderer-${out.index}.wgsl`;
   const bytes = textEncoder.encode(production.value.wgsl);
@@ -486,15 +493,59 @@ function cookInstance(input: CookInput): NativeCookDraft<CloudMaterialInstanceAs
   };
 }
 
+const CLOUD_MATERIAL_INSTANCE_CACHE_IDENTITY = cloudIdentity({
+  cooker: INSTANCE,
+  version: 1,
+});
+
+function createCloudMaterialCacheIdentity(
+  options: CloudCookOptions,
+): (() => Promise<string>) | undefined {
+  const sourceIdentity = options.sourceIdentity;
+  if (sourceIdentity === undefined) return undefined;
+  let cached: Promise<string> | undefined;
+  return () => {
+    cached ??= (async () => {
+      const [compiler, source, modules] = await Promise.all([
+        options.compilerIdentity(),
+        sourceIdentity(),
+        options.loadRendererModules?.(),
+      ]);
+      const imports = modules?.imports ?? {};
+      const sortedImports = Object.keys(imports)
+        .sort()
+        .map((key) => [key, imports[key]] as const);
+      return cloudIdentity({
+        cooker: MATERIAL,
+        version: 2,
+        compiler,
+        source,
+        imports: sortedImports,
+      });
+    })().catch((error) => {
+      cached = undefined;
+      throw error;
+    });
+    return cached;
+  };
+}
+
 /** Register both producers with the ordinary Pack NativeCooker host. */
 export function createCloudCookers(
   options: CloudCookOptions,
 ): readonly [NativeCooker<CloudMaterialAsset>, NativeCooker<CloudMaterialInstanceAsset>] {
+  const materialCacheIdentity = createCloudMaterialCacheIdentity(options);
   return [
-    // Kernel inputs are discovered by loadSource; without a pre-cook kernel
-    // identity this producer must not opt into Pack-level artifact caching.
-    { key: MATERIAL, cook: (input) => cookMaterial(readInput(input), options) },
-    { key: INSTANCE, cook: (input) => cookInstance(readInput(input)) },
+    {
+      key: MATERIAL,
+      ...(materialCacheIdentity === undefined ? {} : { cacheIdentity: materialCacheIdentity }),
+      cook: (input) => cookMaterial(readInput(input), options),
+    },
+    {
+      key: INSTANCE,
+      cacheIdentity: () => CLOUD_MATERIAL_INSTANCE_CACHE_IDENTITY,
+      cook: (input) => cookInstance(readInput(input)),
+    },
   ];
 }
 
@@ -533,13 +584,14 @@ function prepareCloudClosure(
     );
   const values = resolveCloudParameters(material.parameters, instance?.overrides ?? {}, location);
   if (!values.ok) return invalid(values.error);
-  const textures = new Map<string, TextureAsset>();
+  const textures = new Map<string, SampledTextureAsset>();
   for (const [name, parameter] of Object.entries(material.parameters)) {
     if (parameter.kind !== 'texture') continue;
     const guid = String(values.value[name]);
-    const handle = context.reference(guid, 'texture');
+    const textureRef = context.reference(guid, 'texture');
+    const handle = textureRef.ok ? textureRef : context.reference(guid, 'gpu-texture');
     if (!handle.ok) return handle;
-    const loaded = context.read<'texture', TextureAsset>(handle.value);
+    const loaded = context.read<'texture' | 'gpu-texture', SampledTextureAsset>(handle.value);
     if (!loaded.ok) return loaded;
     textures.set(guid, loaded.value);
   }

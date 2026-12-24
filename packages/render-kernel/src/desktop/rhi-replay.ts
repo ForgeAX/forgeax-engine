@@ -2,7 +2,7 @@ import {
   type BatchReadRequest,
   type BatchReadResults,
   createRhiDebugError,
-  decodeTape,
+  decodeTapeContainerIndex,
   openDriverReplay,
   type ReadbackSubresource,
   type ReplayDriver,
@@ -11,7 +11,9 @@ import {
   type ReplayReadbackResult,
   type ReplaySession,
   type RhiDebugError,
-  type V7Tape,
+  type SteadyEntry,
+  type SteadyRestoreSummary,
+  type Tape,
 } from '@forgeax/engine-rhi-debug';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { loadNativeAddon, type NativeAddonModule } from './core.js';
@@ -32,16 +34,18 @@ export interface NativeRhiReplaySessionInfo {
   readonly usesAccelerationStructures: boolean;
   readonly workCount: number;
   readonly closedPassCount: number;
+  readonly steadySummary?: SteadyRestoreSummary;
+  readonly steadyBlocker?: string;
 }
 
 export interface OpenNativeRhiReplayOptions {
   readonly addonPath?: string;
-  readonly decodedTape?: V7Tape;
+  readonly decodedTape?: Tape;
 }
 
 export interface OpenedNativeRhiReplay {
   readonly session: ReplaySession;
-  readonly tape: V7Tape;
+  readonly tape: Tape;
   readonly info: NativeRhiReplaySessionInfo;
 }
 
@@ -53,7 +57,6 @@ interface WireErrorPayload {
   readonly kind?: string | null;
   readonly requested?: number | null;
   readonly available?: number | null;
-  readonly foundVersion?: number | null;
 }
 
 interface WireSlotMeta {
@@ -100,7 +103,6 @@ function mapCodeToRhiError(
     readonly kind?: string | null;
     readonly requested?: number | null;
     readonly available?: number | null;
-    readonly foundVersion?: number | null;
     readonly resourceId?: string;
   } = {},
 ): RhiDebugError {
@@ -109,11 +111,6 @@ function mapCodeToRhiError(
       return createRhiDebugError('tape-invalid', {
         stage: extra.stage === 'validate' ? 'validate' : 'decode',
         cause,
-      });
-    case 'tape-version-unsupported':
-      return createRhiDebugError('tape-version-unsupported', {
-        foundVersion: extra.foundVersion ?? 0,
-        expectedVersion: 7,
       });
     case 'replay-position-invalid':
       return createRhiDebugError('replay-position-invalid', {
@@ -350,9 +347,21 @@ export function openNativeRhiReplaySession(
   if (!replayAddonRes.ok) return replayAddonRes;
   const addon = replayAddonRes.value;
 
-  const decoded =
-    options?.decodedTape !== undefined ? ok(options.decodedTape) : decodeTape(tapeBytes);
-  if (!decoded.ok) return decoded;
+  let decodedTape: Tape;
+  if (options?.decodedTape !== undefined) {
+    decodedTape = options.decodedTape;
+  } else {
+    // Native Rust rhiReplayOpen inflates and SHA-256 verifies all blobs in parallel;
+    // JS only needs the validated container index for FrameModel / TapeIndex.
+    const indexed = decodeTapeContainerIndex(tapeBytes, tapeBytes.byteLength);
+    if (!indexed.ok) return indexed;
+    decodedTape = {
+      header: indexed.value.header,
+      bootstrap: indexed.value.bootstrap,
+      events: indexed.value.events,
+      blobs: [],
+    };
+  }
 
   let handle = 0;
   try {
@@ -378,6 +387,18 @@ export function openNativeRhiReplaySession(
 
   const driver: ReplayDriver = {
     generation: () => currentGeneration,
+    async enterSteady(): Promise<Result<SteadyEntry, RhiDebugError>> {
+      if (info.steadySummary !== undefined && info.steadyBlocker === undefined) {
+        return ok({ steady: true, summary: info.steadySummary });
+      }
+      return ok({
+        steady: false,
+        reason: info.steadyBlocker ?? 'native steady restore unavailable',
+      });
+    },
+    leaveSteady() {
+      return ok(undefined);
+    },
     async ensureWork(workIndex: number, signal?: AbortSignal) {
       if (signal?.aborted) {
         return err(
@@ -455,7 +476,7 @@ export function openNativeRhiReplaySession(
     },
   };
 
-  const sessionRes = openDriverReplay(decoded.value, driver);
+  const sessionRes = openDriverReplay(decodedTape, driver);
   if (!sessionRes.ok) {
     try {
       addon.rhiReplayClose(handle);
@@ -467,7 +488,7 @@ export function openNativeRhiReplaySession(
 
   return ok({
     session: sessionRes.value,
-    tape: decoded.value,
+    tape: decodedTape,
     info,
   });
 }

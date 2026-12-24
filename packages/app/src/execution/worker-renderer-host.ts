@@ -8,8 +8,12 @@ import type {
   RendererHostBundlerOptions,
 } from '@forgeax/engine-render/internal/host-contract';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
-import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import {
+  createKernelCompatRenderer,
+  type KernelBackendSelectionReport,
+} from '@forgeax/engine-runtime';
 import { buildKernelCompatOptions } from '@forgeax/engine-runtime/internal/renderer-host';
+import type { AssetDecoderContributionRef } from '@forgeax/engine-types';
 import type { AppWater } from '../types';
 import { pickViewportHitEntity } from '../viewport-hit-picker';
 
@@ -28,6 +32,8 @@ export interface ConstructWorkerRendererHostParams extends WorkerRendererArchite
   readonly gpuDeviceObserver?: RendererOptions['gpuDeviceObserver'];
   /** The bootstrap's water; omitted, the host draws no water. */
   readonly water?: AppWater | undefined;
+  /** Explicit decoder subset when the realm selects `assetDecoderMode: 'explicit'`. */
+  readonly assetDecoderContributions?: readonly AssetDecoderContributionRef[] | undefined;
 }
 
 export interface ConstructedWorkerRendererHost {
@@ -40,6 +46,8 @@ export interface ConstructedWorkerRendererHost {
   readonly kernelHost?: KernelRenderHost | undefined;
   /** The WebGPU device the kernel created for itself; absent when it runs on WebGL2. */
   readonly gpuDevice?: GPUDevice | undefined;
+  /** Backend selection and fallback evidence for the actually created host. */
+  readonly backendSelection?: KernelBackendSelectionReport | undefined;
 }
 
 /**
@@ -51,6 +59,9 @@ export async function constructWorkerRendererHost(
   const compat = await createKernelCompatRenderer(params.canvas, {
     ...(params.water === undefined ? {} : { water: params.water.kernel }),
     ...buildKernelCompatOptions(params.canvas, params.rendererOptions, params.bundler),
+    ...(params.assetDecoderContributions === undefined
+      ? {}
+      : { assetDecoderContributions: params.assetDecoderContributions }),
     ...(params.gpuDeviceObserver === undefined
       ? {}
       : { gpuDeviceObserver: params.gpuDeviceObserver }),
@@ -68,5 +79,8 @@ export async function constructWorkerRendererHost(
     initialization: compat.value.initialization,
     kernelHost: compat.value.host,
     gpuDevice: compat.value.kernelRenderer.ownedGpuDevice,
+    ...(compat.value.kernelRenderer.backendSelection === undefined
+      ? {}
+      : { backendSelection: compat.value.kernelRenderer.backendSelection }),
   };
 }

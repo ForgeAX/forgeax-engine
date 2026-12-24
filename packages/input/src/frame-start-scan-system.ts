@@ -1,8 +1,7 @@
 import { defineSystem, defineSystemSet, type System } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
-import { deriveActionStates } from './action-state';
 import { type InputBackend, snapshotFromSample } from './input-snapshot';
-import { INPUT_BACKEND_KEY, INPUT_MAP_KEY, INPUT_SNAPSHOT_RESOURCE_KEY } from './resources';
+import { INPUT_BACKEND_KEY, INPUT_SNAPSHOT_RESOURCE_KEY } from './resources';
 
 declare module '@forgeax/engine-plugin' {
   interface EngineContextServices {
@@ -26,7 +25,7 @@ export function ownedInputBackendPlugin(backend: InputBackend, dispose?: () => v
   };
 }
 
-export const InputSet = defineSystemSet({ name: 'input' });
+export const InputSet = /* @__PURE__ */ defineSystemSet({ name: 'input' });
 
 /**
  * The frame-start scan system token (M2 — full resource-ification, D-4).
@@ -44,7 +43,7 @@ export const InputSet = defineSystemSet({ name: 'input' });
  *
  * Labelled `'input'` (spec §6.2 label-anchor map).
  */
-export const InputFrameStartScan: System<readonly []> = defineSystem({
+export const InputFrameStartScan: System<readonly []> = /* @__PURE__ */ defineSystem({
   name: 'input-frame-start-scan',
   queries: [],
   fn: (world) => {
@@ -55,14 +54,7 @@ export const InputFrameStartScan: System<readonly []> = defineSystem({
     const previousSnapshot = world.hasResource(INPUT_SNAPSHOT_RESOURCE_KEY)
       ? world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY)
       : undefined;
-    const actionStates = world.hasResource(INPUT_MAP_KEY)
-      ? deriveActionStates(
-          sample,
-          world.getResource(INPUT_MAP_KEY),
-          (action) => previousSnapshot?.action(action).isPressed() ?? false,
-        )
-      : undefined;
-    const snapshot = snapshotFromSample(sample, actionStates, previousSnapshot);
+    const snapshot = snapshotFromSample(sample, previousSnapshot);
     world.insertResource(INPUT_SNAPSHOT_RESOURCE_KEY, snapshot);
   },
 });

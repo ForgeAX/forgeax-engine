@@ -1,8 +1,8 @@
+import type { PublishedLevelPreparation } from '@forgeax/engine-render/internal';
 import {
   type PublishedLevelMeshInput,
-  type PublishedLevelPreparation,
   StagedMeshSourceError,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
 import {
   type ClosedLevelFrameSelection,

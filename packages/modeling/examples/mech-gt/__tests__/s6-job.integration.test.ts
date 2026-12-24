@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { assetsJobOutputs, createMeshJobCooker } from '@forgeax/engine-modeling';
+import { assetsJobOutputs, createMeshJobCooker } from '@forgeax/engine-modeling/tools';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import { AssetGuid } from '@forgeax/engine-pack/source';
 import { describe, expect, it } from 'vitest';

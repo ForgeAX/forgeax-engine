@@ -88,7 +88,7 @@ describe('stock Water material family native cooking', () => {
           (binding) =>
             binding.group === 1 && binding.name?.includes('waterVolumeNoiseTexture') === true,
         ),
-      ).toBe(true);
+      ).toBe(false);
     }
   }, 30_000);
 });

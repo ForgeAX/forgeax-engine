@@ -29,7 +29,7 @@ fn refractInterface(incident: vec3<f32>, normal: vec3<f32>, n1: f32, n2: f32) ->
     return OpticalDirection(vec3<f32>(0.0), OPTICAL_INVALID);
   }
   let eta = n1 / n2;
-  let cosine = clamp(-dot(incident, normal), 0.0, 1.0);
+  let cosine = saturate(-dot(incident, normal));
   let discriminant = 1.0 - eta * eta * (1.0 - cosine * cosine);
   if (!opticalFinite(eta) || !opticalFinite(discriminant)) {
     return OpticalDirection(vec3<f32>(0.0), OPTICAL_INVALID);

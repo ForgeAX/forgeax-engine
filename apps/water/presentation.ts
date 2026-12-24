@@ -172,10 +172,6 @@ export function stageRuntimePanel(app: App, parent: HTMLElement, label: string) 
   const bindings = new Map<string, ReturnType<typeof runtimeForm>>();
   const choices = {
     'waterInfo.format': ['rgba16f', 'rgba32f'],
-    'gpuMesh.occlusion': ['disabled', 'hzb', 'precise', 'hzb-precise'],
-    'substepConfig.timeStepSource': ['frame-delta'],
-    'shallowStageConfig.advection': ['bilinear', 'cubic'],
-    'shallowStageConfig.rigidMeshCollisions.kind': ['disabled', 'simple', 'distance-field'],
     'oceanPatchConfig.collisions.kind': ['simple', 'distance-field'],
     'oceanPatchConfig.boundary.kind': ['periodic', 'absorbing'],
     'oceanPatchConfig.normalRtFormat': ['rgba16float', 'rgba32float'],

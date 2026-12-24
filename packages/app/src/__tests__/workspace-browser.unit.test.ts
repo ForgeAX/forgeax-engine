@@ -1,6 +1,6 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, defineSystem, Update, World } from '@forgeax/engine-ecs';
-import { Camera, createBarrelDistortionMapping, SceneInstance } from '@forgeax/engine-render';
+import { Camera, SceneInstance } from '@forgeax/engine-render';
 import { ChildOf, Children, GlobalTransform, Name, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -503,7 +503,7 @@ describe('workspace browser plugin lifecycle', () => {
             frameId: 2,
             deviceGeneration: 0,
             presentation: 'ready',
-            barrelDistortion: createBarrelDistortionMapping(200, 150, { strength: 0 }).unwrap(),
+            displayMapping: { width: 200, height: 150 },
           });
           await new Promise((resolve) => setTimeout(resolve, 40));
           expect(
@@ -515,7 +515,7 @@ describe('workspace browser plugin lifecycle', () => {
             frameId: 3,
             deviceGeneration: 0,
             presentation: 'ready',
-            barrelDistortion: createBarrelDistortionMapping(400, 300, { strength: 0 }).unwrap(),
+            displayMapping: { width: 400, height: 300 },
           });
           expect(await capture).toMatchObject({
             ok: true,

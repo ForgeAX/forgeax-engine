@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import type { KernelAssetApi, KernelShaderProgramDesc } from '../contract.js';
 import { ok } from '../errors.js';
@@ -33,17 +34,19 @@ import {
   registerOitCompositeShader,
   resolveOitWeightFormat,
 } from '../pipeline/features/oit-composite-feature.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 const OIT_WGSL_SOURCE = readFileSync(
   fileURLToPath(new URL('../../../shader/src/oit.wgsl', import.meta.url)),
   'utf8',
 );
 
-const ECS_SUBSYSTEMS_SYNC_SOURCE = readFileSync(
-  fileURLToPath(new URL('../../../render/src/kernel/ecs-subsystems-sync.ts', import.meta.url)),
-  'utf8',
-);
+const ECS_SUBSYSTEMS_SYNC_SOURCE =
+  readFileSync(
+    fileURLToPath(new URL('../../../render/src/bridge/feature-syncers.ts', import.meta.url)),
+    'utf8',
+  ) +
+  '\n' +
+  readFileSync(fileURLToPath(new URL('../host-bridge/scene-helpers.ts', import.meta.url)), 'utf8');
 
 const STRAIGHT_OVER: GPUBlendState = {
   color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },

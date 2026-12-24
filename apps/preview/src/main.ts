@@ -101,10 +101,6 @@ const templates: Record<
     engine: () => import('virtual:forgeax/plugin-programs/depth-of-field/engine'),
     host: () => import('virtual:forgeax/plugin-programs/depth-of-field/frontend'),
   },
-  'brotato-3d': {
-    engine: () => import('virtual:forgeax/plugin-programs/brotato-3d/engine'),
-    host: () => import('virtual:forgeax/plugin-programs/brotato-3d/frontend'),
-  },
   empty: {
     engine: () => import('virtual:forgeax/plugin-programs/empty/engine'),
     host: () => import('virtual:forgeax/plugin-programs/empty/frontend'),

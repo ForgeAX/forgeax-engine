@@ -24,6 +24,7 @@ export const TAA_SCENE_VELOCITY_WGSL = [
   SCENE_VELOCITY_RECONSTRUCTION_WGSL,
   '@group(1) @binding(14) var velocityDepth : texture_depth_2d;',
   '@group(1) @binding(15) var<uniform> velocityView : View;',
+  '@group(1) @binding(16) var postOpaqueDepth : texture_depth_2d;',
   taa
     .replace(/^#define_import_path.*$/gm, '')
     .replace('var currentTemporal : texture_2d<f32>;', 'var currentTemporal : texture_2d<u32>;')
@@ -32,6 +33,47 @@ export const TAA_SCENE_VELOCITY_WGSL = [
       `fn closestCurrentTemporal(pixel : vec2<i32>, dimensions : vec2<i32>) -> TaaCurrentTemporal {
         if (params.hasOutputTemporal == 0u) {
           let closest = closestSceneVelocity(pixel, 1, velocityDepth, currentTemporal, velocityView);
+          let vSize = vec2<i32>(textureDimensions(velocityDepth));
+          let pSize = vec2<i32>(textureDimensions(postOpaqueDepth));
+          let vCoord = clamp(pixel, vec2<i32>(0), vSize - vec2<i32>(1));
+          let pCoord = clamp(pixel, vec2<i32>(0), pSize - vec2<i32>(1));
+          var opaqueMaxZ = textureLoad(velocityDepth, vCoord, 0);
+          var postZ = textureLoad(postOpaqueDepth, pCoord, 0);
+          var postMinZ = postZ;
+          var postNearest = pCoord;
+          for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+              let vq = clamp(vCoord + vec2<i32>(dx, dy), vec2<i32>(0), vSize - vec2<i32>(1));
+              opaqueMaxZ = max(opaqueMaxZ, textureLoad(velocityDepth, vq, 0));
+              let pq = clamp(pCoord + vec2<i32>(dx, dy), vec2<i32>(0), pSize - vec2<i32>(1));
+              let qz = textureLoad(postOpaqueDepth, pq, 0);
+              postMinZ = min(postMinZ, qz);
+              if (qz > postZ) { postZ = qz; postNearest = pq; }
+            }
+          }
+          // UE 5.8 TemporalAA.usf: keep 3x3 closest-depth dilation for post-opaque water,
+          // keep 1px sky-horizon silhouette (postMinZ <= 1e-7) at reactive = 0 for flicker suppression,
+          // and keep interior water pixels at reactive = 0.05 so neighborhood clipping stays active
+          // (preventing unclamped 99% history smearing / frosted glass on animated waves) while
+          // maintaining ~90% temporal accumulation stability (0.95 * 0.95) on 0-wave mirror reflections.
+          if (postZ > opaqueMaxZ + 1e-7) {
+            let wUv = (vec2<f32>(postNearest) + 0.5) / vec2<f32>(pSize);
+            let wNdc = vec4<f32>(wUv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), postZ, 1.0);
+            let wHom = velocityView.inverseViewProj * wNdc;
+            let wPos = wHom / wHom.w;
+            let wReactive = select(0.05, 0.0, postMinZ <= 1e-7);
+            let wPack = packSceneTemporalV1WithValidity(
+              velocityView.temporalCurrentViewProj * wPos,
+              velocityView.temporalPreviousViewProj * wPos,
+              velocityView.temporalProjection,
+              wReactive,
+              true,
+            );
+            return TaaCurrentTemporal(wPack, closest.depthEdge || postMinZ <= 1e-7);
+          }
+          if (opaqueMaxZ <= 0.0) {
+            return TaaCurrentTemporal(taaSkyTemporal(vCoord, vSize, velocityView), false);
+          }
           return TaaCurrentTemporal(closest.packed, closest.depthEdge);
         }`,
     )
@@ -109,7 +151,7 @@ struct SceneVelocityDrawParams {
   uvXform0 : vec4<f32>,
   // x: uvOffset.x, y: uvOffset.y, z: surfaceMipBias, w: baseColorAlpha
   uvXform1 : vec4<f32>,
-  // x: flipY (1 or 0), y: hasAlphaTex (1 or 0), z: alphaChannel (0..3), w: reserved
+  // x: flipY (1 or 0), y: hasAlphaTex (1 or 0), z: alphaChannel (0..3), w: hasPixelAnimation (1 or 0)
   maskFlags : vec4<f32>,
 };
 
@@ -146,12 +188,13 @@ fn sceneVelocityCurrentClip(pos : vec4<f32>) -> vec4<f32> {
 fn sceneVelocityTemporalFromDelta(pos : vec4<f32>, clipDelta : vec4<f32>) -> vec4<f32> {
   let currClip = sceneVelocityCurrentClip(pos);
   let prevClip = currClip - clipDelta;
-  return packSceneTemporalV1WithValidity(
+  return packSceneTemporalV1WithFlags(
     currClip,
     prevClip,
     vec4<f32>(u_vel.flags.z, u_vel.flags.w, u_vel.projInfo.x, 0.0),
     u_vel.flags.x,
     u_vel.flags.y > 0.5,
+    u_vel.maskFlags.w > 0.5,
   );
 }
 `;
@@ -161,12 +204,13 @@ const SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL = /* wgsl */ `
 fn fs_scene_velocity(in : VelocityVsOut) -> @location(0) vec2<u32> {
   let currClip = sceneVelocityCurrentClip(in.position);
   let prevClip = currClip - in.clipDelta;
-  let temporal = packSceneTemporalV1WithValidity(
+  let temporal = packSceneTemporalV1WithFlags(
     currClip,
     prevClip,
     vec4<f32>(u_vel.flags.z, u_vel.flags.w, u_vel.projInfo.x, 0.0),
     u_vel.flags.x,
     u_vel.flags.y > 0.5,
+    u_vel.maskFlags.w > 0.5,
   );
   return encodeSceneVelocityRaster(temporal, prevClip);
 }
@@ -179,6 +223,18 @@ fn fs_scene_coverage(in : VelocityVsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_temporal_depth(in : VelocityVsOut) -> @location(0) vec4<f32> {
   return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);
+}
+
+@fragment
+fn fs_scene_material_class(in : VelocityVsOut) -> @location(0) vec4<f32> {
+  let keep = (in.position.z + in.clipDelta.x) * 0.0;
+  let matClass = u32(u_vel.maskFlags.z + 0.5) >> 2u;
+  return vec4<f32>(
+    f32(matClass) * (1.0 / 255.0),
+    select(0.0, 1.0, matClass > 0u),
+    0.0,
+    1.0 + keep,
+  );
 }
 `;
 
@@ -364,7 +420,7 @@ fn sceneVelocityEvalMaskedAlpha(uv : vec2<f32>) -> f32 {
     alphaCh >= 2u,
   );
   let effTexA = select(tex.a, tex.a * indAlpha, u_vel.maskFlags.y > 0.5);
-  return clamp(effTexA * u_vel.uvXform1.w, 0.0, 1.0);
+  return saturate(effTexA * u_vel.uvXform1.w);
 }
 
 @vertex
@@ -396,12 +452,13 @@ fn fs_scene_velocity_masked(in : VelocityMaskedVsOut) -> @location(0) vec2<u32> 
   }
   let currClip = sceneVelocityCurrentClip(in.position);
   let prevClip = currClip - in.clipDelta;
-  let temporal = packSceneTemporalV1WithValidity(
+  let temporal = packSceneTemporalV1WithFlags(
     currClip,
     prevClip,
     vec4<f32>(u_vel.flags.z, u_vel.flags.w, u_vel.projInfo.x, 0.0),
     u_vel.flags.x,
     u_vel.flags.y > 0.5,
+    u_vel.maskFlags.w > 0.5,
   );
   return encodeSceneVelocityRaster(temporal, prevClip);
 }
@@ -423,5 +480,215 @@ fn fs_temporal_depth_masked(in : VelocityMaskedVsOut) -> @location(0) vec4<f32> 
   }
   return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);
 }
+
+@fragment
+fn fs_scene_material_class_masked(in : VelocityMaskedVsOut) -> @location(0) vec4<f32> {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
+    discard;
+  }
+  let keep = (in.position.z + in.clipDelta.x) * 0.0;
+  let matClass = u32(u_vel.maskFlags.z + 0.5) >> 2u;
+  return vec4<f32>(
+    f32(matClass) * (1.0 / 255.0),
+    select(0.0, 1.0, matClass > 0u),
+    0.0,
+    1.0 + keep,
+  );
+}
 `,
 ].join('\n');
+
+export interface CustomSurfaceSceneVelocityWgslOptions {
+  readonly mode: 'rigid' | 'instanced' | 'skinned';
+  readonly useUniformPalette?: boolean | undefined;
+  readonly extraVec4Count: number;
+  readonly helperWgsl: string;
+  readonly hasPreviousHook: boolean;
+  readonly usesFrameTime: boolean;
+}
+
+/**
+ * Builds a scene-velocity + Reverse-Z depth shader for a custom `surface_v1` material declaring
+ * `deform_vertex` (and optional `deform_vertex_previous`). Preserves exact skinning, instancing,
+ * and model transform order; skips previous-frame evaluation in `vs_scene_velocity_depth` and on
+ * static deformations.
+ */
+export function buildCustomSurfaceSceneVelocityWgsl(
+  options: CustomSurfaceSceneVelocityWgslOptions,
+): string {
+  const vec4Count = Math.max(1, options.extraVec4Count);
+  const customUniformDecl = /* wgsl */ `
+struct CustomVelocityParams {
+  timeInfo : vec4<f32>,
+  extra : array<vec4<f32>, ${vec4Count}>,
+};
+@group(0) @binding(3) var<uniform> u_custom_vel : CustomVelocityParams;
+`;
+  const paletteDecls =
+    options.mode !== 'skinned'
+      ? ''
+      : options.useUniformPalette === true
+        ? /* wgsl */ `
+@group(0) @binding(1) var<uniform> u_curr_joints : array<mat4x4<f32>, 255>;
+@group(0) @binding(2) var<uniform> u_prev_joints : array<mat4x4<f32>, 255>;
+
+fn velocitySkinJointIndex(raw : f32) -> u32 {
+  return min(u32(max(raw, 0.0)), 254u);
+}
+`
+        : /* wgsl */ `
+@group(0) @binding(1) var<storage, read> u_curr_joints : array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read> u_prev_joints : array<mat4x4<f32>>;
+
+fn velocitySkinJointIndex(raw : f32) -> u32 {
+  let count = max(min(arrayLength(&u_curr_joints), arrayLength(&u_prev_joints)), 1u);
+  return min(u32(max(raw, 0.0)), count - 1u);
+}
+`;
+
+  const vsInStruct =
+    options.mode === 'skinned'
+      ? /* wgsl */ `
+struct CustomVelocityVsIn {
+  @location(0) position : vec3<f32>,
+  @location(1) normal : vec3<f32>,
+  @location(2) uv : vec2<f32>,
+  @location(4) joints : vec4<f32>,
+  @location(5) weights : vec4<f32>,
+};
+`
+      : options.mode === 'instanced'
+        ? /* wgsl */ `
+struct CustomVelocityVsIn {
+  @location(0) position : vec3<f32>,
+  @location(1) normal : vec3<f32>,
+  @location(2) uv : vec2<f32>,
+  @location(3) currInst0 : vec4<f32>,
+  @location(4) currInst1 : vec4<f32>,
+  @location(5) currInst2 : vec4<f32>,
+  @location(6) currInst3 : vec4<f32>,
+  @location(7) prevInst0 : vec4<f32>,
+  @location(8) prevInst1 : vec4<f32>,
+  @location(9) prevInst2 : vec4<f32>,
+  @location(10) prevInst3 : vec4<f32>,
+};
+`
+        : /* wgsl */ `
+struct CustomVelocityVsIn {
+  @location(0) position : vec3<f32>,
+  @location(1) normal : vec3<f32>,
+  @location(2) uv : vec2<f32>,
+};
+`;
+
+  const currDeformWgsl = /* wgsl */ `
+  let currSvIn = SurfaceVertexInput(in.position, in.normal, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, u_custom_vel.timeInfo.x);
+  let currSvOut = deform_vertex(currSvIn);
+  let currLocalPos = vec4<f32>(currSvOut.positionOS, 1.0);
+`;
+  const prevDeformWgsl = options.hasPreviousHook
+    ? /* wgsl */ `
+  let prevSvIn = SurfaceVertexInput(in.position, in.normal, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, u_custom_vel.timeInfo.y);
+  let prevLocalPos = vec4<f32>(deform_vertex_previous(prevSvIn), 1.0);
+`
+    : options.usesFrameTime
+      ? /* wgsl */ `
+  let prevSvIn = SurfaceVertexInput(in.position, in.normal, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, in.uv, u_custom_vel.timeInfo.y);
+  let prevLocalPos = vec4<f32>(deform_vertex(prevSvIn).positionOS, 1.0);
+`
+      : /* wgsl */ `
+  let prevLocalPos = currLocalPos;
+`;
+
+  let transformCurrOnly: string;
+  let transformCurrPrev: string;
+  if (options.mode === 'skinned') {
+    const skinPrep = /* wgsl */ `
+  let j0 = velocitySkinJointIndex(in.joints.x);
+  let j1 = velocitySkinJointIndex(in.joints.y);
+  let j2 = velocitySkinJointIndex(in.joints.z);
+  let j3 = velocitySkinJointIndex(in.joints.w);
+  let wSum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
+  let hasWeights = wSum > 1e-6;
+  let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), in.weights / max(wSum, 1e-6), hasWeights);
+  var currSkinned =
+    (u_curr_joints[j0] * currLocalPos) * w.x +
+    (u_curr_joints[j1] * currLocalPos) * w.y +
+    (u_curr_joints[j2] * currLocalPos) * w.z +
+    (u_curr_joints[j3] * currLocalPos) * w.w;
+${skinDualQuaternionWgsl(
+  ['u_curr_joints[j0]', 'u_curr_joints[j1]', 'u_curr_joints[j2]', 'u_curr_joints[j3]'],
+  'w',
+  (matrix) => `currSkinned = ${matrix} * currLocalPos;`,
+)}
+  let currWorld = u_vel.currModel * select(currLocalPos, vec4<f32>(currSkinned.xyz, 1.0), hasWeights);
+`;
+    transformCurrOnly = skinPrep;
+    transformCurrPrev = `${skinPrep}
+  var prevSkinned =
+    (u_prev_joints[j0] * prevLocalPos) * w.x +
+    (u_prev_joints[j1] * prevLocalPos) * w.y +
+    (u_prev_joints[j2] * prevLocalPos) * w.z +
+    (u_prev_joints[j3] * prevLocalPos) * w.w;
+${skinDualQuaternionWgsl(
+  ['u_prev_joints[j0]', 'u_prev_joints[j1]', 'u_prev_joints[j2]', 'u_prev_joints[j3]'],
+  'w',
+  (matrix) => `prevSkinned = ${matrix} * prevLocalPos;`,
+)}
+  let prevWorld = u_vel.prevModel * select(prevLocalPos, vec4<f32>(prevSkinned.xyz, 1.0), hasWeights);
+`;
+  } else if (options.mode === 'instanced') {
+    transformCurrOnly = /* wgsl */ `
+  let currInst = mat4x4<f32>(in.currInst0, in.currInst1, in.currInst2, in.currInst3);
+  let currWorld = u_vel.currModel * (currInst * currLocalPos);
+`;
+    transformCurrPrev = /* wgsl */ `
+  let currInst = mat4x4<f32>(in.currInst0, in.currInst1, in.currInst2, in.currInst3);
+  let prevInst = mat4x4<f32>(in.prevInst0, in.prevInst1, in.prevInst2, in.prevInst3);
+  let currWorld = u_vel.currModel * (currInst * currLocalPos);
+  let prevWorld = u_vel.prevModel * (prevInst * prevLocalPos);
+`;
+  } else {
+    transformCurrOnly = /* wgsl */ `
+  let currWorld = u_vel.currModel * currLocalPos;
+`;
+    transformCurrPrev = /* wgsl */ `
+  let currWorld = u_vel.currModel * currLocalPos;
+  let prevWorld = u_vel.prevModel * prevLocalPos;
+`;
+  }
+
+  const vertexEntries = /* wgsl */ `
+@vertex
+fn vs_scene_velocity(in : CustomVelocityVsIn) -> VelocityVsOut {
+${currDeformWgsl}${prevDeformWgsl}${transformCurrPrev}
+  let currentClip = u_vel.currViewProj * currWorld;
+  let previousClip = u_vel.prevViewProj * prevWorld;
+  var out : VelocityVsOut;
+  out.position = u_vel.jitteredCurrViewProj * currWorld;
+  out.clipDelta = currentClip - previousClip;
+  return out;
+}
+
+@vertex
+fn vs_scene_velocity_depth(in : CustomVelocityVsIn) -> VelocityVsOut {
+${currDeformWgsl}${transformCurrOnly}
+  var out : VelocityVsOut;
+  out.position = u_vel.jitteredCurrViewProj * currWorld;
+  out.clipDelta = vec4<f32>(0.0);
+  return out;
+}
+`;
+
+  return [
+    SCENE_VELOCITY_TEMPORAL_BODY,
+    SCENE_VELOCITY_DRAW_COMMON_WGSL,
+    customUniformDecl,
+    paletteDecls,
+    options.helperWgsl,
+    vsInStruct,
+    vertexEntries,
+    SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL,
+  ].join('\n');
+}

@@ -9,7 +9,7 @@ const NORMALS = { mode: 'smooth' } as const;
 function plate() {
   const m = model();
   m.box({ size: [1, 1, 0.01] });
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   return m;
 }
 

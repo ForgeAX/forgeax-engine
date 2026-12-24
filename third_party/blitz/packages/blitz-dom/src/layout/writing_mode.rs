@@ -220,10 +220,13 @@ impl LayoutPassState<'_> {
     ) -> bool {
         let unrounded = physical_layout(self.get_unrounded_layout(node_id), placer_wm, placer_size);
         let dom_id = dom_node_id(node_id);
+        let scale = self.viewport.scale().max(1.0);
+        let snap = |v: f32| (v * scale).round() / scale;
         let round_sig = {
             let n = &self.nodes[dom_id];
             let mut h = 0xCBF29CE484222325u64 ^ n.paint_version;
             for v in [
+                scale.to_bits() as u64,
                 placer_wm.bits() as u64,
                 placer_size.width.to_bits() as u64,
                 placer_size.height.to_bits() as u64,
@@ -261,20 +264,20 @@ impl LayoutPassState<'_> {
             y: parent_pos.y + unrounded.location.y,
         };
         let size = unrounded.size;
-        // As in `taffy::round_layout`: the box's outer edges are rounded in absolute coordinates and
-        // every inner edge is rounded relative to them, so adjacent boxes never overlap or gap.
+        // Snap outer box edges to physical device pixels so adjacent boxes never overlap or gap
+        // while preserving sub-CSS-pixel precision on HiDPI displays.
         let rounded_pos = Point {
-            x: pos.x.round(),
-            y: pos.y.round(),
+            x: snap(pos.x),
+            y: snap(pos.y),
         };
         let rounded_end = Point {
-            x: (pos.x + size.width).round(),
-            y: (pos.y + size.height).round(),
+            x: snap(pos.x + size.width),
+            y: snap(pos.y + size.height),
         };
-        let from_left = |v: f32| (pos.x + v).round() - rounded_pos.x;
-        let from_top = |v: f32| (pos.y + v).round() - rounded_pos.y;
-        let from_right = |v: f32| rounded_end.x - (pos.x + size.width - v).round();
-        let from_bottom = |v: f32| rounded_end.y - (pos.y + size.height - v).round();
+        let from_left = |v: f32| snap(pos.x + v) - rounded_pos.x;
+        let from_top = |v: f32| snap(pos.y + v) - rounded_pos.y;
+        let from_right = |v: f32| rounded_end.x - snap(pos.x + size.width - v);
+        let from_bottom = |v: f32| rounded_end.y - snap(pos.y + size.height - v);
 
         let mut layout = unrounded;
         layout.location = Point {
@@ -285,7 +288,7 @@ impl LayoutPassState<'_> {
             width: rounded_end.x - rounded_pos.x,
             height: rounded_end.y - rounded_pos.y,
         };
-        layout.scrollbar_size = unrounded.scrollbar_size.map(f32::round);
+        layout.scrollbar_size = unrounded.scrollbar_size.map(snap);
         // A border is a CSS paint thickness. Keep it fractional until the renderer
         // converts it to device pixels, even when the surrounding box is snapped.
         layout.padding = taffy::Rect {

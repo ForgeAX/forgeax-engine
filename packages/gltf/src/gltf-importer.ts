@@ -16,7 +16,6 @@ import {
   encodeAnimationClipSamples,
 } from '@forgeax/engine-pack/runtime';
 import {
-  type AssetGuid,
   type AssetHandle,
   type AssetRef,
   createMeshMaterialSlotTable,
@@ -53,7 +52,7 @@ import {
   type GltfMaterialTextureSlot,
   materialTextureBinding,
 } from './material/parse-material.js';
-import { cookGltfMeshCards, cookGltfMeshDistanceField } from './mesh-derived.js';
+import { cookGltfMeshCards } from './mesh-derived.js';
 import { groupMeshPrimitives } from './mesh-primitives.js';
 import type { GltfDoc, GltfMaterialIr, GltfParseOptions } from './parse-gltf.js';
 import { GLTF_UV_SET_COUNT, gltfMeshUvSet, parseGlb, parseGltf } from './parse-gltf.js';
@@ -409,6 +408,7 @@ interface GltfImportSession {
   readonly primitivesByMesh: ReadonlyMap<number, readonly GltfMeshPrimitive[]>;
   readonly imageColorSpaces: ReturnType<typeof deriveTextureColorSpace>;
   readonly extraction: ReturnType<typeof extractImageBytes>;
+  readonly decodedImages: Map<string, Awaited<ReturnType<ImportContext['decodeImage']>>>;
   readonly skeletonGuidBySourceIndex: ReadonlyMap<number, string>;
   readonly skinGuidBySourceIndex: ReadonlyMap<number, string>;
 }
@@ -439,6 +439,7 @@ function createImportSession(ctx: ImportContext, authored: GltfDoc): GltfImportS
     extraction: ctx.subAssets.some((sub) => sub.kind === 'texture')
       ? extractImageBytes(doc.images ?? [])
       : { extracted: new Map(), failures: [] },
+    decodedImages: new Map(),
     skeletonGuidBySourceIndex,
     skinGuidBySourceIndex: subAssetGuidsByKind(ctx.subAssets, 'skin'),
   };
@@ -601,11 +602,12 @@ function conformLowerLodSections(
     rootSub.sourceKey,
   );
   const reordered = sourceOf.some((j, k) => j !== k) || prims.length !== rootPrims.length;
-  const cooked = reordered
-    ? (['meshDistanceField', 'meshCollision'] as const).find(
-        (s) => ctx.importSettings[s] !== undefined && ctx.importSettings[s] !== false,
-      )
-    : undefined;
+  const cooked =
+    reordered &&
+    ctx.importSettings.meshCollision !== undefined &&
+    ctx.importSettings.meshCollision !== false
+      ? 'meshCollision'
+      : undefined;
   if (cooked !== undefined) {
     return {
       ok: false,
@@ -761,16 +763,6 @@ async function importMeshSubAsset(
   if (!lowerLevel.ok) return lowerLevel;
   const stabilizedMesh =
     lowerLevel.value ?? stabilizeMeshMaterialSlots(cards.value, ctx, sub.guid, sub.sourceKey);
-  const distanceField = await cookGltfMeshDistanceField(
-    cards.value,
-    sub.guid,
-    prims,
-    doc.materials,
-    ctx.importSettings.meshDistanceField,
-  );
-  if (!distanceField.ok) {
-    return { ok: false, error: meshCookError(sub.sourceIndex, distanceField.error) };
-  }
   const lodLevels = resolveMeshLodLevels(session, sub);
   if (!lodLevels.ok) return lodLevels;
   const sourceMeshPayload: MeshAsset =
@@ -805,13 +797,9 @@ async function importMeshSubAsset(
       ...displayName(session, prims[0]?.name),
       payload: {
         kind: 'mesh',
-        ...(distanceField.value === undefined
-          ? {}
-          : { distanceField: distanceField.value.payload }),
       },
       refs: materialRefs,
       artifacts: {
-        ...distanceField.value?.artifacts,
         body: {
           mediaType: 'application/x-forgeax-mesh',
           assetCodec: { name: 'mesh-binary', version: '5' },
@@ -845,7 +833,7 @@ function importMaterialSubAsset(
   session: GltfImportSession,
   sub: ImportSubAsset,
 ): ImportedAsset<unknown> | undefined {
-  const { doc, maps, ctx } = session;
+  const { doc, maps } = session;
   const mat = doc.materials[sub.sourceIndex];
   if (mat === undefined) return undefined;
   const skinned = doc.meshes.some(
@@ -857,15 +845,9 @@ function importMaterialSubAsset(
     textureHandles: maps.textureHandles,
     samplerHandles: maps.samplerHandles,
     skinned,
-    ...(typeof ctx.importSettings.standardMaterialGuid === 'string'
-      ? { standardRootGuid: ctx.importSettings.standardMaterialGuid as unknown as AssetGuid }
-      : {}),
   });
   const materialRefs: AssetRef[] = [
     ...materialRefsForPack(mat, doc, maps.textureGuidByIndex, maps.samplerGuidByIndex),
-    ...(matAsset.parent === undefined
-      ? []
-      : [{ guid: matAsset.parent as unknown as string, sourceField: { fieldName: 'parent' } }]),
   ];
   return {
     guid: sub.guid,
@@ -909,11 +891,22 @@ async function importTextureSubAsset(
       );
     }
   }
-  const decoded = await ctx.decodeImage(extracted.bytes, extracted.mimeType, {
+  const decodeSettings = {
     ...ctx.importSettings,
     colorSpace,
     mipmap: ctx.importSettings.mipmap ?? true,
-  });
+  };
+  const decodeCacheKey = gltfTextureContentIdentity(
+    extracted.bytes,
+    extracted.mimeType,
+    colorSpace,
+    decodeSettings,
+  ).sourceKey;
+  let decoded = session.decodedImages.get(decodeCacheKey);
+  if (decoded === undefined) {
+    decoded = await ctx.decodeImage(extracted.bytes, extracted.mimeType, decodeSettings);
+    if (decoded.ok) session.decodedImages.set(decodeCacheKey, decoded);
+  }
   if (!decoded.ok) {
     throwImageExtractFailed(
       imageIndex,

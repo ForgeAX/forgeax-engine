@@ -1,15 +1,7 @@
-import {
-  checkSurfaceQuality,
-  type Model,
-  model,
-  type NurbsSurface,
-  nurbs,
-  rig,
-  sel,
-  splitAlong,
-  type SurfacePatch,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import { measureShutLines } from '@forgeax/engine-modeling/recipes';
+import { checkSurfaceQuality, type NurbsSurface, nurbs, splitAlong } from '@forgeax/engine-modeling/surface';
+import { type Model, model, rig, sel, type SurfacePatch, type Tuple3 } from '@forgeax/engine-modeling';
+import { buildPipeNetwork } from '@forgeax/engine-modeling/recipes';
 import { resolveBlends, type SurfaceBlend, type SurfaceCorner } from '../../src/blend';
 import { JOINTS } from '../../src/__tests__/weld-joints';
 import type { SessionFactory } from '../case/record';
@@ -75,7 +67,7 @@ export function weldJoint(name: string, expectation: 'ball' | 'known-fail'): Joi
   const { end, ...net } = netOf(name, C131.arm / 1);
   const start = Date.now();
   const welded = model();
-  const report = welded.pipeNetwork({
+  const report = buildPipeNetwork(welded, {
     radius: C131.run,
     ...net,
     ringSegments: C131.ringSegments,
@@ -97,7 +89,7 @@ export function weldJoint(name: string, expectation: 'ball' | 'known-fail'): Joi
     };
   }
   const soft = model();
-  soft.pipeNetwork({ radius: C131.run, ...net, ringSegments: 8 } as never);
+  buildPipeNetwork(soft, { radius: C131.run, ...net, ringSegments: 8 } as never);
   const error = report.error as { code?: string; detail?: Record<string, unknown> } | undefined;
   return {
     name,
@@ -309,9 +301,58 @@ export function cornerQuality() {
   return { ok: true as const, patches: surfaces.length, reports: resolved.value.reports, quality };
 }
 
-/** B15: the cover's shut line between the two hemmed halves. */
-export function coverShutLine(target: Model) {
-  return target.shutLines({
-    table: [{ id: 'cover-split', parts: ['left', 'right'], zone: 'A' }],
+export const C131_DTS_ZONES = {
+  A: {
+    gap: [0.00325, 0.00375] as const,
+    flush: 0.0003,
+    parallelism: 0.0003,
+    symmetry: 0.0003,
+    visualGap: 0.00615,
+  },
+  B: {
+    gap: [0.0031, 0.0039] as const,
+    flush: 0.0005,
+    parallelism: 0.0005,
+    symmetry: 0.0005,
+    visualGap: 0.0069,
+  },
+  C: {
+    gap: [0.003, 0.004] as const,
+    flush: 0.001,
+    parallelism: 0.001,
+    symmetry: Number.POSITIVE_INFINITY,
+    visualGap: 0.005,
+  },
+} as const;
+
+/** B15: the cover's shut line between the two hemmed halves, judged against C131 Zone A tolerances. */
+export function coverShutLine(target: Model, zone: keyof typeof C131_DTS_ZONES = 'A') {
+  const limits = C131_DTS_ZONES[zone];
+  const measured = measureShutLines(target, {
+    table: [{ id: 'cover-split', parts: ['left', 'right'] }],
   });
+  if (!measured.ok) return measured;
+  const rows = measured.value.rows.map((row) => {
+    if (!row.measured) {
+      return { ...row, zone, limits, failures: ['unmeasured' as const], excepted: [], status: 'unmeasured' as const };
+    }
+    const failures: ('gap' | 'flush' | 'parallelism' | 'visual-gap' | 'coverage')[] = [];
+    if (row.gap !== undefined && (row.gap.min < limits.gap[0] || row.gap.max > limits.gap[1])) failures.push('gap');
+    if (row.visualGap !== undefined && row.visualGap.max > limits.visualGap) failures.push('visual-gap');
+    if (row.flush !== undefined && row.flush > limits.flush) failures.push('flush');
+    if (row.parallelism !== undefined && row.parallelism > limits.parallelism) failures.push('parallelism');
+    if (row.coverage < 0.85) failures.push('coverage');
+    const status = failures.length > 0 ? ('fail' as const) : ('pass' as const);
+    return { ...row, zone, limits, failures, excepted: [], status };
+  });
+  const counts = {
+    pass: rows.filter((r) => r.status === 'pass').length,
+    fail: rows.filter((r) => r.status === 'fail').length,
+    excepted: 0,
+    unmeasured: rows.filter((r) => r.status === 'unmeasured').length,
+  };
+  return {
+    ok: true as const,
+    value: { rows, pass: counts.fail === 0 && counts.unmeasured === 0, counts },
+  };
 }

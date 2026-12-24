@@ -2,7 +2,13 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
+import {
+  FORGEAX_NATIVE_ABI_HASH,
+  FORGEAX_NATIVE_ABI_VERSION,
+  type ForgeaxNativeCAbiHost,
+} from '@forgeax/engine-native-runtime/batch';
 import { afterEach, describe, expect, it } from 'vitest';
+import { TEXTURE_FORMAT_R64_UINT } from '../contract.js';
 import {
   clearNativeAddonCache,
   createNativeRenderKernel,
@@ -12,6 +18,7 @@ import {
   resolveNativeAddonCandidates,
   resolveNativeAddonPath,
 } from '../desktop/index.js';
+import type { BufferId, MeshId } from '../handles.js';
 
 const originalEnv = process.env[NATIVE_ADDON_ENV_VAR];
 const originalCabi = (globalThis as { __forgeaxNative?: unknown }).__forgeaxNative;
@@ -33,6 +40,109 @@ afterEach(async () => {
 });
 
 describe('desktop native RenderKernel addon resolution and SDK diagnostics', () => {
+  it('admits atomic visibility only on the currently negotiated native device', () => {
+    let generation = 0n;
+    const formats: number[] = [];
+    const layouts: string[] = [];
+    const host = {
+      abiHash: FORGEAX_NATIVE_ABI_HASH,
+      abiVersion: FORGEAX_NATIVE_ABI_VERSION,
+      runtimeVersion: () => 'native-test',
+      runtimeFeaturesJson: () => '{"render":true}',
+      kernelCreate: () => 101n,
+      kernelCreateOffscreen: () => 102n,
+      kernelSupportsScene4bgl: () => true,
+      kernelDispose: () => {},
+      kernelStatsJson: () =>
+        generation === 0n ? '{}' : JSON.stringify({ textureAtomic64: generation === 1n }),
+      kernelRecoverDevice: () => ++generation,
+      kernelCreateTexture(_kernel, desc) {
+        formats.push(JSON.parse(desc).format);
+        return 23;
+      },
+      kernelRegisterShaderProgram(_kernel, desc) {
+        const storage = JSON.parse(desc).bindGroupLayouts[0][0].storageTexture;
+        layouts.push(storage.access, storage.format);
+        return 24;
+      },
+    } satisfies Partial<ForgeaxNativeCAbiHost>;
+    (globalThis as { __forgeaxNative?: unknown }).__forgeaxNative = host;
+    const kernel = createNativeRenderKernel().unwrap();
+    const child = kernel.createOffscreenCanvasTarget(() => {});
+    const create = () =>
+      kernel.assets.createTexture({ width: 1, height: 1, format: TEXTURE_FORMAT_R64_UINT });
+    const register = () =>
+      kernel.assets.registerShaderProgram({
+        code: '@group(0) @binding(0) var visibility: texture_storage_2d<r64uint, atomic>;',
+        layoutFamilyId: 0,
+        bindGroupLayouts: [
+          [
+            {
+              binding: 0,
+              visibility: 6,
+              storageTexture: {
+                format: 'r64uint',
+                access: 'atomic',
+              },
+            },
+          ],
+        ],
+      });
+    try {
+      expect(kernel.supportsTextureAtomic64).toBe(false);
+      expect(child.kernel.supportsTextureAtomic64).toBe(false);
+      expect(create()).toMatchObject({
+        ok: false,
+        error: { code: 'kernel-capability-unsupported' },
+      });
+      expect(register().ok).toBe(false);
+      kernel.recoverDevice().unwrap();
+      expect(kernel.supportsTextureAtomic64).toBe(true);
+      expect(child.kernel.supportsTextureAtomic64).toBe(true);
+      expect(create().unwrap()).toBe(23);
+      expect(register().unwrap()).toBe(24);
+      kernel.recoverDevice().unwrap();
+      expect(kernel.supportsTextureAtomic64).toBe(false);
+      expect(child.kernel.supportsTextureAtomic64).toBe(false);
+      expect(create().ok).toBe(false);
+      expect(register().ok).toBe(false);
+      expect(formats).toEqual([43]);
+      expect(layouts).toEqual(['atomic', 'r64uint']);
+    } finally {
+      child.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('routes a mesh override and reset through the standalone V8 asset port', () => {
+    const calls: Array<[bigint, number, number]> = [];
+    const host = {
+      abiHash: FORGEAX_NATIVE_ABI_HASH,
+      abiVersion: FORGEAX_NATIVE_ABI_VERSION,
+      runtimeVersion: () => 'native-test',
+      runtimeFeaturesJson: () => '{"render":true}',
+      kernelCreate: () => 101n,
+      kernelSupportsScene4bgl: () => true,
+      kernelDispose: () => {},
+      kernelSetMeshExternalVertexBuffer(kernel, mesh, buffer) {
+        calls.push([kernel, mesh, buffer]);
+      },
+    } satisfies Partial<ForgeaxNativeCAbiHost>;
+    (globalThis as { __forgeaxNative?: unknown }).__forgeaxNative = host;
+    const kernel = createNativeRenderKernel().unwrap();
+    try {
+      const mesh = 17 as MeshId;
+      kernel.assets.setMeshExternalVertexBuffer(mesh, 42 as BufferId).unwrap();
+      kernel.assets.setMeshExternalVertexBuffer(mesh, undefined).unwrap();
+      expect(calls).toEqual([
+        [101n, 17, 42],
+        [101n, 17, 0],
+      ]);
+    } finally {
+      kernel.dispose();
+    }
+  });
+
   it('resolves @forgeax/engine-native-runtime package path in both monorepo and packaged node_modules layouts', () => {
     delete process.env[NATIVE_ADDON_ENV_VAR];
     const candidates = resolveNativeAddonCandidates();

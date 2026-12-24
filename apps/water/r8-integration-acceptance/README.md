@@ -178,9 +178,8 @@ internal probe to retain one capture before the next frame produces its candidat
 
 Use the existing RHI capture/upload capability for a failing frame and retain
 its tape, digest, live screenshot and native receipt. Inspect unseeded resources
-before interpreting replay pixels. Raw evidence belongs outside the checkout.
-The separate Harness QA entry
-records hardware observations and captured frames.
+before interpreting replay pixels. Raw evidence, hardware observations and
+captured frames belong outside the checkout.
 
 Relevant owners are [Water](../../../packages/water/README.md),
 [Runtime](../../../packages/runtime/README.md),

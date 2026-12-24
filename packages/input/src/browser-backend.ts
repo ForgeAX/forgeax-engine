@@ -23,14 +23,6 @@ import { attachBrowserGamepadFeedback } from './browser-gamepad-feedback';
 import type { ControllerDb, MappingTokens } from './controller-db';
 import { ButtonLatch, KeyLatch } from './digital-input';
 import { diffGamepadFrame, type RawGamepadStub } from './gamepad-frame';
-import {
-  createRecognizerState,
-  type GestureEvent,
-  type GestureState,
-  processGestureFrame,
-  type RecognizerPointer,
-  type RecognizerState,
-} from './gesture-recognizer';
 import type {
   Capabilities,
   GamepadSlotSample,
@@ -39,12 +31,9 @@ import type {
   PointerPhaseEvent,
   PointerSample,
   PointerType,
-  VirtualAxisSample,
-  VirtualJoystickConfig,
 } from './input-snapshot';
 import { createEmptyInputBackendSample } from './input-snapshot';
 import { isUiOwnedEvent } from './ui-ownership';
-import { type BindState, deriveVirtualAxes, handleVirtualJoystickUnbind } from './virtual-joystick';
 
 // D-5: normalize W3C PointerEvent.pointerType to the canonical 3-literal union.
 // The spec allows '' when device type is undetectable; we map it to 'mouse' so
@@ -94,12 +83,6 @@ export interface BrowserInputBackendOptions {
    */
   readonly navigator?: { getGamepads?(): (Gamepad | null)[] };
   /**
-   * Optional virtual joystick configurations (M3). When provided, the
-   * backend auto-binds the first pointerdown within each config's region
-   * and derives per-frame VirtualAxisSample outputs via deriveVirtualAxes.
-   */
-  readonly virtualJoysticks?: readonly VirtualJoystickConfig[];
-  /**
    * Optional SDL controller DB text loader (M3 D-13 test injection). When
    * omitted, the backend dynamic-imports the vendored 554KB DB from
    * `@forgeax/engine-input/controller-db-data` on first sight of a
@@ -108,15 +91,6 @@ export interface BrowserInputBackendOptions {
    * real vendored file. Returns the raw gamecontrollerdb.txt contents.
    */
   readonly loadControllerDb?: () => Promise<string>;
-  /**
-   * Optional monotonic clock (M5 D-3 test injection). Defaults to
-   * `() => performance.now()`. The gesture recognizer advances all timers
-   * (long-press duration, double-tap / swipe windows) off this clock, NOT
-   * off pointer-event arrival, so recognition stays decoupled from event
-   * frequency (AC-16). Tests inject a fake clock for deterministic timing,
-   * mirroring the `document` / `window` / `navigator` override pattern.
-   */
-  readonly now?: () => number;
   /**
    * Optional lock provider (D-2). When provided, pointer-lock requests
    * route through requestLock() / exitLock() instead of the W3C
@@ -329,17 +303,6 @@ export function attachBrowserInputBackend(
   let mouseX: number | undefined;
   let mouseY: number | undefined;
 
-  // w21: virtual joystick binding state (per-joystick name → BindState).
-  const vjConfigs = options.virtualJoysticks ?? [];
-  const vjBindState = new Map<string, BindState>();
-
-  // M5 D-3/D-4: gesture recognizer cross-frame state lives in this closure
-  // (C-3: the only sanctioned cross-frame gesture holder, alongside
-  // prevGamepadFrame / pointerMap / vjBindState). `now` is injectable for
-  // deterministic test timing; production uses performance.now().
-  const now = options.now ?? (() => performance.now());
-  let recognizerState: RecognizerState = createRecognizerState();
-
   // DPR coordinate helpers. computePointerCoords applies the standard DPR-correct
   // canvas-pixel formula; falls back to clientX/clientY when getBoundingClientRect
   // is missing (fake canvas in unit tests).
@@ -408,7 +371,6 @@ export function attachBrowserInputBackend(
       pushPhase(ev, phase, entry.x, entry.y);
       pointerMap.delete(ev.pointerId);
     }
-    if (vjBindState.size > 0) handleVirtualJoystickUnbind(vjBindState, ev.pointerId);
   }
   function exitW3cLock(): void {
     if (typeof doc?.exitPointerLock === 'function' && doc.pointerLockElement === canvas)
@@ -421,7 +383,6 @@ export function attachBrowserInputBackend(
     mouseButtons.clear();
     pointerMap.clear();
     prevGamepadFrame.clear();
-    vjBindState.clear();
     mvx = 0;
     mvy = 0;
     wheelAccum = 0;
@@ -459,25 +420,6 @@ export function attachBrowserInputBackend(
       prevY: coords.y,
     });
     pushPhase(ev, 'down', coords.x, coords.y);
-    for (const cfg of vjConfigs) {
-      const { region } = cfg;
-      if (
-        coords.x >= region.x &&
-        coords.x <= region.x + region.width &&
-        coords.y >= region.y &&
-        coords.y <= region.y + region.height
-      ) {
-        const existing = vjBindState.get(cfg.name);
-        if (!existing?.pointerId) {
-          const originX =
-            cfg.mode === 'fixed' ? (cfg.anchor?.x ?? region.x + region.width / 2) : coords.x;
-          const originY =
-            cfg.mode === 'fixed' ? (cfg.anchor?.y ?? region.y + region.height / 2) : coords.y;
-          vjBindState.set(cfg.name, { pointerId: ev.pointerId, originX, originY });
-          break;
-        }
-      }
-    }
   }
   function onPointerUp(ev: PointerEvent): void {
     if (!admitEvent(ev, false)) return;
@@ -680,32 +622,6 @@ export function attachBrowserInputBackend(
     const pointerEvents: PointerPhaseEvent[] | undefined =
       phaseQueue.length > 0 ? [...phaseQueue] : undefined;
 
-    // w21: derive virtual joystick axes from live pointer positions.
-    let virtualAxes: VirtualAxisSample[] | undefined;
-    if (vjConfigs.length > 0) {
-      virtualAxes = deriveVirtualAxes(vjConfigs, pointerMap, vjBindState);
-    }
-
-    // M5 D-4: run the gesture recognizer over this frame's phase queue BEFORE
-    // it is drained below. onBlur / pointercancel pushed cancel phases into
-    // the same queue, so the recognizer naturally resets active gestures +
-    // emits cancel events (AC-18) without a separate reset path. All timers
-    // advance off `now()` (D-3), decoupled from event frequency (AC-16).
-    const gestureResult = processGestureFrame(
-      phaseQueue,
-      pointerMap as ReadonlyMap<number, RecognizerPointer>,
-      recognizerState,
-      now(),
-    );
-    recognizerState = gestureResult.newState;
-    // Emit optional fields only when there is gesture signal to carry: an
-    // active/frozen continuous value (non-identity) or lifecycle events.
-    const gestureEvents: readonly GestureEvent[] | undefined =
-      gestureResult.gestureEvents.length > 0 ? gestureResult.gestureEvents : undefined;
-    const gs = gestureResult.newState.gesture;
-    const gestures: GestureState | undefined =
-      gs.pinchScale !== 1 || gs.rotationAngle !== 0 ? gs : undefined;
-
     const out: InputBackendSample = {
       downKeys: new Set(heldKeys),
       upKeys: new Set(upEdges),
@@ -727,9 +643,6 @@ export function attachBrowserInputBackend(
       ...(gamepads ? { gamepads } : {}),
       ...(pointers ? { pointers } : {}),
       ...(pointerEvents ? { pointerEvents } : {}),
-      ...(virtualAxes ? { virtualAxes } : {}),
-      ...(gestures ? { gestures } : {}),
-      ...(gestureEvents ? { gestureEvents } : {}),
       ...(focusResetPending ? { focusReset: true } : {}),
     };
     // Reset per-frame accumulators (movement delta + key edges + wheel notches + phase queue).
@@ -763,7 +676,6 @@ export function attachBrowserInputBackend(
     haptics.release();
     resetCommonState();
     phaseQueue.length = 0;
-    recognizerState = createRecognizerState();
   }
 
   function detach(): void {

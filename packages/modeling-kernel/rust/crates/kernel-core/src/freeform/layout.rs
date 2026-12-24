@@ -1141,18 +1141,6 @@ pub fn check_layout(
                 });
             }
         }
-        if patch.role == PatchRole::Primary && (net[0] > 8 || net[1] > 8) {
-            issues.push(Issue {
-                code: LayoutCode::LayoutNet,
-                severity: Severity::Warn,
-                detail_json: format!(
-                    "{{\"subject\":{},\"net\":[{},{}],\"limit\":8,\"rule\":\"a primary has at most 8 control points per direction\"}}",
-                    fmt_json_str(&patch.id),
-                    net[0],
-                    net[1]
-                ),
-            });
-        }
         let has_surface = built.and_then(|m| m.get(&patch.id)).is_some() || patch.surface.is_some();
         if has_surface {
             if let Some(planned) = patch.net {
@@ -1824,10 +1812,11 @@ mod tests {
             "model-invalid-argument"
         );
 
-        // 2. Plan audit inconsistencies: layout-rows, layout-net, layout-degree, layout-feature-unplaced, layout-unbuilt
+        // 2. Plan audit inconsistencies: layout-rows, layout-degree, layout-feature-unplaced, layout-unbuilt
+        // (No hardcoded primary > 8 cap: a 9x6 primary net is allowed unless it contradicts a built surface.)
         let mut p1 = LayoutPatch::new("P1", PatchRole::Primary);
         p1.degree = Some([5, 5]);
-        p1.net = Some([9, 6]); // > 8 primary limit -> layout-net
+        p1.net = Some([9, 6]);
         p1.sides.u1 = Some(LayoutSide::to_one(
             SideRef::new("P2", PatchSide::U0),
             Continuity::G2,
@@ -1854,7 +1843,7 @@ mod tests {
         );
         assert!(!report.pass);
         let codes: Vec<LayoutCode> = report.issues.iter().map(|i| i.code).collect();
-        assert!(codes.contains(&LayoutCode::LayoutNet));
+        assert!(!codes.contains(&LayoutCode::LayoutNet));
         assert!(codes.contains(&LayoutCode::LayoutRows));
         assert!(codes.contains(&LayoutCode::LayoutDegree));
         assert!(codes.contains(&LayoutCode::LayoutFeatureUnplaced));

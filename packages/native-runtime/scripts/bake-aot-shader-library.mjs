@@ -35,11 +35,11 @@ const repoRoot = resolve(scriptDir, '..', '..', '..');
 
 /**
  * Resolve the authoritative `TSL_TEMPLATE_DISK_CACHE_VERSION` directly from
- * `packages/three/src/direct/direct-tsl-disk-cache.ts` so build-time AOT baking
+ * `packages/three/src/tsl/disk-cache.ts` so build-time AOT baking
  * can never silently drift behind runtime template cache format bumps.
  */
 export function resolveTslTemplateDiskCacheVersion(root = repoRoot) {
-  const sourcePath = join(root, 'packages', 'three', 'src', 'direct', 'direct-tsl-disk-cache.ts');
+  const sourcePath = join(root, 'packages', 'three', 'src', 'tsl', 'disk-cache.ts');
   if (!existsSync(sourcePath)) {
     throw new Error(
       `[bake-aot-shader-library] Missing authoritative TSL cache schema file: ${sourcePath}`,
@@ -102,14 +102,23 @@ function parseArgs(argv) {
   return opts;
 }
 
+function hasPersistedWgslPayload(v) {
+  if (typeof v.wgsl === 'string' && v.wgsl.length > 0) return true;
+  return (
+    v.compact !== null &&
+    typeof v.compact === 'object' &&
+    typeof v.compact.sharedCore === 'string' &&
+    v.compact.sharedCore.length > 0
+  );
+}
+
 function isValidPersistedTemplate(v) {
   return (
     v !== null &&
     typeof v === 'object' &&
     typeof v.shaderKey === 'string' &&
     typeof v.attrSignature === 'string' &&
-    typeof v.wgsl === 'string' &&
-    v.wgsl.length > 0 &&
+    hasPersistedWgslPayload(v) &&
     typeof v.extraVec4Count === 'number' &&
     typeof v.maxTextureSlot === 'number' &&
     typeof v.uniformCount === 'number' &&
@@ -211,10 +220,25 @@ function writeMergedTslTemplates(outDir, mergedTsl, mergedKernelShaderHash) {
   return { tslOutPath, tslBytes: Buffer.byteLength(payload, 'utf8') };
 }
 
-function collectWgslItems(mergedTsl, wgslDirs) {
+async function loadCompactExpander() {
+  const distPath = join(repoRoot, 'packages', 'render-kernel', 'dist', 'index.mjs');
+  if (!existsSync(distPath)) return null;
+  const mod = await import(distPath);
+  return typeof mod.expandPersistedWgslBundle === 'function' ? mod.expandPersistedWgslBundle : null;
+}
+
+async function collectWgslItems(mergedTsl, wgslDirs) {
   const wgslItems = [];
-  for (const entry of mergedTsl.values()) {
-    wgslItems.push({ vsEntry: 'vs_main', fsEntry: 'fs_main', wgsl: entry.wgsl });
+  let expander = null;
+  for (const rawEntry of mergedTsl.values()) {
+    let entry = rawEntry;
+    if ((typeof entry.wgsl !== 'string' || entry.wgsl.length === 0) && entry.compact) {
+      expander ??= await loadCompactExpander();
+      if (expander) entry = expander(entry);
+    }
+    if (typeof entry.wgsl === 'string' && entry.wgsl.length > 0) {
+      wgslItems.push({ vsEntry: 'vs_main', fsEntry: 'fs_main', wgsl: entry.wgsl });
+    }
     if (typeof entry.shadowWgsl === 'string' && entry.shadowWgsl.length > 0) {
       wgslItems.push({
         vsEntry: 'vs_shadow',
@@ -223,28 +247,30 @@ function collectWgslItems(mergedTsl, wgslDirs) {
       });
     }
   }
-  for (const dir of wgslDirs) {
-    if (!existsSync(dir)) {
-      console.warn(`[bake-aot-shader-library] WARN missing --wgsl-dir: ${dir}`);
-      continue;
-    }
-    for (const name of readdirSync(dir).sort()) {
-      if (!name.endsWith('.json')) continue;
-      try {
-        const rec = JSON.parse(readFileSync(join(dir, name), 'utf8'));
-        if (typeof rec?.wgsl === 'string' && rec.wgsl.length > 0 && typeof rec.vsEntry === 'string') {
-          wgslItems.push({
-            vsEntry: rec.vsEntry,
-            fsEntry: typeof rec.fsEntry === 'string' && rec.fsEntry.length > 0 ? rec.fsEntry : null,
-            wgsl: rec.wgsl,
-          });
-        }
-      } catch {
-        // Ignore malformed harvest file.
+  for (const dir of wgslDirs) collectHarvestedWgslDir(dir, wgslItems);
+  return wgslItems;
+}
+
+function collectHarvestedWgslDir(dir, wgslItems) {
+  if (!existsSync(dir)) {
+    console.warn(`[bake-aot-shader-library] WARN missing --wgsl-dir: ${dir}`);
+    return;
+  }
+  for (const name of readdirSync(dir).sort()) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const rec = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+      if (typeof rec?.wgsl === 'string' && rec.wgsl.length > 0 && typeof rec.vsEntry === 'string') {
+        wgslItems.push({
+          vsEntry: rec.vsEntry,
+          fsEntry: typeof rec.fsEntry === 'string' && rec.fsEntry.length > 0 ? rec.fsEntry : null,
+          wgsl: rec.wgsl,
+        });
       }
+    } catch {
+      // Ignore malformed harvest file.
     }
   }
-  return wgslItems;
 }
 
 function bakeSpvPack(opts, wgslItems) {
@@ -289,7 +315,7 @@ function bakeSpvPack(opts, wgslItems) {
   }
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   mkdirSync(opts.outDir, { recursive: true });
 
@@ -303,7 +329,7 @@ function main() {
 
   // 2. Collect all WGSL shaders (TSL main + shadow WGSL + harvested built-in WGSL dirs).
   const spvSummary =
-    opts.target === 'ios' ? null : bakeSpvPack(opts, collectWgslItems(mergedTsl, opts.wgslDirs));
+    opts.target === 'ios' ? null : bakeSpvPack(opts, await collectWgslItems(mergedTsl, opts.wgslDirs));
 
   if (opts.strict && opts.tslCaches.length > 0 && mergedTsl.size === 0) {
     console.error(

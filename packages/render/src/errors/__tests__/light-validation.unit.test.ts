@@ -1,5 +1,5 @@
+import type { SpawnLightInvalidBoundsError } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import type { SpawnLightInvalidBoundsError } from '../component-validation';
 
 describe('spawn-light-invalid-bounds-error-code.test.ts', () => {
   describe("EcsErrorCode +1 'spawn-light-invalid-bounds' union member [AC-06 (e)]", () => {

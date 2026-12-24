@@ -131,6 +131,40 @@ describe('ScriptablePack standard output producers', () => {
     expect(result.value.artifacts.body?.bytes.byteLength).toBeGreaterThan(28);
   });
 
+  it('persists clusterLodRootPack as a cluster-lod-root.bin artifact alongside coarse mesh bytes', async () => {
+    const rootPackBytes = new Uint8Array([0x46, 0x58, 0x43, 0x52, 1, 0, 0, 0, 42, 99]);
+    const coarse = createBoxGeometry(1, 1, 1).unwrap();
+    const mesh: MeshAsset = {
+      ...coarse,
+      materialSlots: [{ slotName: 'Shell', sourceKey: 'shell', defaultMaterial: MATERIAL_GUID }],
+      clusterLodRootPack: rootPackBytes,
+    };
+
+    const result = await meshAssetOutputProducer.produce({
+      guid: '019ffa97-3000-7000-8000-000000000012',
+      sourceKey: 'geometry/streaming-shell',
+      asset: mesh,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.payload).toEqual({ kind: 'mesh' });
+    const body = result.value.artifacts.body;
+    const rootArtifact = result.value.artifacts['cluster-lod-root.bin'];
+    if (body === undefined || rootArtifact === undefined) {
+      throw new Error('missing mesh body or cluster-lod-root.bin artifact');
+    }
+    expect(decodeMeshBinary(body.bytes, [AssetGuid.format(MATERIAL_GUID)])).toEqual({
+      ...coarse,
+      materialSlots: mesh.materialSlots,
+    });
+    expect(rootArtifact).toEqual({
+      mediaType: 'application/octet-stream',
+      assetCodec: { name: 'forgeax-cluster-lod-root', version: '1' },
+      bytes: rootPackBytes,
+    });
+  });
+
   it('names the stale vertices / attribute mismatch instead of [object Object]', async () => {
     const box = createBoxGeometry(1, 1, 1).unwrap();
     const count = (box.attributes.position as Float32Array).length / 3;
@@ -160,7 +194,6 @@ describe('ScriptablePack standard output producers', () => {
   ])('projects %s GUIDs and coordinates into one deterministic refs graph', async (slot) => {
     const material: MaterialAsset = {
       kind: 'material',
-      parent: PARENT_GUID,
       values: {
         [slot]: {
           texture: TEXTURE_GUID,
@@ -179,7 +212,6 @@ describe('ScriptablePack standard output producers', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.refs).toEqual([
-      { guid: AssetGuid.format(PARENT_GUID), sourceField: { fieldName: 'parent' } },
       {
         guid: AssetGuid.format(TEXTURE_GUID),
         sourceField: { componentName: '<material>', fieldName: slot },
@@ -191,16 +223,27 @@ describe('ScriptablePack standard output producers', () => {
     ]);
     expect(result.value.payload).toEqual({
       ...material,
-      parent: 0,
       values: {
         [slot]: {
-          texture: 1,
-          sampler: 2,
+          texture: 0,
+          sampler: 1,
           coordinates: { set: 1, transform: { scale: [2, 2] } },
         },
       },
     });
     expect(result.value.artifacts).toEqual({});
+  });
+
+  it('rejects legacy parent-bearing materials explicitly', async () => {
+    const result = await materialAssetOutputProducer.produce({
+      guid: AssetGuid.format(MATERIAL_GUID),
+      sourceKey: 'material/legacy-child',
+      asset: { kind: 'material', parent: PARENT_GUID, values: {} } as unknown as MaterialAsset,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(JSON.stringify(result.error.detail)).toContain('material-parent-unsupported');
+    }
   });
 
   it('projects refs while keeping string texture authoring compact', async () => {
@@ -283,31 +326,6 @@ describe('ScriptablePack standard output producers', () => {
   });
 });
 
-it('Tileset Pack outputs retain source GUIDs and reject runtime atlas handles', async () => {
-  const producer = createAssetOutputProducerRegistry().get('tileset');
-  if (producer === undefined) throw new Error('missing Tileset producer');
-  const asset = {
-    kind: 'tileset' as const,
-    atlases: [TEXTURE_GUID],
-    tileWidth: 1,
-    tileHeight: 1,
-    columns: 1,
-    rows: 1,
-    regions: [{ x: 0, y: 0, width: 1, height: 1 }],
-    tiles: [{ regionIndex: 0 }],
-  };
-  const input = { guid: AssetGuid.format(MATERIAL_GUID), sourceKey: 'tileset/atlas', asset };
-  const result = await producer.produce(input);
-  expect(result.ok).toBe(true);
-  if (result.ok) expect(result.value.refs[0]?.guid).toBe(AssetGuid.format(TEXTURE_GUID));
-  expect(
-    await producer.produce({ ...input, asset: { ...asset, atlases: [123 as never] } }),
-  ).toMatchObject({
-    ok: false,
-    error: {
-      detail: {
-        reason: 'Pack Tileset atlases require source GUIDs; runtime handles cannot be persisted',
-      },
-    },
-  });
+it('omits retired Tileset producer from the asset output producer registry', () => {
+  expect(createAssetOutputProducerRegistry().get('tileset')).toBeUndefined();
 });

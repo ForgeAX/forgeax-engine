@@ -5,7 +5,7 @@ import { validateTape } from '../protocol/validation';
 
 function tape(events: readonly RhiCallEvent[]): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: events.length, blobCount: 0 },
     bootstrap: [],
     events,
     blobs: [],

@@ -1,14 +1,6 @@
-import {
-  type ColoredTriangles,
-  draft,
-  type Model,
-  model,
-  type NurbsSurface,
-  nurbs,
-  type Point2,
-  sel,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import type { ColoredTriangles } from '@forgeax/engine-modeling/recipes';
+import { draft, type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
+import { type Model, model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
 import type { SessionFactory } from '../case/record.ts';
 import { trace } from '../quality-body/body.ts';
 

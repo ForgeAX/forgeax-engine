@@ -167,9 +167,7 @@ fn cardColor(input: SurfaceInput) -> vec3<f32> {
   });
 
   it('keeps fragment derivatives legal without admitting them to compute ray hits', async () => {
-    const text = source(
-      'clamp(vec3<f32>(fwidth(input.uv0), 0.25), vec3<f32>(0.0), vec3<f32>(1.0))',
-    );
+    const text = source('saturate(vec3<f32>(fwidth(input.uv0), 0.25))');
     expect((await cook(text)).ok).toBe(true);
     const ray = await cook(text, 'ray-hit');
     expect(ray).toMatchObject({ ok: false, error: { code: 'ray-material-unsupported' } });

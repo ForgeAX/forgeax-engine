@@ -215,7 +215,7 @@ function main() {
   for (const { file, target, reason } of defects)
     console.error(`[reason] doc-link-${reason}: ${file} -> ${target}`);
   console.error(
-    '[hint] link a staged or tracked path and a heading of the target document; use the Harness GitHub URL for a document kept outside this repository',
+    '[hint] link a staged or tracked path and a heading of the target document inside this repository',
   );
   process.exitCode = 1;
 }

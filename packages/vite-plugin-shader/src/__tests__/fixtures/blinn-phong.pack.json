@@ -1,0 +1,34 @@
+{
+  "schemaVersion": "3.0.0",
+  "packageId": "bfdd0377-a365-5321-8f87-132ac10e699b",
+  "assets": {
+    "blinn-phong.wgsl": {
+      "kind": "material",
+      "payload": {
+        "kind": "material",
+        "passes": [
+          {
+            "name": "Forward",
+            "program": {
+              "module": "learn_render::5_1_blinn_phong",
+              "vertexEntry": "vs_main",
+              "fragmentEntry": "fs_main"
+            }
+          }
+        ],
+        "parameters": [
+          {
+            "name": "baseColor",
+            "type": "color",
+            "default": [1, 1, 1, 1]
+          },
+          {
+            "name": "baseColorTexture",
+            "type": "texture"
+          }
+        ]
+      },
+      "refs": []
+    }
+  }
+}

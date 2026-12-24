@@ -8,9 +8,9 @@ import {
   MeshRenderer,
   type RenderFeature,
   type RenderFeatureSubmission,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
-import { renderPublicationTiming } from '@forgeax/engine-render/internal';
+import { renderPublicationTransfers } from '@forgeax/engine-runtime';
+import { renderPublicationTiming } from '@forgeax/engine-runtime/internal/publication';
 import { Transform } from '@forgeax/engine-scene';
 import { DEFAULT_UNLIT_PARAM_SCHEMA, ShaderRegistry } from '@forgeax/engine-shader';
 import { ok, ShaderSource } from '@forgeax/engine-types';
@@ -2060,6 +2060,107 @@ it('extends the published frame watchdog across an active RHI frame capture and 
   }
 });
 
+it('grants the startup budget to the first renderable scene frame and restores the steady frame floor afterward', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('Worker', CreditWorker);
+  const assets = new AssetRegistry({
+    shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
+  });
+  const world = new World({ assets });
+  world
+    .spawn({ component: Transform, data: {} }, { component: MeshRenderer, data: { materials: [] } })
+    .unwrap();
+  const canvas = {} as OffscreenCanvas;
+  const messages: EngineToHostMessage[] = [];
+  const source = new SourceRenderWorker(
+    world,
+    assets,
+    {
+      kind: 'init',
+      canvas,
+      startupTimeoutMs: 90_000,
+      frameTimeoutMs: 15_000,
+      bootstrapUrl: '',
+      workers: workerSelection({ render: true, kernels: false }),
+    },
+    (message) => messages.push(message),
+  );
+  const publishFrame = (frameId: number) => {
+    world.update(1 / 60).unwrap();
+    source.publish(
+      {
+        kind: 'frame',
+        worldIdentity: world.identity,
+        frameId,
+        deltaSeconds: 0,
+        canvasWidth: 32,
+        canvasHeight: 32,
+        inputSample: {
+          downKeys: new Set(),
+          upKeys: new Set(),
+          buttons: [false, false, false],
+          movementX: 0,
+          movementY: 0,
+          wheelDelta: 0,
+          focused: true,
+          pointerLocked: false,
+        },
+      },
+      0,
+    );
+  };
+  const lost = () => messages.filter((message) => message.kind === 'render-lost');
+  try {
+    await source.start(canvas);
+    const worker = CreditWorker.current;
+    publishFrame(1);
+    // Initial scene pipeline compilation exceeds the 30 s steady floor but stays within startupTimeoutMs.
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(lost()).toEqual([]);
+    const firstDraw = worker.packets[0];
+    if (firstDraw === undefined) throw new Error('Expected initial renderable draw');
+    const buffers = renderPublicationTransfers(firstDraw.publication);
+    worker.emit({
+      kind: 'submitted',
+      identity: { source: firstDraw.publication.source, epoch: firstDraw.publication.epoch },
+      revision: firstDraw.publication.revision,
+      features: [],
+      frame: {
+        kind: 'frame-submitted',
+        worldIdentity: world.identity,
+        frameId: 1,
+        deviceGeneration: 7,
+        presentation: 'ready',
+      },
+    });
+    worker.emit({
+      kind: 'completed',
+      identity: { source: firstDraw.publication.source, epoch: firstDraw.publication.epoch },
+      revision: firstDraw.publication.revision,
+      completion: { frameId: 1, deviceGeneration: 7 },
+      buffers,
+      frame: {
+        kind: 'frame-complete',
+        worldIdentity: world.identity,
+        frameId: 1,
+        deviceGeneration: 7,
+        presentation: 'ready',
+        engineUpdateMs: 0,
+        kernelWaitMs: 0,
+      },
+    });
+    // Steady-state frames return to the 30 s GPU completion floor.
+    publishFrame(2);
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(lost()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(lost()).toHaveLength(1);
+  } finally {
+    await source.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it('keeps a terminal Render Worker watchdog fault safe to relay over JSON', async () => {
   vi.useFakeTimers();
   const { source, canvas, publish, lost, faults } = stalledFrameFixture(undefined);
@@ -2170,4 +2271,170 @@ it('projects frozen GiDiagnostics across inspect-result and configuration-result
     await source.dispose();
   }
   expect(source.readGiDiagnostics()).toBeUndefined();
+});
+
+it('grants render-preparation admission when an async scene first populates after an empty frame 1, then returns to steady framing', async () => {
+  vi.stubGlobal('Worker', CreditWorker);
+  const assets = new AssetRegistry({
+    shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
+  });
+  const world = new World({ assets });
+  const canvas = {} as OffscreenCanvas;
+  const messages: EngineToHostMessage[] = [];
+  const source = new SourceRenderWorker(
+    world,
+    assets,
+    {
+      kind: 'init',
+      canvas,
+      startupTimeoutMs: 90_000,
+      bootstrapUrl: '',
+      workers: workerSelection({ render: true, kernels: false }),
+    },
+    (message) => messages.push(message),
+  );
+  const makeFrame = (frameId: number) => ({
+    kind: 'frame' as const,
+    worldIdentity: world.identity,
+    frameId,
+    deltaSeconds: 1 / 60,
+    canvasWidth: 32,
+    canvasHeight: 32,
+    inputSample: {
+      downKeys: new Set<string>(),
+      upKeys: new Set<string>(),
+      buttons: [false, false, false] as const,
+      movementX: 0,
+      movementY: 0,
+      wheelDelta: 0,
+      focused: true,
+      pointerLocked: false,
+    },
+  });
+  await source.start(canvas);
+  try {
+    // Frame 1: empty World while async startup scene is still loading.
+    world.update(1 / 60).unwrap();
+    source.publish(makeFrame(1), 0);
+    expect(messages.filter((m) => m.kind === 'frame-admission')).toEqual([]);
+
+    // Frame 2: scene instantiates its first renderable mesh.
+    const meshHandle = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+    world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: {} },
+      )
+      .unwrap();
+    world.update(1 / 60).unwrap();
+    source.publish(makeFrame(2), 1 / 60);
+    expect(messages.filter((m) => m.kind === 'frame-admission')).toEqual([
+      {
+        kind: 'frame-admission',
+        worldIdentity: world.identity,
+        frameId: 2,
+        phase: 'render-preparation',
+      },
+    ]);
+
+    // Frame 3: steady-state frame after scene population stays on the normal source deadline.
+    messages.length = 0;
+    world.update(1 / 60).unwrap();
+    source.publish(makeFrame(3), 2 / 60);
+    expect(messages.filter((m) => m.kind === 'frame-admission')).toEqual([]);
+  } finally {
+    await source.dispose();
+  }
+});
+
+async function requestCreditChange(
+  f: Awaited<ReturnType<typeof startCreditFixture>>,
+  revision: number,
+  explicit?: 2 | 3 | 4,
+) {
+  const plan = resolveEngineStartup(
+    {
+      quality: { base: { kind: 'preset', preset: 'low' }, groups: { textures: 'high' } },
+      ...(explicit === undefined
+        ? {}
+        : { settings: { execution: { renderPipelineCapacity: explicit } } }),
+    },
+    { platform: 'unknown', runtime: 'browser' },
+    undefined,
+    revision,
+  ).unwrap();
+  expect(plan.rendering.profile.quality?.renderPipelineCapacity).toBe(2);
+  const pending = f.source.applyConfiguration(plan, revision - 1);
+  await Promise.resolve();
+  const message = f.worker.controls.at(-1);
+  if (message?.kind !== 'configuration-apply') throw new Error('Missing configuration request');
+  return (ok = true) => {
+    f.worker.emit({
+      kind: 'configuration-result',
+      requestId: message.requestId,
+      worldIdentity: message.worldIdentity,
+      revision: message.plan.revision,
+      result: ok
+        ? { ok, value: undefined }
+        : {
+            ok,
+            error: {
+              code: 'configuration-stale',
+              detail: { path: 'configuration', reason: 'rejected' },
+            },
+          },
+    });
+    return pending;
+  };
+}
+
+it('limits publication while switching from three credits to low quality and back', async () => {
+  const f = await startCreditFixture(3);
+  const { source, worker, frame, complete } = f;
+  try {
+    source.publish(frame, 0);
+    source.publish({ ...frame, frameId: 2 }, 1);
+    expect(source.hasPublicationCapacity).toBe(true);
+    const acknowledge = await requestCreditChange(f, 2);
+    expect(source.hasPublicationCapacity).toBe(false);
+    expect((await acknowledge()).ok).toBe(true);
+    expect(source.hasPublicationCapacity).toBe(false);
+    expect(() => source.publish({ ...frame, frameId: 3 }, 2)).toThrow();
+    expect(worker.packets).toHaveLength(2);
+    complete();
+    expect(source.hasPublicationCapacity).toBe(true);
+    source.publish({ ...frame, frameId: 3 }, 2);
+    const waiting = source.waitForPublicationCapacity();
+    const expand = await requestCreditChange(f, 3, 4);
+    expect(source.hasPublicationCapacity).toBe(false);
+    expect((await expand()).ok).toBe(true);
+    expect(await waiting).toBe(true);
+    source.publish({ ...frame, frameId: 4 }, 3);
+    source.publish({ ...frame, frameId: 5 }, 4);
+    expect(worker.packets).toHaveLength(4);
+    expect(source.hasPublicationCapacity).toBe(false);
+    for (let i = 0; i < 4; i++) complete();
+  } finally {
+    await source.dispose();
+  }
+});
+
+it('restores source credit and wakes waiters if the child rejects the smaller capacity', async () => {
+  const f = await startCreditFixture(3);
+  const { source, frame, complete } = f;
+  try {
+    source.publish(frame, 0);
+    source.publish({ ...frame, frameId: 2 }, 1);
+    const acknowledge = await requestCreditChange(f, 2);
+    expect(source.hasPublicationCapacity).toBe(false);
+    const waiting = source.waitForPublicationCapacity();
+    expect((await acknowledge(false)).ok).toBe(false);
+    expect(await waiting).toBe(true);
+    source.publish({ ...frame, frameId: 3 }, 2);
+    expect(source.hasPublicationCapacity).toBe(false);
+    for (let i = 0; i < 3; i++) complete();
+  } finally {
+    await source.dispose();
+  }
 });

@@ -1,4 +1,3 @@
-import type { PhysicsSolverClock } from '@forgeax/engine/physics';
 import { type Vec3, WaterQueryFlags, type WaterSystem } from '@forgeax/engine/water';
 import type { WaterEntryCollision } from '../assets/entry-splash';
 
@@ -16,7 +15,6 @@ export function sampleWaterEntryAttachment(
   water: WaterSystem,
   attachment: WaterEntryAttachment,
   timeSeconds: number,
-  clock: PhysicsSolverClock | undefined,
 ) {
   const { collision } = attachment;
   const normalLength = Math.hypot(...collision.surfaceNormal);
@@ -33,21 +31,10 @@ export function sampleWaterEntryAttachment(
     (collision.entryPosition[2] ?? 0) +
       ((collision.entryVelocity[2] ?? 0) - (normal[2] ?? 0) * normalSpeed) * 0.08 * age,
   ];
-  water
-    .oceanPatch()
-    ?.requestQueryRegion(attachment.bodyGuid, attachment.bodyGeneration, [positionM]);
   const queried = water.queryBody(attachment.bodyGuid, {
     positionM,
     expectedBodyGeneration: attachment.bodyGeneration,
     timeSeconds,
-    ...(clock
-      ? {
-          nativePhysics: {
-            completedStep: clock.completedStep,
-            timeSeconds: clock.simulationTimeSeconds,
-          },
-        }
-      : {}),
     flags: WaterQueryFlags.ComputeLocation | WaterQueryFlags.IncludeWaves,
   });
   if (!queried.ok || queried.value.excluded || !queried.value.surfaceM) return undefined;

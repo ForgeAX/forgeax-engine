@@ -5,8 +5,8 @@ fn thinSheetTransmission(tint: vec3f, coating: f32, nv: f32, ior: f32) -> vec3f 
   let r = (ior - 1.0) / (ior + 1.0);
   let f0 = r * r;
   let fc = pow(1.0 - cosine, 5.0);
-  let f = mix(f0, clamp(50.0 * f0, 0.0, 1.0), fc);
-  return (1.0 - coating) * (1.0 - f) * (1.0 - f) * pow(clamp(tint, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / cosine));
+  let f = mix(f0, saturate(50.0 * f0), fc);
+  return (1.0 - coating) * (1.0 - f) * (1.0 - f) * pow(saturate(tint), vec3f(1.0 / cosine));
 }
 
 fn thinSheetRadiance(specular: vec3f, diffuseEmission: vec3f, coating: f32) -> vec3f {

@@ -1,3 +1,4 @@
+import { meshAttributeLayout } from '@forgeax/engine-geometry';
 import {
   err,
   type MeshAsset,
@@ -33,6 +34,12 @@ import type { ExportTopology } from './mesh-topology';
 import type { OpDiagnostic } from './ops';
 
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
+const EXPORTED_VERTEX_DOMAIN = new WeakMap<MeshAsset, Float32Array>();
+
+/** @internal Retrieve tracked `[patchId, u, v]` per render vertex without polluting MeshAsset.attributes. */
+export function getExportedVertexDomain(mesh: MeshAsset): Float32Array | undefined {
+  return EXPORTED_VERTEX_DOMAIN.get(mesh);
+}
 
 interface RawRustErrorPayload {
   readonly code?: string;
@@ -199,7 +206,11 @@ function validateMaterialSlotNames(slotNames: readonly string[]): Result<void, M
   return ok(undefined);
 }
 
-function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportReportJson): MeshAsset {
+function buildMeshAssetFromPacket(
+  packet: RustExportPacket,
+  meta: RawExportReportJson,
+  attributeStorage?: 'interleaved',
+): MeshAsset {
   const vertices =
     packet.interleaved !== undefined && packet.interleaved.byteLength > 0
       ? new Float32Array(
@@ -221,6 +232,11 @@ function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportRepor
   }
   if (packet.color !== undefined) attributes.color = packet.color;
 
+  const finalAttributes =
+    attributeStorage === 'interleaved'
+      ? meshAttributeLayout(attributes as VertexAttributeMap)
+      : (attributes as VertexAttributeMap);
+
   const submeshes: readonly Submesh[] = Object.freeze(
     meta.submeshes.map((sm) =>
       Object.freeze({
@@ -240,7 +256,8 @@ function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportRepor
     kind: 'mesh' as const,
     vertices,
     ...(packet.indexCount === 0 ? {} : { indices: packet.indices }),
-    attributes: attributes as VertexAttributeMap,
+    attributes: finalAttributes,
+    ...(attributeStorage === 'interleaved' ? { attributeStorage: 'interleaved' as const } : {}),
     aabb: packet.aabb,
     submeshes,
     materialSlots,
@@ -249,12 +266,16 @@ function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportRepor
 
 function buildExportResultFromPacket(
   packet: RustExportPacket,
+  attributeStorage?: 'interleaved',
 ): Result<ExportResult, ModelingError> {
   const meta = JSON.parse(packet.reportJson) as RawExportReportJson;
   const slotsOk = validateMaterialSlotNames(meta.materialSlots);
   if (!slotsOk.ok) return slotsOk;
 
-  const mesh = buildMeshAssetFromPacket(packet, meta);
+  const mesh = buildMeshAssetFromPacket(packet, meta, attributeStorage);
+  if (packet.vertexDomain !== undefined) {
+    EXPORTED_VERTEX_DOMAIN.set(mesh, packet.vertexDomain);
+  }
   const aabb: readonly [number, number, number, number, number, number] =
     packet.aabb.length >= 6
       ? [
@@ -294,6 +315,8 @@ function buildExportResultFromPacket(
     tagNames: [...meta.sidecar.tagNames],
     labelNames: [...meta.sidecar.labelNames],
     roleNames: [...meta.sidecar.roleNames],
+    ...(packet.vertexDomain === undefined ? {} : { vertexDomain: packet.vertexDomain }),
+    ...(packet.cornerDomain === undefined ? {} : { cornerDomain: packet.cornerDomain }),
   };
 
   return ok({ mesh, report, sidecar });
@@ -326,5 +349,5 @@ export function rustStoreExportMesh(
   const res = rustMeshExportWithSurface(store.rustMesh, JSON.stringify(payload), extra);
   if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(structuredRustErrorToModelingError(res.value.error));
-  return buildExportResultFromPacket(res.value.packet);
+  return buildExportResultFromPacket(res.value.packet, options?.attributeStorage);
 }

@@ -10,7 +10,6 @@ check against. It adds no operators and no geometry.
 | `pose.ts` | typed access and forward kinematics of the `joints.json` skeleton (reused by S7) |
 | `__tests__/transform.unit.test.ts` | consistency of the design with `parts.json`, `joints.json` and the S1 car frame |
 | `mechanics.ts`, `s4-mech-hardware.pack.ts`, `s4-car-mechanisms.pack.ts` | placeholder blocks for the design, built with existing operators (see below) |
-| `s4-evidence.mjs` (with `evidence.mjs`) | the stage output directory of case C-100-S4, through `forgeax model *` only |
 
 ## Concept (v2, 2026-10-22)
 

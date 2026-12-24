@@ -1,0 +1,2 @@
+export const GPU_BUFFER_USAGE_COPY_SRC = 0x04;
+export const GPU_BUFFER_USAGE_STORAGE = 0x80;

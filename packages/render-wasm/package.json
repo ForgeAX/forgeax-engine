@@ -26,6 +26,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "!dist/**/*.map",
     "pkg/package.json",
     "pkg/README.md",
     "pkg/README.zh-CN.md",
@@ -34,13 +35,7 @@
     "pkg/render_wasm.d.ts",
     "pkg/render_wasm_bg.wasm",
     "pkg/render_wasm_bg.wasm.d.ts",
-    "src",
-    "!src/**/__tests__/**",
     "scripts",
-    "Cargo.toml",
-    "Cargo.lock",
-    "build.sh",
-    "rust-toolchain.toml",
     "README.md",
     "LICENSE"
   ],

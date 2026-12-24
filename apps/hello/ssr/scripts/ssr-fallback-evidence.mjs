@@ -1,4 +1,4 @@
-import { composeSsrReflection } from '@forgeax/engine-render';
+import { composeSsrReflection } from './ssr-m0-helper.mjs';
 
 export const REFLECTION_PROBE_SETTLE_FRAMES = 64;
 

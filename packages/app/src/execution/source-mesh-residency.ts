@@ -13,7 +13,7 @@ import {
   type DynamicGeometryResidencyPort,
   type MeshPipelinePreparation,
   meshTransfers,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import { err, type MeshAsset, ok } from '@forgeax/engine-types';
 import {
   type CompletedMeshConsumption,

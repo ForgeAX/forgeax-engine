@@ -16,7 +16,6 @@ import type { AssetRegistry } from '../asset-registry';
 import {
   materialShaderTextureFieldNames,
   validateMaterialPasses,
-  validateSpriteSlices,
 } from '../registry/validate-material';
 
 interface StubShaders {
@@ -139,66 +138,6 @@ describe('validateMaterialPasses', () => {
       }),
     );
     expect((e?.detail as { paramName: string }).paramName).toBe('alphaCutoff');
-  });
-});
-
-describe('validateSpriteSlices', () => {
-  const spritePass = { name: 'main', program: { module: 'forgeax_material::sprite' } };
-
-  it('returns null for non-sprite shaders', () => {
-    expect(
-      validateSpriteSlices(
-        mat({ passes: [{ name: 'm', program: { module: 'forgeax::standard' } }] }),
-      ),
-    ).toBeNull();
-  });
-
-  it('returns null when slices is absent', () => {
-    expect(validateSpriteSlices(mat({ passes: [spritePass], values: {} }))).toBeNull();
-  });
-
-  it('accepts a well-formed slices tuple', () => {
-    expect(
-      validateSpriteSlices(mat({ passes: [spritePass], values: { slices: [0.1, 0.1, 0.1, 0.1] } })),
-    ).toBeNull();
-  });
-
-  it('rejects a non-array / wrong-length / non-number slices', () => {
-    expect(validateSpriteSlices(mat({ passes: [spritePass], values: { slices: 'x' } }))?.code).toBe(
-      'asset-invalid-value',
-    );
-    expect(
-      validateSpriteSlices(mat({ passes: [spritePass], values: { slices: [0, 0, 0] } }))?.code,
-    ).toBe('asset-invalid-value');
-    expect(
-      validateSpriteSlices(mat({ passes: [spritePass], values: { slices: [0, 0, 0, 'x'] } }))?.code,
-    ).toBe('asset-invalid-value');
-  });
-
-  it('rejects NaN, Infinity, and negative components', () => {
-    expect(
-      validateSpriteSlices(
-        mat({ passes: [spritePass], values: { slices: [Number.NaN, 0, 0, 0] } }),
-      ),
-    ).not.toBeNull();
-    expect(
-      validateSpriteSlices(
-        mat({ passes: [spritePass], values: { slices: [Number.POSITIVE_INFINITY, 0, 0, 0] } }),
-      ),
-    ).not.toBeNull();
-    expect(
-      validateSpriteSlices(mat({ passes: [spritePass], values: { slices: [-0.1, 0, 0, 0] } })),
-    ).not.toBeNull();
-  });
-
-  it('rejects X-axis / Y-axis overlap against region', () => {
-    // default region z/w = 1; left+right = 1.2 >= 1
-    expect(
-      validateSpriteSlices(mat({ passes: [spritePass], values: { slices: [0.6, 0, 0.6, 0] } })),
-    ).not.toBeNull();
-    expect(
-      validateSpriteSlices(mat({ passes: [spritePass], values: { slices: [0, 0.6, 0, 0.6] } })),
-    ).not.toBeNull();
   });
 });
 

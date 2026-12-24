@@ -5,8 +5,11 @@
 import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import process from 'node:process';
-import { renderStartupCover, STARTUP_COVER_STYLES } from '@forgeax/engine-app';
 import { createBlitzUi } from '@forgeax/engine-ui-blitz';
+import {
+  renderSponzaStartupCover,
+  SPONZA_STARTUP_COVER_STYLES,
+} from './native-sponza-startup.mjs';
 
 const wasmUrl = new URL(
   './pkg/ui_blitz_bg.wasm',
@@ -55,7 +58,7 @@ async function loadSystemUiFont() {
 
 function buildSponzaHudHtml(startup) {
   const startupCss = startup
-    ? `${STARTUP_COVER_STYLES}
+    ? `${SPONZA_STARTUP_COVER_STYLES}
 #forgeax-loading{font-family:Preview}
 #forgeax-loading-fill{height:3px;transition:none}
 #forgeax-loading[data-entered]{display:none}
@@ -66,7 +69,7 @@ function buildSponzaHudHtml(startup) {
 @media(max-width:600px){#sponza-startup-stages{grid-template-columns:1fr}}`
     : '';
   const startupCover = startup
-    ? renderStartupCover('Sponza', undefined, 'Preparing graphics').replace(
+    ? renderSponzaStartupCover('Sponza', 'Preparing graphics').replace(
         '<div id="forgeax-loading-row">',
         '<div id="sponza-startup-stages"></div><div id="forgeax-loading-row">',
       )
@@ -98,6 +101,8 @@ ${startupCover}
     <h1>Sponza · ForgeAX HWRT</h1>
     <div class="row" style="margin:0">
       <button id="sp-toggle-panel" type="button" aria-expanded="false">Show controls</button>
+      <button id="sp-sun-cycle-quick" type="button">Sun Cycle (U)</button>
+      <button id="sp-sun-preset-quick" type="button">Time: Noon (N)</button>
       <button id="sp-fullscreen-quick" type="button">Fullscreen (F11)</button>
       <button id="sp-capture-quick" type="button">Capture (F9)</button>
     </div>
@@ -111,7 +116,6 @@ ${startupCover}
       <button id="sp-gi-probe" type="button">3 · Screen Probe</button>
     </div>
     <div class="row">
-      <button id="sp-hwrt" type="button">H · Hardware RT ON</button>
       <button id="sp-refl" type="button">L · Reflections ON</button>
       <button id="sp-tsr" type="button">T · TSR 100%</button>
     </div>
@@ -120,6 +124,12 @@ ${startupCover}
       <button id="sp-exp-auto" type="button">F · Auto EV</button>
       <button id="sp-exp-down" type="button">[ · EV −</button>
       <button id="sp-exp-up" type="button">] · EV +</button>
+    </div>
+    <div class="row">
+      <button id="sp-sun-cycle" type="button">U · Sun Cycle OFF</button>
+      <button id="sp-sun-preset" type="button">N · Time: Noon</button>
+      <button id="sp-sun-prev" type="button">, · Sun −</button>
+      <button id="sp-sun-next" type="button">. · Sun +</button>
     </div>
     <div class="row">
       <button id="sp-debug-view" type="button">V · View: lit</button>
@@ -132,7 +142,7 @@ ${startupCover}
       <button id="sp-capture-case" type="button">P / F9 · Capture case</button>
     </div>
     <p id="sponza-hud-pose">Cam --</p>
-    <p>WASD move · Q/E down/up · Shift faster · Hold RMB + drag or Arrows look · V/0 View · F9 Case · F12 RHI Tape · F11 Fullscreen</p>
+    <p>WASD move · Q/E down/up · Shift faster · Hold RMB + drag or Arrows look · U Sun Cycle · N Time Preset · ,/. Sun Angle · V/0 View · F9 Case · F12 RHI Tape</p>
   </div>
 </div>
 <div id="sponza-hud-fps"${loadingAttr}>Render FPS --</div>
@@ -144,12 +154,17 @@ const BUTTON_COMMANDS = [
   ['sp-gi-off', 'off'],
   ['sp-gi-field', 'irradiance-field'],
   ['sp-gi-probe', 'screen-probe'],
-  ['sp-hwrt', 'toggle-hardware'],
   ['sp-refl', 'toggle-reflections'],
   ['sp-tsr', 'cycle-tsr'],
   ['sp-exp-auto', 'toggle-exposure'],
   ['sp-exp-down', 'exposure-down'],
   ['sp-exp-up', 'exposure-up'],
+  ['sp-sun-cycle-quick', 'toggle-sun-cycle'],
+  ['sp-sun-preset-quick', 'cycle-sun-preset'],
+  ['sp-sun-cycle', 'toggle-sun-cycle'],
+  ['sp-sun-preset', 'cycle-sun-preset'],
+  ['sp-sun-prev', 'sun-step-prev'],
+  ['sp-sun-next', 'sun-step-next'],
   ['sp-debug-view', 'cycle-debug-view'],
   ['sp-rhi-capture', 'capture-rhi-frame'],
   ['sp-reset', 'reset-camera'],
@@ -222,11 +237,6 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
     setPressed(byId('sp-gi-field'), state.mode === 'irradiance-field');
     setPressed(byId('sp-gi-probe'), state.mode === 'screen-probe');
     setPressed(
-      byId('sp-hwrt'),
-      state.hardwareRayTracing,
-      state.hardwareRayTracing ? 'H · Hardware RT ON' : 'H · Hardware RT OFF',
-    );
-    setPressed(
       byId('sp-refl'),
       state.reflections,
       state.reflections ? 'L · Reflections ON' : 'L · Reflections OFF',
@@ -239,6 +249,22 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
       state.automaticExposure,
       `${evMode} (${evSign}${state.exposureEv.toFixed(1)})`,
     );
+    const sunCycle = state.sunCycle === true;
+    const sunElev = Number.isFinite(state.sunElevDeg) ? state.sunElevDeg : 63.8;
+    const sunSign = sunElev >= 0 ? '+' : '';
+    const sunTag = `${state.sunLabel ?? 'Noon'} (${sunSign}${sunElev.toFixed(0)}°)`;
+    setPressed(
+      byId('sp-sun-cycle-quick'),
+      sunCycle,
+      sunCycle ? 'Sun Cycle ON (U)' : 'Sun Cycle (U)',
+    );
+    setPressed(byId('sp-sun-preset-quick'), false, `Time: ${sunTag} (N)`);
+    setPressed(
+      byId('sp-sun-cycle'),
+      sunCycle,
+      sunCycle ? 'U · Sun Cycle ON' : 'U · Sun Cycle OFF',
+    );
+    setPressed(byId('sp-sun-preset'), false, `N · Time: ${sunTag}`);
     const activeView = state.debugView ?? 'lit';
     setPressed(byId('sp-debug-view'), activeView !== 'lit', `V · View: ${activeView}`);
     setPressed(
@@ -260,22 +286,31 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
   }
 
   function syncTelemetryReadouts(state) {
-    const hwrtActive = state.hardwareRayTracing && state.rayQuerySupported;
+    const hwrtActive = state.rayQuerySupported;
     if (traversalEl) {
       traversalEl.textContent =
         state.mode === 'off'
           ? 'Tracing: GI off · Direct CSM'
-          : `Actual: ${hwrtActive ? 'Hardware Ray Query' : 'Screen-Space Fallback'} · ${state.mode} · Exp: ${state.exposureState}`;
+          : `Actual: ${hwrtActive ? 'Hardware Ray Query' : 'Off (No HWRT)'} · ${state.mode} · Exp: ${state.exposureState}`;
     }
     if (poseEl) poseEl.textContent = state.poseText;
     if (fpsEl) {
       fpsEl.textContent = `Render FPS ${state.fps.toFixed(1)} ${Math.round(state.maxGapMs)} ms max gap`;
     }
     if (statusEl) {
-      const giTag = state.mode === 'off' ? 'GI OFF' : hwrtActive ? 'HWRT + CSM' : 'SSGI + CSM';
+      const giTag =
+        state.mode === 'off'
+          ? hwrtActive
+            ? 'GI OFF + RT Shadow'
+            : 'GI OFF + CSM'
+          : hwrtActive
+            ? 'HWRT + RT Shadow'
+            : 'GI OFF (No HWRT) + CSM';
       const viewTag = state.debugView && state.debugView !== 'lit' ? ` · View ${state.debugView}` : '';
+      const sunElev = Number.isFinite(state.sunElevDeg) ? state.sunElevDeg : 63.8;
+      const sunTag = ` · Sun ${sunElev >= 0 ? '+' : ''}${sunElev.toFixed(1)}°${state.sunCycle ? ' (Cycle ON)' : ''}`;
       const rhiTag = state.rhiCaptureStatus ? ` · ${state.rhiCaptureStatus}` : '';
-      statusEl.textContent = `ForgeAX Sponza · ${giTag}${viewTag} · ${state.fps.toFixed(1)} FPS (${Math.round(state.maxGapMs)} ms max gap) · ${state.width}×${state.height} (TSR ${state.tsrPercent}%)${rhiTag} · V View · F12 RHI · F9 Case`;
+      statusEl.textContent = `ForgeAX Sponza · ${giTag}${sunTag}${viewTag} · ${state.fps.toFixed(1)} FPS (${Math.round(state.maxGapMs)} ms max gap) · ${state.width}×${state.height} (TSR ${state.tsrPercent}%)${rhiTag} · U Sun · N Time · V View · F12 RHI`;
     }
   }
 
@@ -374,7 +409,8 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
         toastUntilMs = 0;
         dirty = true;
       }
-      const controlKey = `${state.mode}|${state.debugView ?? 'lit'}|${state.rhiCaptureBusy === true}|${state.rhiCaptureStatus ?? ''}|${state.hardwareRayTracing}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.tsrPercent}|${state.width}x${state.height}|${expandedState}`;
+      const sunKey = `${state.sunCycle === true}|${state.sunLabel ?? ''}|${Math.round(state.sunElevDeg ?? 0)}`;
+      const controlKey = `${state.mode}|${state.debugView ?? 'lit'}|${sunKey}|${state.rhiCaptureBusy === true}|${state.rhiCaptureStatus ?? ''}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.tsrPercent}|${state.width}x${state.height}|${expandedState}`;
       const controlChanged = controlKey !== lastControlKey;
       const telemetryKey = `${state.fps.toFixed(1)}|${Math.round(state.maxGapMs)}|${expandedState ? `${state.exposureState}|${state.poseText}` : ''}`;
       const telemetryDue =

@@ -26,11 +26,6 @@ export function ErrorBanner({ error }: ErrorBannerProps) {
       case 'readback-failed':
       case 'readback-unsupported':
         return t('operationDetail');
-      case 'tape-version-unsupported':
-        return t('versionMismatch', {
-          expected: error.detail?.expectedVersion ?? 7,
-          found: error.detail?.foundVersion ?? 0,
-        });
     }
   })();
 

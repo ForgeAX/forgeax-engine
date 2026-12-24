@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { BakeOptions } from '../bake';
 import type { AnalyticPatch } from '../compute/job';
 import { type Model, model } from '../model';
+import { scaleMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import {
   bake,
@@ -72,17 +73,15 @@ describe('analytic bake: the default verifier is every sub-sample (audit 7, item
 });
 
 function stripUv1(m: Model): void {
-  const copy = m.editMesh.clone();
-  copy.channels.delete('uv1');
-  (m as unknown as { mesh: typeof copy }).mesh = copy;
+  m.store.deleteChannel('domain');
 }
 
 describe('analytic bake: a stale descriptor is refused whatever the verifier (audit 7, item 3)', () => {
   const surface = sphereZone(0.5, 0, 1.0);
   const moved = (how: 'translate' | 'scale', by: number) => {
     const s = scene(surface, { resolution: RES });
-    if (how === 'translate') s.detail.translate(sel.all(), [by, 0, 0]);
-    else s.detail.scale(sel.all(), [by, by, by], [0, 0, 0]);
+    if (how === 'translate') s.detail.transform(sel.all(), [1, 0, 0, by, 0, 1, 0, 0, 0, 0, 1, 0]);
+    else s.detail.transform(sel.all(), scaleMatrix([by, by, by], [0, 0, 0]), { pivot: [0, 0, 0] });
     return s;
   };
 
@@ -240,8 +239,8 @@ describe('analytic bake: coverage plan and verifier reach (gates)', () => {
     const s = scene(sphereZone(0.5, 0, 1.0), { resolution: RES });
     const bolt = model();
     bolt.box({ size: [0.05, 0.05, 0.05], center: [0.3, 0.3, 0.9] });
-    bolt.tag(sel.all(), 'p');
-    bolt.tag(sel.all(), 'floater');
+    bolt.attributes(sel.all(), { tag: 'p' });
+    bolt.attributes(sel.all(), { tag: 'floater' });
     fillUv1(bolt);
     s.detail.append(bolt);
     const options = plain(s, { tags: { floater: 'floater' } });
@@ -484,11 +483,11 @@ describe('analytic bake: the guard and the limit as design points (audit 8b, ite
     timeout: 120000,
   }, () => {
     const s = scene(surface, { resolution: RES });
-    s.detail.translate(sel.all(), [0.005, 0, 0]);
+    s.detail.transform(sel.all(), [1, 0, 0, 0.005, 0, 1, 0, 0, 0, 0, 1, 0]);
     const bolt = model();
     bolt.box({ size: [0.05, 0.05, 0.05], center: [0.3, 0.3, 0.9] });
-    bolt.tag(sel.all(), 'p');
-    bolt.tag(sel.all(), 'floater');
+    bolt.attributes(sel.all(), { tag: 'p' });
+    bolt.attributes(sel.all(), { tag: 'floater' });
     fillUv1(bolt);
     s.detail.append(bolt);
     const a = analyticOf(
@@ -498,12 +497,23 @@ describe('analytic bake: the guard and the limit as design points (audit 8b, ite
     expect(a.mismatches).toEqual([]);
   });
 
-  it("the guard reads the detail's own domain channel, not the base's", { timeout: 120000 }, () => {
+  it("the guard reads the detail's own independent domain channel even after uv.lightmap writes uv1", {
+    timeout: 120000,
+  }, () => {
     const s = scene(surface, { resolution: RES });
-    const rep = s.detail.uv.lightmap({ resolution: 64, domain: 'copyTo-uv2' });
+    const rep = s.detail.uv.lightmap({ resolution: 64 });
     expect(rep.status).toBe('ok');
-    expect(s.detail.analyticSource().domain).toBe('uv2');
-    const a = analyticOf(bake(plain(s, { analytic: { verify: 'off' } })));
+    expect(s.detail.analyticSource().domain).toBe('domain');
+    // Use a different channel on the base. Reading it from the detail would disable the guard.
+    s.base.editSnapshot(s.base.readSnapshot(), (mesh) => {
+      for (const f of mesh.faces())
+        for (const h of mesh.faceHalves(f)) {
+          const uv = mesh.corner('domain', h);
+          if (!uv) throw new Error('missing base domain');
+          mesh.setCorner('uv2', h, uv);
+        }
+    });
+    const a = analyticOf(bake(plain(s, { analytic: { verify: 'off', domain: 'uv2' } })));
     expect(a.groups[0]?.reason).toBeUndefined();
     expect(a.groups[0]?.guarded).toBeGreaterThan(100);
     expect(a.mismatches).toEqual([]);
@@ -539,7 +549,7 @@ describe('analytic bake: the stale-descriptor guard above its face stride (audit
     timeout: 120000,
   }, () => {
     const s = sphere();
-    const m = s.detail.editMesh;
+    const m = s.detail.readSnapshot().clone();
     const set = taggedFaces(s);
     // Move only vertices no first-2048 face uses, so a prefix-only guard has no corner that sees the move.
     const prefix = new Set(set.slice(0, 2048).flatMap((f) => m.faceVertices(f)));
@@ -554,6 +564,7 @@ describe('analytic bake: the stale-descriptor guard above its face stride (audit
       const p = m.position(v);
       m.setPosition(v, p[0] + 0.01, p[1], p[2]);
     }
+    s.detail.importMesh(m).unwrap();
     const a = analyticOf(bake(plain(s, { analytic: { verify: 'off', patches: [patchFine()] } })));
     expect(a.groups[0]?.analytic).toBe(false);
     expect(a.groups[0]?.reason).toBe('detail-moved');
@@ -567,11 +578,12 @@ describe('analytic bake: the stale-descriptor guard above its face stride (audit
     const patch = patchOf(shape, { chord: 0.001, angle: 12 }, 'p');
     const absent = patchOf(shape, { chord: 0.001, angle: 12 }, 'absent');
     const s = scene(shape, { resolution: RES, detail: { chord: 0.001, angle: 12 } });
-    const detail = s.detail.editMesh;
+    const detail = s.detail.readSnapshot().clone();
     for (let i = 0; i < 31; i++) detail.tagIndex(`x${i}`, true);
     const high = detail.tagIndex('x30', false);
     const faces = detail.faces();
     for (const f of faces) detail.addTag(f, high);
+    s.detail.importMesh(detail).unwrap();
     const alone = analyticOf(bake(plain(s, { analytic: { verify: 'off', patches: [patch] } })));
     const withAbsent = analyticOf(
       bake(plain(s, { analytic: { verify: 'off', patches: [patch, absent] } })),
@@ -587,16 +599,22 @@ describe('analytic bake: the stale-descriptor guard above its face stride (audit
     for (const verify of ['sample', 'all'] as const) {
       const s = sphere();
       const tagged = taggedFaces(s);
-      for (const f of tagged.slice(0, Math.round(tagged.length * 0.1)))
-        s.detail.editMesh.removeFace(f);
+      s.detail
+        .editSnapshot(s.detail.readSnapshot(), (mesh) => {
+          for (const f of tagged.slice(0, Math.round(tagged.length * 0.1))) mesh.removeFace(f);
+        })
+        .unwrap();
       const a = analyticOf(bake(plain(s, { analytic: { verify, patches: [patchFine()] } })));
       expect(a.groups[0]?.analytic).toBe(false);
       expect(a.mismatches.length).toBeGreaterThan(0);
     }
     const off = sphere();
     const tagged = taggedFaces(off);
-    for (const f of tagged.slice(0, Math.round(tagged.length * 0.1)))
-      off.detail.editMesh.removeFace(f);
+    off.detail
+      .editSnapshot(off.detail.readSnapshot(), (mesh) => {
+        for (const f of tagged.slice(0, Math.round(tagged.length * 0.1))) mesh.removeFace(f);
+      })
+      .unwrap();
     expect(
       analyticOf(bake(plain(off, { analytic: { verify: 'off', patches: [patchFine()] } })))
         .groups[0]?.analytic,
@@ -608,7 +626,11 @@ describe('analytic bake: the stale-descriptor guard above its face stride (audit
   }, () => {
     const hole = (verify: 'sample' | 'all') => {
       const s = sphere();
-      s.detail.editMesh.removeFace(taggedFaces(s)[1] as number);
+      s.detail
+        .editSnapshot(s.detail.readSnapshot(), (mesh) => {
+          mesh.removeFace(taggedFaces(s)[1] as number);
+        })
+        .unwrap();
       return analyticOf(bake(plain(s, { analytic: { verify, patches: [patchFine()] } })));
     };
     expect(hole('all').groups[0]?.analytic).toBe(false);

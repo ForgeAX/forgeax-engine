@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { runComputeJob } from '../compute/job';
-import { tsSkinBackend } from '../compute/skin-ts';
+import { rustSkinBackend } from '../compute/skin-rust';
 import { encodeSnapshot } from '../fxem';
 import { model } from '../model';
 
@@ -35,7 +35,7 @@ describe('skin.bind meters memory before allocating it', () => {
           prune: 0,
         },
       },
-      tsSkinBackend,
+      rustSkinBackend,
       { budget: 2_000_000 },
     );
     expect(r.ok).toBe(false);

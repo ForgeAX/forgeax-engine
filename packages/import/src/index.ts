@@ -33,6 +33,7 @@ export {
   catalogImporterPolicyFor,
   DEFAULT_CATALOG_IMPORTER_KEYS,
 } from './catalog-importer-policy.js';
+export * from './cluster-lod/index.js';
 export * from './distance-field-cooker.js';
 export * from './ies/ies-importer.js';
 export * from './ies/parse-lm63.js';
@@ -50,6 +51,7 @@ export * from './lightmap-uv.js';
 export { projectMaterialPackTransport } from './material-pack-transport.js';
 export { cookMeshCollision } from './mesh-collision';
 export * from './mesh-lod.js';
+export { packBuildConcurrency } from './pack-build-concurrency.js';
 export {
   importSourceKeys,
   projectImportProductForBuild,

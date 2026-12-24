@@ -11,10 +11,8 @@ describe('C-200 G5 low-poly faceting', () => {
 
   it('triangulates every face', () => {
     expect(m.poisoned).toBeUndefined();
-    const sizes = sel
-      .all()
-      .evaluate(m.editMesh)
-      .map((f) => m.editMesh.faceVertices(f).length);
+    const mesh = m.readSnapshot();
+    const sizes = mesh.faces().map((f) => mesh.faceVertices(f).length);
     expect(Math.max(...sizes)).toBe(3);
   });
 

@@ -352,7 +352,7 @@ const renderer = await createRenderer(canvas, {}, bundler);
 
 ## Related Work
 
-- Decisions: plan-strategy S-6 hook responsibilities, S-7 ShaderError wrapping (two hint projections), and section 6 M2 scope.
+- Contract: plugin hook responsibilities, structured `ShaderError` wrapping (two hint projections), and Vite dev/build pipeline integration.
 - Provider: [`@forgeax/engine-shader-compiler`](../shader-compiler/README.md) supplies pure `compileShader` and `ShaderError` with five top-level fields.
 - Integration: [`apps/hello/triangle/vite.config.ts`](../../apps/hello/triangle/vite.config.ts), M2 injection verification (w15) and M3 fixture replacement with pbr.wgsl.
 

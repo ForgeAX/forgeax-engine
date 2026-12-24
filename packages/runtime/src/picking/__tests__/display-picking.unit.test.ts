@@ -2,23 +2,29 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createTorusGeometry } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
-import {
-  attachBarrelDistortionCameraFrame,
-  createBarrelDistortionMapping,
-  MeshFilter,
-  MeshRenderer,
-} from '@forgeax/engine-render';
+import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
   computeDisplayScreenRay,
   displayToScenePixel,
+  freezeSubmittedDisplayMapping,
   pickDisplay,
   pickTriangleDisplay,
   pickVertexDisplay,
   pickVertexOnEntityDisplay,
+  type SubmittedDisplayMapping,
 } from '../display-picking';
+
+function makeSubmittedMapping(
+  width: number,
+  height: number,
+  camera: NonNullable<SubmittedDisplayMapping['camera']>,
+  extra?: Pick<SubmittedDisplayMapping, 'mapDisplayToScene' | 'mapSceneToDisplay'>,
+): SubmittedDisplayMapping {
+  return freezeSubmittedDisplayMapping({ width, height, camera, ...extra });
+}
 
 describe('display picking frame authority', () => {
   it('picks through a hollow foreground mesh to the nearest rear triangle', () => {
@@ -44,15 +50,12 @@ describe('display picking frame authority', () => {
 
     const viewMatrix = mat4.identity(mat4.create());
     viewMatrix[14] = -5;
-    const mapping = attachBarrelDistortionCameraFrame(
-      createBarrelDistortionMapping(64, 64, { strength: 0 }).unwrap(),
-      {
-        projection: 'perspective',
-        far: 100,
-        viewMatrix,
-        projectionMatrix: mat4.perspectiveReverseZ(mat4.create(), Math.PI / 4, 1, 0.1, 100),
-      },
-    );
+    const mapping = makeSubmittedMapping(64, 64, {
+      projection: 'perspective',
+      far: 100,
+      viewMatrix,
+      projectionMatrix: mat4.perspectiveReverseZ(mat4.create(), Math.PI / 4, 1, 0.1, 100),
+    });
 
     expect(pickDisplay(world, 32, 32, mapping, 64, 64)?.entity).toBe(ringEntity);
     const result = pickTriangleDisplay(world, 32, 32, mapping, 64, 64);
@@ -63,15 +66,12 @@ describe('display picking frame authority', () => {
   });
 
   it('constructs the identity display ray without a live World', () => {
-    const mapping = attachBarrelDistortionCameraFrame(
-      createBarrelDistortionMapping(640, 360, undefined).unwrap(),
-      {
-        projection: 'perspective',
-        far: 100,
-        viewMatrix: mat4.create(),
-        projectionMatrix: mat4.create(),
-      },
-    );
+    const mapping = makeSubmittedMapping(640, 360, {
+      projection: 'perspective',
+      far: 100,
+      viewMatrix: mat4.create(),
+      projectionMatrix: mat4.create(),
+    });
     const ray = computeDisplayScreenRay(320, 180, mapping, 640, 360);
     expect(ray).toBeDefined();
   });
@@ -81,15 +81,12 @@ describe('display picking frame authority', () => {
     viewMatrix[12] = -0.5;
     const projectionMatrix = mat4.create();
     projectionMatrix[0] = 0.75;
-    const mapping = attachBarrelDistortionCameraFrame(
-      createBarrelDistortionMapping(64, 64, undefined).unwrap(),
-      {
-        projection: 'orthographic',
-        far: 100,
-        viewMatrix,
-        projectionMatrix,
-      },
-    );
+    const mapping = makeSubmittedMapping(64, 64, {
+      projection: 'orthographic',
+      far: 100,
+      viewMatrix,
+      projectionMatrix,
+    });
     const ray = computeDisplayScreenRay(32, 32, mapping, 64, 64);
     expect(ray).toBeDefined();
     if (ray === undefined) return;
@@ -102,30 +99,24 @@ describe('display picking frame authority', () => {
   });
 
   it('rejects a viewport that disagrees with the submitted mapping extent', () => {
-    const mapping = attachBarrelDistortionCameraFrame(
-      createBarrelDistortionMapping(640, 360, undefined).unwrap(),
-      {
-        projection: 'perspective',
-        far: 100,
-        viewMatrix: mat4.create(),
-        projectionMatrix: mat4.create(),
-      },
-    );
+    const mapping = makeSubmittedMapping(640, 360, {
+      projection: 'perspective',
+      far: 100,
+      viewMatrix: mat4.create(),
+      projectionMatrix: mat4.create(),
+    });
     expect(computeDisplayScreenRay(640, 360, mapping, 1280, 720)).toBeUndefined();
     const out = { x: 0, y: 0 };
     expect(displayToScenePixel(out, undefined, 10, 10)).toBe(false);
   });
 
   it('uses caller-normalized DPR and embedded offsets while rejecting crop misses', () => {
-    const mapping = attachBarrelDistortionCameraFrame(
-      createBarrelDistortionMapping(640, 360, undefined).unwrap(),
-      {
-        projection: 'perspective',
-        far: 100,
-        viewMatrix: mat4.create(),
-        projectionMatrix: mat4.create(),
-      },
-    );
+    const mapping = makeSubmittedMapping(640, 360, {
+      projection: 'perspective',
+      far: 100,
+      viewMatrix: mat4.create(),
+      projectionMatrix: mat4.create(),
+    });
     const embeddedOffset = { left: 37, top: 19 };
     const devicePixelRatio = 2;
     const cssPoint = { x: embeddedOffset.left + 160, y: embeddedOffset.top + 90 };
@@ -134,17 +125,12 @@ describe('display picking frame authority', () => {
       y: (cssPoint.y - embeddedOffset.top) * devicePixelRatio,
     };
 
-    // Offset/DPR normalization belongs to the host display adapter. The
-    // public picking API consumes the resulting physical pixel against the
-    // accepted submitted extent.
     expect(
       computeDisplayScreenRay(submittedPixel.x, submittedPixel.y, mapping, 640, 360),
     ).toBeDefined();
     expect(computeDisplayScreenRay(-1, submittedPixel.y, mapping, 640, 360)).toBeUndefined();
     expect(computeDisplayScreenRay(640, submittedPixel.y, mapping, 640, 360)).toBeDefined();
     expect(computeDisplayScreenRay(641, submittedPixel.y, mapping, 640, 360)).toBeUndefined();
-    // A DPR-sized viewport is a different submitted extent and must fail
-    // closed instead of silently selecting a second display mapping.
     expect(
       computeDisplayScreenRay(submittedPixel.x, submittedPixel.y, mapping, 1280, 720),
     ).toBeUndefined();
@@ -169,7 +155,7 @@ describe('display picking frame authority', () => {
 });
 
 describe('display vertex selection', () => {
-  it('remaps all and single-entity hits before radius and limit selection', () => {
+  it('remaps all and single-entity hits with custom display mapping before radius and limit selection', () => {
     const assets = new AssetRegistry();
     const world = new World({ assets });
     const positions = new Float32Array([-0.5, -0.5, 0, 0.5, -0.5, 0, 0, 0.5, 0]);
@@ -208,17 +194,27 @@ describe('display vertex selection', () => {
     propagateTransforms(world);
     const view = mat4.identity(mat4.create());
     view[14] = -5;
-    const mapping = attachBarrelDistortionCameraFrame(
-      createBarrelDistortionMapping(600, 600, {
-        strength: 0.2,
-        centerX: 0.5,
-        centerY: 0.5,
-      }).unwrap(),
+    // Exercise custom display<->scene callbacks supplied by a fullscreen pass.
+    const mapping = makeSubmittedMapping(
+      600,
+      600,
       {
         projection: 'perspective',
         far: 100,
         viewMatrix: view,
         projectionMatrix: mat4.perspectiveReverseZ(mat4.create(), Math.PI / 4, 1, 0.1, 100),
+      },
+      {
+        mapDisplayToScene(out, dx, dy) {
+          out.x = dx;
+          out.y = dy;
+          return true;
+        },
+        mapSceneToDisplay(out, sx, sy) {
+          out.x = sx;
+          out.y = sy;
+          return true;
+        },
       },
     );
     const all = pickVertexDisplay(world, 300, 300, mapping, 600, 600, {});

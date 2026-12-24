@@ -2247,8 +2247,6 @@ const WATER_SWITCH_DEFINES: readonly (readonly [string, keyof MaterialStaticSwit
     ['WATER_ENABLE_WAVES', 'waterWaves', true],
     ['WATER_USE_INFO', 'waterInfo', true],
     ['WATER_USE_BAKED_SIMULATION', 'waterBakedSimulation', false],
-    ['WATER_SHALLOW_SIMULATION', 'waterShallowSimulation', false],
-    ['WATER_SHALLOW_ADDITIVE', 'waterShallowAdditive', false],
     ['WATER_OCEAN_PATCH', 'waterOceanPatch', false],
     ['WATER_VISUAL_NORMAL_DETAIL', 'waterVisualNormalDetail', false],
     ['WATER_OCEAN_ADVECTION_THREE_PHASE', 'waterOceanAdvectionThreePhase', false],
@@ -2259,12 +2257,10 @@ const WATER_SWITCH_DEFINES: readonly (readonly [string, keyof MaterialStaticSwit
     ['WATER_DYNAMIC_BOUNDS_CLIP', 'waterDynamicBoundsClip', false],
     ['WATER_USE_FLOWMAP', 'waterFlowmap', true],
     ['WATER_USE_NORMAL_TEXTURE', 'waterNormalTexture', true],
-    ['WATER_USE_FOAM', 'waterFoam', true],
     ['WATER_USE_REFRACTION', 'waterRefraction', true],
     ['WATER_USE_REFLECTIONS', 'waterReflections', true],
     ['WATER_USE_SSR', 'waterSsr', true],
     ['WATER_RIVER', 'waterRiver', false],
-    ['WATER_OCEAN_FOAM', 'waterOceanFoam', false],
     ['WATER_FLUID_SIMULATION', 'waterFluidSimulation', false],
     ['WATER_TRANSITION_LAKE', 'waterTransitionLake', false],
     ['WATER_TRANSITION_OCEAN', 'waterTransitionOcean', false],
@@ -2282,6 +2278,12 @@ function waterPassDefines(
       unit.asset.surface?.deformation?.module === 'forgeax_material::water_deformation_default',
     WATER_SHADOW_PASS: context.pass === 'shadow',
     WATER_VERTEX_FLOW_AVAILABLE: parameterNames.has('maximumFlowVelocityMPerSec'),
+    WATER_DYNAMIC_FOAM_AVAILABLE:
+      parameterNames.has('waterFoamTexture') &&
+      parameterNames.has('waterFoamNormalTexture') &&
+      parameterNames.has('contactFoamAmount') &&
+      parameterNames.has('sceneDepthFoamAmount') &&
+      parameterNames.has('surfaceCrestFoamAmount'),
     WATER_TRANSITION_AVAILABLE:
       !(switches?.waterWaves ?? true) &&
       (switches?.waterTransitionLake === true || switches?.waterTransitionOcean === true),

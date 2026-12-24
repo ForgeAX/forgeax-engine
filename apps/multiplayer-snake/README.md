@@ -7,7 +7,7 @@
 # @forgeax/multiplayer-snake
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](../../tsconfig.base.json)
-[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](../../packages/net)
+[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](src/shared/transport.ts)
 [![WebGPU](https://img.shields.io/badge/rendering-WebGPU-005A9C?logo=webgpu&logoColor=white)](../../packages/runtime)
 [![ECS](https://img.shields.io/badge/state-archetype_ECS-6E56CF)](../../packages/ecs)
 
@@ -137,11 +137,12 @@ is the positive mode; `M17_SABOTAGE=<name>` is reserved for the named negative c
 
 ## Recovery owner and browser evidence
 
-`@forgeax/engine-net` is the sole owner of application-session recovery. `NetSession` owns the
-logical session, endpoint replacement, bounded ACK/retry accounting, epoch and sequence gating,
-and terminal cleanup. `@forgeax/engine-net/websocket` supplies only browser/Node endpoint and
-connector mechanics. This app owns Snake commands and presentation; it does not reconnect a
-socket, retain an ACK ledger, or treat socket-open as authority.
+`src/shared/session.ts` and `src/shared/protocol.ts` own this demo's application-session recovery
+and compact binary wire snapshots. The session layer owns the logical session, transport
+replacement, bounded ACK/retry accounting, epoch and sequence gating, and terminal cleanup,
+while `src/shared/transport.ts` supplies browser/Node WebSocket framing over native WebSocket / `ws`.
+The presentation layer in `src/client.ts` consumes accepted snapshots and sends Snake commands without
+treating socket-open as authority.
 
 | Identity or state | Meaning in this demo |
 |:--|:--|
@@ -172,6 +173,7 @@ const outcome = session.recover();
 ```
 
 The browser proof publishes structured trace, visual report, and PNG artifacts under
+`artifacts/multiplayer-snake-browser-reconnect/` (ignored local output, not committed).
 Its visual target is `multiplayer-snake-reconnect` with these expectations:
 
 - `authority-derived-convergence`: the post-resync canvas contains the authority-derived roster without stale or duplicate replicated entities;
@@ -202,28 +204,25 @@ flowchart TB
     subgraph GAME["Game layer: multiplayer-snake"]
         RULES["SnakeGameState + tickSimulation"]
         COMMANDS["join / ready / direction semantics"]
-        PROJECTION["projectGameState + snakeProfile"]
+        SESSION["session + compact binary protocol + WebSocket transport"]
         PRESENTATION["colors + board + HUD + grid mapping"]
     end
     subgraph ENGINE["Engine layer: @forgeax/engine-*"]
         APP["engine-app: frame loop + schedules"]
         ECS["engine-ecs: World + entities + components"]
-        NET["engine-net: authority/replica + baselines/deltas"]
-        WS["engine-net/websocket: browser/Node transport"]
         RUNTIME["engine-runtime: camera + meshes + materials + WebGPU"]
         TYPES["engine-types: Result + shared typed contracts"]
     end
     RULES --> APP
-    PROJECTION --> ECS
-    COMMANDS --> NET
-    NET --> WS
-    ECS --> NET
+    RULES --> SESSION
+    COMMANDS --> SESSION
+    PRESENTATION --> ECS
     PRESENTATION --> RUNTIME
     APP --> ECS
     APP --> RUNTIME
     TYPES --> APP
     TYPES --> ECS
-    TYPES --> NET
+    TYPES --> SESSION
 ```
 
 ### What the engine supplies
@@ -231,9 +230,7 @@ flowchart TB
 | Engine capability | What this demo consumes | What remains generic |
 |:--|:--|:--|
 | `engine-app` | Creates the app and drives `Update` / `FixedUpdate` plus rendering | The frame loop, delta handling, renderer lifecycle, and structured app errors |
-| `engine-ecs` | Stores `Snake`, `GridPosition`, `SnakeBody`, and `SnakeSession` components in a `World` | Schema-defined entities, systems, resources, scheduling, spawn/despawn, and typed component access |
-| `engine-net` | Attaches an authority on the server and a replica in each browser | `NetSession` recovery ownership, stable `SessionId`, transport `PeerId` mapping, bounded ACK/retry accounting, protocol-v2 baselines/deltas, snapshots, and entity-reference remapping |
-| `engine-net/websocket` | Connects the browser to the Node authority | WebSocket endpoint/connector mechanics, binary frames, browser client endpoint, and Node listener; no application recovery policy |
+| `engine-ecs` | Stores local render entities and schedules client/server systems in a `World` | Schema-defined entities, systems, resources, scheduling, spawn/despawn, and typed component access |
 | `engine-runtime` | Renders cubes, materials, camera, and transforms | Camera/render extraction, mesh/material resources, render graph execution, and WebGPU backend integration |
 | `engine-types` | Supplies shared `Result`-style contracts and typed failures | Cross-package POD types and explicit success/failure handling |
 
@@ -244,7 +241,7 @@ flowchart TB
 | Snake rules | [`src/shared/rules.ts`](src/shared/rules.ts) | Movement, collisions, food, score, body growth, death, and 30-tick respawn are Snake semantics |
 | Player protocol meaning | [`src/shared/commands.ts`](src/shared/commands.ts) | `[0]`, `[1, direction]`, and `[2]` only become `join`, direction, and `ready` because this game defines them |
 | Admission policy | [`src/server.ts`](src/server.ts) | “At least two ready peers”, four-player limit, and start timing are this demo's lobby rules |
-| Networked data selection | [`src/shared/components.ts`](src/shared/components.ts) | The engine can replicate a profile; the game decides which components describe a Snake match |
+| Networked data selection | [`src/shared/protocol.ts`](src/shared/protocol.ts) | The game owns the wire schema, replication snapshot, and match state |
 | Authority-to-ECS projection | [`src/server.ts`](src/server.ts) | Mapping a plain `SnakeState` into heads, segments, food, and session entities is game-specific |
 | Presentation | [`src/client.ts`](src/client.ts), [`index.html`](index.html) | Player colors, board bounds, HUD copy, keyboard mapping, and grid-to-world coordinates are product decisions |
 | Proof scenarios | [`src/__tests__/`](src/__tests__/) and [`scripts/`](scripts/) | Join, growth, death, late join, disconnect, reconnect/resync, and visual falsifiers are acceptance scenarios for this game |
@@ -253,9 +250,9 @@ flowchart TB
 
 Ask one question: **could another game use the same code without knowing anything about Snake?**
 
-- If yes, it belongs to an engine package or an engine adapter. For example, `createReplicaCoordinator()` can replicate any profile, and `connectWebSocketClientEndpoint()` does not know the payload means “turn left”.
-- Recovery state, ACK/retry bounds, epoch/baseline admission, and `SessionId`/`PeerId` mapping belong to `@forgeax/engine-net`; the WebSocket adapter only supplies endpoint mechanics.
-- If no, it belongs to this demo. For example, `isOpposite()`, `spawnFood()`, `initialSnakeCells()`, `playerNetworkId % 2`, and `gridToWorldPosition()` encode Snake or this demo's presentation.
+- If yes, it belongs to an engine package (scheduling, ECS storage, rendering, and typed contracts).
+- Multiplayer protocol, recovery state, ACK/retry bounds, epoch/baseline admission, and WebSocket transport stay owned by the game (`src/shared/session.ts`, `src/shared/protocol.ts`, `src/shared/transport.ts`) because networking policy and wire schemas are game-specific.
+- Game rules and presentation (`isOpposite()`, `spawnFood()`, `initialSnakeCells()`, `playerNetworkId % 2`, and `gridToWorldPosition()`) likewise belong to this demo.
 
 The boundary is also visible in the data flow:
 
@@ -367,7 +364,7 @@ This means a client cannot authoritatively teleport, score, grow, or claim anoth
 
 ## ECS and replication model
 
-[`src/shared/components.ts`](src/shared/components.ts) defines the machine-readable component schema and one replication profile:
+[`src/shared/protocol.ts`](src/shared/protocol.ts) defines the game-owned wire protocol and snapshot schema:
 
 | Component | Role | Replicated? |
 |:--|:--|:--:|
@@ -397,7 +394,7 @@ The `snake-replica-derivation` `Update` system then:
 - reads `replica.snapshot()` and `replica.readComponent()`;
 - derives head, body, food, and session data for the HUD;
 - creates or updates local render entities with `Transform`, `MeshFilter`, and `MeshRenderer`;
-- places heads and body cells at `replica.present(id, GridPosition)`, which glides to each accepted cell over one move interval (`snakeGlide`); the HUD and game state keep reading the replicated cell;
+- glides heads and body cells between accepted `GridPosition` cells in game-owned presentation state keyed by `replica.generation` and local `EntityHandle`, snapping on teleports and new baselines; the HUD and game state keep reading the replicated cell;
 - despawns local render entities that are no longer present in the snapshot;
 - sends `ready` once while the session is waiting.
 
@@ -428,7 +425,7 @@ When a new peer joins after gameplay has started, the authority sends a full bas
 When an existing client loses its socket, the same logical `SessionId` is retained while the
 replacement attachment receives a new `PeerId`. The replica stays frozen and non-authoritative
 until the authority sends a complete baseline for a new epoch at `sequence: 1`; only subsequent
-publication cycles may carry deltas. Pre-baseline commands are rejected by `NetSession`, so the
+publication cycles may carry deltas. Pre-baseline commands are rejected by the session layer, so the
 Snake client does not need a second recovery lifecycle.
 
 ## Source map
@@ -439,7 +436,7 @@ Snake client does not need a second recovery lifecycle.
 | Client connection, replica derivation, rendering, keyboard input | [`src/client.ts`](src/client.ts) |
 | Authority assembly and ECS projection | [`src/server.ts`](src/server.ts) |
 | Binary commands and validation | [`src/shared/commands.ts`](src/shared/commands.ts) |
-| Replicated component schema | [`src/shared/components.ts`](src/shared/components.ts) |
+| Wire protocol and snapshot schema | [`src/shared/protocol.ts`](src/shared/protocol.ts) |
 | Deterministic game rules | [`src/shared/rules.ts`](src/shared/rules.ts) |
 | Semantic convergence snapshot | [`src/shared/convergence.ts`](src/shared/convergence.ts) |
 | WebSocket authority/browser e2e orchestration | [`scripts/authority-e2e.mjs`](scripts/authority-e2e.mjs), [`scripts/browser-e2e.mjs`](scripts/browser-e2e.mjs) |

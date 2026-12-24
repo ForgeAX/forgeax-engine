@@ -65,28 +65,12 @@ export {
   xrSessionStateToU32,
 } from './fxr1.js';
 export {
-  stepXrGrabInteraction,
-  XrGrabbable,
-  type XrGrabbableData,
-  type XrGrabEventLog,
-  type XrGrabReleaseEvent,
-  XrGrabTracker,
-} from './grab.js';
-export {
   evaluateHandPinch,
   setFxr1HandJoint,
-  stepXrHandPinchGrab,
   XrHandJointIndex,
   type XrHandPinchState,
   XrHandPinchTracker,
 } from './hand-tracking.js';
-export {
-  applySnapTurnToXrOrigin,
-  applyTeleportToXrOrigin,
-  sampleParabolicTeleportArc,
-  type XrParabolicArcOptions,
-  type XrTeleportHit,
-} from './locomotion.js';
 export {
   type MockXrHapticsRecord,
   MockXrTransport,

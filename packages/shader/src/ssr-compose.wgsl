@@ -61,7 +61,7 @@ fn evaluateSsrCompose(in : ComposeVertex, context : texture_2d<u32>, compact : b
   var receiverRoughness = loadStandardNormalRoughness(normalRoughness, pixel).w;
   if (compact) { receiverRoughness = loadCompactGBufferRoughness(context, pixel); }
   let environment = textureLoad(fallback, pixel, 0);
-  let roughnessLimit = clamp(view.ssrParams.z, 0.0, 1.0);
+  let roughnessLimit = saturate(view.ssrParams.z);
   if (!(view.ssrParams.w > 0.5 && view.ssrParams.w < 3.402823e+38) ||
       !(receiverRoughness >= 0.0 && receiverRoughness < roughnessLimit) || environment.a <= 0.0) {
     return vec4f(select(vec3f(0.0), environment.rgb, ssrComposeEnvironment), 0.0);
@@ -95,7 +95,7 @@ fn evaluateSsrCompose(in : ComposeVertex, context : texture_2d<u32>, compact : b
   // Preserve the current material's cutoff instead of borrowing a neighbor's
   // roughness policy from the filtered reflection pyramid.
   let receiverConfidence = screenSpaceReflectionRoughnessFade(receiverRoughness, roughnessLimit, view.ssrQuality.w > 0.0);
-  let confidence = clamp(min(receiverConfidence, sample.a), 0.0, 1.0) * environment.a;
+  let confidence = saturate(min(receiverConfidence, sample.a)) * environment.a;
   let screenSpecular = sample.rgb * materialResponse;
   let specular = select(confidence * (screenSpecular - environment.rgb),
     mix(environment.rgb, screenSpecular, confidence), ssrComposeEnvironment);
@@ -127,7 +127,7 @@ fn ssrSpatialTrace(pixel : vec2<i32>, normal : vec3<f32>, mirror : bool) -> vec4
       let agreement = max(dot(loadStandardNormalRoughness(normalRoughness, receiver).xyz, normal), 0.0);
       let weight = select(0.5, 1.0, x == 0) * select(0.5, 1.0, y == 0) * pow(agreement, 32.0);
       let sample = textureLoad(radiance, tap, 0);
-      let coverage = clamp(sample.a, 0.0, 1.0);
+      let coverage = saturate(sample.a);
       sum += vec4<f32>(sample.rgb * coverage, coverage) * weight;
       weights += weight;
     }

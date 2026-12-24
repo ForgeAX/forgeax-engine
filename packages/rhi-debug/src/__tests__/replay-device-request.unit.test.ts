@@ -5,7 +5,7 @@ import { replayDeviceRequest } from '../replay/device-request';
 
 describe('replay device descriptor features', () => {
   const empty: Tape = {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
     bootstrap: [],
     events: [],
     blobs: [],

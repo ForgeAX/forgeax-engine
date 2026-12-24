@@ -17,28 +17,37 @@ describe('engine declaration graph', () => {
     expect(config.references?.map((reference) => reference.path)).toContain('./packages/water');
   });
 
-  it.each([
-    'assets-runtime',
-    'content',
-    'import',
-    'render',
-    'runtime',
-  ])('builds Water before cold %s declarations', (name) => {
+  it.each(['import', 'render'])('builds Water before cold %s declarations', (name) => {
     const directory = resolve(engineRoot, 'packages', name);
     const manifest = JSON.parse(readFileSync(resolve(directory, 'package.json'), 'utf8'));
     const config = JSON.parse(readFileSync(resolve(directory, 'tsconfig.json'), 'utf8')) as {
       references?: Array<{ path: string }>;
     };
-    expect(manifest.dependencies['@forgeax/engine-water']).toBe('workspace:*');
+    const waterDep =
+      manifest.dependencies?.['@forgeax/engine-water'] ??
+      manifest.devDependencies?.['@forgeax/engine-water'];
+    expect(waterDep).toBe('workspace:*');
     expect(config.references?.map((reference) => resolve(directory, reference.path))).toContain(
       resolve(engineRoot, 'packages/water'),
     );
   });
 
   it.each([
-    'animation',
-    'navigation',
-  ])('builds the physical test backend before cold %s declarations', (name) => {
+    'assets-runtime',
+    'runtime',
+  ])('keeps core %s free of Water dependencies and project references', (name) => {
+    const directory = resolve(engineRoot, 'packages', name);
+    const manifest = JSON.parse(readFileSync(resolve(directory, 'package.json'), 'utf8'));
+    const config = JSON.parse(readFileSync(resolve(directory, 'tsconfig.json'), 'utf8')) as {
+      references?: Array<{ path: string }>;
+    };
+    expect(manifest.dependencies?.['@forgeax/engine-water']).toBeUndefined();
+    expect(
+      config.references?.map((reference) => resolve(directory, reference.path)) ?? [],
+    ).not.toContain(resolve(engineRoot, 'packages/water'));
+  });
+
+  it.each(['animation'])('builds the physical test backend before cold %s declarations', (name) => {
     const directory = resolve(engineRoot, 'packages', name);
     const manifest = JSON.parse(readFileSync(resolve(directory, 'package.json'), 'utf8'));
     const config = JSON.parse(readFileSync(resolve(directory, 'tsconfig.json'), 'utf8')) as {

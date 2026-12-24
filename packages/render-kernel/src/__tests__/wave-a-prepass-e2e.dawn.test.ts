@@ -167,6 +167,75 @@ function asRecord(input: unknown): Readonly<Record<string, unknown>> {
 }
 
 describe('Wave A End-to-End Dawn GPU Acceptance', () => {
+  it('keeps occlusion when the same Forward view switches between prepass and opaque depth writes', async () => {
+    const kernel = await createOwnedHeadlessKernel();
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const errors: string[] = [];
+    const stop = kernel.onDeviceError((msg) => errors.push(msg));
+    try {
+      const quad = makeQuadMesh(0.8, 0.8);
+      renderer.ensureMesh({ key: 'quad', vertices: quad.vertices, indices: quad.indices }).unwrap();
+      renderer.ensureMaterial({ key: 'near', baseColor: [1, 0, 0, 1], unlit: true }).unwrap();
+      renderer.ensureMaterial({ key: 'far', baseColor: [0, 1, 0, 1], unlit: true }).unwrap();
+      const camera = buildCamera([0, 0, 3], [0, 0, 0]);
+      let reference: Uint8Array | undefined;
+      let ticket = 8120;
+      for (const forwardPrepass of [true, 'auto', false, true] as const) {
+        ticket++;
+        renderer
+          .renderFrame({
+            width: 64,
+            height: 64,
+            forwardPrepass,
+            camera: {
+              ...camera,
+              position: [0, 0, 3],
+              clearColor: [0, 0, 0, 1],
+              tonemap: 'none',
+              exposure: 1,
+            },
+            lights: [],
+            objects: [
+              {
+                entityId: 1,
+                meshKey: 'quad',
+                materialKey: 'near',
+                worldMatrix: translationMat(-0.4, 0, 0.3),
+              },
+              {
+                entityId: 2,
+                meshKey: 'quad',
+                materialKey: 'far',
+                worldMatrix: translationMat(0.4, 0, -0.3),
+              },
+            ],
+            readbackTicketId: ticket,
+          })
+          .unwrap();
+        const { pixels } = (await renderer.readbackTicket(ticket)).unwrap();
+        const passes = renderer.inspectGraph()?.passes ?? [];
+        expect(passes.some((p) => p.name === 'standard-scene-surface-data')).toBe(
+          forwardPrepass === true,
+        );
+        expect(
+          passes.find((p) => p.name === 'standard-forward-opaque')?.depthAttachment?.loadOp,
+        ).toBe(forwardPrepass === true ? 'load' : 'clear');
+        expect(pixels[4 * (32 * 64 + 32)]).toBeGreaterThan(220);
+        expect(pixels[4 * (32 * 64 + 50) + 1]).toBeGreaterThan(220);
+        reference ??= Uint8Array.from(pixels);
+        expect(pixels.every((v, i) => v === reference?.[i])).toBe(true);
+      }
+      expect(errors).toEqual([]);
+    } finally {
+      stop();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  }, 60_000);
+
   it('Forward 1x + TAA splits static colorless standard-depth-prepass + moving standard-depth-velocity -> main with 0 mrtGBuffer', async () => {
     const recording = kernelDeviceRecorder();
     const kernel = await createOwnedHeadlessKernel(recording.observer);

@@ -274,6 +274,22 @@ impl WgpuKernelExecutor {
     /// Starts an asynchronous readback of `size` bytes from `buf_id` into a staging buffer,
     /// returning a synthetic ticket id for `poll_read_buffer`.
     pub fn begin_read_buffer(&mut self, buf_id: u32, size: u64) -> Result<u32, NativeKernelError> {
+        let mut ticket_id = 0x8000_0001u32;
+        while self.pending_readbacks.contains_key(&ticket_id) {
+            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
+        }
+        self.begin_read_buffer_with_ticket(ticket_id, buf_id, size)?;
+        Ok(ticket_id)
+    }
+
+    /// Starts an asynchronous readback of `size` bytes from `buf_id` using a caller-allocated
+    /// ticket id so fire-and-forget async thread queuing requires no synchronous round-trip.
+    pub fn begin_read_buffer_with_ticket(
+        &mut self,
+        ticket_id: u32,
+        buf_id: u32,
+        size: u64,
+    ) -> Result<(), NativeKernelError> {
         let src = self
             .buffers
             .get(&buf_id)
@@ -306,19 +322,62 @@ impl WgpuKernelExecutor {
                 *guard = Some(res);
             }
         });
-        let mut ticket_id = 0x8000_0001u32;
-        while self.pending_readbacks.contains_key(&ticket_id) {
-            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
-        }
-        self.pending_readbacks.insert(
+        if let Some(prev) = self.pending_readbacks.insert(
             ticket_id,
             PendingReadback::Buffer {
                 staging,
                 read_len,
                 map_status: status,
             },
-        );
-        Ok(ticket_id)
+        ) {
+            prev.destroy_staging();
+        }
+        Ok(())
+    }
+
+    /// Non-blockingly polls the device once and drains all ready buffer readbacks into a list of
+    /// `(ticket_id, Result<Vec<u8>, String>)` pairs. Zero work when no buffer readbacks are pending.
+    pub fn harvest_completed_buffer_readbacks(&mut self) -> Vec<(u32, Result<Vec<u8>, String>)> {
+        if !self
+            .pending_readbacks
+            .values()
+            .any(|rb| matches!(rb, PendingReadback::Buffer { .. }))
+        {
+            return Vec::new();
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let mut ready: Vec<(u32, Result<(), wgpu::BufferAsyncError>)> = Vec::new();
+        for (&ticket_id, rb) in &self.pending_readbacks {
+            if let PendingReadback::Buffer { map_status, .. } = rb {
+                if let Some(res) = map_status.lock().ok().and_then(|mut guard| guard.take()) {
+                    ready.push((ticket_id, res));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(ready.len());
+        for (ticket_id, map_res) in ready {
+            let Some(PendingReadback::Buffer {
+                staging, read_len, ..
+            }) = self.pending_readbacks.remove(&ticket_id)
+            else {
+                continue;
+            };
+            let bytes_res = map_res
+                .map_err(|e| format!("buffer readback map failed: {e}"))
+                .and_then(|()| {
+                    let slice = staging.slice(..);
+                    let mapped = slice
+                        .get_mapped_range()
+                        .map_err(|e| format!("buffer readback get_mapped_range failed: {e}"))?;
+                    let bytes = mapped[..read_len.min(mapped.len())].to_vec();
+                    drop(mapped);
+                    staging.unmap();
+                    Ok(bytes)
+                });
+            staging.destroy();
+            out.push((ticket_id, bytes_res));
+        }
+        out
     }
 
     /// Polls an asynchronous buffer readback begun with `begin_read_buffer`.

@@ -11,14 +11,24 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
-    "./package.json": "./package.json"
+    "./internal/kernel-wgsl": {
+      "types": "./dist/kernel-wgsl.d.ts",
+      "import": "./dist/kernel-wgsl.mjs"
+    },
+    "./package.json": "./package.json",
+    "./kernel-srp": {
+      "types": "./dist/kernel-srp.d.ts",
+      "import": "./dist/kernel-srp.mjs"
+    }
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
+    "!dist/**/*.map",
+    "src/**/*.wgsl",
     "!src/**/__tests__/**",
+    "!src/**/__generated__/**",
     "README.md",
     "NOTICE",
     "LICENSE"

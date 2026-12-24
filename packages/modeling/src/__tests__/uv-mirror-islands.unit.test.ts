@@ -3,6 +3,7 @@ import { type BakeOptions, bakeMaps } from '../bake';
 import { measureUv } from '../compute/uv-ts';
 import { EDGE_SEAM, EditMesh, FACE_MIRRORED } from '../mesh';
 import { type Model, model, type OpReport } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { mirrorPairs } from './helpers/mirror-pairing';
 
@@ -241,7 +242,7 @@ describe("uv.pack stack: 'mirrored' (BK54)", () => {
 describe('moved or edited copies fall back to unique (BK54)', () => {
   it('a copy moved after mirroring is unpaired, reported, and keeps its own texels without an error', () => {
     const m = halfBody();
-    m.translate(sel.mirrored(), [0.3, 0, 0]);
+    m.transform(sel.mirrored(), [1, 0, 0, 0.3, 0, 1, 0, 0, 0, 0, 1, 0]);
     const plan = m.uv.plan({ mirror: 'mirrored' });
     expect(plan.status).toBe('ok');
     expect(infoOf(plan, 'uv.plan mirror').unpaired).toBe(copyFaces(m).length);
@@ -255,12 +256,13 @@ describe('moved or edited copies fall back to unique (BK54)', () => {
 
   it('an island with one unpaired face is not stacked at all (pack level)', () => {
     const m = halfBody();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const bumped = copyFaces(m)[7] as number;
     for (const v of mesh.faceVertices(bumped)) {
       const p = mesh.position(v);
       if (Math.abs(p[0]) > 1e-6) mesh.setPosition(v, p[0] * 1.1, p[1], p[2]);
     }
+    m.importMesh(mesh).unwrap();
     const plan = m.uv.plan({ mirror: 'mirrored' });
     expect(plan.status).toBe('ok');
     const r = m.uv.pack({ ...PACK, stack: 'mirrored' });
@@ -273,12 +275,14 @@ describe('moved or edited copies fall back to unique (BK54)', () => {
     const m = halfBody();
     const copies = copyFaces(m);
     const bumped = copies.filter((_, i) => i % 40 === 0);
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     const moved = new Set(bumped.flatMap((f) => mesh.faceVertices(f)));
     for (const v of moved) {
       const p = mesh.position(v);
       if (Math.abs(p[0]) > 1e-6) mesh.setPosition(v, p[0] * 1.1, p[1], p[2]);
     }
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     const pairs = mirrorPairs(mesh, mesh.faces(), 1e-5);
     expect(pairs.unpaired.length).toBeGreaterThanOrEqual(bumped.length);
     expect(pairs.partner.size + pairs.unpaired.length).toBe(copies.length);
@@ -289,12 +293,13 @@ describe('moved or edited copies fall back to unique (BK54)', () => {
 describe('partial pairing is reported for what it is (BK54, audit 3)', () => {
   function bumpedBody(): Model {
     const m = halfBody();
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const bumped = copyFaces(m)[7] as number;
     for (const v of mesh.faceVertices(bumped)) {
       const p = mesh.position(v);
       if (Math.abs(p[0]) > 1e-6) mesh.setPosition(v, p[0] * 1.1, p[1], p[2]);
     }
+    m.importMesh(mesh).unwrap();
     return m;
   }
 
@@ -437,9 +442,11 @@ describe('pairing edge cases (BK54, audit 3)', () => {
 
   it('a tag that differs between partners is asymmetric, and the pack names it', () => {
     const m = planned({ mirror: 'mirrored' });
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     const [first] = [...mirrorPairs(mesh, mesh.faces(), 1e-5).partner.keys()] as [number];
     mesh.addTag(first, 3);
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     expect(mirrorPairs(mesh, mesh.faces(), 1e-5).asymmetric).toEqual([first]);
     const w = (m.uv.pack({ ...PACK, stack: 'mirrored' }).diagnostics ?? []).find(
       (d) => d.severity === 'warn',
@@ -452,12 +459,13 @@ describe('pairing edge cases (BK54, audit 3)', () => {
     m.sphere({ radius: 1, widthSegments: 24, heightSegments: 12 });
     m.delete(sel.inBox([0.001, -2, -2], [2, 2, 2], { by: 'centroid' }));
     m.mirror({ axis: 'x', weldDistance: 1e-6 });
-    const mesh = m.editMesh;
+    const mesh = m.readSnapshot().clone();
     const moved = new Set(copyFaces(m).flatMap((f) => mesh.faceVertices(f)));
     for (const v of moved) {
       const p = mesh.position(v);
       if (Math.abs(p[0]) > 1e-6) mesh.setPosition(v, p[0] + 3e-4, p[1], p[2]);
     }
+    m.importMesh(mesh).unwrap();
     expect(m.uv.plan({ mirror: 'mirrored' }).status).toBe('ok');
     const r = m.uv.pack({ ...PACK, stack: 'mirrored' });
     expect(packMetrics(r).mirrored).toBeGreaterThan(0);
@@ -499,7 +507,7 @@ describe('stack-conflict cross-check (BK54, V5)', () => {
   function plates(): Model {
     const m = model();
     m.plane({ width: P, height: P, widthSegments: 4, heightSegments: 4 });
-    m.translate(sel.all(), [-P / 2, 0, 0]);
+    m.transform(sel.all(), [1, 0, 0, -P / 2, 0, 1, 0, 0, 0, 0, 1, 0]);
     m.mirror({ axis: 'x', weldDistance: 1e-6 });
     const plan = m.uv.plan({ mirror: 'mirrored' });
     expect(plan.status).toBe('ok');
@@ -516,8 +524,8 @@ describe('stack-conflict cross-check (BK54, V5)', () => {
     ] as const) {
       const plane = model();
       plane.plane({ width: 0.95 * P, height: 0.95 * P, widthSegments: 2, heightSegments: 2 });
-      if (angle !== 0) plane.rotate(sel.all(), 'y', angle);
-      plane.translate(sel.all(), [cx, 0, 0.005]);
+      if (angle !== 0) plane.transform(sel.all(), rotateMatrix('y', angle));
+      plane.transform(sel.all(), [1, 0, 0, cx, 0, 1, 0, 0, 0, 0, 1, 0.005]);
       m.append(plane);
     }
     return m;

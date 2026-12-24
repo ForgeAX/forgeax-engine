@@ -26,7 +26,6 @@ export interface QuerySetErrorReceipt {
 export interface QuerySetReplayFixtureEvidence {
   readonly runner: QuerySetFixtureRunner;
   readonly status: 'available' | 'unavailable' | 'failed';
-  readonly tapeFormatVersion: number | null;
   readonly querySetHandleId: string | null;
   readonly resolveDestinationHandleId: string | null;
   readonly resolveDestinationOffset: number | null;
@@ -455,7 +454,6 @@ export async function runQuerySetReplayFixture(
     return {
       runner: host.runner,
       status: 'available',
-      tapeFormatVersion: tape.header.formatVersion,
       querySetHandleId: eventHandle(tape, 'createQuerySet', 'handleId'),
       resolveDestinationHandleId: eventHandle(tape, 'resolveQuerySet', 'destinationHandleId'),
       resolveDestinationOffset: eventNumber(tape, 'resolveQuerySet', 'destinationOffset'),
@@ -473,7 +471,6 @@ export async function runQuerySetReplayFixture(
     return {
       runner: host.runner,
       status: 'unavailable',
-      tapeFormatVersion: null,
       querySetHandleId: null,
       resolveDestinationHandleId: null,
       resolveDestinationOffset: null,

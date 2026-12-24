@@ -91,7 +91,7 @@ fn uvDensity(a: vec2f, b: vec2f, c: vec2f, e: vec3f, f: vec3f) -> f32 {
 }
 fn interpolateVertex(a: AttributeVertex, b: AttributeVertex, c: AttributeVertex, w: vec3f) -> AttributeVertex {
   return AttributeVertex(a.objectPosition*w.x+b.objectPosition*w.y+c.objectPosition*w.z,
-    clamp(a.color+(b.color-a.color)*w.y+(c.color-a.color)*w.z,vec4f(0),vec4f(1)), a.uvA*w.x+b.uvA*w.y+c.uvA*w.z,
+    saturate(a.color+(b.color-a.color)*w.y+(c.color-a.color)*w.z), a.uvA*w.x+b.uvA*w.y+c.uvA*w.z,
     a.uvB*w.x+b.uvB*w.y+c.uvB*w.z, a.uvC*w.x+b.uvC*w.y+c.uvC*w.z,
     a.uvD*w.x+b.uvD*w.y+c.uvD*w.z, a.normal*w.x+b.normal*w.y+c.normal*w.z,
     a.tangent*w.x+b.tangent*w.y+c.tangent*w.z);

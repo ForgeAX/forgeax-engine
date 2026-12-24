@@ -1,3 +1,13 @@
+import {
+  CULL_FLAG_INCLUDE_SHADOW_ONLY,
+  type CullId,
+  commitScenePublication,
+  KERNEL_CLUSTER_HEADER_WORDS,
+  type KernelCullParams,
+  type KernelCullSummary,
+  runStandardFrameCulls,
+  type TextureId,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
 import {
   PIPELINED_CULL_RECORD_BYTES,
@@ -8,8 +18,9 @@ import {
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
 } from '../desktop/index.js';
-import { kernelErr } from '../errors.js';
+import { kernelErr, ok } from '../errors.js';
 import { KernelTransformSlab, SceneDeltaWriter } from '../index.js';
+import { KernelScenePublication, OP_SET_CLUSTER_DATA } from '../scene-delta.js';
 
 function makeCamera() {
   return {
@@ -18,9 +29,252 @@ function makeCamera() {
   };
 }
 
+it('keeps shadow invalidation with its rejected delta until acceptance', () => {
+  const publication = new KernelScenePublication();
+  const writer = new SceneDeltaWriter();
+  const reject = kernelErr<number>('kernel-budget-exceeded', 'commit', 'admitted', 'retry');
+  const commitSceneDelta = vi
+    .fn((_writer: SceneDeltaWriter) => ok(1))
+    .mockReturnValueOnce(reject)
+    .mockReturnValueOnce(reject);
+  const kernel = { commitSceneDelta };
+  publication.begin(writer);
+  writer.setClusterData(Uint32Array.of(4, 5, 6));
+  const bytes = writer.finish().slice();
+  expect(commitScenePublication(publication, kernel, writer, true).ok).toBe(false);
+  writer.reset(5, 555, 0, 1);
+  expect(publication.retry(kernel)?.ok).toBe(false);
+  expect(publication.revision).toBe(0);
+  expect(publication.shadowRevision).toBe(0);
+  expect(publication.retry(kernel)?.ok).toBe(true);
+  expect(commitSceneDelta.mock.calls[2]?.[0].finish()).toEqual(bytes);
+  expect(publication.retry(kernel)).toBeUndefined();
+  expect(publication.shadowRevision).toBe(1);
+  publication.begin(writer);
+  publication.reject(writer, false);
+  expect(publication.retry(kernel)?.ok).toBe(true);
+  expect(publication.revision).toBe(2);
+  expect(publication.shadowRevision).toBe(1);
+  publication.clear();
+  expect(publication.shadowRevision).toBe(0);
+});
+
+it('issues identical shadow, reflection and main culls while using each target’s own IDs', () => {
+  const main = { ...makeCamera(), cullMask: 8 };
+  const reflected = { ...makeCamera(), cullMask: 4 };
+  const args = [
+    true,
+    2,
+    [main.viewProj, reflected.viewProj],
+    [main.position, reflected.position],
+    new Uint32Array([1, 2]),
+    main,
+    [
+      {
+        width: 8,
+        height: 8,
+        outputTextureId: 1 as TextureId,
+        outputFormat: 'rgba8unorm',
+        camera: reflected,
+      },
+    ],
+  ] as const;
+  const packed: KernelCullParams[] = [];
+  expect(runStandardFrameCulls(packed, true, ...args).unwrap()).toEqual({
+    shadowCullIds: [1, 2],
+    planarCullIds: [3],
+    mainCullId: 4,
+  });
+  expect(packed.map((p) => [p.layerMask, p.flags])).toEqual([
+    [1, CULL_FLAG_INCLUDE_SHADOW_ONLY],
+    [2, CULL_FLAG_INCLUDE_SHADOW_ONLY],
+    [4, 0],
+    [8, 0],
+  ]);
+  const immediate: KernelCullParams[] = [];
+  const target = {
+    cull(params: KernelCullParams) {
+      const id = immediate.push(params) + 10;
+      return ok({ cullId: id as CullId } as KernelCullSummary);
+    },
+  };
+  expect(runStandardFrameCulls(target, true, ...args).unwrap()).toEqual({
+    shadowCullIds: [11, 12],
+    planarCullIds: [13],
+    mainCullId: 14,
+  });
+  expect(immediate).toEqual(packed);
+  const rejected = kernelErr<KernelCullSummary>(
+    'kernel-backend-runtime-error',
+    'cull',
+    'active frame',
+    'failed',
+  );
+  const cull = vi.fn(target.cull).mockReturnValueOnce(rejected);
+  expect(runStandardFrameCulls({ cull }, true, ...args)).toBe(rejected);
+  expect(cull).toHaveBeenCalledOnce();
+  runStandardFrameCulls({ cull }, false, ...args).unwrap();
+  expect(cull).toHaveBeenCalledOnce();
+});
+
 describe.skipIf(!isNativeRenderKernelAvailable())(
   'external scene async pipelined frame submission',
   () => {
+    it('keeps snapshot and incremental readbacks on the receipt path', async () => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const { renderer, kernel } = session;
+      const submit = vi.spyOn(kernel, 'submitFrame');
+      const asyncSubmit = vi.spyOn(kernel, 'submitPipelinedFrameAsync');
+      try {
+        const view = { width: 12, height: 12, camera: makeCamera(), lights: [] };
+        const frame = renderer
+          .submitFrameAsync({ ...view, objects: [], readbackTicketId: 51 })
+          .unwrap();
+        const next = renderer
+          .submitIncrementalFrameAsync({ ...view, readbackTicketId: 52 })
+          .unwrap();
+        expect(next).toBe(frame + 1);
+        expect(asyncSubmit).not.toHaveBeenCalled();
+        expect(submit).toHaveBeenCalledTimes(2);
+        for (const ticket of [51, 52]) {
+          expect(
+            (await renderer.readbackTicket(ticket)).unwrap().pixels.byteLength,
+          ).toBeGreaterThan(0);
+        }
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it('distinguishes a queued external frame from an immediate receipt on fallback', () => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const { renderer, kernel } = session;
+      const view = {
+        width: 12,
+        height: 12,
+        camera: makeCamera(),
+        lights: [],
+        hasTransparent: false,
+      };
+      try {
+        const queued = renderer.submitExternalSceneFrameAsync(view).unwrap();
+        expect(queued).toMatchObject({ queued: true });
+        const done = vi.fn();
+        const discard = vi.fn();
+        renderer
+          .registerFeature({
+            name: 'receipt-consumer',
+            stage: 'before-present',
+            install: () => ok(undefined),
+            onFrameSubmitted: done,
+            onFrameDiscarded: discard,
+          })
+          .unwrap();
+        const sync = vi.spyOn(kernel, 'submitFrame');
+        const immediate = renderer.submitExternalSceneFrameAsync(view).unwrap();
+        expect(sync).toHaveBeenCalledOnce();
+        expect(immediate).not.toMatchObject({ queued: true });
+        expect(done).toHaveBeenCalledOnce();
+        sync.mockReturnValueOnce(
+          kernelErr('kernel-backend-runtime-error', 'submitFrame', 'ready', 'rejected'),
+        );
+        expect(renderer.submitExternalSceneFrameAsync(view).ok).toBe(false);
+        expect(done).toHaveBeenCalledOnce();
+        expect(discard).toHaveBeenCalledOnce();
+        sync.mockReturnValueOnce(ok({ ...immediate, status: 'failed' }));
+        expect(renderer.submitExternalSceneFrameAsync(view).ok).toBe(false);
+        expect(done).toHaveBeenCalledOnce();
+        expect(discard).toHaveBeenCalledTimes(2);
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it('includes the same view light table in snapshot and incremental packets', () => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const { renderer, kernel } = session;
+      try {
+        const submit = vi.spyOn(kernel, 'submitPipelinedFrameAsync');
+        const view = { width: 12, height: 12, camera: makeCamera(), lights: [] };
+        const light = {
+          id: 1,
+          kind: 'directional' as const,
+          direction: [0, -1, 0] as const,
+          color: [1, 1, 1] as const,
+          intensity: 2,
+        };
+        renderer.submitFrameAsync({ ...view, objects: [], lights: [light] }).unwrap();
+        const packet = () => {
+          const bytes = submit.mock.calls.at(-1)?.[1]?.delta?.finish();
+          if (!bytes) throw new Error('Missing scene packet');
+          return new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+        };
+        const checkTable = (count: number) => {
+          const words = KERNEL_CLUSTER_HEADER_WORDS + count;
+          const command = packet().slice(-2 - words);
+          expect(command[0]).toBe(OP_SET_CLUSTER_DATA);
+          expect(command[1]).toBe(words);
+          expect(command[2 + 10]).toBe(count);
+        };
+        checkTable(1);
+        renderer.submitIncrementalFrameAsync({ ...view, lights: [] }).unwrap();
+        checkTable(0);
+        renderer.submitIncrementalFrameAsync({ ...view, lights: [] }).unwrap();
+        expect(submit.mock.calls.at(-1)?.[1]?.delta).toBeUndefined();
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it('settles display history only on a real reply and keeps readbacks synchronous', async () => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const { renderer, kernel } = session;
+      const submitted = vi.fn();
+      const discarded = vi.fn();
+      const poll = vi.fn((wait: boolean) =>
+        wait
+          ? kernelErr('kernel-backend-runtime-error', 'finishFrame', 'ready', 'plan rejected')
+          : undefined,
+      );
+      const enqueue = vi.fn(() => ok({ finish: poll }));
+      Object.defineProperty(kernel, 'enqueueFrame', { value: enqueue, configurable: true });
+      try {
+        renderer
+          .registerFeature({
+            name: 'display-receipt-observer',
+            stage: 'before-present',
+            install: () => ok(undefined),
+            onFrameSubmitted: submitted,
+            onFrameDiscarded: discarded,
+          })
+          .unwrap();
+        const input = { width: 16, height: 16, camera: makeCamera() };
+        const frame = renderer.renderCompositeFrame(input, true).unwrap();
+        if (!('finish' in frame)) throw new Error('Display frame was not queued');
+        expect(frame.finish(false)).toBeUndefined();
+        expect(discarded).not.toHaveBeenCalled();
+        expect(submitted).not.toHaveBeenCalled();
+        expect(frame.finish(true)?.ok).toBe(false);
+        expect(frame.finish(true)?.ok).toBe(false);
+        expect(poll).toHaveBeenCalledTimes(2);
+        expect(discarded).toHaveBeenCalledTimes(1);
+        expect(submitted).not.toHaveBeenCalled();
+
+        const readback = renderer
+          .renderCompositeFrame({ ...input, readbackTicketId: 507 }, true)
+          .unwrap();
+        expect('finish' in readback).toBe(false);
+        expect((await renderer.readbackTicket(507)).unwrap().pixels.byteLength).toBeGreaterThan(0);
+        expect(submitted).toHaveBeenCalledTimes(1);
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(renderer.renderCompositeFrame(input).unwrap().frameId).toBeGreaterThan(0);
+        expect(submitted).toHaveBeenCalledTimes(2);
+        expect(enqueue).toHaveBeenCalledTimes(1);
+      } finally {
+        session.dispose();
+      }
+    });
+
     it('coalesces deferred partition SceneDelta + culls into submitPipelinedFrameAsync without blocking RPCs', () => {
       const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
       const { renderer, kernel } = session;
@@ -65,6 +319,27 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         expect(res.unwrap().status).toBe('ready');
         expect(renderer.stats().sceneRevision).toBe(1);
         expect(renderer.stats().framesSubmitted).toBe(1);
+        const delta = asyncSubmitSpy.mock.calls[0]?.[1]?.delta?.finish();
+        if (!delta) throw new Error('missing view delta');
+        const tail = new Uint32Array(
+          delta.buffer,
+          delta.byteOffset + delta.byteLength - 19 * 4,
+          19,
+        );
+        expect([...tail.slice(0, 2)]).toEqual([OP_SET_CLUSTER_DATA, 17]);
+        expect(tail[2 + 10]).toBe(1);
+        expect(tail[2 + 16]).toBe(0);
+        renderer
+          .submitExternalSceneFrameAsync({
+            width: 16,
+            height: 16,
+            camera: cam,
+            lights: [light],
+            hasTransparent: false,
+          })
+          .unwrap();
+        expect(asyncSubmitSpy.mock.calls[1]?.[1]?.delta).toBeUndefined();
+        expect(syncCommitSpy).not.toHaveBeenCalled();
       } finally {
         session.dispose();
       }

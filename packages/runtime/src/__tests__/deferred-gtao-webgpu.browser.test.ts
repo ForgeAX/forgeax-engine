@@ -1,6 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
-import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/construct-renderer';
+import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/host-contract';
 import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';

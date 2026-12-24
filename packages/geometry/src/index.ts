@@ -11,7 +11,6 @@
 // uv (2 floats), expanded to the 12-float runtime layout (adds tangent vec4)
 // by the primitive finalizer / PROCEDURAL_FLOATS_PER_VERTEX.
 
-export type { VertexAttributePackDetail } from '@forgeax/engine-types';
 export { decodeMeshBinary, normalizeMeshPayload } from './assets/mesh-binary';
 export { meshAssetContribution, meshAssetDecoder } from './assets/mesh-decoder';
 export * from './assets/primitive-mesh';
@@ -39,15 +38,11 @@ export {
   createDeformationEvaluator,
   type DeformationEvaluator,
 } from './deformation-evaluate';
-export * from './dim2';
 export type {
   DistanceFieldError,
-  DistanceFieldPolicy,
-  FieldBounds,
   FieldVec3,
   GeometricDistanceField,
   MeshDistanceField,
-  MeshDistanceFieldSurface,
 } from './distance-field';
 export {
   buildMeshDistanceField,
@@ -68,17 +63,13 @@ export { type BakeFleshOptions, bakeFlesh, fleshAssetContribution } from './fles
 export { isFiniteAabb, withMeshAabb } from './mesh-aabb.js';
 export * from './mesh-builder';
 export * from './mesh-card-artifact';
-export {
-  buildMeshCardLayout,
-  type MeshCardLayout,
-  type MeshCardProjection,
-  meshCardSidednessDigest,
-} from './mesh-card-layout';
+export { buildMeshCardLayout, meshCardSidednessDigest } from './mesh-card-layout';
 export { buildMeshCollision, validateMeshCollisionAttachment } from './mesh-collision';
 export { type MeshBinEncodeError, packMeshBin, prepareMeshData } from './mesh-data.js';
 export * from './mesh-distance-field-product';
 export * from './mesh-draw-description';
 export * from './mesh-material-slots';
+export { validateMeshPayload } from './mesh-payload-validate';
 export type { ReadonlyMeshAttributeWindow } from './mesh-storage';
 export {
   copyMeshAttribute,
@@ -101,9 +92,7 @@ export { createProfileSweepGeometry, type ProfileSweepOptions } from './profile-
 export { createSphereGeometry } from './sphere';
 export { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 export { decodeTangentFrame32, encodeTangentFrame32 } from './tangent-frame32';
-export * from './teapot';
 export { createTerrainGrids } from './terrain-grid.js';
-export { decodeTileBits, encodeTileBits, tilesetContribution } from './tileset-decoder';
 export {
   buildMeshAttributeMapForUvSets,
   captureVertexLayoutProjection,
@@ -132,4 +121,3 @@ export {
   visitVertexUvAliases,
 } from './vertex-attribute-layout';
 export { type WithVertexColorsOptions, withVertexColor, withVertexColors } from './vertex-color';
-export * from './visibility-distance-field';

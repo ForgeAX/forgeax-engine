@@ -29,8 +29,8 @@ function manyLabels(which: 'zA' | 'zB', finish: 'translate' | 'assign') {
       .evaluate(mesh)
       .filter((f) => mesh.labelNames[mesh.fLabel[f] as number] !== drop),
   );
-  if (finish === 'translate') m.translate(subset, [0, 1, 0]);
-  else m.assign(subset, 'paint');
+  if (finish === 'translate') m.transform(subset, [1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0]);
+  else m.attributes(subset, { material: 'paint' });
   return m;
 }
 
@@ -83,7 +83,7 @@ describe('regen', () => {
       const m = model();
       m.box({ size: [1, 1, 1], label: 'cube' });
       const vs = new Selector('vert', 'vertId', (mesh) => [mesh.vertices()[k] as number]);
-      m.translate(vs.one(), [0, 0.3, 0]);
+      m.transform(vs.one(), [1, 0, 0, 0, 0, 1, 0, 0.3, 0, 0, 1, 0]);
       return m;
     };
     expect(job(0).journal[1]?.selectors?.[0]?.provenance).toEqual(['cube/face:3']);
@@ -121,7 +121,7 @@ describe('regen', () => {
       const m = model();
       m.box({ size: [1, 1, 1], label: 'cube' });
       m.bevel(sel.edges.all(), { width: 0.05, segments: seg, label: 'round' });
-      m.assign(sel.createdBy('round'), 'polished');
+      m.attributes(sel.createdBy('round'), { material: 'polished' });
       return m;
     };
     expect(reasons(regen(job, [2, 3]))).toEqual(['3/1/selector-count']);

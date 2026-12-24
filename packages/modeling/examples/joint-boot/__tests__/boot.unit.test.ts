@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import { EDGE_SHARP, type Model, type OpReport, sel } from '@forgeax/engine-modeling';
+import { EDGE_SHARP } from '@forgeax/engine-modeling/recipes';
+import { type Model, type OpReport, sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';
 import { BOOT_DEFAULTS, type BootParameters, buildBoot, KNEE } from '../boot';

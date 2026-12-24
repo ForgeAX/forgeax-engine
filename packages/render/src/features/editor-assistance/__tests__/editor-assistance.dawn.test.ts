@@ -2,16 +2,16 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
+import { Materials } from '@forgeax/engine-render-kernel';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import { Camera, MeshFilter, MeshRenderer } from '../../../components';
-import { Outline } from '../../../components/outline';
+import { Camera } from '../../../components/camera';
+import { MeshFilter, MeshRenderer } from '../../../components/index';
 import { createOwnedHeadlessKernelWithDevice } from '../../../kernel/__tests__/owned-kernel.fixture';
 import { KernelRenderHost } from '../../../kernel/kernel-render-host';
-import { Materials } from '../../../materials';
 import { editorAssistance } from '../state';
 
-it.each([0, 2])('renders detached helpers, same-frame depth and independent outlines with AA=%s', {
+it.each([0, 2])('renders detached helpers, same-frame depth and selection hits with AA=%s', {
   timeout: 120_000,
 }, async (antialias) => {
   const gpuErrors: string[] = [];
@@ -54,7 +54,6 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
             clearColor: [0, 0, 0, 1],
           },
         },
-        { component: Outline, data: { entities: [cube], visibleColor: [0, 0, 1], width: 2 } },
       )
       .unwrap();
     propagateTransforms(world);
@@ -118,14 +117,12 @@ it.each([0, 2])('renders detached helpers, same-frame depth and independent outl
     const submitted = host.getLastEditorAssistance();
     expect(submitted?.sourceIdentity).toBe(world.identity);
     expect(submitted?.views[0]?.hits.length).toBeGreaterThan(0);
-    expect(Array.from(world.get(camera, Outline).unwrap().visibleColor)).toEqual([0, 0, 1]);
 
     for (let frame = 0; frame < 60; frame++) draw();
 
     assistance.clear();
     expect(await redPixels()).toBe(0);
     expect(host.getLastEditorAssistance()).toBeUndefined();
-    expect(Array.from(world.get(camera, Outline).unwrap().visibleColor)).toEqual([0, 0, 1]);
     expect([...world.query({ with: [Transform] }).unwrap()]).toHaveLength(2);
     expect(gpuErrors).toEqual([]);
   } finally {

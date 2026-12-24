@@ -1,4 +1,5 @@
 import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { arrayGeometry } from '@forgeax/engine-modeling/recipes';
 
 /** Selector-synthesis subjects with ranged parameters, built only from kernel operators. */
 export interface BracketParameters {
@@ -78,8 +79,11 @@ export function buildRim(p: RimParameters = RIM_DEFAULTS): Model {
   });
   const windows = model();
   windows.box({ size: [0.03, 0.04, r * 0.4], center: [0, 0, r * 0.6], label: 'window' });
-  windows.array(sel.all(), { radial: { count: p.spokes, axis: 'y' }, label: 'window-array' });
-  disc.difference(windows, { label: 'windows', tag: 'windows' });
+  arrayGeometry(windows, sel.all(), {
+    radial: { count: p.spokes, axis: 'y' },
+    label: 'window-array',
+  });
+  disc.boolean('difference', windows, { label: 'windows', tag: 'windows' });
   const seats = model();
   seats.cylinder({
     radiusTop: 0.0115,
@@ -89,7 +93,7 @@ export function buildRim(p: RimParameters = RIM_DEFAULTS): Model {
     center: [0, 0.01, PCD / 2],
     label: 'seat',
   });
-  seats.array(sel.all(), { radial: { count: 5, axis: 'y' }, label: 'seat-array' });
+  arrayGeometry(seats, sel.all(), { radial: { count: 5, axis: 'y' }, label: 'seat-array' });
   const lugs = model();
   lugs.cylinder({
     radiusTop: 0.0072,
@@ -99,9 +103,9 @@ export function buildRim(p: RimParameters = RIM_DEFAULTS): Model {
     center: [0, 0, PCD / 2],
     label: 'bit',
   });
-  lugs.array(sel.all(), { radial: { count: 5, axis: 'y' }, label: 'lug-array' });
-  disc.difference(seats, { label: 'lug-seats', tag: 'hub' });
-  disc.difference(lugs, { label: 'lugs', tag: 'hub' });
+  arrayGeometry(lugs, sel.all(), { radial: { count: 5, axis: 'y' }, label: 'lug-array' });
+  disc.boolean('difference', seats, { label: 'lug-seats', tag: 'hub' });
+  disc.boolean('difference', lugs, { label: 'lugs', tag: 'hub' });
   disc.uv.project({ mode: 'box', scale: 0.1 });
   return disc;
 }

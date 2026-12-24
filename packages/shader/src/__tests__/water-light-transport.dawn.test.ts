@@ -250,8 +250,8 @@ ${sampling}
       { label: 'clear source', value: [0, 0, 1, 0, 0.125, 0.25] },
       { label: 'complete submerged footprint', value: [1, 0.5, 0, 0.265, 0.75, 0.375] },
       { label: 'opaque hit in front of the projected water', value: original },
-      { label: 'mixed clear and opaque taps', value: original },
-      { label: 'viewport edge', value: original },
+      { label: 'mixed clear and opaque taps', value: [0, 1, 0, 0.2, 0.375, 0.275] },
+      { label: 'viewport edge 0.55px guard band', value: [1, 0.95, 0, 0.2695, 0.8625, 0.275] },
       { label: 'zero offset', value: original },
     ];
     for (const [index, sample] of samples.entries()) {

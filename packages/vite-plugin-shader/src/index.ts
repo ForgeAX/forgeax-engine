@@ -245,8 +245,6 @@ export async function buildEngineShaderTemplateManifest(
     [engine.tonemap, 'tonemap'],
     [engine.motionBlur, 'motionBlur'],
     [engine.taaResolve, 'taaResolve'],
-    [engine.spriteLit, 'spriteLit'],
-    [engine.sprite, 'sprite'],
     [engine.iblEquirectToCube, 'iblEquirect'],
     [engine.iblPrefilter, 'iblPrefilter'],
     [engine.iblBrdfLut, 'iblBrdfLut'],
@@ -279,7 +277,6 @@ export async function buildEngineShaderTemplateManifest(
               return [field.slice(0, separator), field.slice(separator + 1) === 'true'];
             }),
           );
-    if (axes.includes('PER_INSTANCE_REGION')) selection.PER_INSTANCE_REGION = false;
     const template: ShaderProgramTemplate = {
       schemaVersion: 'shader-program-template/1',
       compilerProfile: MATERIAL_WGSL_PROFILE,
@@ -1106,7 +1103,6 @@ async function compileUserMaterialVariants(
     const definesKey = defines === undefined ? '' : buildVariantKey(defines);
     const effectiveDefines = {
       STORAGE_BUFFER_AVAILABLE: true,
-      PER_INSTANCE_REGION: false,
       TERRAIN_GEOMETRY_AVAILABLE: false,
       ...(defines ?? {}),
       ...(defines?.POINT_SHADOW_AVAILABLE === true ? { POINT_SHADOW_AVAILABLE: true } : {}),
@@ -1213,7 +1209,6 @@ function projectAuthoredCatalog(
 
 const STOCK_VARIANT_BASE: Readonly<Record<string, string>> = {
   'default-standard-pbr-skin.wgsl': 'default-standard-pbr.wgsl',
-  'sprite-lit.wgsl': 'sprite.wgsl',
 };
 
 async function readAuthoredMaterialSource(
@@ -2147,12 +2142,8 @@ function createPluginEngineVariantJobs(
   });
 }
 
-function engineCanonicalVariantKey(standalone: boolean, variantAxes: readonly string[]): string {
-  return standalone && variantAxes.includes('PER_INSTANCE_REGION')
-    ? buildVariantKey(
-        Object.fromEntries(variantAxes.map((axis) => [axis, axis !== 'PER_INSTANCE_REGION'])),
-      )
-    : buildEntryVariantKey(variantAxes);
+function engineCanonicalVariantKey(_standalone: boolean, variantAxes: readonly string[]): string {
+  return buildEntryVariantKey(variantAxes);
 }
 
 function sharedEngineManifestPath(

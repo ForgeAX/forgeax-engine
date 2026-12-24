@@ -94,7 +94,7 @@ export function planDawnShards(
   files: TestSpecification[],
   root: string,
   ordinaryWorkers: DawnOrdinaryWorkers = 1,
-  shardCount: 2 | 4 = 4,
+  shardCount: number = DAWN_GATE_SHARDS.length,
 ): TestSpecification[][] {
   const byPath = new Map(
     files.map((file) => [relative(root, file.moduleId).replaceAll('\\', '/'), file]),
@@ -122,7 +122,7 @@ function planDawnFileOwners(
   files: TestSpecification[],
   root: string,
   ordinaryWorkers: DawnOrdinaryWorkers = 1,
-  shardCount: 2 | 4 = 4,
+  shardCount: number = DAWN_GATE_SHARDS.length,
 ): TestSpecification[][] {
   if (ordinaryWorkers !== 1 && ordinaryWorkers !== 2)
     throw new Error('Dawn planning requires exactly one or two ordinary workers');
@@ -261,7 +261,7 @@ function resolveDawnShardLane(shard: { index: number; count: number }) {
       : dawnGateShards().findIndex((owners) => owners.includes(owner));
   if (lane < 0 || lane >= shard.count)
     throw new Error(`Dawn ordinary owner has no native lane: ${owner}`);
-  return { owner, lane, shardCount: (shard.count === 2 ? 2 : 4) as 2 | 4 };
+  return { owner, lane, shardCount: shard.count === 2 ? 2 : DAWN_GATE_SHARDS.length };
 }
 
 function resolveDawnOrdinaryWorkers(

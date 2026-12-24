@@ -1,9 +1,10 @@
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import { ChangedShadowBoundsTracker } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { TextureId } from '../handles.js';
-import { ChangedShadowBoundsTracker } from '../pipeline/shadow-cache.js';
 import {
   createKernelStandardPipeline,
   type KernelStandardGraphTopology,
@@ -12,7 +13,6 @@ import {
   StandardRendererPasses,
   type StandardRendererPassHost,
 } from '../pipeline/standard-renderer-passes.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 function makeUiOverlayFeature(): KernelRenderFeature<KernelStandardPipelineFrame> {
   return {
@@ -188,6 +188,7 @@ describe('1-Pass Forward LDR direct-to-swapchain graph', () => {
       rg16floatRenderable: false,
       shadowMapSize: 1024,
       internalShadowCastersRevision: 1,
+      capturePendingVirtualShadowBounds: () => {},
       staticShadowBudgetBytes: 0,
       objects: {
         staticShadowCasters: 0,

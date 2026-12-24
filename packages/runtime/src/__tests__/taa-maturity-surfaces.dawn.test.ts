@@ -1,6 +1,6 @@
 import { it } from 'vitest';
 import { ALPHA_HASH_SIZE, verifyAlphaHash } from './alpha-hash.fixture';
-import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
+import { createGpuRendererFixture } from './post-process-gpu-fixture';
 import { json, save } from './taa-maturity.fixture';
 
 it
@@ -13,7 +13,7 @@ it
   'retains alpha-hash coverage and rejects faded geometry ($kind, $scale)',
   { timeout: 120_000, retry: 0 },
   async ({ scale, kind }) => {
-    const fixture = await createBarrelRendererFixture({
+    const fixture = await createGpuRendererFixture({
       width: ALPHA_HASH_SIZE,
       height: ALPHA_HASH_SIZE,
     });

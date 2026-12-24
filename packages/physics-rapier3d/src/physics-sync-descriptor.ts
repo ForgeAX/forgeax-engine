@@ -21,6 +21,8 @@ import {
   snapshotCollider,
 } from '@forgeax/engine-physics';
 import {
+  type CharacterUpVector,
+  DEFAULT_CHARACTER_UP,
   PHYSICS_DT_MAX,
   type PhysicsRigidBodyConfig,
   STATIC_RIGID_BODY_DEFAULTS,
@@ -524,4 +526,67 @@ export function characterMovementDeltaTime(
       'Supply producer deltaTime in seconds for live movement; omit it for frozen movement.',
     );
   return mode === 'frozen' ? 0 : deltaTime;
+}
+
+/** Validate and normalize optional per-call local up direction before any mutation. */
+export function characterMovementUp(options: MoveAndSlideOptions | undefined): CharacterUpVector {
+  const up = options?.up;
+  if (up === undefined) return DEFAULT_CHARACTER_UP;
+  if (
+    (!Array.isArray(up) && !(ArrayBuffer.isView(up) && !(up instanceof DataView))) ||
+    up.length !== 3
+  )
+    invalidOption(
+      'up',
+      up,
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  const x = up[0];
+  const y = up[1];
+  const z = up[2];
+  if (
+    typeof x !== 'number' ||
+    typeof y !== 'number' ||
+    typeof z !== 'number' ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(z)
+  )
+    invalidOption(
+      'up',
+      [x, y, z],
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  const length = Math.hypot(x, y, z);
+  if (!Number.isFinite(length) || length <= 1e-6)
+    invalidOption(
+      'up',
+      [x, y, z],
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  const nx = x / length;
+  const ny = y / length;
+  const nz = z / length;
+  if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz))
+    invalidOption(
+      'up',
+      [x, y, z],
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  return { x: nx, y: ny, z: nz };
+}
+
+/** Validate all per-call 3D character movement options before native preparation or mutation. */
+export function characterMovementOptions(options: MoveAndSlideOptions | undefined): {
+  readonly deltaTime: number | undefined;
+  readonly up: CharacterUpVector;
+} {
+  return {
+    deltaTime: characterMovementDeltaTime(options),
+    up: characterMovementUp(options),
+  };
 }

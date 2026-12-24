@@ -1,109 +1,118 @@
-export * from './async-dynamic-geometry';
-export { CameraView, type CameraViewData } from './components/camera-view';
-export * from './components/outline';
-export {
-  StereoCamera,
-  type StereoCameraData,
-  type StereoCameraInvalidField,
-  type StereoEye,
-  type StereoLayout,
-  StereoLayoutValue,
-  stereoLayoutFromU32,
-} from './components/stereo-camera';
-export * from './components/volumetric-cloud-layer';
-export {
-  CameraViewInvalidError,
-  OutlineInvalidParameterError,
-  StereoCameraInvalidError,
-} from './errors/render';
-export { SceneSdfUnavailableError, type SceneSdfUnavailableReason } from './errors/scene-sdf';
-export type { RenderFeatureSceneSdfDescriptor } from './features/plan';
-export type {
-  GeometryCommandObservation,
-  GeometryGBufferProgram,
-  GeometryObservation,
-  GeometrySourceIdentity,
-  GeometryViewObservation,
-} from './geometry-observation';
 export type {
   CameraViewInspection,
-  LodOcclusionReceiptCompleteViewObservation,
-  LodOcclusionReceiptObservation,
-  LodOcclusionReceiptUnavailableReason,
-  LodOcclusionReceiptViewObservation,
-  LodOcclusionReceiptViewState,
-} from './inspection-types';
-
-// @forgeax/engine-render — AI-facing render vocabulary.
-//
-// The root is deliberately small: ECS render components, grouped closed
-// values, immutable frame facts, the renderer lifecycle/receipt contract, and
-// the declarative RenderFeature plan. Graph builders, prepared GPU state, pipeline
-// implementations, builtin feature factories, and diagnostic class names are
-// owner-local implementation details.
-
-export { BARREL_DISTORTION_WGSL_COORDINATE } from '@forgeax/engine-shader';
-export {
-  ClippingContractError,
-  type ClippingOptions,
-  type ClippingPlane,
-  MAX_CLIPPING_PLANES,
-  normalizeClippingPlanes,
-  withClipping,
-} from '@forgeax/engine-types';
-export { validateRenderProfile } from './assembly/renderer-profile.js';
-export * from './assets/asset-decoders.js';
-export * from './bake-data.js';
-export {
-  attachBarrelDistortionCameraFrame,
-  type BarrelDistortionCameraFrame,
-  type BarrelDistortionMapping,
-  createBarrelDistortionMapping,
-  type DisplayPoint,
-  freezeBarrelDistortionMapping,
-  mapDisplayToScene,
-  mapDisplayUvToSceneUv,
-  mapSceneToDisplay,
-  mapSceneUvToDisplayUv,
-} from './barrel-distortion.js';
+  ExternalTextureInvalidReason,
+  ExternalTextureStateInvalidReason,
+  FramebufferSnapshotData,
+  FramebufferSnapshotFailedDetail,
+  FramebufferSnapshotRegion,
+  FramebufferSnapshotRequest,
+  FramebufferSnapshotTicket,
+  GeometryObservation,
+  GiDiagnostics,
+  GpuDrivenProductionInspection,
+  GpuPassTimingEntry,
+  GpuPassTimingError,
+  GpuPassTimingFrame,
+  GpuPassTimingObservation,
+  GpuPassTimingOptions,
+  GpuPassTimingRef,
+  OutputColorSpace,
+  OutputColorSpaceFallbackObservation,
+  OutputColorSpaceReport,
+  RenderAblation,
+  RenderError,
+  RenderErrorCode,
+  RenderFeatureGraphInspection,
+  RenderFrameCacheInspection,
+  RenderingRequirements,
+  RenderQualityLimits,
+  RenderTarget,
+  RenderTargetDescriptor,
+  RenderTargetReadbackData,
+  RenderTargetReadbackRequest,
+  RenderTargetReadbackTicket,
+  RenderTargetTextureSource,
+  RenderTargetTextureSourceOptions,
+  ShadowRasterInspection,
+  ShadowWorkloadObservation,
+  SsrAdmissionIdentity,
+  SsrDependenciesInspection,
+  SsrSpatialInspection,
+  StandardGiLumenMode,
+  StandardGiProfile,
+  SurfaceMaterialOptions,
+  TemporalResourceInspection,
+  ViewportHitRequest,
+  ViewportHitResult,
+  ViewportOutputExtension,
+  ViewportOutputInspection,
+  ViewportOutputMode,
+} from '@forgeax/engine-render-kernel';
 export {
   type AsymmetricFovTangents,
+  admitPointsLines,
+  appliedOutputColorSpace,
   asymmetricPerspectiveReverseZ,
-  cameraLensProjection,
-} from './camera-projection.js';
-export type { CapsuleShadowInspection } from './capsule-shadow/inspection.js';
-export type {
-  CapsuleShadowFallbackReason,
-  CapsuleShadowSnapshot,
-} from './capsule-shadow/world-capsules.js';
-// Runtime contract: leases, frame receipts, detached inspection, profile,
-// lifecycle state, and the single renderer event stream.
-export type {
-  CubeCameraFaceView,
-  CubeCameraFaceViewInput,
-} from './capture/cube-views.js';
-export { buildCubeCameraFaceViews } from './capture/cube-views.js';
-export * from './capture/feature-policy.js';
-export { buildPlanarReflectionView, type PlanarReflectionViewInput } from './capture/planar-view';
-export { CLOUD_LAYER_FEATURE_IDENTITY } from './cloud/contracts.js';
-export { type ExtractedCloudLayer, extractStandardCloudLayer } from './cloud/extract.js';
-export * from './cloud/inspection.js';
-export type { CloudShadowProjection } from './cloud/lighting/shadow.js';
+  buildCubeCameraFaceViews,
+  type CapsuleShadowFallbackReason,
+  type CapsuleShadowInspection,
+  type CaptureFaceKind,
+  type CubeCameraFaceView,
+  type CubeCameraFaceViewInput,
+  createSceneDataCatalog,
+  DEFAULT_STANDARD_PROFILE,
+  type DynamicGeometryCandidate,
+  DynamicGeometryError,
+  type DynamicGeometryOrdering,
+  type DynamicGeometryReceipt,
+  defaultViewportOutputInspection,
+  displayP3,
+  ExternalTextureInvalidError,
+  ExternalTextureStateInvalidError,
+  extractVolumetricFog,
+  inspectPointShadow,
+  inspectVolumetricFog,
+  isOutputColorSpace,
+  isViewportOutputMode,
+  type LinesStyleInput,
+  Materials,
+  MeshResidencyError,
+  type PointShadowInspection,
+  type PointsLinesAdmission,
+  type PointsLinesAdmissionError,
+  type PointsLinesAdmissionInput,
+  type PointsLinesAdmissionLimits,
+  type PointsStyleInput,
+  type PreparedMeshResidency,
+  parseRenderAblation,
+  RendererContractFailureError,
+  RendererOperationError,
+  type RenderFeatureCapturePolicy,
+  renderAblation,
+  resolveVisibleSurface,
+  SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA,
+  SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
+  SHADOW_ATLAS_DEFAULT_LAYERS,
+  setRenderAblation,
+  srgb,
+  VIEWPORT_OUTPUT_MODES,
+  type VolumeRecoveryState,
+  type VolumeSelectedLightFacts,
+  type VolumetricFogExtract,
+  type VolumetricFogInspection,
+  type VolumetricFogInspectionInput,
+  type VolumetricFogInspectionStatus,
+  type VolumetricFogResourceFacts,
+  type VolumetricFogResourceStage,
+  validateDynamicGeometryMeshBudget,
+  validateRenderProfile,
+  volumetricFogImportance,
+  XR_MOBILE_FORWARD_PROFILE,
+} from '@forgeax/engine-render-kernel';
+export { withClipping } from '@forgeax/engine-types';
+export * from './assets/asset-decoders.js';
 export * from './components/ambient-occlusion.js';
-export { Atmosphere } from './components/atmosphere.js';
-export * from './components/barrel-distortion.js';
-// ECS render vocabulary and grouped closed values.
-export type {
-  Antialias,
-  BloomEnabled,
-  CameraData,
-  CameraErrorCode,
-  CameraErrorDetail,
-  CameraExposure,
-  CameraProjection,
-  Tonemap,
-  Transparency,
-} from './components/camera.js';
+export type { Antialias, CameraExposure, Tonemap } from './components/camera';
 export {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA,
@@ -114,30 +123,14 @@ export {
   ANTIALIAS_TSR,
   BLOOM_DISABLED,
   BLOOM_ENABLED,
-  BLOOM_QUALITY_HIGH,
   BLOOM_QUALITY_LOW,
   BLOOM_QUALITY_MEDIUM,
-  type BloomQuality,
-  CAMERA_BLOOM_INTENSITY_MAX,
-  CAMERA_BLOOM_INTENSITY_MIN,
-  CAMERA_BLOOM_RADIUS_MAX,
-  CAMERA_BLOOM_RADIUS_MIN,
-  CAMERA_BLOOM_SMOOTH_WIDTH_MAX,
-  CAMERA_BLOOM_SMOOTH_WIDTH_MIN,
-  CAMERA_BLOOM_THRESHOLD_MAX,
-  CAMERA_BLOOM_THRESHOLD_MIN,
   CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_AUTO_UE,
   CAMERA_EXPOSURE_MODE_MANUAL,
-  CAMERA_PROJECTION_ASYMMETRIC_FOV,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
   CAMERA_PROJECTION_PERSPECTIVE,
-  CAMERA_TEMPERATURE_MAX,
-  CAMERA_TEMPERATURE_MIN,
-  CAMERA_TINT_MAX,
-  CAMERA_TINT_MIN,
   Camera,
-  CameraError,
   cameraExposureColumns,
   cameraExposureFromColumns,
   cameraProjectionFromF32,
@@ -155,201 +148,142 @@ export {
   TRANSPARENCY_SORTED,
   TRANSPARENCY_WEIGHTED_BLENDED,
   validateCameraBloom,
-  validateCameraColorGrading,
-  validateCameraExposure,
-} from './components/camera.js';
-export { CapsuleShadow } from './components/capsule-shadow.js';
+} from './components/camera';
+export * from './components/dynamic-resolution.js';
 export {
+  AMBIENT_OCCLUSION_INHERIT,
+  AMBIENT_OCCLUSION_QUALITY_HIGH,
+  AmbientOcclusion,
+  type AmbientOcclusionData,
+  Atmosphere,
+  BLOOM_QUALITY_HIGH,
+  type BloomEnabled,
+  type BloomQuality,
+  CAMERA_BLOOM_INTENSITY_MAX,
+  CAMERA_BLOOM_INTENSITY_MIN,
+  CAMERA_BLOOM_RADIUS_MAX,
+  CAMERA_BLOOM_RADIUS_MIN,
+  CAMERA_BLOOM_SMOOTH_WIDTH_MAX,
+  CAMERA_BLOOM_SMOOTH_WIDTH_MIN,
+  CAMERA_BLOOM_THRESHOLD_MAX,
+  CAMERA_BLOOM_THRESHOLD_MIN,
+  CAMERA_PROJECTION_ASYMMETRIC_FOV,
+  CAMERA_TEMPERATURE_MAX,
+  CAMERA_TEMPERATURE_MIN,
+  CAMERA_TINT_MAX,
+  CAMERA_TINT_MIN,
+  type CameraData,
+  CameraError,
+  type CameraErrorCode,
+  type CameraErrorDetail,
+  type CameraProjection,
+  CameraView,
+  type CameraViewData,
+  CapsuleShadow,
   ClippingPlanes,
   type ClippingPlanesData,
+  CUBE_CAMERA_FACE_ORDER,
+  CUBE_CAMERA_UPDATE_ONCE,
+  CubeCamera,
+  type CubeCameraFace,
   clippingPlanesData,
-} from './components/clipping-planes';
-export * from './components/cube-camera.js';
-export * from './components/depth-of-field.js';
-export * from './components/directional-light.js';
-export * from './components/dynamic-resolution.js';
-export { Fog, type FogMode, FogModeValue } from './components/fog.js';
-export * from './components/gpu-mesh-vertex-source.js';
-export { Instances, type InstancesData } from './components/instances.js';
-export { Layer } from './components/layer.js';
-export * from './components/lens-effects.js';
-export * from './components/lens-flare.js';
-export {
   DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS,
+  DepthOfField,
+  type DepthOfFieldData,
+  DepthOfFieldQualityValue,
+  DepthOfFieldSideValue,
+  DirectionalLight,
+  type DirectionalShadowFilterLabel,
+  DirectionalShadowFilterValue,
+  type DirectionalShadowQuality,
+  DynamicResolution,
+  type DynamicResolutionData,
+  Fog,
+  FogModeValue,
+  GpuMeshVertexSource,
+  Instances,
+  Layer,
+  LensEffects,
+  type LensEffectsData,
+  type LensEffectsSnapshot,
+  LensFlare,
+  type LensFlareData,
+  type LensFlareSnapshot,
   LIGHT_FUNCTION_UV_MODE_VALUE,
+  LIGHT_SHAFTS_BOUNDS,
+  LIGHTING_CHANNELS_DEFAULT,
   LightFunction,
   type LightFunctionAtlasDebugPreviewLayout,
   LightFunctionAtlasSettings,
   type LightFunctionAtlasSettingsData,
   type LightFunctionAtlasSettingsPatch,
-  type LightFunctionAtlasSlotAssignment,
   type LightFunctionAtlasSlotResolution,
-  LightFunctionAtlasStats,
-  type LightFunctionAtlasStatsData,
-  readLightFunctionAtlasSettings,
-  readLightFunctionAtlasStats,
-  setLightFunctionAtlasSettings,
-} from './components/light-function.js';
-export * from './components/light-helpers.js';
-export {
-  LIGHT_SHAFTS_BOUNDS,
   LightShafts,
   type LightShaftsData,
   type LightShaftsSnapshot,
+  type LineCap,
+  LineCapValue,
+  Lines,
+  type LineWidthUnits,
+  LineWidthUnitsValue,
+  LocalExposure,
+  type LocalExposureData,
+  lineCapFromU32,
+  lineWidthUnitsFromU32,
+  MeshDrawParameters,
+  MeshFilter,
+  MeshRenderer,
+  MotionBlur,
+  PlanarReflection,
+  type PlanarReflectionData,
+  PointLight,
+  PointLightShadow,
+  type PointShape,
+  PointShapeValue,
+  type PointSizeUnits,
+  PointSizeUnitsValue,
+  Points,
+  PostProcessParams,
+  ProjectedDecal,
+  pointShapeFromU32,
+  pointSizeUnitsFromU32,
+  REFLECTION_PROBE_UPDATE_ON_CHANGE,
+  REFLECTION_PROBE_UPDATE_ONCE,
+  RectAreaLight,
+  ReflectionProbe,
+  RenderFeatureEnvironment,
+  RenderTargetEnvironment,
+  type RenderTargetEnvironmentSource,
+  readLightFunctionAtlasSettings,
+  resolveLensEffects,
+  resolveLensFlare,
   resolveLightShafts,
-} from './components/light-shafts.js';
-export { LIGHTING_CHANNELS_DEFAULT } from './components/lighting-channels.js';
-export * from './components/lines.js';
-export { MeshDrawParameters } from './components/mesh-draw-parameters';
-export * from './components/mesh-filter.js';
-export * from './components/mesh-renderer.js';
-export { MotionBlur } from './components/motion-blur.js';
-export * from './components/planar-reflection';
-export { PointLight } from './components/point-light.js';
-export { PointLightShadow } from './components/point-light-shadow.js';
-export * from './components/points.js';
-export { PostProcessParams } from './components/post-process-params.js';
-export { RectAreaLight } from './components/rect-area-light.js';
-export * from './components/reflection-probe.js';
-export * from './components/render-feature-environment';
-export * from './components/render-target-environment';
-export { SceneInstance } from './components/scene-instance.js';
-export * from './components/screen-space-reflection';
-export { ShadowParticipation } from './components/shadow-participation.js';
-export {
+  resolveVisibility,
+  SceneInstance,
+  ScreenSpaceReflection,
+  type ScreenSpaceReflectionData,
+  ShadowParticipation,
   SKYBOX_MODE_CUBEMAP,
   SkyboxBackground,
   type SkyboxMode,
-} from './components/skybox-background.js';
-export { Skylight } from './components/skylight.js';
-export { SortKey } from './components/sort-key.js';
-export { SpotLight } from './components/spot-light.js';
-export * from './components/visibility.js';
-export { ProjectedDecal, ProjectedDecalInvalidError } from './decals/component';
-export { clothPoseWriter, fleshPoseWriter } from './deformation/component';
-export {
-  installRenderAblationDevtools,
-  parseRenderAblation,
-  type RenderAblation,
-  type RenderAblationDevtools,
-  type RenderAblationInvalidDetail,
-  RenderAblationInvalidError,
-  renderAblation,
-  setRenderAblation,
-} from './diagnostics/render-ablation.js';
-export type {
-  DynamicGeometryCandidate,
-  DynamicGeometryCandidateState,
-  DynamicGeometryErrorCode,
-  DynamicGeometryErrorDetail,
-  DynamicGeometryInspection,
-  DynamicGeometryLifecycle,
-  DynamicGeometryLifecycleOptions,
-  DynamicGeometryOrdering,
-  DynamicGeometryPrepareInput,
-  DynamicGeometryReceipt,
-  MeshResidencyErrorCode,
-  MeshResidencyPhaseObserver,
-  PreparedMeshResidency,
-} from './dynamic-geometry.js';
-export {
-  createDynamicGeometryLifecycle,
-  DynamicGeometryError,
-  MeshResidencyError,
-} from './dynamic-geometry.js';
-export { validateDynamicGeometryMeshBudget } from './dynamic-geometry-budget.js';
-export { resolveEntityMaterialHandles } from './entity-materials.js';
-// The environment selector owns this structured recovery error. Keep the
-// class on the public environment path so consumers can branch by `code` and
-// inspect its typed `detail` without importing an owner-private module.
-export { SunCardinalityError } from './environment/frame.js';
-export type {
-  EnvironmentInspection,
-  EnvironmentInspectionFailure,
-  EnvironmentInspectionGeneration,
-  EnvironmentInspectionStatus,
-} from './environment/inspection.js';
-export * from './errors/cloud.js';
-export * from './errors/component-validation';
-// Public structured operation failure union. Concrete error classes stay
-// behind the Renderer Result/event boundary.
-export type {
-  BarrelDistortionInvalidParameterDetail,
-  DynamicResolutionError,
-  ExternalTextureInvalidDetail,
-  ExternalTextureInvalidReason,
-  ExternalTextureStateInvalidDetail,
-  ExternalTextureStateInvalidReason,
-  FramebufferSnapshotFailedDetail,
-  FramebufferSnapshotFailureReason,
-  MaterialDomainMismatchDetail,
-  MaterialSampledTextureBudgetExceededDetail,
-  ReflectionProbeBudgetExceededDetail,
-  RenderError,
-  RenderErrorCode,
-  RenderIntentInvalidDetail,
-  RenderTargetCapabilityMissingDetail,
-  RenderTargetDescriptorInvalidDetail,
-  RenderTargetLayerInvalidDetail,
-  RenderTargetOperationFailedDetail,
-  RenderTargetStateInvalidDetail,
-  SceneDataUnavailableDetail,
-  SceneDataUnavailableReason,
-  VolumeOwnerBudgetExceededDetail,
-} from './errors/render.js';
-export {
-  AtmosphereInvalidParameterError,
-  BarrelDistortionInvalidParameterError,
-  DynamicResolutionInvalidParameterError,
-  DynamicResolutionRequiresTaaError,
-  DynamicResolutionTimingUnavailableError,
-  EnvironmentGenerationFailedError,
-  EnvironmentSourceConflictError,
-  ExternalTextureInvalidError,
-  ExternalTextureStateInvalidError,
-  FogCardinalityError,
-  LensEffectsInvalidParameterError,
-  LensFlareInvalidParameterError,
-  LightShaftsInvalidParameterError,
-  MaterialDomainMismatchError,
-  MaterialSampledTextureBudgetExceededError,
-  OwnerStageFailedError,
-  RendererOperationError,
-  SceneDataUnavailableError,
-  TaaCapsInsufficientError,
-  VolumeOwnerBudgetExceededError,
-} from './errors/render.js';
-export type {
-  EnvironmentFrame,
-  EnvironmentSource,
-  FogFrame,
-  FramePlan,
-} from './extract/environment.js';
-export {
-  resolveVisibility,
+  Skylight,
+  SortKey,
+  SpotLight,
+  setLightFunctionAtlasSettings,
+  Visibility,
   type VisibilityResolution,
   type VisibilitySnapshot,
-} from './extract/visibility.js';
-export {
-  DEFAULT_DEPTH_OF_FIELD_PARAMS,
-  DEPTH_OF_FIELD_PARAMS_BYTE_SIZE,
-  type DepthOfFieldCameraInput,
-  type DepthOfFieldErrorCode,
-  type DepthOfFieldErrorDetail,
-  type DepthOfFieldParams,
-  type DepthOfFieldRequestFailure,
-  DepthOfFieldValidationError,
-  depthOfFieldQualityCode,
-  depthOfFieldRequestFailure,
-  depthOfFieldSideCode,
-  depthOfFieldTapCount,
-  packDepthOfFieldParams,
-  resolveDepthOfFieldParams,
-  signedDepthOfFieldCoC,
-  validateDepthOfFieldFrameParams,
-  validateDepthOfFieldParams,
-} from './features/depth-of-field/depth-of-field-params.js';
-export * from './features/editor-assistance/picking';
+  type VisibilityState,
+  VisibilityStateValue,
+  validateCameraColorGrading,
+  validateCameraExposure,
+  validateRectAreaLightData,
+  visibilityStateFromU32,
+} from './components/index';
+export type { InstancesData } from './components/instances';
+export * from './components/visibility.js';
+export * from './components/volumetric-cloud-layer';
+export { clothPoseWriter, fleshPoseWriter } from './deformation/feature';
 export {
   EDITOR_ASSISTANCE_LIMITS,
   type EditorAssistanceAction,
@@ -358,339 +292,71 @@ export {
   EditorAssistanceError,
   type EditorAssistanceErrorCode,
   type EditorAssistanceOptions,
+  type EditorAssistancePick,
+  type EditorAssistancePickRequest,
   type EditorAssistancePrimitive,
   EditorAssistanceState,
   type EditorAssistanceVector,
   editorAssistance,
+  freezeSubmittedEditorAssistanceFrame,
+  pickSubmittedEditorAssistance,
   readEditorAssistance,
+  type SubmittedEditorAssistanceFrame,
 } from './features/editor-assistance/state';
 export type {
-  RenderFeatureSamplerDescriptor,
-  RenderFeatureTextureDescriptor,
-} from './features/feature-texture';
-export * from './features/feature-texture-source';
-export type {
-  MotionBlurInvalidParamsDetail,
-  MotionBlurParams,
-  MotionBlurSampleTier,
-} from './features/motion-blur/motion-blur-params.js';
-export {
-  DEFAULT_MOTION_BLUR_PARAMS,
-  effectiveMotionBlurSampleCount,
-  isMotionBlurIntervalValid,
-  MotionBlurValidationError,
-  motionBlurExposureScale,
-  motionBlurSampleDelta,
-  motionBlurTemporalDemand,
-  resolveMotionBlurParams,
-  validateMotionBlurParams,
-} from './features/motion-blur/motion-blur-params.js';
-export type {
-  RenderFeatureLogicalTarget,
+  RenderFeature,
+  RenderFeatureCompletion,
+  RenderFeatureExtractContext,
+  RenderFeatureExtractView,
   RenderFeatureMaterialShaderBindingContract,
-  RenderFeatureMaterialShaderContract,
   RenderFeaturePassDeclaration,
   RenderFeaturePlan,
   RenderFeaturePlanContext,
   RenderFeaturePlanView,
   RenderFeatureResourceDeclaration,
+  RenderFeatureSceneSdfDescriptor,
+  RenderFeatureSubmission,
+  RenderFeatureTextureReference,
   RenderFeatureWork,
   RenderFeatureWorkPlan,
-  RenderFeatureWorkScope,
-} from './features/plan.js';
-export type { RenderFeatureGpuProgramDescriptor } from './features/prepared-gpu-work.js';
-export type { RenderFeatureTemporalStage } from './features/temporal-stage';
+} from './features/plan';
 export {
-  isRenderFeatureTextureReference,
-  type RenderFeatureTextureReference,
-  renderFeatureTextureSource,
-} from './features/texture-source.js';
-// Minimal declarative extension contract. Implementations use relative
-// imports; the root does not expose prepared state, graph projectors, target
-// handles, or builtin feature factories.
-export type {
-  RenderFeature,
-  RenderFeatureCapabilityKey,
-  RenderFeatureCompletion,
-  RenderFeatureDiagnostics,
-  RenderFeatureErrorDescriptor,
-  RenderFeatureExtractContext,
-  RenderFeatureExtractView,
-  RenderFeatureFrameContext,
-  RenderFeatureGraphResourceState,
-  RenderFeatureHiddenEntityReport,
-  RenderFeaturePlacement,
-  RenderFeatureShaderModuleMode,
-  RenderFeatureStatus,
-  RenderFeatureSubmission,
-  RenderFeatureViewContext,
-} from './features/types.js';
+  isRenderFeatureTextureSource,
+  type MotionBlurInvalidParamsDetail,
+  type MotionBlurParams,
+  MotionBlurValidationError,
+  type RenderFeatureCapabilityKey,
+  type RenderFeatureDiagnostics,
+  type RenderFeatureFrameContext,
+  type RenderFeatureGraphResourceState,
+  type RenderFeatureHiddenEntityReport,
+  type RenderFeatureLogicalTarget,
+  type RenderFeatureMaterialShaderContract,
+  type RenderFeaturePlacement,
+  type RenderFeatureSamplerDescriptor,
+  type RenderFeatureShaderModuleMode,
+  type RenderFeatureStatus,
+  type RenderFeatureTemporalStage,
+  type RenderFeatureTextureDescriptor,
+  type RenderFeatureTextureSource,
+  type RenderFeatureViewContext,
+  type RenderFeatureWorkScope,
+} from './features/plan';
 export { glyphTextGeometry } from './glyph-geometry';
-export type {
-  RenderGraphGenerationAllocationInspection,
-  RenderGraphResourceAllocationInspection,
-} from './graph-types.js';
-export {
-  type BarrelDistortionInspection,
-  type BloomInspection,
-  type DepthOfFieldInspection,
-  type DepthOfFieldInspectionStatus,
-  type FrameCacheCounters,
-  type GiDiagnostics,
-  type GiEffectiveMode,
-  type GiFallbackReason,
-  type GiRequestedMode,
-  type GpuDrivenLane,
-  type GpuDrivenLaneReason,
-  type GpuDrivenLaneSummary,
-  type GpuDrivenProductionInspection,
-  type GpuDrivenStructureMetrics,
-  type LightInspection,
-  type LodOcclusionInspection,
-  LUMEN_HWRT_FEATURE_IDENTITY,
-  type MaterialTextureSourceInspection,
-  type MotionBlurExecutionPass,
-  type MotionBlurExecutionReceipt,
-  type MotionBlurInspection,
-  type MotionBlurInspectionLane,
-  type MotionBlurInspectionStatus,
-  type ReflectionFallbackFailureStage,
-  type ReflectionFallbackInspection,
-  type ReflectionFallbackReadbackReceipt,
-  type ReflectionFallbackReceipt,
-  type ReflectionFallbackRecoveryAction,
-  type ReflectionProbeInspection,
-  type ReflectionProbeSelectionInspection,
-  type RenderFeatureGraphInspection,
-  type RenderFeatureHostInspection,
-  type RenderFrameCacheInspection,
-  type ShadowCacheStatistics,
-  type ShadowRasterInspection,
-  type ShadowRasterViewInspection,
-  type ShadowViewIdentity,
-  type ShadowViewInvalidationReason,
-  type ShadowViewKind,
-  type ShadowWorkloadCommands,
-  type ShadowWorkloadObservation,
-  type ShadowWorkloadPass,
-  type TransmissionInspection,
-} from './inspection-types.js';
-export {
-  type InstanceBackendKind,
-  type InstanceCollectionFailureCode,
-  type InstanceCollectionFailureFacts,
-  type InstanceCollectionId,
-  type InstanceCollectionInfo,
-  type InstanceCollectionInspection,
-  type InstanceDirtyRange,
-  type InstanceSubmissionLane,
-  InstanceTransformsError,
-} from './instances';
-export {
-  describeMaterial,
-  type LightFunctionMaterialOptions,
-  type PostProcessMaterialOptions,
-} from './material-domains.js';
-export { MaterialResource } from './material-resource';
-export * from './material-sampled-texture-budget';
-export {
-  type DecalOptions,
-  displayP3,
-  MaterialAuthoringContractError,
-  type MaterialColorInput3,
-  type MaterialColorInput4,
-  type MaterialColorTuple3,
-  type MaterialColorTuple4,
-  Materials,
-  MaterialTransmissionContractError,
-  type ShadingModel,
-  type SurfaceMaterialOptions,
-  srgb,
-} from './materials.js';
-export {
-  type MeshMaterialBindingObservation,
-  type MeshMaterialBindingPreparationFailure,
-  type MeshMaterialBindingReadiness,
-  type MeshMaterialBindingResidency,
-  type MeshMaterialBindingSamplerObservation,
-  type MeshMaterialBindingSummary,
-  type MeshMaterialBindingTextureObservation,
-  projectMeshMaterialBindingObservation,
-  summarizeMeshMaterialBindings,
-} from './mesh-material-bindings.js';
-export {
-  classifyOitDraw,
-  OIT_ACCUMULATE_PASS,
-  OIT_COMPOSITE_PASS,
-  OIT_INELIGIBLE_REASONS,
-  type OitDrawEligibility,
-  type OitIneligibleReason,
-} from './oit/eligibility.js';
-export type { TransparencyInspection, TransparencyViewReason } from './oit/view.js';
-export {
-  appliedOutputColorSpace,
-  isOutputColorSpace,
-  OUTPUT_COLOR_SPACES,
-  OUTPUT_GAMUT_CODE,
-  type OutputColorSpace,
-  type OutputColorSpaceFallback,
-  type OutputColorSpaceFallbackObservation,
-  type OutputColorSpaceReport,
-  type SurfaceAlphaMode,
-} from './output-color-space.js';
-export type { DynamicResolutionInspection } from './pipeline/dynamic-resolution';
-export type { RenderExtent } from './pipeline/render-extent.js';
-export type {
-  AutoExposureCapabilityUnavailableDetail,
-  AutoExposureError,
-  AutoExposureErrorCode,
-  AutoExposureErrorDetail,
-  AutoExposureErrorDetailByCode,
-  AutoExposureErrorRecord,
-  AutoExposureInspection,
-  AutoExposureInspectionInput,
-  AutoExposureInvalidParameterDetail,
-  AutoExposureReceipt,
-  AutoExposureResetReason,
-  AutoExposureStageFailedDetail,
-  AutoExposureStaleGenerationDetail,
-} from './pipeline/standard-output/auto-exposure/inspection.js';
-export {
-  AutoExposureCapabilityUnavailableError,
-  AutoExposureInvalidParameterError,
-  AutoExposureStageFailedError,
-  AutoExposureStaleGenerationError,
-  createAutoExposureError,
-  createAutoExposureInspection,
-} from './pipeline/standard-output/auto-exposure/inspection.js';
-export type {
-  StandardLutFailure,
-  StandardLutState,
-} from './pipeline/standard-output/lut-state.js';
-// The host-facing default is a stable profile value; implementation-only
-// pipeline helpers remain behind the package boundary.
-export {
-  DEFAULT_STANDARD_PROFILE,
-  type StandardGiLumenMode,
-  type StandardGiProfile,
-  type StandardLumenHwrtGi,
-  type StandardVolumetricFogProfile,
-  type StandardVolumetricFogQuality,
-  XR_MOBILE_FORWARD_PROFILE,
-} from './pipeline/standard-profile.js';
-export { renderComponentsPlugin } from './plugin.js';
-export {
-  inspectPointShadow,
-  type PointShadowInspection,
-} from './point-shadow-inspection.js';
-export * from './points-lines/admission.js';
-export type { PointsLinesInspection } from './points-lines/inspection.js';
-export {
-  type PreparedPublishedMeshResidency,
-  type PublishedMeshPreparation,
-  type PublishedMeshPreparationOptions,
-  type PublishedMeshTransferReservation,
-  type PublishedRenderFrameInput,
-  type RenderPublication,
-  RenderPublicationError,
-  type RenderPublicationIdentity,
-} from './publication/contract';
-export { createRenderPublisher, type RenderPublicationCandidate } from './publication/publisher';
-export type {
-  InstallReceivedWorldSystems,
-  ReceivedWorldSystems,
-} from './publication/received-scene';
-export {
-  type RenderPublicationMessage,
-  type RenderPublicationSide,
-  renderPublicationAssetTransfers,
-  renderPublicationBytes,
-  renderPublicationSendTransfers,
-  renderPublicationTransfers,
-} from './publication/record';
-export { RenderPublicationTargetOwner, type RenderTargetAuthoring } from './publication/targets';
-export {
-  applyAmbientOcclusionQuality,
-  RENDERING_REQUIREMENT_KEYS,
-  type RenderingRequirements,
-  type RenderQualityBudgets,
-  type RenderQualityGroups,
-  type RenderQualityLevel,
-  type RenderQualityLimits,
-  renderingRequirementsOf,
-  renderProfileForQuality,
-  renderProfileForRequirements,
-  resolveRenderQualityBudgets,
-  textureMipSkipForQuality,
-  validateRenderQualityLimits,
-} from './quality.js';
-export {
-  resolveVisibleSurface,
-  type VisibleSurfaceIdentity,
-  type VisibleSurfaceProjection,
-  type VisibleSurfaceSource,
-} from './raytracing/visible-surface.js';
-/**
- * Public bounded GPU pass facts. Use the single `gpuPassTiming` opt-in,
- * `draw()` receipt, and `observe(receipt, { include: ['timings'] })` route.
- * Branch on the closed statuses `complete`, `partial`, `unavailable`, and
- * `failed`; each reason/error exposes `code`, `expected`, `hint`, and `detail`.
- * `latestKnownGood` is separate from current status and completeness. These
- * facts describe pass durations, never frame latency. The bounded contract is
- * in `record/gpu-pass-timing/contract.ts`; recovery follows the producer's
- * structured hint rather than a second timing API.
- */
-export type {
-  GpuPassTimingCapability,
-  GpuPassTimingEntry,
-  GpuPassTimingError,
-  GpuPassTimingErrorCode,
-  GpuPassTimingFrame,
-  GpuPassTimingMeasuredEntry,
-  GpuPassTimingMeasurementSource,
-  GpuPassTimingObservation,
-  GpuPassTimingOptions,
-  GpuPassTimingPassIdentity,
-  GpuPassTimingRef,
-  GpuPassTimingUnmeasuredEntry,
-} from './record/gpu-pass-timing/index.js';
-export * from './record/gpu-pass-timing/sky-summary.js';
-export {
-  admitReflectionProbe,
-  DEFAULT_REFLECTION_PROBE_LIMITS,
-  estimateReflectionProbeBytes,
-  type ReflectionProbeAdmission,
-  type ReflectionProbeAdmissionLimits,
-  type ReflectionProbeFact,
-  type ReflectionProbeInput,
-  type ReflectionProbeSelection,
-  type ReflectionProbeSelectionResult,
-  type SkylightSelection,
-  selectReflectionProbe,
-  validateReflectionProbeInput,
-} from './reflection/projection.js';
-export type {
-  DisplayComposition,
-  RenderTargetEnvironmentCapture,
-  RenderTargetEnvironmentFace,
-  RenderTargetWrite,
-} from './render-contract';
+export { renderComponentsPlugin } from './plugin';
 export type {
   AndroidBackendPolicy,
-  CameraOutputSnapshot,
-  CubeCameraSnapshot,
-  DrawObservation,
+  DynamicGeometryPrepareInput,
   FeatureTextureObservation,
   FeatureTextureReadbackResult,
-  FrameCamera,
   FrameDomainObservation,
   FrameObservationRequest,
   FramePresentation,
   FramePresentationPendingReason,
   FrameReceipt,
   FrameReceiptObservation,
-  MaterialDrawObservation,
-  RecordedPipelineReference,
+  InstallReceivedWorldSystems,
+  ReceivedWorldSystems,
   Renderer,
   RendererEvent,
   RendererOptions,
@@ -698,200 +364,78 @@ export type {
   RenderFrameInput,
   RenderInspection,
   RenderInspectionOptions,
-  RenderPreparationSchedule,
   RenderProfile,
   RenderResult,
   RenderWorldLease,
-} from './render-contract.js';
-export { RENDER_PHASE_CATALOG } from './render-contract.js';
-export { extractCameraSnapshots } from './render-system-extract';
-export type { RenderSceneBounds } from './scene/render-scene-types.js';
+} from './render-contract';
+export { RENDER_PHASE_CATALOG } from './render-contract';
+export type { RenderSceneBounds } from './resource-scope';
+export {
+  type PreparedPublishedMeshResidency,
+  type PublishedMeshPreparation,
+  type PublishedMeshPreparationOptions,
+  type PublishedMeshTransferReservation,
+  type PublishedRenderFrameInput,
+  RenderPublicationError,
+  type RenderPublicationIdentity,
+} from './resource-scope';
+export { getActiveCamera, setActiveCamera } from './systems/active-camera';
+export type { SubmittedTerrainHeightRequest } from './terrain/submitted';
+export { querySubmittedTerrainHeight } from './terrain/submitted';
 export type {
-  LodOcclusionAttribution,
-  LodOcclusionGpuSelection,
-  LodOcclusionInspectionInput,
-  LodOcclusionInspectionRow,
-  LodOcclusionInspectionSample,
-  LodOcclusionInspectionSubmit,
-} from './scene/visibility/inspection.js';
-export {
-  inspectLodOcclusion,
-  LOD_OCCLUSION_INSPECTION_MAX_BYTES,
-  LOD_OCCLUSION_INSPECTION_SCHEMA,
-  serializeLodOcclusionInspection,
-} from './scene/visibility/inspection.js';
-export {
-  SHADOW_ATLAS_DEFAULT_FACE_SIZE,
-  SHADOW_ATLAS_DEFAULT_LAYERS,
-  ShadowAtlas,
-} from './shadow-atlas.js';
-export type { AmbientOcclusionSettings } from './ssao-config.js';
-export { migrateSavedAmbientOcclusion } from './ssao-config.js';
-export type {
-  SsrAdmissionBudget,
-  SsrAdmissionFailure,
-  SsrAdmissionIdentity,
-  SsrAdmissionInput,
-  SsrAdmissionResult,
-  SsrAdmissionWork,
-  SsrDependenciesInspection,
-  SsrFormatReceipt,
-  SsrReflectionFallbackReceipt,
-  SsrSpatialAdmission,
-  SsrSpatialCamera,
-  SsrSpatialCapabilities,
-  SsrSpatialEnvironment,
-  SsrSpatialLane,
-  SsrSpatialStatus,
-  SsrTemporalReceipt,
-} from './ssr/admission.js';
-export {
-  admitSsrM0,
-  admitSsrSpatial,
-  projectSsrDependencies,
-  resolveSsrAdmissionGeneration,
-  SSR_FORMAT_PROFILE,
-  SSR_FORMAT_STAGES,
-  validateScreenSpaceReflection,
-  zeroSsrAdmissionWork,
-} from './ssr/admission.js';
-export * from './ssr/composition.js';
-export type {
-  SsrConfigField,
-  SsrConfigInvalidError,
-  SsrConfigRange,
-  SsrSceneInputWithheld,
-  SsrSceneInputWithheldReason,
-  SsrSpatialUnavailableReason,
-  SsrUnavailableError,
-} from './ssr/errors.js';
-export type {
-  SsrSpatialHistoryInspection,
-  SsrSpatialInspection,
-  SsrSpatialInspectionFailure,
-  SsrSpatialInspectionProjection,
-} from './ssr/inspection.js';
-export {
-  projectSsrSpatialInspection,
-  serializeSsrSpatialInspection,
-} from './ssr/inspection.js';
-export type {
-  StandardAmbientOcclusionInspection,
-  StandardClusterTransportInspection,
-  StandardLightingInspection,
-  StandardNoLocalLightingInspection,
-} from './standard-lighting-inspection.js';
-export * from './surface/dynamic-input.js';
-export { publishSurfaceDynamicInput, surfaceDynamicInputOf } from './surface/frame-source';
-export type { SurfaceGpuIndirectParameters } from './surface/submission-observation.js';
-export { getActiveCamera, setActiveCamera } from './systems/active-camera.js';
-export type {
-  FramebufferSnapshotData,
-  FramebufferSnapshotRegion,
-  FramebufferSnapshotRequest,
-  FramebufferSnapshotTicket,
-  RenderTarget,
-  RenderTargetAdmissionLimits,
-  RenderTargetDepthFormat,
-  RenderTargetDescriptor,
-  RenderTargetFormat,
-  RenderTargetLayeredShape,
-  RenderTargetMipLevels,
-  RenderTargetReadbackData,
-  RenderTargetReadbackRequest,
-  RenderTargetReadbackTicket,
-  RenderTargetSampleCount,
-  RenderTargetShape,
-  RenderTargetTextureAspect,
-  RenderTargetTextureSource,
-  RenderTargetTextureSourceOptions,
-} from './targets/contracts.js';
-export { renderTargetLayerCount } from './targets/contracts.js';
-export type { RenderTargetEnvironmentLease } from './targets/environment';
-export type {
-  TemporalInspection,
-  TemporalInspectionStatus,
-  TemporalResourceInspection,
-} from './temporal/inspection.js';
-export {
-  SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_DESCRIPTOR,
-  SCENE_DATA_STANDARD_GBUFFER_NORMAL_V2_SCHEMA,
-  SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_DESCRIPTOR,
-  SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
-  SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_DESCRIPTOR,
-  SCENE_DATA_STANDARD_SURFACE_NORMAL_V1_SCHEMA,
-  SCENE_DATA_TEMPORAL_V1_DESCRIPTOR,
-  SCENE_DATA_TEMPORAL_V1_SCHEMA,
-  type SceneDataLane,
-  type SceneDataSchemaId,
-  type SceneDataStandardGBufferNormalV2Descriptor,
-  type SceneDataStandardSurfaceDepthV1Descriptor,
-  type SceneDataStandardSurfaceNormalV1Descriptor,
-  type SceneDataTarget,
-  type SceneDataTemporalV1Descriptor,
-} from './temporal/scene-data.js';
-export {
-  createSceneDataCatalog,
-  type SceneDataAvailability,
-  type SceneDataCatalog,
-  type SceneDataCatalogOptions,
-  type SceneDataInspection,
-} from './temporal/scene-data-catalog.js';
-export type { TemporalView } from './temporal/view.js';
-export {
-  querySubmittedTerrainHeight,
-  type SubmittedTerrainHeightRequest,
-} from './terrain/submitted.js';
-export { TextureResidencyError, type TextureResidencyFailure } from './texture-residency';
-export { CanvasTexture, type CanvasTextureSource } from './textures/canvas-texture';
-export {
-  type ExternalTexture,
-  type ExternalTextureInput,
-  type ExternalTextureKind,
-  type ExternalTextureSource,
-  isExternalTextureSource,
+  ExternalTexture,
+  ExternalTextureInput,
+  ExternalTextureKind,
+  ExternalTextureSource,
 } from './textures/external-texture';
-export { tilemapGeometry } from './tilemap-geometry';
-export type { ViewportHitRequest, ViewportHitResult } from './viewport-hit';
-export {
-  defaultViewportOutputInspection,
-  isViewportOutputMode,
-  VIEWPORT_OUTPUT_MODES,
-  type ViewportOutputCaveat,
-  type ViewportOutputExtension,
-  type ViewportOutputInspection,
-  type ViewportOutputMode,
-  type ViewportOutputResolution,
-  type ViewportOutputTopologyBucket,
-  type ViewportOutputUnavailableReason,
-} from './viewport-output-contract';
-export {
-  hasVolumetricFogCapability,
-  type IntegratedVolumeResource,
-  resolveIntegratedVolumeConsumer,
-  resolveSelectedVolumetricLight,
-  resolveVolumetricFogLightPair,
-  type VolumeConsumer,
-  type VolumetricFogLightKind,
-  type VolumetricFogLightPairResolution,
-  type VolumetricFogLightResolution,
-} from './volume/capability.js';
+export { CanvasTexture, isExternalTextureSource } from './textures/external-texture';
+export type { VolumetricFogAuthoring } from './volume/component';
 export {
   MAX_VOLUMETRIC_FOG_OWNERS,
-  type ValidatedVolumetricFog,
-  type VolumeBounds,
-  type VolumeDensityBinding,
   VolumetricFog,
-  type VolumetricFogAuthoring,
   VolumetricFogSamplingValue,
   validateVolumetricFog,
-} from './volume/component.js';
+} from './volume/component';
+export * from './water/dynamic-input';
+
+import {
+  computeBakeDataFingerprint,
+  computeResolveBakeData,
+  type InternalBakeDataKey,
+  type InternalBakeDataRecord,
+  type InternalBakeDataResolution,
+  type InternalBakeDataStaleDiagnostic,
+  type InternalBakeFingerprintInput,
+} from '@forgeax/engine-assets-runtime/internal';
+export interface BakeDataKey extends InternalBakeDataKey {}
+export interface BakeFingerprintInput extends InternalBakeFingerprintInput {}
+export interface BakeDataRecord extends InternalBakeDataRecord {}
+export interface BakeDataStaleDiagnostic extends InternalBakeDataStaleDiagnostic {}
+export interface BakeDataResolution extends InternalBakeDataResolution {}
+export const bakeFingerprint = (input: BakeFingerprintInput): string =>
+  computeBakeDataFingerprint(input);
+export const resolveBakeData = (
+  records: readonly BakeDataRecord[],
+  current: (key: BakeDataKey) => BakeFingerprintInput | undefined,
+): BakeDataResolution => computeResolveBakeData(records, current);
+export type {
+  RenderGraphGenerationAllocationInspection,
+  RenderGraphResourceAllocationInspection,
+} from '@forgeax/engine-render-kernel';
 export {
-  extractVolumetricFog,
-  type VolumetricFogExtract,
-  volumetricFogImportance,
-} from './volume/extract.js';
-export * from './volume/inspection.js';
+  type RenderTargetAuthoring,
+  renderFeatureTextureSource,
+  type SkyGpuPassTimingGroup,
+  type SkyGpuPassTimingSummary,
+  summarizeSkyGpuPassTiming,
+} from '@forgeax/engine-render-kernel';
+export {
+  EMPTY_LIGHT_FUNCTION_ATLAS_STATS,
+  LightFunctionAtlasStats,
+  type LightFunctionAtlasStatsData,
+  publishLightFunctionAtlasStats,
+  readLightFunctionAtlasStats,
+} from './components/light-function';
 export type {
   WaterFluidDescriptorInspection,
   WaterGraphPassAccess,
@@ -902,4 +446,51 @@ export type {
   WaterInfoPublicationInspection,
   WaterInfoSourceAvailability,
   WaterRenderGraphInspection,
-} from './water-inspection.js';
+} from './water/inspection';
+
+import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { readMaterialContent, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
+import type { World } from '@forgeax/engine-ecs';
+import {
+  computeMaterialSampledTextureBudget,
+  type MaterialSampledTextureBudget,
+  WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE,
+} from '@forgeax/engine-render-kernel';
+import type { AssetHandle } from '@forgeax/engine-types';
+
+export { type MaterialSampledTextureBudget, WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE };
+export function materialSampledTextureBudget(
+  world: World,
+  _assets: AssetRegistry,
+  materialHandle: number,
+  limit: number = WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE,
+): MaterialSampledTextureBudget | undefined {
+  const resolved = readMaterialContent(
+    runtimeAssets(world.assets),
+    materialHandle as AssetHandle<'material'>,
+  );
+  return resolved.ok
+    ? computeMaterialSampledTextureBudget(
+        resolved.value.passes,
+        resolved.value.parameters,
+        resolved.value.values,
+        limit,
+      )
+    : undefined;
+}
+
+export {
+  auditFullSceneFrameSequence,
+  type ClusterLodDualViewSpec,
+  EcsClusterLodFullSceneDemandDriver,
+  type EcsFullSceneDemandMode,
+  type EcsFullSceneDemandStepResult,
+  type EcsFullSceneDemandTelemetry,
+  type EcsFullSceneOverBudgetLedger,
+  type EcsFullSceneStreamedInstancePlacement,
+  type FullSceneSequenceAuditResult,
+} from './kernel/ecs-cluster-lod-fullscene-demand';
+export type {
+  EcsClusterLodHandoverAndBudgetDiagnostics,
+  EcsClusterLodStreamedAssetDiagnostics,
+} from './kernel/ecs-cluster-lod-streaming';

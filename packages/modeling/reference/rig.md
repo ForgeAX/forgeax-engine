@@ -46,25 +46,6 @@ arm.scan(path, { contacts: [{ parts: ['flap', 'slider'] }] }); // first contacts
   `interference` and `scan` test rigid parts only, and the region exports only with
   `form: 'skinned'`. A vertex no bone reaches inside the shape falls back to straight
   distances and makes the result `partial` (`locations`, reason `unreached`).
-- **Skinned LOD**: `reduceSkinForLod(input, { budget?, minMass?, keep?, positions?, poses? })`
-  drops joints for a lower LOD. `input` is what `finish({ form: 'skinned' })` writes: the joint
-  `names` and `parents` (`jointTreeOfPaths(skin.jointPaths)` reads them from the `SkinAsset`),
-  `SkeletonAsset.inverseBindMatrices` and the mesh `skinIndex` / `skinWeight`. Leaves merge into their
-  parent, lowest weight mass first (a merged leaf adds its mass to the parent, ties go to the higher
-  index), so a joint with children merges only after them, until `budget` joints remain; `minMass`
-  also merges every leaf under that mass. Joints in `keep` (animation targets, sockets) and their
-  ancestors never merge, nor does the root; a budget below that floor is `model-precondition` with
-  `floor`. Weights of a merged joint move to the nearest surviving ancestor, are summed per joint and
-  renormalised, so a rigid vertex stays one influence at exactly 1; a vertex touching no merged joint
-  is copied unchanged. The result carries the surviving `joints` (original indices, ascending),
-  `remap` (original joint to new index, also for `ShadowCapsuleSet.joints` and clip channels),
-  `names`, `parents`, `inverseBind`, the new `skinIndex` / `skinWeight` and
-  `report: { before, after, merged: [{ joint, into }] }` (`into` is the parent at merge time). With
-  `positions` (bind pose) and `poses` (column-major world matrix per original joint) the report adds
-  `maxDisplacement`, the largest vertex move against the unmerged skin: zero at bind pose, and
-  nonzero only where a merged joint moves relative to its ancestor. Pure and deterministic; build
-  one `SkeletonAsset` / `SkinAsset` / mesh per LOD from the result (the Engine Import LOD generator
-  keeps `skinIndex` / `skinWeight` as locked attributes and does not reduce joints).
 - **Poses**: `pose(values, { limits })` is forward kinematics; `limits: 'clamp'` (default)
   applies the nearest limit and lists every clamp, `'reject'` fails instead. A path is
   keyed poses over u in [0, 1] (`linear`, `smooth` with zero velocity at keys, `step`, or
@@ -181,7 +162,7 @@ arm.scan(path, { contacts: [{ parts: ['flap', 'slider'] }] }); // first contacts
   largest extent cubed); the detail lists each such shell. `shells` counts the closed shells summed: each adds its own volume, so overlapping,
   un-booleaned shells are counted twice; boolean them (`union`) first.
   `rig.actuation(pose, { density, gravity, ratings })` weighs every closed rigid part (default
-  steel, `STEEL_DENSITY`; open parts are listed in `massless`), differentiates gravity's
+  steel, 7850 kg/m^3; open parts are listed in `massless`), differentiates gravity's
   potential along each driven coordinate (tree joints, and loop drivers through the solved
   loops) and reports the holding torque (N m) or force (N) per joint, the mass and centre of
   mass; an effort above its `rating` is listed in `exceeded`, as a cylinder pushing
@@ -189,25 +170,13 @@ arm.scan(path, { contacts: [{ parts: ['flap', 'slider'] }] }); // first contacts
   declared stop with the effort pushing into it is `atStop` (the stop carries it, never
   `exceeded`).
 - **Pose report**: `rig.poseReport(pose, { front, up, ground,
-  hips, shoulders, feet, contact, density })` gives the front-view tilt of the hip and shoulder
-  lines and their counter-tilt (`contrapposto`: opposite signs, 5-15 degrees apart), the
-  centre of mass against the convex support polygon of the grounded feet (`margin`, negative
-  outside), each foot's `gap` to the ground (grounded within `contact`, 5 mm), and the front
-  silhouette's `fill` of its bounding rectangle, its `negativeSpace` (background share inside
-  each row's extent above the hip line: arms standing clear of the torso) and the
-  `lineOfAction` (the silhouette midline's largest deviation from the straight bottom-to-top
-  line, as a share of the height, and its shape `straight`, `C` or `S`); `issues` (severity `warn`, measured values in `detail`) name
-  `no-contrapposto`, `unbalanced`, `not-grounded`, `thin-silhouette` (fill below 0.41),
-  `no-negative-space` (under 4 %: a box on legs) and
-  `straight-line-of-action` (within 1 % of the height), and `massless` (open parts carry no
-  mass and are listed in `massless`; without any mass there is no balance margin). These are
-  necessary, not sufficient, hero-pose checks. `poseReport` and `actuation` reject a pose past
-  a joint limit by default (a report on another pose than the one asked for misleads);
-  `limits: 'clamp'` holds it and lists the joints in `clamped`. `coverage` and `pass` replace the old
-  `notChecked`: a gate the options left out is `coverage.unchecked` (`no-contrapposto` without hips
-  and shoulders, `unbalanced` and `not-grounded` without feet, reason `not-requested`; one of
-  hips and shoulders, or no mass, is `missing-input`), and `pass` needs no issue and something
-  checked, so a clean report is not read as a pass.
+  hips, shoulders, feet, contact, density })` measures objective pose geometry: the front-view tilt
+  of the hip and shoulder lines and their `counterTilt`, the centre of mass against the convex
+  support polygon of the grounded feet (`margin`, negative outside), each foot's `gap` to the ground
+  (grounded within `contact`, 5 mm), the front silhouette's `fill`, `width`, `height` and
+  `negativeSpace`, the silhouette midline's `lineOfAction` (`deviation`, `left`, `right` as shares
+  of the height), and open `massless` parts. `poseReport` and `actuation` reject a pose past a
+  joint limit by default; `limits: 'clamp'` holds it and lists the joints in `clamped`.
 - **Choreography**: `rig.choreograph({ phases, duration, keyStep,
   stagger, interpolation, extra, limits })` turns phases into a path. Each phase has `from`
   and `to` values (its movers are the joints that differ, or `joints`) and a `beat`:
@@ -226,12 +195,10 @@ arm.scan(path, { contacts: [{ parts: ['flap', 'slider'] }] }); // first contacts
   `phaseClaims`) and `readPoints` (each phase end with its `hold`, the seconds
   until the next phase starts, 0 while another phase moves) for a shot list. It reproduces the 523-key
   `mech-gt` example transformation (`examples/mech-gt/s7-motion.ts`) key for key with identical values.
-  `rig.motionReport(path, { groups, main, duration, fps, still, readPoints, hold })` samples
+  `rig.motionReport(path, { groups, main, duration, fps, still, readPoints })` samples
   the motion per frame (24 fps): the intervals each joint group moves (speed above `still`,
   0.02 rad/s or m/s), the share of frames with at most one main group moving
-  (`concurrency`), the still `holds` and the still frames after each read point;
-  `issues` name `concurrent` (under 90 %) and `short-hold` (a read point held under
-  `hold`, 8 frames).
+  (`concurrency`), the still `holds` and the still frames after each read point.
 - **Motion space**: `rig.sweep(path, { voxel, parts, u })`
   returns the `SweptVolume` of the parts: the cells of a world lattice of spacing `voxel`
   (0.01 is the space-claim default) they pass through. Each part's rest-frame distance field
@@ -288,31 +255,7 @@ arm.scan(path, { contacts: [{ parts: ['flap', 'slider'] }] }); // first contacts
   lists the `floating` parts (with the nearest part they may attach to within 5 cm), the
   `detached` touch groups (one mount reattaches each) and the `unlinked` joints, which no
   hardware crossing links.
-- **Mount hardware**: `mountHardware({ metal, frame, roots, hardware, poses, within, reach, clearance, seat, size })`
-  builds connecting hardware at rest. It binds one rigid part per joint, `mount-<joint>`
-  (faces tagged `hardware:<joint>`, box-projected UVs). Each joint whose subtree carries
-  parts gets one element by kind, unless existing hardware already links it at rest:
-  - revolute and fixed: a hinge, a pin in two knuckles;
-  - spherical: a ball in an equator ring;
-  - prismatic: a rail over the whole travel with a four-plate carriage.
-
-  The element's halves keep `clearance` (default 0.1 mm), so they stay connected in every
-  pose without touching. Placement and routing:
-  - **Element:** sits on its locus (anywhere on a hinge axis, a rail parallel to the slide,
-    a ball at its anchor) where it is closest to both sides.
-  - **Arms:** run from the element to the nearest faces.
-  - **Posts:** join the separate touch groups of one joint's parts (a minimum spanning tree).
-    A post is at most `reach` long (default 0.25 m); when the closest pair of points is
-    blocked, other post ends are tried.
-  - **Seats:** arm and post ends sink `seat` (default 0.2 mm) into their faces, which become
-    designed contacts up to the arm radius.
-  - **Clearance:** every element, arm and post keeps clear of all other parts (including
-    their insides) and of other joints' hardware, at rest and in each of `poses` (sample
-    the transformation path), and stays inside the `within` box at rest (a car form's skin).
-
-  What cannot is not built. It is listed in `unroutable` (`element`, `arm` or `standoff`,
-  with the parts it was meant to reach) for its owner to open a path. Check the result
-  with `connectivity` and `scan`.
+  For examples of attaching geometry to a joint, see the [hardware builders](../examples/local-hardware.ts).
 - **Export**: `finish({ key, packageId, path?, form?, materials? })` is Pack build output.
   `materials` maps each mesh slot name to a Pack material source key
   (`{ paint: 'material/arm-paint' }`); every part entity and the skinned mesh entity then
@@ -352,47 +295,3 @@ exact for convex overlaps and a lower bound for deeply non-convex ones;
 `bindAuto` regions are left out of interference. Automatic weights have no bone-heat
 or inpaint transfer tier yet, and falloff tails give distant bones a few percent of
 weight (raise `stiffness` or `prune` to localize).
-
-## Joint manifest
-
-`rig.manifest()` exports the joint table, limits, stops, mimic relations and part bindings as a
-schema-validated JSON document (`schema: 'forgeax.rig-manifest/1'`). A game can pose the mechanism
-without the modeling kernel: `readRigManifest` validates an untrusted value, `poseRigManifest`
-evaluates it, and `rigManifestJson` writes the canonical bytes (sorted keys, numbers rounded to 1e-9).
-The manifest carries no loop solver, so rigs with closed loops are refused.
-
-Consumer example:
-
-```ts
-import { poseRigManifest, readRigManifest } from '@forgeax/engine-modeling';
-
-const parsed = readRigManifest(JSON.parse(text));
-if (!parsed.ok) throw new Error(parsed.error.detail.issues.map((i) => i.code).join(', '));
-
-const pose = poseRigManifest(parsed.value, { crank: 20, slider: 0.02 });
-if (!pose.ok) throw new Error(pose.error.code);
-
-// Column-major 4x4 model-space matrices (the Engine Mat4 layout), one per joint and rigid part.
-// Apply each part matrix to the scene node that renders that part.
-// Followers are not coordinates: name the leader, the gear follows through its relation.
-// A value outside the limits is rejected; pass { clamp: true } to apply the nearest limit.
-```
-
-| Field | Meaning |
-|:--|:--|
-| `schema`, `units` | `'forgeax.rig-manifest/1'`; `{ length: 'm', angle: 'deg' }` (revolute degrees, prismatic meters). |
-| `key` | Output key of the last `finish()`; absent before it. |
-| `joints[].name`, `parent` | Unique name; parent name, or `null` for the single root. A parent is listed before its children. |
-| `joints[].kind`, `axis` | `fixed`, `revolute`, `prismatic` or `spherical`; `axis` is a unit vector in the rest frame (revolute and prismatic only). |
-| `joints[].limits` | Range for revolute and prismatic joints; `{ x, y, z }` ranges for spherical joints (an unlisted axis is locked at 0). |
-| `joints[].reach` | Range a driven root leader can take, narrowed by its followers. |
-| `joints[].stops` | `{ min?, max? }` hard stops, each `{ stop, against? }`. |
-| `joints[].mimic`, `leader` | A follower's declared leader, and the same relation composed onto its root leader (the joint a pose names). |
-| `joints[].driven` | `true` when a pose names the joint (not fixed, not a follower). |
-| `joints[].rest`, `restLocal` | Rest transform in model space and relative to the parent: `{ position, rotation }`, rotation `[x, y, z, w]` with `w >= 0`. |
-| `parts[].name`, `joint`, `sourceKey` | Rigid part bound to a joint; its mesh is stored in the joint's rest frame, so its matrix is the joint matrix. `sourceKey` is `mesh/<key>.<name>` after `finish()`. |
-| `parts[].skinned`, `joints`, `sourceKey` | `bindAuto` or skinned-form part: the joints it is weighted to, and the shared `mesh/<key>`. Skinned parts have no matrix. |
-
-Failures: `readRigManifest` returns `rig-manifest-invalid` with every issue in `detail.issues`
-(closed codes `manifest-*`); `poseRigManifest` returns `pose-unknown-joint`, `pose-fixed-joint`,
-`pose-follower-driven`, `pose-value-shape` or `pose-out-of-range`, each with a hint.

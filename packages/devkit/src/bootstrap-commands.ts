@@ -3,7 +3,6 @@ import { basename, dirname, resolve } from 'node:path';
 import { UI_AUTHORING_PROFILE, type UiAuthoringProfile } from '@forgeax/engine-ui/authoring';
 import { execFileCommand } from './child-process.js';
 import {
-  checkEngineUpdate,
   configureEngineBuildCache,
   type EngineAuthoringContext,
   findEngineAuthoringContext,
@@ -258,6 +257,13 @@ async function selectInstalledTemplate(
       `Choose one of: ${available.join(', ')}.`,
       { templates: available },
     );
+  if (requested === 'game-2d')
+    return failCommand(
+      'engine-template-retired',
+      'a supported 3D or empty template ID (empty, game-3d)',
+      `Template "game-2d" was retired in ForgeAX Engine v5 (3D-only). Use the last v4 release of @forgeax/engine for 2D projects, or choose one of: ${available.join(', ')}.`,
+      { template: requested, lastSupportedRelease: 'v4', templates: available },
+    );
   const template = engine.templates.get(requested);
   if (template === undefined)
     return failCommand(
@@ -350,7 +356,6 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
           // Create junctions and install packages only at the final project path.
           await installProjectSkills(root, engine.manifest);
           await installProjectPackages(engine, root);
-          const update = await checkEngineUpdate(engine.manifest.engineVersion);
           return registerInitializedProject(
             root,
             completeCommand({
@@ -358,7 +363,6 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
               template: templateId,
               identity: identity.value,
               engineVersion: engine.manifest.engineVersion,
-              engineUpdate: update,
               onboarding: agentOnboarding(engine, root),
             }),
           );

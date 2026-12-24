@@ -21,7 +21,7 @@ function blob(seed: number, size: number) {
 
 function tape(blobs: Tape['blobs']): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: blobs.length },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: blobs.length },
     bootstrap: [],
     events: [],
     blobs,

@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 
 const dimension = process.argv[2];
-assert.ok(['2d', '3d'].includes(dimension));
+assert.equal(dimension, '3d');
 const owner = new URL(`../../../../packages/physics-rapier${dimension}/`, import.meta.url);
 const bytes = new Uint8Array(await readFile(new URL('pkg/rapier.wasm', owner)));
 // Node 22 lazily compiles its HTTP parser when Assets inspects Response.

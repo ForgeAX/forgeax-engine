@@ -13,15 +13,6 @@
 #pragma variant_axis VERTEX_COLOR_AVAILABLE
 #pragma material_slot surface
 #pragma material_slot deformation
-#pragma variant_axis WATER_WAVES_AVAILABLE
-#pragma variant_axis WATER_INFO_RGBA16
-#if WATER_WAVES_AVAILABLE == true
-#import forgeax_material::water_waves::{waterMeshTileVertex, waterMeshCoverageContains, waterDynamicBoundsContains, waterMaterialDrawData, waterMeshSourceBodyIndex, waterMeshInstanceTransformIndex}
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-#import forgeax_material::slot::deformation::{deform_water_vertex}
-#import forgeax_material::water_deformation_input::{waterDeformationInput, waterVertexFlowXZ, waterVertexFlowMPerSec, waterMeshFarContinuity}
-#endif
-#endif
 #import forgeax_material::displacement::{evaluateStandardVertexPosition}
 #define_import_path forgeax::default-shadow-caster
 #import forgeax_shadow::surface::{projectShadowPosition}
@@ -141,10 +132,6 @@ struct VsOut {
   // Surface specialization must not perturb identical caster position arithmetic.
   @builtin(position) @invariant clip : vec4<f32>,
   @location(1) positionWS : vec3<f32>,
-#if WATER_WAVES_AVAILABLE == true
-  @location(13) waterCoverageXZ: vec3<f32>,
-  @location(14) @interpolate(flat) waterTileIndex: u32,
-#endif
 #ifndef OPAQUE_SHADOW_COVERAGE_AVAILABLE
 #ifndef STANDARD_OBJECT_POSITION_UNUSED
   @location(0) positionOS : vec3<f32>,
@@ -297,11 +284,7 @@ fn shadowVertex(source : VsInput, idx : u32, vertex : u32) -> VsOut {
 #endif
 #endif
   in = standardSurfaceVertex(in);
-  var localPosition = standardVertexPosition(in);
-#if WATER_WAVES_AVAILABLE == true
-  let waterTile = waterMeshTileVertex(localPosition, idx);
-  localPosition = waterTile.position;
-#endif
+  let localPosition = standardVertexPosition(in);
 #if TERRAIN_GEOMETRY_AVAILABLE == true
   let biasLocalNormal = terrainNormal(in.position, terrainHeightTexture, material.terrainSection, material.terrainLod, material.terrainNeighbors);
 #else
@@ -310,9 +293,6 @@ fn shadowVertex(source : VsInput, idx : u32, vertex : u32) -> VsOut {
 #if SKINNING_DISABLED == false
   let descriptor = skinTaskDescriptor(paletteBase);
   let skinMatrix = skinTaskBlend(descriptor, in.skinIndex, in.skinWeight, false);
-#if WATER_WAVES_AVAILABLE == true
-  let waterLocalToWorld = skinMatrix;
-#endif
   var worldPos = skinTaskPosition(descriptor, skinMatrix, localPosition, meshTranslation);
   var biasNormal = transformNormal(skinMatrix, biasLocalNormal);
 #ifndef OPAQUE_SHADOW_COVERAGE_AVAILABLE
@@ -326,14 +306,7 @@ fn shadowVertex(source : VsInput, idx : u32, vertex : u32) -> VsOut {
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
   let worldMatrix = sceneDraw.world * SCENE_INDEX_LOCAL_IDENTITY;
 #else
-  var transformIndex = idx;
-#if WATER_WAVES_AVAILABLE == true
-  transformIndex = waterMeshInstanceTransformIndex(idx);
-#endif
-  let worldMatrix = meshes[0u].worldFromLocal * instances[transformIndex].localFromInstance;
-#endif
-#if WATER_WAVES_AVAILABLE == true
-  let waterLocalToWorld = worldMatrix;
+  let worldMatrix = meshes[0u].worldFromLocal * instances[idx].localFromInstance;
 #endif
   var worldPos = worldMatrix * vec4<f32>(localPosition, 1.0);
   var biasNormal = transformNormal(worldMatrix, biasLocalNormal);
@@ -346,27 +319,7 @@ fn shadowVertex(source : VsInput, idx : u32, vertex : u32) -> VsOut {
 #endif
 #endif
 
-  var waterMask = 1.0;
-#if WATER_WAVES_AVAILABLE == true
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-  var waterVertexColor = vec4<f32>(1.0);
-#ifdef VERTEX_COLOR_AVAILABLE
-  waterVertexColor = in.color;
-#endif
-  let waterVertexFlow = waterVertexFlowMPerSec(waterVertexFlowXZ(waterVertexColor, waterLocalToWorld));
-  let deformationInput = waterDeformationInput(waterTile.bodyIndex, waterTile.waveBodyIndex, worldPos.xyz, worldPos.xyz,
-    normalize(biasNormal), view.cameraPos, waterTile.waveRelativeXZ, select(0u, 1u, waterTile.far), waterVertexFlow);
-  let deformation = waterMeshFarContinuity(deformationInput, deform_water_vertex(deformationInput), idx);
-  worldPos = vec4<f32>(deformation.currentPositionM, 1.0);
-  biasNormal = deformation.currentNormalYUp;
-  waterMask = deformation.waterMask;
-#endif
-#endif
   var out : VsOut;
-#if WATER_WAVES_AVAILABLE == true
-  out.waterCoverageXZ = vec3<f32>(waterTile.coverageXZ, waterMask);
-  out.waterTileIndex = idx;
-#endif
   out.clip = projectShadowPosition(worldPos, biasNormal);
   out.positionWS = worldPos.xyz;
 #ifndef OPAQUE_SHADOW_COVERAGE_AVAILABLE
@@ -515,15 +468,8 @@ fn vs_scene_index_position_only_packed(input:PositionOnlyFrame32Input,@builtin(i
 #endif
 #endif
 
-#if WATER_WAVES_AVAILABLE == true
-var<private> shadowWaterCovered : bool = true;
-#endif
 
 fn evaluateShadowSurface(in : VsOut, frontFacing : bool) -> SurfaceData {
-#if WATER_WAVES_AVAILABLE == true
-  shadowWaterCovered = !(in.waterCoverageXZ.z <= 0.0) && waterMeshCoverageContains(in.waterTileIndex, in.waterCoverageXZ.xy)
-    && waterDynamicBoundsContains(waterMeshSourceBodyIndex(in.waterTileIndex), in.positionWS);
-#endif
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
   // Keep custom shadow helpers on the same producer-selected scene row as the
   // Standard Surface path. The scene compiler maps `material` to a private
@@ -665,9 +611,6 @@ fn alphaTestShadowSurface(surface : SurfaceData) {
 @fragment
 fn fs_shadow(in : VsOut, @builtin(front_facing) frontFacing : bool) {
   let surface = evaluateShadowSurface(in, frontFacing);
-#if WATER_WAVES_AVAILABLE == true
-  if (!shadowWaterCovered) { discard; }
-#endif
   alphaTestShadowSurface(surface);
 }
 
@@ -675,8 +618,5 @@ fn fs_shadow(in : VsOut, @builtin(front_facing) frontFacing : bool) {
 @fragment
 fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) {
   let surface = evaluateShadowSurface(in, frontFacing);
-#if WATER_WAVES_AVAILABLE == true
-  if (!shadowWaterCovered) { discard; }
-#endif
   alphaTestShadowSurface(surface);
 }

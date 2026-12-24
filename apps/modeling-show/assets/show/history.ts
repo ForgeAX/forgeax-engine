@@ -1,11 +1,5 @@
-import {
-  captureModels,
-  type JournalEntry,
-  type Model,
-  model,
-  type SourceSite,
-  sel,
-} from '@forgeax/engine-modeling';
+import { captureModels } from '@forgeax/engine-modeling/recipes';
+import { type JournalEntry, type Model, model, type SourceSite, sel } from '@forgeax/engine-modeling';
 import type { MeshAsset } from '@forgeax/engine/types';
 
 /** One state of the build history: the session right after one operation. */
@@ -84,7 +78,7 @@ export async function captureHistory(stages: readonly HistoryStage[]): Promise<S
       view.append(step.snapshot);
       if (step.label !== undefined && step.op !== 'append') {
         const created = sel.createdBy(step.label);
-        if (view.count(created) > 0) view.assign(created, 'highlight');
+        if (view.count(created) > 0) view.attributes(created, { material: 'highlight' });
       }
       view.uv.project({ mode: 'box', scale: 0.5 });
       let out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });

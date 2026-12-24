@@ -1031,14 +1031,7 @@ export interface RustLowpolyFullOptions {
 
 export type RustLowpolyUnionKind = 'none' | 'exact' | 'voxel' | 'mixed';
 
-export type RustLowpolyIssueCode =
-  | 'not-closed'
-  | 'deviation'
-  | 'silhouette'
-  | 'quad-ratio'
-  | 'valence'
-  | 'planarity'
-  | 'over-budget';
+export type RustLowpolyIssueCode = 'not-closed' | 'over-budget';
 
 export interface RustLowpolyIssue {
   readonly code: RustLowpolyIssueCode;
@@ -1084,7 +1077,6 @@ export interface RustLowpolyDiagnostic {
 }
 
 export interface RustLowpolyReportDetail {
-  readonly pass: boolean;
   readonly issues: readonly RustLowpolyIssue[];
   readonly union: RustLowpolyUnionKind;
   readonly fallback: boolean;

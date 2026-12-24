@@ -11,7 +11,7 @@ test('raw-handle exclusion is path- and token-scoped', () => {
   assert.equal(isRhiOwnedRawHandle('apps/hello/debug-draw/src/main.ts', 'rawDevice'), true);
   assert.equal(isRhiOwnedRawHandle('apps/hello/cube/scripts/smoke-dawn.mjs', 'rawDevice'), true);
   assert.equal(
-    isRhiOwnedRawHandle('apps/dual-impl-spike/scripts/texture-4x4.mjs', 'rawEncoder'),
+    isRhiOwnedRawHandle('apps/hello/triangle/scripts/smoke-dawn.mjs', 'rawEncoder'),
     true,
   );
   assert.equal(isRhiOwnedRawHandle('apps/hello/debug-draw/src/main.ts', 'renderer.device'), false);

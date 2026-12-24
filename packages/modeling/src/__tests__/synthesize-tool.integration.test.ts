@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import { type EditMesh, type Selector, sel } from '@forgeax/engine-modeling';
+import { type Selector, sel } from '@forgeax/engine-modeling';
+import type { EditMesh } from '@forgeax/engine-modeling/recipes';
 import {
   createModelingTools,
   MODEL_SYNTHESIZE_REPORT,

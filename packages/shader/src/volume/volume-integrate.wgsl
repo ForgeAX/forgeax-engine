@@ -14,20 +14,14 @@ struct ClusterUniform {
 };
 struct VolumeParams {
   bounds_min : vec4<f32>, bounds_max : vec4<f32>, extinction : vec4<f32>, albedo : vec4<f32>,
-  emission : vec4<f32>, light_direction : vec4<f32>, light_color : vec4<f32>, optics : vec4<f32>,
+  emission : vec4<f32>, light_direction : vec3<f32>, global_view_depth : f32, light_color : vec4<f32>, optics : vec4<f32>,
   simulation : vec4<f32>,
 };
 const EPSILON : f32 = 1e-5;
 const FOUR_PI : f32 = 12.566370614359172;
-// The punctual light buffers carry the integrated surface-light value
-// (color * candela * inverse-square attenuation).  The normalized HG phase
-// below is a per-steradian distribution, so the volume boundary converts the
-// shared light value into that basis exactly once.  This keeps public light
-// units unchanged while matching the Three.js volume-lighting convention,
-// which accumulates the same direct-light value before applying an
-// unnormalized phase.
-const VOLUME_LIGHT_PHASE_SCALE : f32 = FOUR_PI;
-
+// Matches volume-inject.wgsl near-weighted Z distribution (pow(u, 1.5)) so
+// shadow froxel lookups stay exact while giving finer near-field depth sampling.
+const VOLUME_SLICE_INV_EXPONENT : f32 = 0.666666667;
 @group(0) @binding(0) var froxel : texture_2d_array<f32>;
 #ifdef VOLUME_MSAA_DEPTH
 @group(0) @binding(1) var scene_depth : texture_depth_multisampled_2d;
@@ -62,6 +56,7 @@ var<private> volume_owner : u32;
 @group(0) @binding(23) var density8 : texture_3d<f32>;
 @group(0) @binding(24) var density9 : texture_3d<f32>;
 @group(0) @binding(25) var density10 : texture_3d<f32>;
+@group(0) @binding(26) var endpoint_distance : texture_storage_2d<r32float, write>;
 
 fn evaluate_volume_light_function(world_position : vec3<f32>, lf_index : u32) -> vec3<f32> {
   if (lf_index == 0u || lf_index >= arrayLength(&lightFunctionInfoBuffer)) {
@@ -135,6 +130,13 @@ fn reconstruct_world(uv : vec2<f32>, depth : f32) -> vec3<f32> {
   let world = volume_view.inverseViewProj * clip;
   return world.xyz / max(abs(world.w), 1e-30);
 }
+// A global froxel slice is a view-Z plane. Local media retain their AABB and radial limit.
+fn height_fog_ray_end(direction: vec3<f32>, depth: f32) -> f32 {
+  let span = max(depth - volume_view.temporalProjection.x, 0.0);
+  if volume_view.temporalProjection.z > 0.5 { return span; }
+  return span / (volume_view.worldViewProj * vec4<f32>(direction, 0.0)).w;
+}
+
 fn ray_box_interval(origin : vec3<f32>, direction : vec3<f32>) -> vec2<f32> {
   let safe_direction = select(direction, vec3<f32>(EPSILON), abs(direction) < vec3<f32>(EPSILON));
   let reciprocal = 1.0 / safe_direction;
@@ -142,7 +144,14 @@ fn ray_box_interval(origin : vec3<f32>, direction : vec3<f32>) -> vec2<f32> {
   let b = (volume_params.bounds_max.xyz - origin) * reciprocal;
   let near_distance = max(max(min(a.x, b.x), min(a.y, b.y)), min(a.z, b.z));
   let far_distance = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z));
-  return vec2<f32>(max(near_distance, 0.0), max(far_distance, near_distance));
+  return vec2<f32>(max(near_distance, 0.0), min(max(far_distance, near_distance), volume_params.optics.x));
+}
+
+fn owner_interval(origin: vec3<f32>, direction: vec3<f32>) -> vec2<f32> {
+  if volume_params.global_view_depth > 0.0 {
+    return vec2<f32>(0.0, height_fog_ray_end(direction, volume_params.global_view_depth));
+  }
+  return ray_box_interval(origin, direction);
 }
 
 fn evalSpotAttenuation(
@@ -257,7 +266,7 @@ fn volume_spot_radiance(world_position : vec3<f32>) -> vec3<f32> {
 fn volume_spot_shadow_intensity() -> f32 {
   let spotSlot = selected_cluster_light_slot(volume_params.light_color.w);
   if (spotSlot < 0) { return 1.0; }
-  return clamp(light_data[u32(spotSlot)].auxiliary.z, 0.0, 1.0);
+  return saturate(light_data[u32(spotSlot)].auxiliary.z);
 }
 
 fn volume_light_radiance(world_position : vec3<f32>) -> vec3<f32> {
@@ -265,9 +274,10 @@ fn volume_light_radiance(world_position : vec3<f32>) -> vec3<f32> {
   if (mode == 0u) {
     var solar=vec3<f32>(1.0);
     if view_atmosphere_aerial_enabled(volume_view) {
-      // The atmospheric sun is irradiance; cancel the legacy FOUR_PI phase
-      // convention exactly once for this physical directional source.
-      solar=atmosphere_solar_transmittance(volume_view.atmosphere,atmosphere_position(volume_view.atmosphere,world_position),normalize(-volume_view.lightDir),atmosphere_transmittance,atmosphere_sampler) / FOUR_PI;
+      solar=atmosphere_solar_transmittance(volume_view.atmosphere,atmosphere_position(volume_view.atmosphere,world_position),normalize(-volume_view.lightDir),atmosphere_transmittance,atmosphere_sampler);
+#ifndef VOLUME_KERNEL_PIPELINE
+      solar = solar / FOUR_PI;
+#endif
     }
 #ifdef VOLUME_KERNEL_PIPELINE
     let dir_lf = evaluate_volume_light_function(world_position, bitcast<u32>(volume_view.lightFunctionAtlas.x));
@@ -300,6 +310,48 @@ fn volume_light_radiance_pair(world_position : vec3<f32>, spot_visibility : f32)
   mix(1.0, spot_visibility, volume_spot_shadow_intensity());
 }
 
+#ifdef VOLUME_KERNEL_PIPELINE
+// UE 5.9 VolumetricFog.usf LightScatteringCS local-light loop: scatter all packed scene
+// PointLight & SpotLight slots in [extinction.w, extinction.w + albedo.w) with per-light
+// Henyey-Greenstein phase and a smooth near-light distance floor (0.16 m^2) to prevent
+// froxel-center singularities.
+fn volume_local_lights_inscatter(
+  world_position : vec3<f32>,
+  ray_direction : vec3<f32>,
+  anisotropy : f32,
+) -> vec3<f32> {
+  let local_count = u32(max(volume_params.albedo.w, 0.0));
+  if (local_count == 0u) { return vec3<f32>(0.0); }
+  let local_start = u32(max(volume_params.extinction.w, 0.0));
+  let max_slots = min(cluster_uniform.grid.w, 1024u);
+  let local_end = min(local_start + local_count, max_slots);
+  var accum = vec3<f32>(0.0);
+  for (var li = local_start; li < local_end; li = li + 1u) {
+    let slot = light_data[li];
+    let to_light = slot.position.xyz - world_position;
+    let dist_sq = dot(to_light, to_light);
+    if (slot.position.w > 0.0 && dist_sq * slot.position.w >= 1.0) { continue; }
+    let safe_dist_sq = dist_sq + 0.16;
+    let ldir = to_light * inverseSqrt(max(dist_sq, 1e-6));
+    let kind = slot.metadata.x & 0xffu;
+    var atten = 0.0;
+    if (kind == 1u) {
+      let decay = decodeSpotDecay(slot.channels.y);
+      let dist_atten = evalDistanceAttenuation(safe_dist_sq, slot.position.w, decay, 0.16);
+      let cone = evalSpotCone(slot.colorTimesIntensity.w, slot.direction.w, dot(ldir, -normalize(slot.direction.xyz)));
+      atten = dist_atten * cone;
+    } else {
+      atten = evalDistanceAttenuation(safe_dist_sq, slot.position.w, slot.colorTimesIntensity.w, 0.16);
+    }
+    if (atten <= 0.0) { continue; }
+    let lf = evaluate_volume_light_function(world_position, (slot.metadata.x >> 16u) & 0xffffu);
+    let local_phase = hg(dot(ldir, ray_direction), anisotropy);
+    accum += slot.colorTimesIntensity.xyz * (atten * local_phase) * lf;
+  }
+  return accum;
+}
+#endif
+
 fn isFinite(value : f32) -> bool {
   return value == value && abs(value) < 3.402823e+38;
 }
@@ -330,7 +382,7 @@ fn volume_optical_sample(position : vec3<f32>, world_time_seconds : f32) -> vec4
   if (volume_params.bounds_max.w > 0.5) {
     let coordinate = (position - volume_params.bounds_min.xyz) /
     max(volume_params.bounds_max.xyz - volume_params.bounds_min.xyz, vec3<f32>(EPSILON));
-    let field = sample_volume_source(clamp(coordinate, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let field = sample_volume_source(saturate(coordinate));
     if (volume_params.bounds_max.w > 1.5) {
       let density_value = max(field.a, 0.0);
       return vec4<f32>(clamp(field.rgb, vec3<f32>(0.0), vec3<f32>(density_value)), density_value);
@@ -362,9 +414,13 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   let origin = reconstruct_world(uv, 1.0);
   let far_point = reconstruct_world(uv, 0.5);
   let ray_direction = normalize(far_point - origin);
-  let interval = ray_box_interval(origin, ray_direction);
+  var interval = owner_interval(origin, ray_direction);
+  // An enclosing interval only clips the sorted member boundaries for a mixed scene.
+  if owner_count > 1u && volume_params.global_view_depth > 0.0 {
+    interval.y = max(interval.y, ray_box_interval(origin, ray_direction).y);
+  }
   let ray_near = interval.x;
-  let ray_far = min(interval.y, volume_params.optics.x);
+  let ray_far = interval.y;
   let depth_size = textureDimensions(scene_depth);
   let pixel = min(vec2<u32>(uv * vec2<f32>(depth_size)), max(depth_size, vec2<u32>(1u)) - vec2<u32>(1u));
   let scene_depth_value = textureLoad(scene_depth, vec2<i32>(pixel), 0);
@@ -377,17 +433,21 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   // during quadrature. Keep the multi-owner path local to its active owner.
   let single_owner = owner_count == 1u;
   var single_interval = vec2<f32>(0.0);
-  var single_step = 0.0;
+  var single_span = EPSILON;
   var single_phase = 0.0;
   var single_sigma_scale = 0.0;
   if (single_owner) {
     volume_params = volume_set.members[0];
-    single_interval = ray_box_interval(origin, ray_direction);
-    single_step = max(min(single_interval.y, volume_params.optics.x) - single_interval.x, EPSILON) / f32(visibility_depth);
+    single_interval = interval;
+    single_span = max(single_interval.y - single_interval.x, EPSILON);
     single_phase = hg(dot(-normalize(volume_params.light_direction.xyz), ray_direction), volume_params.optics.y);
     single_sigma_scale = max(dot(volume_params.extinction.xyz, vec3<f32>(0.3333333)), 0.0);
     volume_params = volume_set.scene;
   }
+  // Frame-independent spatial Interleaved Gradient Noise (IGN) breaks coherent
+  // depth/height-slice horizontal banding into sub-pixel micro-dither resolved
+  // by volume-composite's edge-aware bilateral filter (UE 5.9 VolumetricFog.usf spirit).
+  let ray_ign = fract(52.9829189 * fract(dot(vec2<f32>(id.xy), vec2<f32>(0.06711056, 0.00583715))));
   let ray_step_count = 96u;
   // Partition at local-volume boundaries so thin, separated volumes cannot
   // disappear between samples of their much larger union. Single-volume
@@ -400,8 +460,8 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
     boundary_count = 0u;
     for (var owner = 0u; owner < owner_count; owner += 1u) {
       volume_params = volume_set.members[owner];
-      let member = ray_box_interval(origin, ray_direction);
-      let end = min(min(member.y, volume_params.optics.x), scene_distance);
+      let member = owner_interval(origin, ray_direction);
+      let end = min(member.y, scene_distance);
       if (end > member.x) {
         boundaries[boundary_count] = member.x;
         boundaries[boundary_count + 1u] = end;
@@ -455,7 +515,7 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
         let subdivisions = select(1u, 4u, nearest_light_squared < 16.0 * ray_step * ray_step);
         let sample_length = segment_length / f32(subdivisions);
         for (var substep = 0u; substep < subdivisions; substep = substep + 1u) {
-          let sample_t = segment_start + (f32(substep) + 0.5) * sample_length;
+          let sample_t = segment_start + (f32(substep) + ray_ign) * sample_length;
           let world_position = origin + ray_direction * sample_t;
           var extinction = 0.0;
           var source = vec3<f32>(0.0);
@@ -463,17 +523,14 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
           for (var owner = 0u; owner < owner_count; owner += 1u) {
             volume_owner = owner;
             volume_params = volume_set.members[owner];
-            if (any(world_position < volume_params.bounds_min.xyz) ||
-            any(world_position > volume_params.bounds_max.xyz) ||
-            sample_t > volume_params.optics.x) { continue; }
             var member_interval = single_interval;
-            var member_step = single_step;
+            var member_span = single_span;
             var phase = single_phase;
             var sigma_scale = single_sigma_scale;
             if (!single_owner) {
-              member_interval = ray_box_interval(origin, ray_direction);
-              let member_far = min(member_interval.y, volume_params.optics.x);
-              member_step = max(member_far - member_interval.x, EPSILON) / f32(visibility_depth);
+              member_interval = owner_interval(origin, ray_direction);
+              if sample_t < member_interval.x || sample_t > member_interval.y { continue; }
+              member_span = max(member_interval.y - member_interval.x, EPSILON);
               phase = hg(dot(-normalize(volume_params.light_direction.xyz), ray_direction), volume_params.optics.y);
               sigma_scale = max(dot(volume_params.extinction.xyz, vec3<f32>(0.3333333)), 0.0);
             }
@@ -484,12 +541,16 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
             var optical_sample = volume_optical_sample(world_position, volume_params.simulation.x);
 #ifdef VOLUME_KERNEL_PIPELINE
             if (volume_params.simulation.z > 0.0) {
-              optical_sample = optical_sample * exp(-max(world_position.y - volume_params.simulation.w, 0.0) * volume_params.simulation.z);
+              // Match the signed altitude of UE global height fog. The engine
+              // stores the natural exponential coefficient per meter.
+              let altitude = world_position.y - volume_params.simulation.w;
+              optical_sample = optical_sample * exp(-altitude * volume_params.simulation.z);
             }
 #endif
             let density_value = optical_sample.a;
+            let norm_t = saturate((sample_t - member_interval.x) / member_span);
             let sample_position = clamp(
-            (sample_t - member_interval.x) / member_step - 0.5,
+            pow(norm_t, VOLUME_SLICE_INV_EXPONENT) * f32(visibility_depth) - 0.5,
             0.0,
             f32(visibility_depth - 1u),
             );
@@ -507,7 +568,7 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
             }
             let lower_visibility = lower_packed[i32(lower_position % 4u)];
             let upper_visibility = upper_packed[i32(upper_position % 4u)];
-            let shadow_visibility = clamp(mix(lower_visibility, upper_visibility, interpolation), 0.0, 1.0);
+            let shadow_visibility = saturate(mix(lower_visibility, upper_visibility, interpolation));
             // Apply the packed SpotLight shadow only to the spot contribution.
             // PointLight distance attenuation remains independent of the spot cone.
             let mode = u32(round(volume_params.optics.z));
@@ -526,8 +587,21 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
             }
             let sigma = sigma_scale * density_value;
             extinction += sigma;
-            source += radiance * volume_params.albedo.xyz * phase * VOLUME_LIGHT_PHASE_SCALE *
-            (optical_sample.rgb * sigma_scale);
+            let sigma_scatter = volume_params.albedo.xyz * (optical_sample.rgb * sigma_scale);
+#ifdef VOLUME_KERNEL_PIPELINE
+            // HG is normalized. The host converts legacy primary light inputs at packing.
+            let medium_scatter = sigma_scatter;
+#else
+            let medium_scatter = sigma_scatter * FOUR_PI;
+#endif
+            source += radiance * phase * medium_scatter;
+#ifdef VOLUME_KERNEL_PIPELINE
+            // UE 5.9 VolumetricFog.usf LightScatteringCS: local-light in-scattering uses
+            // physical normalized HG phase * sigma_s directly (no legacy 4*PI boost),
+            // plus isotropic SkyLight ambient bounce (packed in volume_view.lightColor).
+            source += (volume_local_lights_inscatter(world_position, ray_direction, volume_params.optics.y) +
+              volume_view.lightColor) * sigma_scatter;
+#endif
             emission += volume_params.emission.xyz * density_value;
           }
           // Add local optical coefficients before integration: overlap must not
@@ -544,6 +618,14 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   let finite = isFinite(transmittance) && finiteVec3(scattering);
   let result = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(scattering, transmittance), finite);
   textureStore(resolved, id.xy, result);
+#ifdef VOLUME_KERNEL_PIPELINE
+  // The resolved value represents a complete ray segment, including the
+  // actual surface, medium bounds or maximum distance that ended the integral.
+  let endpoint = origin + ray_direction * clipped_far;
+  let radius = distance(endpoint, volume_view.cameraPos);
+  let valid = finite && isFinite(radius) && clipped_far > ray_near;
+  textureStore(endpoint_distance, id.xy, vec4<f32>(select(0.0, radius, valid)));
+#endif
 #ifndef VOLUME_KERNEL_PIPELINE
   if (volume_set.scene.optics.w < 0.5) {
     textureStore(history_seed, id.xy, result);

@@ -38,12 +38,12 @@ export const oceanOpticalBase = {
   absorptionPerM: [0.26, 0.085, 0.045] as const,
   scatteringPerM: [0.005, 0.016, 0.028] as const,
   waterAlbedo: [0.85, 0.9, 0.93] as const,
-  roughness: 0.12,
-  fresnelRoughness: 0.2,
-  specular: 0.23,
-  normalTilingM: 3.3,
-  normalStrength: 0.22,
-  distantNormalStrength: 0.25,
+  roughness: 0.025,
+  fresnelRoughness: 0.06,
+  specular: 0.9,
+  normalTilingM: 6.0,
+  normalStrength: 0.26,
+  distantNormalStrength: 0.16,
   refractionPixelNormalStrength: 1.04,
 };
 
@@ -58,7 +58,6 @@ export const porousFoamPreset = {
   foamHeightBias: -0.22,
   foamContrast: 0.55,
   foamDepthMinimumM: 0.06,
-  foamTextureBlendMinimum: 2,
   surfaceCrestFoamAmount: 0.5,
   surfaceCrestFoamCompressionMinimum: 0.12,
   surfaceCrestFoamCompressionRange: 0.16,
@@ -66,7 +65,7 @@ export const porousFoamPreset = {
   sceneDepthFoamWidthM: 0.85,
 };
 
-// 3B) Path B: paired with dense stock EngineContent.water.textures.foam
+// 3B) Path B: paired with dense stock WaterContent.textures.foam
 export const stockTextureFoamPreset = {
   foamAmount: 0.65,
   foamRoughness: 0.72,
@@ -77,7 +76,6 @@ export const stockTextureFoamPreset = {
   foamHeightBias: -0.48,
   foamContrast: 0.65,
   foamDepthMinimumM: 0.06,
-  foamTextureBlendMinimum: 2,
   surfaceCrestFoamAmount: 0.42,
   surfaceCrestFoamCompressionMinimum: 0.15,
   surfaceCrestFoamCompressionRange: 0.2,

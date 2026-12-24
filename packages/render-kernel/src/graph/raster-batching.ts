@@ -72,6 +72,7 @@ export interface CompiledRasterBatch<Frame> {
   readonly first: number;
   readonly last: number;
   readonly labelId: number;
+  readonly tailWhen?: (frame: Frame) => boolean;
   readonly name: string;
   readonly names: readonly string[];
   readonly colorAttachments: readonly PlacedColorAttachment<Frame>[];
@@ -152,8 +153,17 @@ function sameColorTarget<Frame>(
   );
 }
 
-function eligible<Frame>(descriptor: KernelGraphRasterPassDesc<Frame>): boolean {
-  return descriptor.when === undefined;
+/** Skipping a conditional tail must leave the preceding store and resolve decisions intact. */
+function canEndBatch<Frame>(pass: KernelGraphRasterPassDesc<Frame>): boolean {
+  return (
+    pass.when === undefined ||
+    (pass.allowEarlyWhen === true &&
+      pass.depthAttachment === undefined &&
+      pass.colorAttachments.length > 0 &&
+      pass.colorAttachments.every(
+        (color) => color.resolveTarget === undefined && (color.storeOp ?? 'store') === 'store',
+      ))
+  );
 }
 
 /** Undefined breaks the run. A true result leaves a store or resolve decision open. */
@@ -204,11 +214,7 @@ export class RasterBatchCandidates<Frame> {
     this.previousId = id;
     if (previous !== undefined && previousId + 1 === id) {
       const placement = consecutiveAttachments(previous, current, depthHasStencil);
-      if (
-        placement !== undefined &&
-        (this.first !== undefined || eligible(previous)) &&
-        eligible(current)
-      ) {
+      if (placement !== undefined && previous.when === undefined && canEndBatch(current)) {
         this.first ??= previousId;
         this.checkPlacement ||= placement;
         return;
@@ -300,6 +306,7 @@ function batchFromRange<Frame>(
     first,
     last,
     labelId: initial.labelId,
+    ...(final.desc.when === undefined ? {} : { tailWhen: final.desc.when }),
     names: Object.freeze(names),
     name: names.join(' + '),
     colorAttachments: Object.freeze(

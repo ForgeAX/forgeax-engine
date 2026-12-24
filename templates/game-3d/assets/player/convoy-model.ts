@@ -1,8 +1,10 @@
 import { CONVOY_SURFACES, CONVOY_HARDWARE_SLOTS } from './convoy-surfaces.ts';
+import { arrayGeometry, cutPanelLine, rotateMatrix } from '@forgeax/engine/modeling/recipes';
 import { addConvoyPart, type ConvoyBinding } from './convoy-parts.ts';
 import { convoyFrame } from './convoy-frame.ts';
 import { CONVOY_LAYOUT, mirrorPoint, type ConvoyLayout } from '../shared/convoy-layout.ts';
-import { model, rig, sel, type Tuple3, type Pose, type PosePath, textStrokes } from '@forgeax/engine/modeling';
+import { model, rig, sel, type Tuple3, type Pose, type PosePath } from '@forgeax/engine/modeling';
+import { textStrokes } from '@forgeax/engine/modeling/recipes';
 import { deriveAnimationTargetId } from '@forgeax/engine/animation';
 import { Materials } from '@forgeax/engine/render';
 import type { AnimationClip, MeshAsset, SkeletonAsset, SkinAsset } from '@forgeax/engine/types';
@@ -44,27 +46,27 @@ function createPlateShell(material: keyof typeof CONVOY_SURFACES, size: Tuple3, 
   if (role === 'shin-side') {
     const bore = model();
     bore.cylinder({ radiusTop: 0.043, radiusBottom: 0.043, height: size[0] + 0.07, radialSegments: high ? 32 : 16, material });
-    bore.rotate(sel.all(), 'z', 90); bore.translate(sel.all(), [0, layout.rear.wheelY - center[1], -center[2]]);
-    shell.difference(bore);
+    bore.transform(sel.all(), rotateMatrix('z', 90)); bore.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, layout.rear.wheelY - center[1], 0, 0, 1, -center[2]]);
+    shell.boolean('difference', bore);
   }
   if (role === 'thigh-sleeve' || role === 'foot-shell') {
     const bore = model();
     const isFoot = role === 'foot-shell';
     bore.cylinder({ radiusTop: isFoot ? 0.03 : 0.029, radiusBottom: isFoot ? 0.03 : 0.029, height: 0.5, radialSegments: high ? 40 : 16, material });
-    bore.rotate(sel.all(), 'z', 90); bore.translate(sel.all(), [0, (isFoot ? layout.body.ankleY : layout.body.thighY) - center[1], (isFoot ? -0.06 : 0) - center[2]]);
-    shell.difference(bore);
+    bore.transform(sel.all(), rotateMatrix('z', 90)); bore.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, (isFoot ? layout.body.ankleY : layout.body.thighY) - center[1], 0, 0, 1, (isFoot ? -0.06 : 0) - center[2]]);
+    shell.boolean('difference', bore);
     if (!isFoot) {
-      const guide = model(); guide.cylinder({ radiusTop: layout.leg.guideBore + 0.001, radiusBottom: layout.leg.guideBore + 0.001, height: 0.5, radialSegments: high ? 40 : 16, center: [0, 0, 0.1 - center[2]], material }); shell.difference(guide);
+      const guide = model(); guide.cylinder({ radiusTop: layout.leg.guideBore + 0.001, radiusBottom: layout.leg.guideBore + 0.001, height: 0.5, radialSegments: high ? 40 : 16, center: [0, 0, 0.1 - center[2]], material }); shell.boolean('difference', guide);
     }
   }
-  if (role === 'shoulder-seat') { const slot = model(); slot.box({ size: [0.14, 0.1, 0.08], center: [side * (layout.body.shoulderX + 0.045) - center[0], 0, -center[2]], material }); shell.difference(slot); }
+  if (role === 'shoulder-seat') { const slot = model(); slot.box({ size: [0.14, 0.1, 0.08], center: [side * (layout.body.shoulderX + 0.045) - center[0], 0, -center[2]], material }); shell.boolean('difference', slot); }
   return shell;
 }
 
 function addPanelGreeble(part: ReturnType<typeof model>, bolt: ReturnType<typeof model>, size: Tuple3, serial: number) {
   // Detail floaters stay in this part's ray group, never in the runtime skin.
   const front = -size[2] / 2 - 0.002;
-  part.panelLine({ faces: sel.facing('-z'), point: [0, 0, 0], normal: [0, 1, 0] }, { width: 0.006, depth: 0.004, material: 'dark' });
+  cutPanelLine(part, { faces: sel.facing('-z'), point: [0, 0, 0], normal: [0, 1, 0] }, { width: 0.006, depth: 0.004, material: 'dark' });
   for (const sign of [-1, 1]) {
     part.box({ size: [size[0] * 0.8, 0.007, 0.003], center: [0, sign * size[1] * 0.39, front], material: 'dark' });
     part.box({ size: [0.006, size[1] * 0.65, 0.003], center: [sign * size[0] * 0.4, 0, front], material: 'dark' });
@@ -75,7 +77,7 @@ function addPanelGreeble(part: ReturnType<typeof model>, bolt: ReturnType<typeof
   const count = Math.max(3, Math.min(7, Math.floor(size[1] / 0.04)));
   const pitch = size[1] * 0.36 / (count - 1);
   slats.box({ size: [size[0] * 0.54, pitch * 0.38, 0.006], center: [0, -size[1] * 0.18, front - 0.003], material: 'steel', tag: 'louvre' });
-  slats.array(sel.tag('louvre'), { linear: { count, offset: [0, pitch, 0] } });
+  arrayGeometry(slats, sel.tag('louvre'), { linear: { count, offset: [0, pitch, 0] } });
   part.append(slats);
   for (const x of [-1, 1]) for (const y of [-1, 1]) {
     part.append(bolt, { translate: [x * size[0] * 0.32, y * size[1] * 0.32, front] });
@@ -102,7 +104,7 @@ function createConvoyWheel(high: boolean, layout: ConvoyLayout) {
     const arm = model();
     arm.box({ size: [rimInner - 0.078 + 0.022, 0.024, 0.026], center: [(rimInner + 0.078) / 2 + 0.001, side * 0.047, 0], material: 'steel' });
     if (high) arm.bevel(sel.edges.all(), { width: 0.003, segments: 2, material: 'steel' });
-    arm.rotate(sel.all(), 'y', spoke * 60);
+    arm.transform(sel.all(), rotateMatrix('y', spoke * 60));
     tire.append(arm, { tag: `wheel:spoke-${side}-${spoke}` });
   }
   if (high) {
@@ -113,16 +115,16 @@ function createConvoyWheel(high: boolean, layout: ConvoyLayout) {
       }
       const ring = model();
       ring.torus({ radius: radius - 0.06, tube: 0.003, radialSegments: 8, tubularSegments: 72, material: 'rubber' });
-      ring.rotate(sel.all(), 'x', 90);
+      ring.transform(sel.all(), rotateMatrix('x', 90));
       tire.append(ring, { translate: [0, side * 0.064, 0], tag: 'wheel:tire' });
       const lug = model();
       lug.box({ size: [0.013, 0.035, 0.018], center: [radius - 0.003, side * 0.024, 0], tag: 'tread', material: 'rubber' });
-      lug.rotate(sel.all(), 'x', side * 30, [radius - 0.003, side * 0.024, 0]);
-      lug.array(sel.tag('tread'), { radial: { count: 60, axis: 'y' } });
+      lug.transform(sel.all(), rotateMatrix('x', side * 30, [radius - 0.003, side * 0.024, 0]), { pivot: [radius - 0.003, side * 0.024, 0] });
+      arrayGeometry(lug, sel.tag('tread'), { radial: { count: 60, axis: 'y' } });
       tire.append(lug, { tag: 'wheel:tire' });
     }
   }
-  tire.rotate(sel.all(), 'z', 90);
+  tire.transform(sel.all(), rotateMatrix('z', 90));
   return tire;
 }
 
@@ -140,7 +142,7 @@ function appendConvoyWheels(base: ReturnType<typeof model>, detail: ReturnType<t
         wheelPrototypes.set(variant, tire);
       }
       const part = model(); part.append(tire);
-      for (const group of wheelGroups) part.tag(sel.tag(`wheel:${group}`), `bake:${wheel.name}/${group}`);
+      for (const group of wheelGroups) part.attributes(sel.tag(`wheel:${group}`), { tag: `bake:${wheel.name}/${group}` });
       target.append(part, { translate: wheel.position, tag });
     }
   }
@@ -156,7 +158,7 @@ export function buildConvoy(resolution = CONVOY_DEFAULT_RESOLUTION, layout: Conv
   const bolt = model();
   bolt.cylinder({ radiusTop: 0.008, radiusBottom: 0.01, height: 0.005, radialSegments: 6, material: 'steel' });
   bolt.bevel(sel.edges.all(), { width: 0.001, segments: 2, material: 'steel' });
-  bolt.rotate(sel.all(), 'x', 90);
+  bolt.transform(sel.all(), rotateMatrix('x', 90));
   const plateShells = new Map<string, ReturnType<typeof model>>();
   const plate = (joint: string, material: keyof typeof CONVOY_SURFACES, center: Tuple3, size: Tuple3, bevel = 0.016, greeble = false, tilt = 0, role: PlateRole = 'armor') => {
     const tag = `bake:${nativeName(joint)}-${material}-${serial++}`;
@@ -171,7 +173,7 @@ export function buildConvoy(resolution = CONVOY_DEFAULT_RESOLUTION, layout: Conv
       if (high && material === 'glass') {
         const wiper = model();
         wiper.box({ size: [size[0] * 0.68, 0.005, 0.003], center: [0, -size[1] * 0.28, -size[2] / 2 - 0.002], material: 'dark' });
-        wiper.rotate(sel.all(), 'z', -14, [0, -size[1] * 0.28, 0]);
+        wiper.transform(sel.all(), rotateMatrix('z', -14, [0, -size[1] * 0.28, 0]), { pivot: [0, -size[1] * 0.28, 0] });
         part.append(wiper);
         part.box({ size: [size[0] * 0.94, 0.012, 0.002], center: [0, size[1] * 0.43, -size[2] / 2 - 0.001], material: 'dark' });
       }
@@ -179,8 +181,8 @@ export function buildConvoy(resolution = CONVOY_DEFAULT_RESOLUTION, layout: Conv
         addPanelGreeble(part, bolt, size, serial);
       }
       if ((joint.includes('Arm.') || joint.includes('Shin.')) && material !== 'dark') part.taper(sel.all(), { axis: 'y', factor: 1.12, axes: ['x'], range: [-size[1] / 2, size[1] / 2], origin: [0, 0, 0] });
-      if (role === 'shin-side' || role === 'shin-back') part.markSharp(sel.edges.all());
-      if (tilt !== 0) part.rotate(sel.all(), 'z', tilt);
+      if (role === 'shin-side' || role === 'shin-back') part.attributes(sel.edges.all(), { sharp: true });
+      if (tilt !== 0) part.transform(sel.all(), rotateMatrix('z', tilt));
     }, { translate: center });
   };
   const cylinder = (joint: string, material: keyof typeof CONVOY_SURFACES, center: Tuple3, radius: number, length: number, axis: 'x' | 'y' | 'z' = 'y', bore = 0, structural = false, name?: string) => {
@@ -192,7 +194,7 @@ export function buildConvoy(resolution = CONVOY_DEFAULT_RESOLUTION, layout: Conv
         // Circumferential bearing races and cooling fins collapse into the normal map.
         for (const t of [-0.38, -0.2, 0.2, 0.38]) part.cylinder({ radiusTop: radius * 1.08, radiusBottom: radius * 1.08, height: 0.006, center: [0, t * length, 0], radialSegments: 32, material: 'dark', tag: 'bake-floater' });
       }
-      if (axis !== 'y') part.rotate(sel.all(), axis === 'x' ? 'z' : 'x', 90);
+      if (axis !== 'y') part.transform(sel.all(), rotateMatrix(axis === 'x' ? 'z' : 'x', 90));
     }, { translate: center, structural });
   };
   // The hollow, framed cab receives the retracting head; the chest is its windshield.
@@ -281,10 +283,10 @@ export function buildConvoy(resolution = CONVOY_DEFAULT_RESOLUTION, layout: Conv
   plate('HeadSlide', 'steel', [0, head.centerY + head.height / 2 + 0.005, -0.02], [0.052, 0.13, 0.16], 0.012);
   // Each tire, barrel, hub and spoke has its own high-to-low correspondence group.
   appendConvoyWheels(base, detail, binding, layout);
-  base.markSharp(sel.edges.dihedral('>', 60));
-  detail.markSharp(sel.edges.dihedral('>', 60));
+  base.attributes(sel.edges.dihedral('>', 60), { sharp: true });
+  detail.attributes(sel.edges.dihedral('>', 60), { sharp: true });
   detail.uv.project({ mode: 'box', scale: 1 });
-  base.assign(sel.all(), 'convoy');
+  base.attributes(sel.all(), { material: 'convoy' });
   base.uv.auto({ resolution, padding: { mips: convoyBakeSettings(resolution).protectMip }, respectSharp: true });
   const bakeBase = base.snapshot(), bakeDetail = detail.snapshot();
   base.checkpoint('bake-receiver'); detail.checkpoint('bake-detail');
@@ -301,41 +303,90 @@ export function buildConvoy(resolution = CONVOY_DEFAULT_RESOLUTION, layout: Conv
 }
 
 
-export function convoyMotion(assembly = rig(model(), { joints: convoyJointSpecs() }), layout: ConvoyLayout = CONVOY_LAYOUT) {
+function smooth01(value: number): number {
+  const t = Math.max(0, Math.min(1, value));
+  return t * t * (3 - 2 * t);
+}
+
+function lerpPoseValue(
+  from: number | { x?: number; z?: number } | undefined,
+  to: number | { x?: number; z?: number } | undefined,
+  t: number,
+): number | { x?: number; z?: number } {
+  if (typeof to === 'object' && to !== null) {
+    const a = typeof from === 'object' && from !== null ? from : {};
+    return {
+      x: (a.x ?? 0) + ((to.x ?? 0) - (a.x ?? 0)) * t,
+      z: (a.z ?? 0) + ((to.z ?? 0) - (a.z ?? 0)) * t,
+    };
+  }
+  const a = typeof from === 'number' ? from : 0;
+  const b = typeof to === 'number' ? to : a;
+  return a + (b - a) * t;
+}
+
+export function convoyMotion(_assembly = rig(model(), { joints: convoyJointSpecs() }), layout: ConvoyLayout = CONVOY_LAYOUT): { readonly path: PosePath } {
   const rest: Record<string, number | { x?: number; z?: number }> = { hips: 0, headslidebase: 0, abdomenslide: 0 };
   for (const suffix of ['l', 'r']) Object.assign(rest, { [`upperarm-${suffix}`]: { x: 0, z: 0 }, [`shincover-${suffix}`]: 0, [`thigh-${suffix}`]: 0, [`shin-${suffix}`]: 0, [`reartrackbase-${suffix}`]: 0 });
-  const head: Pose = { ...rest, headslidebase: -layout.head.travel, abdomenslide: layout.abdomen.stroke };
+  const head: Record<string, number | { x?: number; z?: number }> = { ...rest, headslidebase: -layout.head.travel, abdomenslide: layout.abdomen.stroke };
   const arms: Record<string, number | { x?: number; z?: number }> = { ...head, 'shincover-l': 110, 'shincover-r': 110 };
   for (const side of [-1, 1]) arms[`upperarm-${side < 0 ? 'l' : 'r'}`] = { x: -90, z: -side * 90 };
-  const extended: Pose = { ...arms, hips: layout.leg.stroke, 'shin-l': -layout.leg.stroke, 'shin-r': -layout.leg.stroke, 'reartrackbase-l': -layout.rear.travel, 'reartrackbase-r': layout.rear.travel };
-  const truck: Pose = { ...extended, hips: layout.vehicle.hipsFold, 'thigh-l': -90, 'thigh-r': -90, 'shincover-l': 210, 'shincover-r': 210 };
-  return assembly.choreograph({ duration: PLAYER_TRANSFORM_SECONDS, keyStep: 1 / 30,
-    phases: [
-      { id: 'upper-body-stow', from: rest, to: head, beat: { span: [0, 0.48] } },
-      { id: 'cab-fold', from: head, to: arms, beat: { span: [0.8, 1.6] } },
-      { id: 'leg-extend', from: arms, to: extended, beat: { span: [1.92, 2.6], within: { reartrack: [0.65, 1] } } },
-      { id: 'chassis-fold', from: extended, to: truck, beat: { span: [2.92, 3.72] } },
-    ], extra(pose) {
-      const result: Record<string, number> = {};
-      const angle = -Number(pose['thigh-l']) * Math.PI / 180;
-      if (angle > 0) {
-        // The folding chassis stays above the authored contact plane. The foot
-        // and counter-rotating bogie retain their world orientation. A 4 mm
-        // lift covers interpolation between the exported pose keys.
-        const thighY = layout.body.thighY, footY = layout.body.ankleY;
-        const wheel = layout.wheels.find(wheel => wheel.name === 'WheelRearA.L')!;
-        const footSupport = footY - thighY - (footY - layout.leg.stroke - thighY) * Math.cos(angle) + 0.06 * Math.sin(angle);
-        const wheelSupport = layout.vehicle.groundY + layout.wheel.radius - thighY - (wheel.position[1] - layout.leg.stroke - thighY) * Math.cos(angle);
-        result.hips = Math.max(Number(pose.hips), footSupport, wheelSupport) + 0.004;
+  const extended: Record<string, number | { x?: number; z?: number }> = { ...arms, hips: layout.leg.stroke, 'shin-l': -layout.leg.stroke, 'shin-r': -layout.leg.stroke, 'reartrackbase-l': -layout.rear.travel, 'reartrackbase-r': layout.rear.travel };
+  const truck: Record<string, number | { x?: number; z?: number }> = { ...extended, hips: layout.vehicle.hipsFold, 'thigh-l': -90, 'thigh-r': -90, 'shincover-l': 210, 'shincover-r': 210 };
+
+  const phases = [
+    { from: rest, to: head, span: [0, 0.48] as const },
+    { from: head, to: arms, span: [0.8, 1.6] as const },
+    { from: arms, to: extended, span: [1.92, 2.6] as const, subSpan: { prefix: 'reartrack', range: [0.65, 1] as const } },
+    { from: extended, to: truck, span: [2.92, 3.72] as const },
+  ];
+  const duration = PLAYER_TRANSFORM_SECONDS;
+  const steps = Math.max(1, Math.round(duration * 30));
+  const keys: { u: number; pose: Pose }[] = [];
+
+  for (let i = 0; i <= steps; i += 1) {
+    const u = i / steps;
+    const time = u * duration;
+    let base: Record<string, number | { x?: number; z?: number }> = { ...rest };
+    for (const phase of phases) {
+      const [start, end] = phase.span;
+      if (time < start) break;
+      if (time >= end) {
+        base = { ...phase.to };
+        continue;
       }
-      for (const suffix of ['l', 'r']) {
-        const arm = pose[`upperarm-${suffix}`] as { x?: number; z?: number } | undefined;
-        result[`frontgimbalx-${suffix}`] = -(arm?.x ?? 0);
-        result[`frontgimbalz-${suffix}`] = -(arm?.z ?? 0);
+      const local = (time - start) / Math.max(1e-6, end - start);
+      const pose: Record<string, number | { x?: number; z?: number }> = {};
+      for (const key of Object.keys(phase.to)) {
+        let frac = local;
+        if (phase.subSpan !== undefined && key.startsWith(phase.subSpan.prefix)) {
+          const [subStart, subEnd] = phase.subSpan.range;
+          frac = (local - subStart) / Math.max(1e-6, subEnd - subStart);
+        }
+        pose[key] = lerpPoseValue(phase.from[key], phase.to[key], smooth01(frac));
       }
-      return result;
-    },
-  }).unwrap();
+      base = pose;
+      break;
+    }
+    const angle = -Number(base['thigh-l']) * Math.PI / 180;
+    if (angle > 0) {
+      // The folding chassis stays above the authored contact plane. The foot
+      // and counter-rotating bogie retain their world orientation. A 4 mm
+      // lift covers interpolation between the exported pose keys.
+      const thighY = layout.body.thighY, footY = layout.body.ankleY;
+      const wheel = layout.wheels.find(wheel => wheel.name === 'WheelRearA.L')!;
+      const footSupport = footY - thighY - (footY - layout.leg.stroke - thighY) * Math.cos(angle) + 0.06 * Math.sin(angle);
+      const wheelSupport = layout.vehicle.groundY + layout.wheel.radius - thighY - (wheel.position[1] - layout.leg.stroke - thighY) * Math.cos(angle);
+      base.hips = Math.max(Number(base.hips), footSupport, wheelSupport) + 0.004;
+    }
+    for (const suffix of ['l', 'r']) {
+      const arm = base[`upperarm-${suffix}`] as { x?: number; z?: number } | undefined;
+      base[`frontgimbalx-${suffix}`] = -(arm?.x ?? 0);
+      base[`frontgimbalz-${suffix}`] = -(arm?.z ?? 0);
+    }
+    keys.push({ u, pose: base as Pose });
+  }
+  return { path: { keys } };
 }
 
 export function convoyPath(assembly?: ReturnType<typeof rig>, layout: ConvoyLayout = CONVOY_LAYOUT): PosePath { return convoyMotion(assembly, layout).path; }

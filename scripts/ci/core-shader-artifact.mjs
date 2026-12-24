@@ -6,10 +6,21 @@ import { requestGitHub, runArtifacts, runJobs } from './ci-repair-qualification.
 
 const sameRepository = (a, b) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase();
 
+const isStackedPullRequest = (input) =>
+  input.eventName === 'pull_request' &&
+  typeof input.pr?.base?.ref === 'string' &&
+  input.pr.base.ref !== 'main' &&
+  input.pr.base.ref !== 'stable';
+
+function allowedProducerEvents(input) {
+  return isStackedPullRequest(input) ? ['pull_request', 'workflow_dispatch'] : [input.eventName];
+}
+
 async function belongsToSource(run, input, api) {
+  const allowedEvents = allowedProducerEvents(input);
   if (
     run.path?.split('@')[0] !== '.github/workflows/ci.yml' ||
-    run.event !== input.eventName ||
+    !allowedEvents.includes(run.event) ||
     run.head_sha !== input.sha ||
     run.head_branch !== input.branch ||
     !sameRepository(run.head_repository?.full_name, input.repository)
@@ -52,8 +63,9 @@ export async function coreShaderArtifact(
   const deadline = now() + waitMs;
   let lastRun;
   while (true) {
+    const eventQuery = isStackedPullRequest(input) ? '' : `event=${input.eventName}&`;
     const response = await api(
-      `repos/${input.repository}/actions/workflows/ci.yml/runs?event=${input.eventName}&head_sha=${input.sha}&per_page=100`,
+      `repos/${input.repository}/actions/workflows/ci.yml/runs?${eventQuery}head_sha=${input.sha}&per_page=100`,
     );
     if (!Array.isArray(response.workflow_runs))
       throw new Error('core producer history unavailable');

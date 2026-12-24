@@ -185,7 +185,7 @@ fn loadDeferredSurface(in : FullscreenOutput, coverage : DeferredCoverage, compa
     roughness = b.b;
     let dielectricF0 = vec3<f32>(b.g * 0.08);
     let f0 = mix(dielectricF0, albedo.rgb, b.r);
-    dielectricSpecular = vec4<f32>(dielectricF0, clamp(f0.g * 50.0, 0.0, 1.0));
+    dielectricSpecular = vec4<f32>(dielectricF0, saturate(f0.g * 50.0));
     response = vec4<f32>(f0, c.a);
     transmission = decodeCompactDiffuseTransmission(coverage.compactMaterial, context.y);
   } else {
@@ -239,7 +239,7 @@ fn deferredScreenOcclusion(position : vec2<f32>) -> f32 {
   // Screen AO is final visibility, ready for indirect lighting.
   if (params.lanes.x <= 0.0) { return 1.0; }
   let uv = position / vec2<f32>(textureDimensions(sceneDepth));
-  return clamp(textureSampleLevel(screenOcclusion, linearSampler, uv, 0.0).r, 0.0, 1.0);
+  return saturate(textureSampleLevel(screenOcclusion, linearSampler, uv, 0.0).r);
 #else
   return 1.0;
 #endif

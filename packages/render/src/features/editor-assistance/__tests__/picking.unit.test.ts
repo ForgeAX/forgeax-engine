@@ -4,7 +4,7 @@ import {
   type EditorAssistancePickRequest,
   pickSubmittedEditorAssistance,
   type SubmittedEditorAssistanceFrame,
-} from '../picking';
+} from '../state';
 
 const request: EditorAssistancePickRequest = {
   frameId: 3,

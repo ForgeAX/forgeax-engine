@@ -4,15 +4,11 @@ import { Camera, Materials, MeshFilter, MeshRenderer, Skylight } from '@forgeax/
 import type {
   RendererHostAssembly,
   RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
+} from '@forgeax/engine-render/internal/host-contract';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
-import {
-  GPU_BUFFER_USAGE_COPY_SRC,
-  GPU_BUFFER_USAGE_STORAGE,
-} from '../../../../render/src/gpu-usage';
 import {
   byteErrorMetrics,
   captureForwardGtaoBuffer,
@@ -21,6 +17,7 @@ import {
 } from './forward-gtao-capture';
 import { describeForwardGtaoFailure } from './forward-gtao-failure';
 import type { createForwardGtaoSceneDataConsumer } from './forward-gtao-scene-data';
+import { GPU_BUFFER_USAGE_COPY_SRC, GPU_BUFFER_USAGE_STORAGE } from './gpu-usage';
 import {
   attachStandardPbrSkin,
   standardPbrSkinMaterial,

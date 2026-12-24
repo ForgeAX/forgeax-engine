@@ -1,20 +1,8 @@
-import {
-  type Model,
-  model,
-  type NurbsCurve,
-  type NurbsSurface,
-  nurbs,
-  type Point2,
-  proceduralMaterials,
-  region2d,
-  type Region2,
-  type StandardMaterialOptions,
-  type SurfacePatch,
-  sel,
-  type TextureSink,
-  textRegion,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+import type { Region2 } from '@forgeax/engine-modeling';
+import { type Model, model, type Point2, region2d, type SurfacePatch, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type NurbsCurve, type NurbsSurface, nurbs } from '@forgeax/engine-modeling/surface';
+import { proceduralMaterials, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
+import { textRegion } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { OUTLINES, SPLITS, WHEELS } from './draft-body.ts';
 
@@ -251,11 +239,13 @@ export function buildPanels(session: SessionFactory = () => model()): Model {
   m.surface({ patches: hoodPatches(), ...SURFACE_TOLERANCE, label: 'hood', material: 'paint' });
   m.surface({ patches: fenderPatches(1), ...SURFACE_TOLERANCE, label: 'fender-l', material: 'paint' });
   m.surface({ patches: fenderPatches(-1), ...SURFACE_TOLERANCE, label: 'fender-r', material: 'paint' });
-  m.assign(sel.tag('fender-l-rear'), 'number-l');
-  m.assign(sel.tag('fender-r-rear'), 'number-r');
+  // History can render the very first decal assignment. Keep the paint scale on uv0.
+  m.uv.fromPatch({ mode: 'intrinsic', channel: 'uv1' });
+  m.attributes(sel.tag('fender-l-rear'), { material: 'number-l' });
+  m.attributes(sel.tag('fender-r-rear'), { material: 'number-r' });
   m.checkpoint('surfaces');
   m.shell(sel.all(), { thickness: PANELS.wall, label: 'wall' });
-  m.assign(sel.createdBy('wall', 'rim').or(sel.createdBy('wall', 'inner')), 'underside');
+  m.attributes(sel.createdBy('wall', 'rim').or(sel.createdBy('wall', 'inner')), { material: 'underside' });
   m.uv.project({ mode: 'box', scale: 1, faces: sel.createdBy('wall', 'rim') });
   m.uv.project({ mode: 'box', scale: 1, faces: sel.createdBy('wall', 'rim'), channel: 'uv1' });
   return m;

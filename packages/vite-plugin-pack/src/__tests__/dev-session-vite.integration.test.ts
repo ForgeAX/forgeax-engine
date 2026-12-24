@@ -14,7 +14,7 @@ import {
   ok,
   validateCatalogDelta,
 } from '@forgeax/engine-types';
-import { createUiLoader, type UiAsset } from '@forgeax/engine-ui';
+import { createUiLoader, type UiAsset } from '@forgeax/engine-ui/decoder';
 import { createUiImporter } from '@forgeax/engine-ui/importer';
 import { createServer } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';

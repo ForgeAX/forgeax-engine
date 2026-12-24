@@ -1,12 +1,3 @@
-export type {
-  TerrainAsset,
-  TerrainError,
-  TerrainErrorCode,
-  TerrainLayer,
-  TerrainMaterialEncoding,
-  TerrainSection,
-  TerrainSource,
-} from '@forgeax/engine-types';
 export { terrainDerivedClosureFailure, terrainDerivedClosureValid } from './closure.js';
 export { Terrain } from './component.js';
 export * from './height-atlas.js';

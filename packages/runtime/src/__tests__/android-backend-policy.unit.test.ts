@@ -132,7 +132,13 @@ describe('Android dual-policy backend selection', () => {
     });
 
     // Known-broken Vulkan families fail even under permissive.
-    for (const bad of ['PowerVR Rogue GE8320', 'Mali-T880', 'Adreno (TM) 540', 'SwiftShader']) {
+    for (const bad of [
+      'PowerVR Rogue GE8320',
+      'Mali-T880',
+      'Adreno (TM) 540',
+      'Adreno (TM) 613',
+      'SwiftShader',
+    ]) {
       expect(
         evaluateAndroidWebGpuPolicy(
           'permissive',
@@ -236,4 +242,36 @@ describe('Android dual-policy backend selection', () => {
     expect(steady.backend).toBe('webgpu');
     expect(selftestSpy).toHaveBeenCalledTimes(1);
   });
+});
+
+it('selects WebGL2 before requesting WebGPU for an affected Android GPU family', async () => {
+  const loseContext = vi.fn();
+  const runSelftest = vi.fn(async () => true);
+  vi.stubGlobal(
+    'OffscreenCanvas',
+    class {
+      getContext() {
+        return {
+          getExtension: (key: string) =>
+            key === 'WEBGL_lose_context' ? { loseContext } : { UNMASKED_RENDERER_WEBGL: 123 },
+          getParameter: () => 'ANGLE (Qualcomm, Adreno (TM) 613, OpenGL ES)',
+        };
+      }
+    },
+  );
+  try {
+    const requestAdapter = vi.fn(async () => null);
+    const result = await resolveAndroidBrowserBackend({
+      host: { userAgent: 'Android 15' },
+      gpu: { requestAdapter },
+      storage: makeMemoryStorage(),
+      runSelftest,
+    });
+    expect(requestAdapter).not.toHaveBeenCalled();
+    expect(result).toEqual({ backend: 'wgpu-webgl2', reason: 'gpu-known-broken-vulkan' });
+    expect(runSelftest).not.toHaveBeenCalled();
+    expect(loseContext).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

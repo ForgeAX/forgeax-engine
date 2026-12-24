@@ -77,6 +77,61 @@ describe('mobile commercial host scaffolding & V8 Host single-track packager', (
     expect(yml).toContain('PRODUCT_BUNDLE_IDENTIFIER: com.forgeax.sample.ios');
     expect(yml).toContain('CFBundleDisplayName: Sample iOS');
     expect(yml).toContain('CFBundleShortVersionString: "2.3.4"');
+
+    // Verify mobile host templates default to NATIVE_GAME_ENTRY ("game.mjs") and copy staged gameBundleDir.
+    const kt = await readFile(
+      join(
+        androidOut,
+        'app',
+        'src',
+        'main',
+        'kotlin',
+        'com',
+        'forgeax',
+        'nativehost',
+        'ForgeaxGameActivity.kt',
+      ),
+      'utf8',
+    );
+    expect(kt).toContain('DEFAULT_ENTRY_ASSET_PATH: String = "game.mjs"');
+    expect(kt).not.toContain('bundle/real-native.mjs');
+
+    const swift = await readFile(
+      join(iosOut, 'Sources', 'ForgeaxGameViewController.swift'),
+      'utf8',
+    );
+    expect(swift).toContain('defaultEntryAssetPath: String = "game.mjs"');
+    expect(swift).not.toContain('bundle/real-native.mjs');
+
+    const gameStage = join(work, 'staged-game');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(gameStage, { recursive: true });
+    await writeFile(join(gameStage, 'game.mjs'), 'export const ok = 1;\n', 'utf8');
+    const withGameAndroid = await scaffoldMobileCommercialHost({
+      platform: 'android',
+      outputDir: join(work, 'android-with-game'),
+      bundleId: 'com.forgeax.sample.game',
+      appName: 'Sample Game',
+      gameBundleDir: gameStage,
+    });
+    expect(withGameAndroid.ok).toBe(true);
+    expect(
+      (
+        await stat(join(work, 'android-with-game', 'app', 'src', 'main', 'assets', 'game.mjs'))
+      ).isFile(),
+    ).toBe(true);
+
+    const withGameIos = await scaffoldMobileCommercialHost({
+      platform: 'ios',
+      outputDir: join(work, 'ios-with-game'),
+      bundleId: 'com.forgeax.sample.game',
+      appName: 'Sample Game',
+      gameBundleDir: gameStage,
+    });
+    expect(withGameIos.ok).toBe(true);
+    expect(
+      (await stat(join(work, 'ios-with-game', 'Resources', 'game', 'game.mjs'))).isFile(),
+    ).toBe(true);
   });
 
   it('stages a single-track Android V8 Host bundle with zero mobile-preload.cjs and enforces zero node:*', async () => {

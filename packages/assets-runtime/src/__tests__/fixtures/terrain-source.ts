@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { terrainContribution } from '@forgeax/engine-assets-runtime';
 import { meshAssetContribution } from '@forgeax/engine-geometry';
 import { textureContribution } from '@forgeax/engine-image';
 import { packMeshBin } from '@forgeax/engine-import';
@@ -8,6 +7,7 @@ import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
 import { materialContribution, samplerContribution } from '@forgeax/engine-render';
 import { type Asset, type CatalogDelta, type CatalogEntry, ok } from '@forgeax/engine-types';
 import { AssetRegistry } from '../../asset-registry';
+import { terrainContribution } from '../../terrain';
 
 /** Source fixtures serialize ordinary GUID closures through the actual Catalog transport. */
 export function terrainSourceFixture(

@@ -62,7 +62,7 @@ async function measure(width: number, height: number, mode: Mode) {
   const { renderer, assets } = host;
   assets.configurePackIndex('/__external-texture-material/pack-index.json');
   const guid = assets.parseGuid(MATERIAL_GUID);
-  (await assets.load(guid, 'material')).unwrap();
+  const rootMaterial = (await assets.load(guid, 'material')).unwrap();
   const producer = document.createElement('canvas');
   producer.width = width;
   producer.height = height;
@@ -103,13 +103,16 @@ async function measure(width: number, height: number, mode: Mode) {
       .unwrap();
     const handle = renderValue(await renderer.importTexture({ kind: 'video', source: video }));
     const source = { source: handle.source };
-    const material = testAssets(world)
-      .create(
-        mode === 'copy'
-          ? Materials.unlit([1, 1, 1, 1], { baseColorTexture: source })
-          : { kind: 'material', parent: guid, values: { videoTexture: source } },
-      )
-      .unwrap();
+    const material =
+      mode === 'copy'
+        ? testAssets(world)
+            .create(Materials.unlit([1, 1, 1, 1], { baseColorTexture: source }))
+            .unwrap()
+        : (() => {
+            const copy = assets.copy(rootMaterial).unwrap();
+            assets.update(copy, { values: { videoTexture: source } }).unwrap();
+            return copy;
+          })();
     world
       .spawn(
         { component: Transform, data: { pos: [0, 0, 0], scale: [3, 3, 1] } },

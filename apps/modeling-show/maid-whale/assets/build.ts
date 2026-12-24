@@ -1,5 +1,5 @@
 import type {} from '@forgeax/engine/devkit/plugin-build';
-import { createMeshJobCooker } from '@forgeax/engine/modeling';
+import { createMeshJobCooker } from '@forgeax/engine/modeling/tools';
 import type { Plugin } from '@forgeax/engine/plugin';
 import { G6_JOB } from '../../../../packages/modeling/examples/maid-whale/faceting.ts';
 

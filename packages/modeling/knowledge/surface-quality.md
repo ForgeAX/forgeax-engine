@@ -11,7 +11,7 @@ is seen through reflections: vehicle bodies, appliance shells, helmets, armor pl
 Owners: the API and every parameter live in [`../reference/surfaces.md`](../reference/surfaces.md)
 (curves, `nurbs.match`, patch layout, `checkSurfaceQuality`, edge flow) and
 [`../reference/detail.md`](../reference/detail.md) (`blendSurfaces`, setback corners,
-`supportLoops`). N-sided holes and corner patches are in [`nsided-patches.md`](nsided-patches.md).
+`addSupportLoops`). N-sided holes and corner patches are in [`nsided-patches.md`](nsided-patches.md).
 Worked examples: [`../examples/quality-body`](../examples/quality-body) (right way versus wrong way
 on one corner), [`../examples/patch-network`](../examples/patch-network) (a patch layout),
 [`../examples/blend-corner`](../examples/blend-corner) (run-outs and setback corners).
@@ -185,8 +185,8 @@ A hard line needs a controlled transition, or it either shows a razor edge or a 
   `surface-fairness` on the neighbouring isoparm even though the zebra is unaffected; lengthen it.
 - **Setback corners**: three or more blends meeting at one vertex (`corners: [{ blends, setback,
   continuity }]`); see [`nsided-patches.md`](nsided-patches.md).
-- **Support loops** (`m.supportLoops(edges, { offset })`) hold a crisp edge on the subdivision
-  route: one or two loops at 1 to 5 mm on both sides. `markSharp` is the infinitely sharp
+- **Support loops** (`addSupportLoops(m, edges, { offset })`) hold a crisp edge on the subdivision
+  route: one or two loops at 1 to 5 mm on both sides. `m.attributes(edges, { sharp: true })` is the infinitely sharp
   alternative.
 - **Shut-line edge rounds**: a shut line is a groove cut in the surface; its edges are held with
   the same support loops or the panel line profile, not by a separate surface.
@@ -215,23 +215,11 @@ except where noted.
   designed inflection, and the envelope should be smooth.
 - `coloredMesh(triangles)` turns any of these into a `MeshAsset` for an unlit vertex-color material.
 
-**Gates (numbers, `m.validate({ surfaceQuality: true | options })`):**
-
-| Code | What it catches | Default |
-|:--|:--|:--|
-| `surface-density` | control net per patch, [longer, shorter] | `maxNet` [8, 6] |
-| `surface-continuity` | every shared edge below its `required` level | gap 1e-4 m, kink 0.5 degrees, curvature 5 % (floor 0.01 1/m) |
-| `curve-inflection` | an undeclared inflection on a feature line | `maxInflections` 0 |
-| `curve-spike` | a lone curvature peak | `spike` 0.5 |
-| `curve-curvature-rate` | rate ratio \|dk/ds\| x length / max curvature | `maxRateRatio` 15 |
-| `surface-fairness` | the same curve checks on 5 interior isoparms per direction | `fairness` thresholds, `isoparms` |
-| `highlight` | the same on every fitted highlight line (opt-in with `highlights`) | `fairness` thresholds |
-| `nothing-checked` | no patches or feature lines were recorded | never passes vacuously |
-
-Strict limits: `D09_CLASSES` holds per-class limits for production surfaces (primary and trim edges
-0.01 mm, 0.1 degree, 2 % curvature, rate 10 %; blend edges 5 % curvature with no rate requirement).
-Pass them as `surfaceQuality: { classes: D09_CLASSES }`. The defaults are looser: a 0.3 degree kink
-passes the default 0.5 degrees and fails as a primary edge under `D09_CLASSES`.
+`checkSurfaceQuality` reports measurements. With no applicable constraint the
+report omits `pass`. To check a seam, specify its continuity or the individual
+limits you need. For example, `angle: 1` checks the kink in degrees without
+adding a positional requirement. `D09_CLASSES` is an optional set of limits.
+Read [surface analysis](../reference/surfaces.md) for coverage and error details.
 
 ```ts
 const v = m.validate({
@@ -246,7 +234,7 @@ for (const i of v.issues) console.log(i.code, i.detail.check, i.detail.subject);
 
 How to read a failure: `detail.subject` names the patch, edge (`a:side|b:side`) or line; the
 located fields give the worst value, parameter and point; `detail.opIndex` says which operation
-declared it. `surface-continuity` reports `achieved` (`none`, `G0`, `G1`, `G2`) beside `required`.
+declared it. `surface-continuity` reports `achieved` and, when requested, `required`.
 
 ## 7. Recovery by code
 
@@ -271,18 +259,18 @@ declared it. `surface-continuity` reports `achieved` (`none`, `G0`, `G1`, `G2`) 
 
 Surface quality also has a mesh side: the exported edges should follow the feature-line network.
 
-- `checkEdgeFlow(mesh, featureLines, options?)` (or `validate({ edgeFlow })`): `feature-loop` (a
-  feature line not covered by a single chain of on-line edges, coverage 0.98, tolerance 0.5 mm),
-  `aspect` (above 4), `size-ratio` (above 2), `trim-aspect` (above 8) and `trim-size-ratio`
-  (above 4) for cut cells, and info counts for `triangles` and `poles`. Faces tagged `support`
-  (blend bands, support strips) are exempt from shape limits.
+- `checkEdgeFlow(mesh, featureLines, options?)` measures chain coverage, face
+  proportions and adjoining sizes. A tag does not remove a face from the sample.
+  Compare two tessellations over the same region and supply limits only when the
+  part has a known requirement.
+
 - Export shape: `m.surface({ nonPlanar: 'keep', spacing: 'even' })` keeps isoparm quads and spaces
   them evenly in arc length; patches that share a side share its isoparms, so the boundaries are
   continuous edge loops. `trimRing: d` adds a ring of quads around every trim so a flange or shell
   inset does not fold. `support: { sides, offset }` on a patch adds support isoparms along a crease.
-- `m.meshQuality(faces?, limits?)` is the triangle-tiling counterpart for stylized faceting
-  (equilateral ideal); defaults in `MESH_QUALITY_LIMITS` (aspect p50 2, p90 4, smallest angle
-  p10 at least 20 degrees, size ratio p95 at most 2).
+- `m.meshQuality(faces?, limits?)` returns triangle distributions. Only the
+  limits supplied by the caller can appear in `failed`.
+
 - The V-wire overlay (`overlays: ['edges']`) draws the n-gon edges so the flow can be read by eye.
 
 ## 9. Judgements the tools do not make

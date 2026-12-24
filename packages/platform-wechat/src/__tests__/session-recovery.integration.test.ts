@@ -1,24 +1,13 @@
 /// <reference types="node" />
-import { createServer } from 'node:net';
-import { defineComponent, World } from '@forgeax/engine-ecs';
-import {
-  createAuthorityCoordinator,
-  createReplicaCoordinator,
-  decodeReplicationPacket,
-  defineReplication,
-  type NetError,
-  NetSession,
-} from '@forgeax/engine-net';
-import { listenWebSocketEndpoint } from '@forgeax/engine-net/websocket/node';
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import {
   createWechatSocketConnector,
+  type WechatSocket,
+  type WechatSocketCloseEvent,
   type WechatSocketSource,
   type WechatSocketTask,
 } from '../network.js';
-
-const Networked = defineComponent('WechatRecoveryNetworked', { enabled: 'bool' });
-const Position = defineComponent('WechatRecoveryPosition', { x: 'f32' });
+import { type LocalWsClient, startLocalWsServer } from './support/local-ws-server.js';
 
 function nativeSocket(url: string) {
   const socket = new WebSocket(url);
@@ -49,7 +38,9 @@ function nativeSocket(url: string) {
     },
     onClose(callback) {
       callbacks.close = callback;
-      socket.addEventListener('close', callback);
+      socket.addEventListener('close', (event) =>
+        callback({ code: event.code, reason: event.reason }),
+      );
     },
     send({ data, success, fail }) {
       try {
@@ -70,229 +61,192 @@ function nativeSocket(url: string) {
   return { socket, received, callbacks, task };
 }
 
-it('recovers real WeChat socket replication through NetSession and rejects retired input', async () => {
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const address = reservation.address();
-  if (!address || typeof address === 'string') throw new Error('Missing TCP port');
-  const port = address.port;
-  await new Promise<void>((resolve, reject) =>
-    reservation.close((error) => (error ? reject(error) : resolve())),
-  );
-  const listener = (await listenWebSocketEndpoint({ port, host: '127.0.0.1' })).unwrap();
+/** Minimal game-level frame: [kind (1=baseline,2=delta), sessionId, epoch, seq, value]. */
+function encodeFrame(kind: 1 | 2, sessionId: number, epoch: number, seq: number, value: number) {
+  return Uint8Array.of(kind, sessionId, epoch, seq, value);
+}
+
+it('recovers real WeChat socket attachments via onClose reconnect callback and fences retired SocketTask callbacks', async () => {
+  const server = await startLocalWsServer();
   const attachments: ReturnType<typeof nativeSocket>[] = [];
+  const closeNotifications: WechatSocketCloseEvent[] = [];
   const source: WechatSocketSource = {
     connectSocket({ url }) {
-      // This supplies only the SocketTask shape; every publication crosses real TCP.
+      // Supplies only the SocketTask shape; every frame crosses real TCP.
       const attachment = nativeSocket(url);
       attachments.push(attachment);
       return attachment.task;
     },
   };
-  const connector = createWechatSocketConnector(source, `ws://127.0.0.1:${port}`);
-  const replication = defineReplication({
-    name: 'wechat-session-recovery',
-    entities: { with: [Networked] },
-    components: [Networked, Position],
-  }).unwrap();
-  const authorityWorld = new World();
-  const entity = authorityWorld
-    .spawn(
-      { component: Networked, data: { enabled: true } },
-      { component: Position, data: { x: 7 } },
-    )
-    .unwrap();
-  const replicaWorld = new World();
-  const authority = createAuthorityCoordinator(authorityWorld, replication);
-  const replica = createReplicaCoordinator(replicaWorld, replication);
-  const authoritySession = new NetSession({ endpoint: listener, maxRawMessages: 8 });
-  const replicaSession = new NetSession({
-    connector,
-    sessionId: 42,
-    recovery: { reconnectDelaysMs: [0] },
-    maxRawMessages: 8,
+  const connector = createWechatSocketConnector(source, server.url, {
+    maxQueuedEvents: 16,
+    maxQueuedBytes: 1024,
+    maxBufferedBytes: 1024,
+    onClose: (event) => closeNotifications.push(event),
   });
-  authoritySession.attachAuthority(authority);
-  replicaSession.attachReplica(replica, replication.limits);
-  const sessionId = replicaSession.getRecoverySnapshot().sessionId;
-  const errors: NetError[] = [];
-  const receive = () => {
-    errors.push(...authoritySession.receiveEvents(), ...replicaSession.receiveEvents());
+
+  const sessionId = 42;
+  let currentEpoch = 1;
+  let lastSeq = 0;
+  let stateValue: number | undefined;
+  let activeSocket: WechatSocket | undefined;
+  const openedSockets: WechatSocket[] = [];
+  const serverClients: LocalWsClient[] = [];
+
+  const pollServer = () => {
+    for (const event of server.poll()) {
+      if (event.kind === 'open') serverClients.push(event.client);
+    }
   };
-  const x = () => {
-    const target = replica.entityFor(authority.idFor(entity, sessionId));
-    return target === undefined ? undefined : replicaWorld.get(target, Position).unwrap().x;
-  };
-  const drainAck = async () => {
-    await expect
-      .poll(() => {
-        receive();
-        return authoritySession.getRecoverySnapshot().pendingPackets;
-      })
-      .toBe(0);
-    expect(errors).toEqual([]);
+
+  const applyClientFrames = (socket: WechatSocket) => {
+    let staleIgnored = 0;
+    for (const event of socket.poll()) {
+      if (event.kind !== 'message' || event.data.byteLength !== 5) continue;
+      const [kind, sid, epoch, seq, value] = event.data;
+      if (sid !== sessionId || epoch === undefined || seq === undefined || value === undefined)
+        continue;
+      if (epoch < currentEpoch) {
+        staleIgnored += 1;
+        continue;
+      }
+      if (epoch > currentEpoch) {
+        if (kind !== 1 || seq !== 1) continue;
+        currentEpoch = epoch;
+        lastSeq = 1;
+        stateValue = value;
+        continue;
+      }
+      if (seq <= lastSeq) continue;
+      lastSeq = seq;
+      stateValue = value;
+    }
+    return staleIgnored;
   };
 
   try {
-    expect(replicaSession.getRecoverySnapshot().state.kind).toBe('connecting');
-    // The session invokes the connector for initial attachment and every recovery.
-    expect(replicaSession.recover().kind).toBe('started');
-    replicaSession.advanceRecovery();
-    await expect.poll(() => replicaSession.getRecoverySnapshot().state.kind).toBe('resyncing');
+    // Initial attachment and ordered baseline + delta exchange.
+    const firstSocket = (await connector.connect(new AbortController().signal)).unwrap();
+    activeSocket = firstSocket;
+    openedSockets.push(firstSocket);
     await expect
       .poll(() => {
-        receive();
-        return authoritySession.getSessionSnapshot().sessionIds;
+        pollServer();
+        return serverClients.length;
       })
-      .toEqual([42]);
-    expect(replicaSession.getRecoverySnapshot().state.kind).toBe('resyncing');
-    expect(replica.snapshot()).toEqual([]);
-    const firstPeer = replicaSession.getPeerSnapshot().peerIds[0];
-    const first = attachments[0];
-    if (!first || firstPeer === undefined) throw new Error('Missing first native attachment');
-
-    authoritySession.publish().unwrap();
+      .toBe(1);
+    const firstServerClient = serverClients[0];
+    if (!firstServerClient) throw new Error('Missing first server client');
+    const baseline = encodeFrame(1, sessionId, 1, 1, 7);
+    const delta = encodeFrame(2, sessionId, 1, 2, 11);
+    firstServerClient.sendBinary(baseline);
     await expect
       .poll(() => {
-        receive();
-        return x();
+        applyClientFrames(firstSocket);
+        return stateValue;
       })
       .toBe(7);
-    const baseline = first.received[0];
-    if (!baseline) throw new Error('Missing real baseline bytes');
-    const initial = decodeReplicationPacket(baseline, replication.limits).unwrap();
-    expect(initial).toMatchObject({ kind: 'baseline', sessionId, sequence: 1 });
-    expect(replicaSession.getRecoverySnapshot().state).toMatchObject({ kind: 'active' });
-    await drainAck();
 
-    authorityWorld.set(entity, Position, { x: 11 }).unwrap();
-    authoritySession.publish().unwrap();
+    firstServerClient.sendBinary(delta);
     await expect
       .poll(() => {
-        receive();
-        return x();
+        applyClientFrames(firstSocket);
+        return stateValue;
       })
       .toBe(11);
-    const delta = first.received[1];
-    if (!delta) throw new Error('Missing real delta bytes');
-    expect(decodeReplicationPacket(delta, replication.limits).unwrap()).toMatchObject({
-      kind: 'delta',
-      sessionId,
-      epoch: initial.epoch,
-      sequence: 2,
-    });
-    await drainAck();
+    expect(firstSocket.bufferedBytes).toBe(0);
+    expect(firstSocket.pendingSends).toBe(0);
 
-    // Close the real transport. No fixture code calls the connector or invents retries.
-    first.socket.close(1000, 'transport interrupted');
-    await expect
-      .poll(() => {
-        receive();
-        return replicaSession.getRecoverySnapshot().state.kind;
-      })
-      .toBe('recovering');
-    expect(replica.snapshot()).toEqual([]);
-    expect(replicaSession.getRecoverySnapshot().sessionId).toBe(sessionId);
-    await expect.poll(() => replicaSession.getRecoverySnapshot().state.kind).toBe('resyncing');
-    await expect
-      .poll(() => {
-        receive();
-        const peer = replicaSession.getPeerSnapshot().peerIds[0];
-        return peer !== undefined && peer !== firstPeer;
-      })
-      .toBe(true);
+    // Interrupt the real TCP transport and verify onClose triggers replacement reconnect.
+    const firstNative = attachments[0];
+    if (!firstNative) throw new Error('Missing first native attachment');
+    firstNative.socket.close(1000, 'transport interrupted');
+    await expect.poll(() => closeNotifications.length).toBe(1);
+    expect(closeNotifications[0]).toMatchObject({
+      attachmentId: firstSocket.attachmentId,
+      code: 1000,
+    });
+    expect(firstSocket.state).toBe('closed');
+    expect(firstSocket.send(Uint8Array.of(1))).toMatchObject({
+      ok: false,
+      error: { code: 'connection-closed' },
+    });
+
+    // Open replacement attachment on the same connector.
+    const replacementSocket = (await connector.connect(new AbortController().signal)).unwrap();
+    activeSocket = replacementSocket;
+    openedSockets.push(replacementSocket);
+    expect(replacementSocket.attachmentId).not.toBe(firstSocket.attachmentId);
     expect(attachments).toHaveLength(2);
-    const replacement = attachments[1];
-    if (!replacement) throw new Error('Missing replacement native attachment');
-    expect(replacement.socket.readyState).toBe(WebSocket.OPEN);
-    expect(replicaSession.getRecoverySnapshot()).toMatchObject({
-      sessionId,
-      state: { kind: 'resyncing' },
-      epoch: initial.epoch + 1,
-      sequence: 0,
-    });
+    const replacementNative = attachments[1];
+    if (!replacementNative) throw new Error('Missing replacement native attachment');
+    expect(replacementNative.socket.readyState).toBe(WebSocket.OPEN);
 
-    // Explicitly inject late native callbacks, separately from actual socket traffic.
-    first.callbacks.message({ data: new Uint8Array(baseline).buffer });
-    first.callbacks.open();
-    first.callbacks.error(new Error('late retired SocketTask error'));
-    first.callbacks.close({ code: 1006, reason: 'late retired SocketTask close' });
-    receive();
-    expect(replicaSession.getRecoverySnapshot().state.kind).toBe('resyncing');
-    expect(replica.snapshot()).toEqual([]);
-    expect(replacement.received).toEqual([]);
     await expect
       .poll(() => {
-        receive();
-        return authoritySession.getSessionSnapshot().sessionIds;
+        pollServer();
+        return serverClients.length;
       })
-      .toEqual([sessionId]);
+      .toBe(2);
+    const replacementServerClient = serverClients[1];
+    if (!replacementServerClient) throw new Error('Missing replacement server client');
 
-    authorityWorld.set(entity, Position, { x: 23 }).unwrap();
-    authoritySession.publish().unwrap();
+    // Inject late callbacks on the retired first SocketTask: every callback must be fenced.
+    firstNative.callbacks.message({ data: new Uint8Array(baseline).buffer });
+    firstNative.callbacks.open();
+    firstNative.callbacks.error(new Error('late retired SocketTask error'));
+    firstNative.callbacks.close({ code: 1006, reason: 'late retired SocketTask close' });
+    expect(firstSocket.poll().filter((event) => event.kind === 'message')).toEqual([]);
+    expect(closeNotifications).toHaveLength(1);
+    expect(replacementNative.received).toEqual([]);
+
+    // Fresh baseline on new epoch arrives and advances state cleanly.
+    const resumedBaseline = encodeFrame(1, sessionId, 2, 1, 23);
+    replacementServerClient.sendBinary(resumedBaseline);
     await expect
       .poll(() => {
-        receive();
-        return x();
+        applyClientFrames(replacementSocket);
+        return stateValue;
       })
       .toBe(23);
-    const resumed = replacement.received[0];
-    if (!resumed) throw new Error('Missing resumed baseline bytes');
-    expect(decodeReplicationPacket(resumed, replication.limits).unwrap()).toMatchObject({
-      kind: 'baseline',
-      sessionId,
-      epoch: initial.epoch + 1,
-      sequence: 1,
-    });
-    await drainAck();
+    expect(currentEpoch).toBe(2);
+    expect(lastSeq).toBe(1);
 
-    // An old epoch delivered over the new real socket must not roll back the World.
-    const remotePeer = authoritySession.getPeerSnapshot().peerIds[0];
-    if (remotePeer === undefined) throw new Error('Missing resumed authority peer');
-    const apply = vi.spyOn(replica, 'apply');
-    listener.send(remotePeer, delta).unwrap();
+    // A stale epoch frame sent over the replacement socket is ignored without rolling back state.
+    replacementServerClient.sendBinary(delta);
+    let ignored = 0;
     await expect
       .poll(() => {
-        receive();
-        return apply.mock.results.at(-1)?.value.unwrap();
+        ignored += applyClientFrames(replacementSocket);
+        return ignored;
       })
-      .toBe('ignored-old-epoch');
-    apply.mockRestore();
-    expect(x()).toBe(23);
-    expect(replicaSession.getRecoverySnapshot().state).toMatchObject({
-      kind: 'active',
-      epoch: initial.epoch + 1,
-      sequence: 1,
-    });
+      .toBe(1);
+    expect(stateValue).toBe(23);
 
-    authorityWorld.set(entity, Position, { x: 29 }).unwrap();
-    authoritySession.publish().unwrap();
+    // Subsequent new-epoch delta converges normally and outbound buffer stays bounded.
+    replacementServerClient.sendBinary(encodeFrame(2, sessionId, 2, 2, 29));
     await expect
       .poll(() => {
-        receive();
-        return x();
+        applyClientFrames(replacementSocket);
+        return stateValue;
       })
       .toBe(29);
-    await drainAck();
-    expect(attachments).toHaveLength(2);
-    expect(errors).toEqual([]);
-    replicaSession.dispose();
-    authoritySession.dispose();
-    for (const session of [replicaSession, authoritySession]) {
-      expect(session.getRecoverySnapshot()).toMatchObject({
-        state: { kind: 'retired' },
-        pendingPackets: 0,
-        ownedResources: { pendingConnects: 0, timers: 0, ledgers: 0, callbacks: 0 },
-      });
-    }
+    expect(replacementSocket.send(new Uint8Array(2048))).toMatchObject({
+      ok: false,
+      error: { code: 'send-failed' },
+    });
+    expect(replacementSocket.send(Uint8Array.of(9, 8)).ok).toBe(true);
+
+    // Clean close retires all real TCP attachments.
+    expect(replacementSocket.close().ok).toBe(true);
+    expect(closeNotifications).toHaveLength(2);
     await expect
       .poll(() => attachments.every(({ socket }) => socket.readyState === WebSocket.CLOSED))
       .toBe(true);
-    expect(replica.snapshot()).toEqual([]);
+    expect(activeSocket.state).toBe('closed');
   } finally {
-    replicaSession.dispose();
-    authoritySession.dispose();
+    for (const socket of openedSockets) socket.close();
     for (const { socket } of attachments) socket.close();
-    listener.close();
+    await server.close();
   }
 });

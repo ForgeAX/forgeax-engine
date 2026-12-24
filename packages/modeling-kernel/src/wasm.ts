@@ -4,6 +4,7 @@ import type {
   ModelingKernelWasmTier,
 } from './generated/modeling-kernel-abi';
 import {
+  assertCanReplaceWasmExports,
   assertCanUpgradePolyToFull,
   installWasmExports,
   instantiateWasmFromSource,
@@ -30,6 +31,7 @@ export {
 
 /** Instantiate from caller-supplied WASM bytes (works in Browser, Worker, Node, and mini-games). */
 export function initModelingKernelWasmSync(bytes: BufferSource): ModelingKernelWasmExports {
+  assertCanReplaceWasmExports('replace');
   const mod = new WebAssembly.Module(bytes);
   return installWasmExports(new WebAssembly.Instance(mod, {}).exports, true);
 }
@@ -54,6 +56,7 @@ export function upgradeOrInitBundledFullWasmSync(bytes: BufferSource): ModelingK
 export async function initModelingKernelWasm(
   source: BufferSource | Response | PromiseLike<BufferSource | Response>,
 ): Promise<ModelingKernelWasmExports> {
+  assertCanReplaceWasmExports('replace');
   return instantiateWasmFromSource(source, true);
 }
 
@@ -75,7 +78,7 @@ export function loadModelingKernel(): Promise<ModelingKernelWasmExports> {
     return state.bundledLoad;
   }
   state.bundledLoadTier = 'full';
-  state.bundledLoad = instantiateWasmFromSource(
+  const pending = instantiateWasmFromSource(
     fetch(modelingKernelWasmUrl()).then((response) => {
       if (!response.ok) {
         throw new Error(`Could not load the modeling kernel (HTTP ${response.status})`);
@@ -84,11 +87,14 @@ export function loadModelingKernel(): Promise<ModelingKernelWasmExports> {
     }),
     false,
   ).catch((error: unknown) => {
-    state.bundledLoad = undefined;
-    state.bundledLoadTier = undefined;
+    if (state.bundledLoad === pending) {
+      state.bundledLoad = undefined;
+      state.bundledLoadTier = undefined;
+    }
     throw error;
   });
-  return state.bundledLoad;
+  state.bundledLoad = pending;
+  return pending;
 }
 
 /** Resolve the bundled `modeling_kernel.wasm` (full tier) URL relative to this module. */

@@ -35,7 +35,6 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const args = process.argv.slice(2);
 const OWNER = 'forgeax-engine-release';
 const NATIVE_INPUTS = [
-  'packages/physics-rapier2d/pkg',
   'packages/physics-rapier3d/pkg',
   'packages/ui-blitz/pkg',
   'packages/modeling-kernel/pkg',
@@ -823,7 +822,7 @@ async function preparePinnedNpm(run, worktree) {
 async function prepareNativeInputs(run) {
   const native = await prepareWorktree(run, 'native');
   const env = releaseEnvironment();
-  for (const dimension of ['2d', '3d']) {
+  for (const dimension of ['3d']) {
     const verifyArgs = ['scripts/forgeax/build-rapier-native.mjs', dimension, '--verify'];
     let ready = true;
     try {
@@ -1071,7 +1070,6 @@ async function prepareLanes(run, lanes = LANES) {
           await readFile(resolve(run.root, 'native-inputs-ready.json'), 'utf8'),
         );
         const required = [
-          'packages/physics-rapier2d/pkg',
           'packages/physics-rapier3d/pkg',
           'packages/render-wasm/pkg',
           'packages/fbx/pkg',

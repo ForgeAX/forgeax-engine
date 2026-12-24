@@ -145,7 +145,7 @@ export async function runComparison(
       const end = performance.now();
       attempts++;
       if (lane === 'forgeax') {
-        const receipt = Native.readThreeFrame(renderer)?.receipt;
+        const receipt = renderer.inspect().receipt;
         if (!receipt) throw Error('Missing submission receipt');
         const settled = await receipt.completed;
         if (!settled.ok) throw settled.error;

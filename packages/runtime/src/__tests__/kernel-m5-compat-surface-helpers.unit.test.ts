@@ -1,15 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import {
-  BarrelDistortion,
-  Camera,
-  DEFAULT_STANDARD_PROFILE,
-  MeshFilter,
-  MeshRenderer,
-  perspective,
-} from '@forgeax/engine-render';
-import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
+import { DEFAULT_STANDARD_PROFILE, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import {
   applyStandardCompatOutputPolicy,
@@ -25,7 +18,7 @@ import {
 import { buildTimingObservationFromData } from '../kernel-compat-inspection';
 import {
   createKernelDynamicGeometryController,
-  extractSubmittedBarrelMapping,
+  freezeDisplayCamera,
   inspectCanvasExtentForDraw,
   normalizeLinearHdrReadback,
   startNonBlockingShaderManifest,
@@ -33,7 +26,7 @@ import {
 } from '../kernel-compat-surface-helpers';
 
 describe('kernel compat surface helpers', () => {
-  it('extracts BarrelDistortion ECS strength and rejects zero-size canvas surfaces', () => {
+  it('extracts submitted display camera mapping and rejects zero-size canvas surfaces', () => {
     expect(inspectCanvasExtentForDraw({ width: 0, height: 64 } as never, 96, 64)).toEqual({
       ok: false,
       error: {
@@ -48,23 +41,21 @@ describe('kernel compat surface helpers', () => {
       height: 64,
     });
 
-    const world = new World();
-    registerPropagateTransforms(world);
-    const camEntity = world
-      .spawn(
-        { component: Transform, data: { pos: [0, 0, 4] } },
-        { component: Camera, data: perspective({ fov: Math.PI / 3, aspect: 96 / 64 }) },
-        { component: BarrelDistortion, data: { strength: 0.2, centerX: 0.5, centerY: 0.5 } },
-      )
-      .unwrap();
-    world.update(1 / 60).unwrap();
-
-    const mapping = extractSubmittedBarrelMapping(world, 96, 64, Number(camEntity));
+    const matrix = new Float32Array(16);
+    matrix[0] = 1;
+    const mapping = freezeDisplayCamera(
+      { position: [0, 0, 0], viewProj: matrix, clearColor: [0, 0, 0, 1], exposure: 1 },
+      96,
+      64,
+    );
+    matrix[0] = 3;
+    expect(mapping.camera?.viewMatrix[0]).toBe(1);
+    expect(mapping.camera?.far).toBe(1000);
     expect(mapping.width).toBe(96);
     expect(mapping.height).toBe(64);
-    expect(mapping.strength).toBeCloseTo(0.2, 6);
-    expect(mapping.centerX).toBeCloseTo(0.5, 6);
-    expect(mapping.centerY).toBeCloseTo(0.5, 6);
+    expect(mapping.camera?.projection).toBe('perspective');
+    expect(mapping.camera?.viewMatrix).toHaveLength(16);
+    expect(mapping.camera?.projectionMatrix).toHaveLength(16);
   });
 
   it('tracks dynamic geometry prepare, accept, and frame receipt publication', () => {

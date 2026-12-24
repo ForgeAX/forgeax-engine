@@ -1,4 +1,6 @@
-import { type DesignedContact, type FaceSelector, type Model, model, SurfaceQuery, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type DesignedContact, type FaceSelector, type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
+import { rotateMatrix, scaleMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import { centerOf, headRings } from './body.ts';
 import { buildDressed, type GarmentStyle } from './garments.ts';
 import { buildHair } from './hair.ts';
@@ -26,7 +28,8 @@ const across = (a: Tuple3, n: Tuple3): Tuple3 => unit(add(a, n, -dot(a, n)));
 type Query = { project(from: Tuple3, dir: Tuple3, max: number): { point: Tuple3; normal: Tuple3 } | undefined };
 
 function surface(m: Model, faces: FaceSelector): Query {
-  const q = SurfaceQuery.of(m.editMesh, faces.evaluate(m.editMesh));
+  const mesh = m.readSnapshot();
+  const q = SurfaceQuery.of(mesh, faces.evaluate(mesh));
   if (!q.ok) throw q.error;
   return q.value as unknown as Query;
 }
@@ -58,7 +61,7 @@ function plate(m: Model, f: Frame, outline: readonly (readonly [number, number])
 
 /** The part's own tag besides its group tag: designed contacts name parts by tag. */
 function ownTag(m: Model, name: { label: string; tag: string }): void {
-  if (name.label !== name.tag) m.tag(sel.createdBy(name.label), name.label);
+  if (name.label !== name.tag) m.attributes(sel.createdBy(name.label), { tag: name.label });
 }
 
 /**
@@ -146,7 +149,7 @@ function headdress(m: Model, center: Tuple3, q: Query): void {
     tops.push({ c: top, n: st.dir });
   }
   m.loft({ profiles: sections, match: 'index', label: 'headdress-band', tag: 'headdress', material: 'white' });
-  m.tag(sel.createdBy('headdress-band'), 'headdress-band');
+  m.attributes(sel.createdBy('headdress-band'), { tag: 'headdress-band' });
   // The frill: blocks sewn onto the band's top (`sewn` deep at most), each over `block` spans.
   let k = 0;
   for (let i = 0; i + H.block < angles.length; i += H.block) {
@@ -165,7 +168,7 @@ function headdress(m: Model, center: Tuple3, q: Query): void {
     };
     const label = `headdress-tooth-${k}`;
     m.loft({ profiles: [ring(-SEAT.depth, 1), ring(h * 0.7, 0.96), ring(h, 0.82)], match: 'index', label, tag: 'headdress', material: 'white' });
-    m.tag(sel.createdBy(label), 'headdress-teeth');
+    m.attributes(sel.createdBy(label), { tag: 'headdress-teeth' });
     k++;
   }
 }
@@ -305,14 +308,14 @@ function bowtie(m: Model, q: Query): void {
   const [rw, rh, rd] = BROOCH.rim;
   const [gw, gh, gd] = BROOCH.gem;
   m.cylinder({ radiusBottom: 1, radiusTop: 0.92, height: rd, radialSegments: 10, center: [0, rd / 2, 0], label: 'brooch', tag: 'brooch', material: 'gold' });
-  m.scale(sel.createdBy('brooch'), [rw, 1, rh]);
+  m.transform(sel.createdBy('brooch'), scaleMatrix([rw, 1, rh]));
   m.sphere({ radius: 1, widthSegments: 8, heightSegments: 4, center: [0, 0, 0], label: 'brooch-gem', tag: 'brooch-gem', material: 'gem' });
-  m.scale(sel.createdBy('brooch-gem'), [gw, gd, gh]);
+  m.transform(sel.createdBy('brooch-gem'), scaleMatrix([gw, gd, gh]));
   // The gem stands in the rim's setting, its bottom on the knot.
-  m.translate(sel.createdBy('brooch-gem'), [0, gd, 0]);
+  m.transform(sel.createdBy('brooch-gem'), [1, 0, 0, 0, 0, 1, 0, gd, 0, 0, 1, 0]);
   for (const label of ['brooch', 'brooch-gem']) {
-    m.rotate(sel.createdBy(label), 'x', tilt);
-    m.translate(sel.createdBy(label), at(f, 0, 0, front));
+    m.transform(sel.createdBy(label), rotateMatrix('x', tilt));
+    m.transform(sel.createdBy(label), translateMatrix(at(f, 0, 0, front)));
   }
 }
 
@@ -344,7 +347,7 @@ export const TIE_SEAT = 'tie-seat';
 
 function backBow(m: Model, onto: FaceSelector, seat: FaceSelector, facets?: boolean): void {
   const B = BACK_BOW;
-  m.tag(seat, TIE_SEAT);
+  m.attributes(seat, { tag: TIE_SEAT });
   const q = surface(m, seat.or(onto));
   const h = hit(q, [0, B.y, -0.6], [0, 0, 1], 'back-bow');
   // Facing straight back (the sheet's back view shows it full on).
@@ -358,7 +361,7 @@ function backBow(m: Model, onto: FaceSelector, seat: FaceSelector, facets?: bool
   else {
     const k = B.knot / 2;
     const wk = reachUnder(surface(m, onto), f, [-k, 0, k], [-k, 0, k], 0);
-    if (wk < w0) m.translate(sel.createdBy('back-bow-knot'), [f.n[0] * (wk - w0), f.n[1] * (wk - w0), f.n[2] * (wk - w0)]);
+    if (wk < w0) m.transform(sel.createdBy('back-bow-knot'), [1, 0, 0, f.n[0] * (wk - w0), 0, 1, 0, f.n[1] * (wk - w0), 0, 0, 1, f.n[2] * (wk - w0)]);
   }
   const [spread, , width] = B.tail;
   const top = h.point[1] - B.knot / 2 + B.gap;
@@ -385,7 +388,7 @@ function backBow(m: Model, onto: FaceSelector, seat: FaceSelector, facets?: bool
     }
     const label = `back-bow-tie-${s > 0 ? 'a' : 'b'}`;
     m.loft({ profiles: sections, match: 'index', label, tag: 'apron-ties', material: 'white' });
-    m.tag(sel.createdBy(label), label);
+    m.attributes(sel.createdBy(label), { tag: label });
   }
 }
 
@@ -431,10 +434,10 @@ function tail(m: Model, facets = false): void {
   const patch = sel.createdBy('skirt').and(sel.inBox([r.point[0] - R, r.point[1] - R, r.point[2] - R], [r.point[0] + R, r.point[1] + R, r.point[2] + R], { by: 'centroid' }));
   const path: Tuple3[] = [r.point, add(r.point, n, TAIL.lift), ...TAIL.path];
   m.extrude(patch, { path, scale: [...TAIL.scale], label: 'tail' });
-  m.tag(sel.createdBy('tail'), 'tail');
-  m.assign(sel.createdBy('tail'), 'navy');
+  m.attributes(sel.createdBy('tail'), { tag: 'tail' });
+  m.attributes(sel.createdBy('tail'), { material: 'navy' });
   // White belly: the tail's underside.
-  m.assign(sel.tag('tail').and(sel.facing('-y', 50)), 'white');
+  m.attributes(sel.tag('tail').and(sel.facing('-y', 50)), { material: 'white' });
   // The fluke: each half of the tail's end grows along a path out to its lobe's tip, broad
   // before its point (one piece with the tail).
   const end = centerOf(m, sel.createdBy('tail', 'top'));
@@ -444,10 +447,10 @@ function tail(m: Model, facets = false): void {
     const half = sel.createdBy('tail', 'top').and(sel.side(end, across(sub(tip, end), d), { by: 'centroid' }));
     const path: Tuple3[] = [end, add(end, d, 0.02), add(end, sub(tip, end), 0.35), add(end, sub(tip, end), 0.68), tip];
     m.extrude(half, { path, scale: [...FLUKE.scale], label });
-    m.tag(sel.createdBy(label), label);
+    m.attributes(sel.createdBy(label), { tag: label });
   }
-  m.tag(sel.createdBy('fluke-upper').or(sel.createdBy('fluke-lower')), 'fluke');
-  m.assign(sel.tag('fluke'), 'navy');
+  m.attributes(sel.createdBy('fluke-upper').or(sel.createdBy('fluke-lower')), { tag: 'fluke' });
+  m.attributes(sel.tag('fluke'), { material: 'navy' });
   if (facets) facetFlukes(m, end);
 }
 
@@ -533,15 +536,15 @@ function facetFlukes(m: Model, end: Tuple3): void {
   // The G5 lobes out, the tail's end capped, the faceted lobes in.
   m.delete(sel.tag('fluke'));
   m.fillHoles(sel.edges.meshBoundary(), { label: 'tail', tag: 'tail', material: 'navy' });
-  m.tag(sel.createdBy('tail'), FLUKE_SEAT);
+  m.attributes(sel.createdBy('tail'), { tag: FLUKE_SEAT });
   for (const { label, tris } of lobes) {
     const volume = tris.reduce((t, [p, q, r]) => t + dot(p, cross(q, r)), 0);
     const lobe = model();
     for (const [p, q, r] of tris) lobe.polygon({ points: volume > 0 ? [p, q, r] : [p, r, q], label, material: 'navy' });
     lobe.weld({ distance: 1e-6 });
     m.append(lobe, { tag: label });
-    m.tag(sel.createdBy(label), 'fluke');
-    m.tag(sel.createdBy(label), 'tail');
+    m.attributes(sel.createdBy(label), { tag: 'fluke' });
+    m.attributes(sel.createdBy(label), { tag: 'tail' });
   }
 }
 

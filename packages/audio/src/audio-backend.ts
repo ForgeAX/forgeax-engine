@@ -2,18 +2,16 @@ import { defineComponent, defineResource } from '@forgeax/engine-ecs';
 // Realm-neutral controls and observations; native playback belongs to the Host.
 
 import type { AssetHandle, AssetReferenceOwner, AudioError } from '@forgeax/engine-types';
-import type { AcousticEnvironment, AcousticRoutes } from './acoustic-regions';
 import type { AudioBus } from './audio-buses';
-import type { MusicCommand, MusicState } from './music';
 
 export type AudioSpatialModel = 'equalpower' | 'hrtf';
 
-export const AudioSpatialModelValue = Object.freeze({
+export const AudioSpatialModelValue = /* @__PURE__ */ Object.freeze({
   equalpower: 0,
   hrtf: 1,
 } as const);
 
-export const AudioSource = defineComponent('AudioSource', {
+export const AudioSource = /* @__PURE__ */ defineComponent('AudioSource', {
   clip: { type: 'asset<audio>' },
   playing: { type: 'bool', default: false },
   loop: { type: 'bool', default: false },
@@ -33,14 +31,16 @@ export const AudioSource = defineComponent('AudioSource', {
   bus: { type: 'string', default: 'sfx' },
 });
 
-export const AudioListener = defineComponent('AudioListener', {});
+export const AudioListener = /* @__PURE__ */ defineComponent('AudioListener', {});
 
 export type BusName = string;
 
-export const AUDIO_ENGINE_RESOURCE_KEY = defineResource<AudioBackend>('AudioEngine');
+export const AUDIO_ENGINE_RESOURCE_KEY =
+  /* @__PURE__ */ defineResource<AudioBackend>('AudioEngine');
 
 export interface AudioPlayOptions {
-  readonly acousticRoutes?: AcousticRoutes;
+  /** Optional AudioContext clock time in seconds when playback begins; starts immediately when omitted or in the past. */
+  readonly startAt?: number;
   /** Initial decoded clip seconds; finite and non-negative. Defaults to zero. */
   readonly fromPosition?: number;
   /** Positive sample advance multiplier; pitch changes with speed. */
@@ -92,7 +92,6 @@ export interface AudioState {
     readonly bytesHighWater: number;
     readonly pendingPlays: number;
   };
-  readonly music?: MusicState;
   readonly streaming?: {
     readonly encodedBytes: number;
     readonly pcmBytes: number;
@@ -112,10 +111,6 @@ export interface AudioBackend {
     assets: AssetReferenceOwner,
     clips: readonly AssetHandle<'audio'>[],
   ): () => void;
-  /** prepare is Host-only; Worker intent backends reject it before publication. */
-  music(command: MusicCommand): void;
-  setAcousticRoutes(entityId: number, routes: AcousticRoutes): void;
-  setAcousticEnvironment(environment: readonly AcousticEnvironment[]): void;
   reportError(error: AudioError): void;
   play(
     entityId: number,

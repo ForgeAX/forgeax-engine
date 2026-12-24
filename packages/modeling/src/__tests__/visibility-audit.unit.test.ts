@@ -8,9 +8,9 @@ function asset(tool = false) {
   m.box({ size: [0.4, 0.4, 0.4], center: [0, 0, 2.2], tag: 'bolt' });
   m.box({ size: [0.4, 0.4, 0.4], center: [0, 0, 0], tag: 'core' });
   m.box({ size: [0.4, 0.4, 0.4], center: tool ? [0, 2.2, 0] : [0, -1, 0], tag: 'cutter' });
-  m.markRole(sel.tag('bolt'), 'detail');
-  m.markRole(sel.tag('core'), 'form');
-  m.markRole(sel.tag('cutter'), 'tool');
+  m.attributes(sel.tag('bolt'), { role: 'detail' });
+  m.attributes(sel.tag('core'), { role: 'form' });
+  m.attributes(sel.tag('cutter'), { role: 'tool' });
   return m;
 }
 
@@ -52,7 +52,7 @@ describe('auditVisibility: BK64', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'form' });
     m.box({ size: [3, 3, 0.2], center: [0, 0, 0.9], tag: 'cutter' });
-    m.markRole(sel.tag('cutter'), 'tool');
+    m.attributes(sel.tag('cutter'), { role: 'tool' });
     const plain = m.auditVisibility();
     const blocked = m.auditVisibility({ occluders: ['form', 'detail', 'tool'] });
     if (!plain.ok || !blocked.ok) throw new Error('audit');
@@ -108,7 +108,7 @@ describe('auditVisibility: BK64', () => {
     const lone = (role: 'detail' | 'tool' | 'form') => {
       const m = model();
       m.plane({ width: 2, height: 2, tag: 'p' });
-      m.markRole(sel.tag('p'), role);
+      m.attributes(sel.tag('p'), { role: role });
       return m;
     };
     const codes = (role: 'detail' | 'tool' | 'form', minVisible: number) => {
@@ -129,7 +129,7 @@ describe('auditVisibility: BK64', () => {
     const m = model();
     m.box({ size: [4, 4, 4], tag: 'skin' });
     m.box({ size: [0.4, 0.4, 0.4], tag: 'core' });
-    m.markRole(sel.tag('skin'), 'detail');
+    m.attributes(sel.tag('skin'), { role: 'detail' });
     const covered = m.auditVisibility();
     const open = m.auditVisibility({ occluders: ['form'] });
     if (!covered.ok || !open.ok) throw new Error('audit');
@@ -142,7 +142,7 @@ describe('auditVisibility: BK64', () => {
     const m = model();
     m.plane({ width: 4, height: 4, tag: 'floor' });
     m.box({ size: [0.5, 0.5, 0.1], center: [0, 0, 0.3], tag: 'cap' });
-    m.markRole(sel.tag('cap'), 'detail');
+    m.attributes(sel.tag('cap'), { role: 'detail' });
     const one = m.auditVisibility({ views: 96, samples: 1 });
     const four = m.auditVisibility({ views: 96, samples: 4 });
     if (!one.ok || !four.ok) throw new Error('audit');
@@ -155,14 +155,14 @@ describe('auditVisibility: BK64', () => {
   it('visibility is area-weighted: a large exposed face outweighs a small hidden one', () => {
     const m = model();
     m.plane({ width: 4, height: 1, widthSegments: 2, tag: 'strip' });
-    m.translate(
+    m.transform(
       new Selector('vert', 'mid', (mesh) =>
         mesh.vertices().filter((v) => Math.abs(mesh.position(v)[0] as number) < 1e-9),
       ),
-      [1, 0, 0],
+      [1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0],
     );
     m.box({ size: [1.4, 3, 0.1], center: [1.5, 0, 0.2], tag: 'cap' });
-    m.markRole(sel.tag('cap'), 'detail');
+    m.attributes(sel.tag('cap'), { role: 'detail' });
     const r = m.auditVisibility({ views: 96 });
     if (!r.ok) throw r.error;
     const strip = byTag(r.value, 'strip');
@@ -203,7 +203,7 @@ describe('auditVisibility: BK64', () => {
       region: 'perFace',
       label: 'boss',
     });
-    m.markRole(sel.side([0, 0, 1.1], [0, 0, 1], { by: 'centroid' }), 'detail');
+    m.attributes(sel.side([0, 0, 1.1], [0, 0, 1], { by: 'centroid' }), { role: 'detail' });
     const r = m.auditVisibility();
     if (!r.ok) throw r.error;
     expect(r.value.parts.map((p) => p.role)).toEqual(['form', 'detail']);

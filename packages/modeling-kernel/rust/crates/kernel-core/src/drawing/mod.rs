@@ -5,13 +5,38 @@
 //! Matches `packages/modeling/src/drawing.ts` contract-for-contract using pure `std`
 //! and `crate::dmath` for deterministic cross-realm arithmetic.
 
-pub mod hlr;
 pub mod raster;
 
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 
 use crate::dmath::{cos, sin};
+use crate::mesh::geom::Vec3;
+
+/// Orthonormal view frame for orthographic projection (`right`, `up`, `toward` eye).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewFrame {
+    pub right: Vec3,
+    pub up: Vec3,
+    pub toward: Vec3,
+}
+
+impl ViewFrame {
+    pub const FRONT: Self = Self {
+        right: [1.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        toward: [0.0, 0.0, 1.0],
+    };
+
+    #[inline]
+    pub fn to_view(&self, p: Vec3) -> Vec3 {
+        [
+            p[0] * self.right[0] + p[1] * self.right[1] + p[2] * self.right[2],
+            p[0] * self.up[0] + p[1] * self.up[1] + p[2] * self.up[2],
+            p[0] * self.toward[0] + p[1] * self.toward[1] + p[2] * self.toward[2],
+        ]
+    }
+}
 
 /// Default work bound of the scanline fill and hatch (slabs/lines x crossing segments).
 pub const FILL_WORK_LIMIT: usize = 4_000_000;

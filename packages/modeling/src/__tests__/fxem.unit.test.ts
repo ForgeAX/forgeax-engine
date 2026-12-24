@@ -10,8 +10,8 @@ function sample() {
   const m = model();
   m.box({ size: [1, 1, 1], tag: 'body' });
   m.inset(sel.facing('+y'), { thickness: 0.1, region: 'merged', label: 'panel' });
-  m.markSharp(sel.edges.dihedral('>', 40));
-  m.assign(sel.createdBy('panel', 'inner'), 'glow');
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
+  m.attributes(sel.createdBy('panel', 'inner'), { material: 'glow' });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
 }

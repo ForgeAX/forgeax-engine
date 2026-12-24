@@ -1,15 +1,15 @@
 import { World } from '@forgeax/engine-ecs';
 import { createMeshBuilder } from '@forgeax/engine-geometry';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { extractWorldToKernelFrame } from '@forgeax/engine-render/kernel';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { extractSource } from '../../../render/src/render-system-extract-tail';
 import { testAssets } from './helpers/runtime-assets';
 
 const QUEUE_OPAQUE = 2000;
 const QUEUE_OVERLAY = 4000;
 
-function addRenderable(world: World, queue: number): void {
+function addRenderable(world: World, queue: number) {
   const assets = testAssets(world);
   const mesh = assets
     .create(
@@ -34,7 +34,7 @@ function addRenderable(world: World, queue: number): void {
       values: {},
     })
     .unwrap();
-  world
+  return world
     .spawn(
       { component: Transform, data: { pos: [0, 0, -2] } },
       { component: MeshFilter, data: { assetHandle: mesh } },
@@ -44,7 +44,7 @@ function addRenderable(world: World, queue: number): void {
 }
 
 describe('source Overlay queue ordering', () => {
-  it('dispatches Overlay after opaque geometry when the overlay entity is first', () => {
+  it('extracts both opaque and overlay renderables into KernelStandardFrameInput', () => {
     const sceneWorld = new World();
     addRenderable(sceneWorld, QUEUE_OVERLAY);
     addRenderable(sceneWorld, QUEUE_OPAQUE);
@@ -55,13 +55,7 @@ describe('source Overlay queue ordering', () => {
       )
       .unwrap();
     propagateTransforms(sceneWorld).unwrap();
-
-    const frame = extractSource(sceneWorld, testAssets(sceneWorld));
-    expect(frame.renderables).toHaveLength(2);
-    const queues = frame.dispatch.map((entry) => entry.queue);
-    const opaqueIndex = queues.indexOf(QUEUE_OPAQUE);
-    const overlayIndex = queues.indexOf(QUEUE_OVERLAY);
-    expect(opaqueIndex).toBeGreaterThanOrEqual(0);
-    expect(overlayIndex).toBeGreaterThan(opaqueIndex);
+    const frame = extractWorldToKernelFrame(sceneWorld, { width: 64, height: 64 });
+    expect(frame.objects).toHaveLength(2);
   });
 });

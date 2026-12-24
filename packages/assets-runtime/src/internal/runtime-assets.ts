@@ -14,6 +14,7 @@ interface RuntimeAssetOwner {
   materialDeclaration(payload: object): object | undefined;
   source(): AssetSource | undefined;
   ownsPublicationReads(): boolean;
+  ownsSnapshot(): boolean;
 }
 
 const key = Symbol.for('forgeax.assets.runtime-records');
@@ -22,7 +23,7 @@ const realm = globalThis as typeof globalThis & { [key: symbol]: unknown };
 if (realm[key] === undefined) realm[key] = new WeakMap<object, RuntimeAssetOwner>();
 const owners = realm[key] as WeakMap<object, RuntimeAssetOwner>;
 
-function resolveRuntimeOwnerObject(owner: AssetReferenceOwner | undefined): object | undefined {
+function resolveRuntimeOwnerObject(owner: object | undefined): object | undefined {
   if (owner === undefined) return undefined;
   if (owners.has(owner)) return owner;
   const unwrap = (owner as unknown as Record<symbol, (() => object) | undefined>)[
@@ -35,7 +36,7 @@ function resolveRuntimeOwnerObject(owner: AssetReferenceOwner | undefined): obje
   return undefined;
 }
 
-function getRuntimeOwner(owner: AssetReferenceOwner | undefined): RuntimeAssetOwner | undefined {
+function getRuntimeOwner(owner: object | undefined): RuntimeAssetOwner | undefined {
   const raw = resolveRuntimeOwnerObject(owner);
   return raw === undefined ? undefined : owners.get(raw);
 }
@@ -56,8 +57,19 @@ export function runtimeAssetDecoders(owner: AssetReferenceOwner): DecoderRegistr
   return decoders;
 }
 
+/** Only the original snapshot provider may supply current records for synchronous copies. */
+export function runtimeAssets(owner: object, access: 'direct-snapshot'): AssetRecords | undefined;
 /** Package-internal borrowed reads. Public Registry reads always return owned copies. */
-export function runtimeAssets(owner: AssetReferenceOwner | undefined): AssetRecords {
+export function runtimeAssets(owner: AssetReferenceOwner | undefined): AssetRecords;
+export function runtimeAssets(
+  owner: object | undefined,
+  access?: 'direct-snapshot',
+): AssetRecords | undefined {
+  if (access === 'direct-snapshot') {
+    // Proxies can synthesize handles. Never unwrap them or bypass custom snapshots.
+    const runtime = owner && owners.get(owner);
+    return runtime?.ownsSnapshot?.() ? runtime.records : undefined;
+  }
   const records = getRuntimeOwner(owner)?.records;
   if (records === undefined) throw new TypeError('a runtime asset owner is required');
   return records;

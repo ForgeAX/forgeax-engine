@@ -19,25 +19,68 @@
     "src/**/__tests__/**/*.ts"
   ],
   "references": [
-    { "path": "../assets-runtime" },
-    { "path": "../codec" },
-    { "path": "../audio" },
-    { "path": "../ecs" },
-    { "path": "../geometry" },
-    { "path": "../font" },
-    { "path": "../input" },
-    { "path": "../math" },
-    { "path": "../pack" },
-    { "path": "../platform" },
-    { "path": "../physics" },
-    { "path": "../plugin" },
-    { "path": "../profiler" },
-    { "path": "../render-kernel" },
-    { "path": "../rhi-debug" },
-    { "path": "../scene" },
-    { "path": "../shader" },
-    { "path": "../vite-plugin-shader" },
-    { "path": "../types" },
-    { "path": "../terrain" }
+    {
+      "path": "../assets-runtime"
+    },
+    {
+      "path": "../codec"
+    },
+    {
+      "path": "../audio"
+    },
+    {
+      "path": "../ecs"
+    },
+    {
+      "path": "../geometry"
+    },
+    {
+      "path": "../font"
+    },
+    {
+      "path": "../input"
+    },
+    {
+      "path": "../math"
+    },
+    {
+      "path": "../pack"
+    },
+    {
+      "path": "../platform"
+    },
+    {
+      "path": "../physics"
+    },
+    {
+      "path": "../plugin"
+    },
+    {
+      "path": "../profiler"
+    },
+    {
+      "path": "../render-kernel"
+    },
+    {
+      "path": "../rhi-debug"
+    },
+    {
+      "path": "../scene"
+    },
+    {
+      "path": "../shader"
+    },
+    {
+      "path": "../vite-plugin-shader"
+    },
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../terrain"
+    },
+    {
+      "path": "../water"
+    }
   ]
 }

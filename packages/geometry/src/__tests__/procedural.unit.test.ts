@@ -420,14 +420,40 @@ describe('reusable procedural geometry', () => {
       { x: 1, y: 1 },
       { x: 1, y: 2 },
     ]);
-    expect(repeatedRevolution.ok).toBe(false);
-    if (!repeatedRevolution.ok) {
-      expect(repeatedRevolution.error.detail).toMatchObject({
-        field: 'profile',
-        value: 'must not contain repeated points',
-        reason: 'must not contain repeated points',
-      });
+    const cleanRevolution = createRevolutionGeometry([
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 1, y: 2 },
+    ]);
+    expect(repeatedRevolution.ok).toBe(true);
+    expect(cleanRevolution.ok).toBe(true);
+    if (repeatedRevolution.ok && cleanRevolution.ok) {
+      expect(repeatedRevolution.value.indices?.length).toBe(cleanRevolution.value.indices?.length);
+      expect(repeatedRevolution.value.aabb).toEqual(cleanRevolution.value.aabb);
     }
+    const closedRevolution = createRevolutionGeometry(
+      [
+        { x: 1, y: 0 },
+        { x: 1.5, y: 0 },
+        { x: 1.5, y: 1 },
+        { x: 1, y: 1 },
+        { x: 1, y: 0 },
+      ],
+      16,
+    );
+    expect(closedRevolution.ok).toBe(true);
+    if (closedRevolution.ok) {
+      expect(closedRevolution.value.indices?.length).toBe(4 * 16 * 6);
+      expect(closedRevolution.value.aabb?.[1]).toBeCloseTo(0, 5);
+      expect(closedRevolution.value.aabb?.[4]).toBeCloseTo(1, 5);
+    }
+    expect(
+      createRevolutionGeometry([
+        { x: 1, y: 0 },
+        { x: 1, y: 0 },
+        { x: 1, y: 0 },
+      ]).ok,
+    ).toBe(false);
     expect(
       createRevolutionGeometry([
         { x: 1, y: 0 },

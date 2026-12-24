@@ -962,4 +962,171 @@ describe('forgeax api inspector', () => {
       expect(missText).toContain('PlanarReflection');
     }
   }, 30_000);
+
+  it('expands multi-hop batch option fields for Materials.standard,Materials.surface without silently dropping >900-char interfaces', async () => {
+    const batch = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'Materials.standard,Materials.surface',
+    });
+    expect(batch.ok).toBe(true);
+    if (!batch.ok) return;
+    const text = formatApiInspectOutput(batch.value);
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(8_800);
+    // Thin alias StandardOptions -> DefaultStandardOptions -> StandardOpts resolves in 1 call.
+    expect(text).toContain('StandardOptions');
+    expect(text).toContain('DefaultStandardOptions');
+    expect(text).toContain('export interface StandardOpts');
+    expect(text).toContain('baseColor');
+    expect(text).toContain('roughness');
+    // SurfaceMaterialOptions (~2.7 KB) is emitted in full instead of silently dropped at 900 chars.
+    expect(text).toContain('SurfaceMaterialOptions');
+    expect(text).toContain("shadingModel: 'thin-translucent'");
+    // StandardOpts (>3,200 chars) emits a clean field-truncated preview instead of silent omission.
+    expect(text).toMatch(
+      /\/\/ \.\.\. \(\+\d+ more lines?; query StandardOpts for full definition\)/,
+    );
+  }, 30_000);
+
+  it('synthesizes compact 1-line member signatures for object-literal namespace constants with typeof targets (Materials)', async () => {
+    const res = await apiInspectCommand({ root: REPO_ROOT, query: 'Materials' });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const text = formatApiInspectOutput(res.value);
+    expect(text).toContain('export declare const Materials:');
+    expect(text).toContain('standard(options: StandardOptions):');
+    expect(text).toContain('surface(o: SurfaceMaterialOptions):');
+    expect(text).toContain('decal(o: DecalOptions):');
+    expect(text).toContain('unlit(');
+    expect(text).toContain('volume: {');
+    expect(text).toContain('cloud(');
+    // Must synthesize callable signatures instead of opaque `typeof standard` stubs.
+    expect(text).not.toContain('readonly standard: typeof standard;');
+    expect(text).not.toContain('readonly surface: typeof surface;');
+
+    // Nested object member with typeof targets (Materials.volume) also synthesizes signatures.
+    const volumeRes = await apiInspectCommand({ root: REPO_ROOT, query: 'Materials.volume' });
+    expect(volumeRes.ok).toBe(true);
+    if (volumeRes.ok) {
+      const volText = formatApiInspectOutput(volumeRes.value);
+      expect(volText).toContain('cloud(');
+      expect(volText).toContain('cloudInstance');
+      expect(volText).not.toContain('typeof cloud;');
+    }
+  }, 30_000);
+
+  it('skips opaque core types during transitive relatedTypes expansion while keeping them directly queryable', async () => {
+    // Querying Materials.standard must not expand MaterialRootAsset into relatedTypes.
+    const std = await apiInspectCommand({ root: REPO_ROOT, query: 'Materials.standard' });
+    expect(std.ok).toBe(true);
+    if (!std.ok) return;
+    const stdText = formatApiInspectOutput(std.value);
+    expect(stdText).not.toContain('export interface MaterialRootAsset');
+
+    // Direct queries for opaque core types remain fully queryable.
+    for (const coreType of ['World', 'Result', 'AssetHandle', 'MaterialRootAsset']) {
+      const direct = await apiInspectCommand({ root: REPO_ROOT, query: coreType });
+      expect(direct.ok, `direct query for ${coreType} must succeed`).toBe(true);
+      if (direct.ok) {
+        const directText = formatApiInspectOutput(direct.value);
+        expect(directText).toContain(coreType);
+      }
+    }
+
+    // Synthetic facade: opaque core types (World, Result, AssetHandle) are skipped in relatedTypes,
+    // while custom option types expand cleanly, and secondary types evict before option types in batches.
+    const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-api-opaque-'));
+    tempDirs.push(projRoot);
+    const engineDir = join(projRoot, 'node_modules/@forgeax/engine');
+    mkdirSync(join(engineDir, 'dist/facades'), { recursive: true });
+    writeFileSync(
+      join(engineDir, 'package.json'),
+      JSON.stringify({
+        name: '@forgeax/engine',
+        version: '3.0.0-opaque',
+        exports: {
+          './*': { types: './dist/facades/*.d.ts' },
+        },
+      }),
+    );
+    writeFileSync(
+      join(engineDir, 'dist/facades/sample.d.ts'),
+      [
+        'export interface World { readonly tick: number; }',
+        'export type Result<T> = { readonly ok: true; readonly value: T };',
+        'export interface AssetHandle<T = string> { readonly guid: T; }',
+        'export interface CustomWidgetOptions { readonly label: string; readonly handle: AssetHandle; }',
+        'export declare function createWidget(world: World, options: CustomWidgetOptions): Result<AssetHandle>;',
+      ].join('\n'),
+    );
+
+    const fnRes = await apiInspectCommand({ root: projRoot, query: 'createWidget' });
+    expect(fnRes.ok).toBe(true);
+    if (fnRes.ok) {
+      const val = fnRes.value as {
+        matches: readonly { relatedTypes?: readonly string[] }[];
+      };
+      const relatedBlob = (val.matches[0]?.relatedTypes ?? []).join('\n');
+      expect(relatedBlob).toContain('export interface CustomWidgetOptions');
+      expect(relatedBlob).not.toContain('export interface World');
+      expect(relatedBlob).not.toContain('export type Result<T>');
+      expect(relatedBlob).not.toContain('export interface AssetHandle');
+    }
+
+    // Direct query of opaque types in the same synthetic facade works cleanly.
+    const directWorld = await apiInspectCommand({ root: projRoot, query: 'World' });
+    expect(directWorld.ok).toBe(true);
+    if (directWorld.ok) {
+      expect(formatApiInspectOutput(directWorld.value)).toContain('readonly tick: number;');
+    }
+  }, 30_000);
+
+  it('evicts secondary related types before option types and whitespace-packs option types under batch budget pressure', async () => {
+    const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-api-priority-evict-'));
+    tempDirs.push(projRoot);
+    const engineDir = join(projRoot, 'node_modules/@forgeax/engine');
+    mkdirSync(join(engineDir, 'dist/facades'), { recursive: true });
+    writeFileSync(
+      join(engineDir, 'package.json'),
+      JSON.stringify({
+        name: '@forgeax/engine',
+        version: '3.1.0-priority',
+        exports: {
+          './*': { types: './dist/facades/*.d.ts' },
+        },
+      }),
+    );
+    const makeFields = (prefix: string, count: number) =>
+      Array.from(
+        { length: count },
+        (_, i) => `  readonly ${prefix}ConfigurationProperty${i}?: number;`,
+      ).join('\n');
+    writeFileSync(
+      join(engineDir, 'dist/facades/budget.d.ts'),
+      [
+        `export interface SecondaryAuxA {\n${makeFields('auxA', 60)}\n}`,
+        `export interface SecondaryAuxB {\n${makeFields('auxB', 60)}\n}`,
+        `export interface PrimaryOptsA {\n  readonly aux?: SecondaryAuxA;\n${makeFields('optA', 55)}\n}`,
+        `export interface PrimaryOptsB {\n  readonly aux?: SecondaryAuxB;\n${makeFields('optB', 55)}\n}`,
+        `export interface PrimaryOptsC {\n${makeFields('optC', 55)}\n}`,
+        `export declare function buildAlpha(opts: PrimaryOptsA): void;`,
+        `export declare function buildBeta(opts: PrimaryOptsB): void;`,
+        `export declare function buildGamma(opts: PrimaryOptsC): void;`,
+      ].join('\n'),
+    );
+
+    const res = await apiInspectCommand({
+      root: projRoot,
+      query: 'buildAlpha,buildBeta,buildGamma',
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const text = formatApiInspectOutput(res.value);
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(8_800);
+    // Primary option interfaces are preserved (whitespace-packed if needed) while large secondary types are evicted first.
+    expect(text).toContain('export interface PrimaryOptsA');
+    expect(text).toContain('export interface PrimaryOptsB');
+    expect(text).toContain('export interface PrimaryOptsC');
+    expect(text).not.toContain('export interface SecondaryAuxA');
+    expect(text).not.toContain('export interface SecondaryAuxB');
+  }, 30_000);
 });

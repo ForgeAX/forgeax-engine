@@ -167,10 +167,13 @@ describe('Light shaft raster programs', () => {
         expect(source).toMatch(
           /if abs\(projected\.w\) < [^{]+\{[^}]*return AtmosphereSurface\([^}]+\}\s*return AtmosphereSurface\(projected.xyz\/projected.w/,
         );
-        expect(source).toContain('if strength == 0.0 { return vec3<f32>(0.0); }');
+        expect(source).toMatch(
+          /if atmosphere_fog_sun_scatter_strength\(\)>0\.0 \{[^}]+solar=atmosphere_solar_transmittance/,
+        );
         expect(source.match(/depth>0\.0 && v\.fogSky\.y>0\.5/g)).toHaveLength(1);
         expect(source.match(/atmosphere_fog_sun_scatter\([^)]*,solar\)/g)).toHaveLength(1);
-        expect(source).toContain('let result=atmosphere_combine(surface.world,surface.depth,air);');
+        expect(source).toContain('atmosphere_combine(surface.world,surface.depth,air)');
+        expect(source).toContain('height_fog_from_eye(v,surface.world,atmosphere_fog_source())');
       } else {
         expect(source).toContain('max(v.fogScatterExposure.x, 0.0)');
         expect(source).not.toContain('ssrQuality');

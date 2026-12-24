@@ -497,4 +497,71 @@ describe('live-dev warm BrowserContext/Page reuse and structured error recovery'
       await daemon;
     }
   });
+
+  it('publishes startupStage transitions on GET /status and clears startupStage on ready', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-stages-'));
+    tempDirs.push(root);
+    await mkdir(join(root, '.forgeax'), { recursive: true });
+    // Allow macOS FSEvents to flush setup directory creation before attaching the watcher.
+    await new Promise((r) => setTimeout(r, 150));
+    const port = await freePort();
+
+    let activeBridge: WebSocket | undefined;
+    let releaseBrowserOpen: (() => void) | undefined;
+    const browserOpenEntered = new Promise<void>((resolve) => {
+      fixtures.browser.open.mockImplementation(async (opts?: { serverUrl?: string }) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseBrowserOpen = done;
+        });
+        const token = opts?.serverUrl ? extractBridgeToken(opts.serverUrl) : '';
+        activeBridge?.close();
+        activeBridge = connectBridge(port, token, 'world-stage-1');
+        await new Promise<void>((done) => activeBridge?.once('open', () => done()));
+        await new Promise((r) => setTimeout(r, 40));
+        return fixtures.session;
+      });
+    });
+
+    let readySnapshot:
+      | {
+          phase?: string | undefined;
+          startupStage?: string | undefined;
+          bridgeConnected?: boolean | undefined;
+        }
+      | undefined;
+    let resolveReady: (() => void) | undefined;
+    const daemonReady = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+
+    const controller = new AbortController();
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
+      headless: true,
+      signal: controller.signal,
+      onReady: (status) => {
+        readySnapshot = status;
+        resolveReady?.();
+      },
+    });
+
+    try {
+      await browserOpenEntered;
+      const launchingStatus = await httpJson(port, '/status', 'GET');
+      expect(launchingStatus).toMatchObject({
+        ok: true,
+        value: { phase: 'starting', startupStage: 'launching-browser' },
+      });
+      releaseBrowserOpen?.();
+
+      await daemonReady;
+      expect(readySnapshot).toMatchObject({ phase: 'ready', bridgeConnected: true });
+      expect(readySnapshot?.startupStage).toBeUndefined();
+    } finally {
+      releaseBrowserOpen?.();
+      activeBridge?.close();
+      controller.abort();
+      await daemon;
+    }
+  });
 });

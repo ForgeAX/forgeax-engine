@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { sha256 as contentSha256 } from '@forgeax/engine-types';
+import { isFilesystemPathWithin } from './filesystem-path.js';
 import {
   type LuminanceObservation,
   legendLines,
@@ -12,6 +13,8 @@ import type { BrowserExecutionTarget } from './tools/display-carrier.js';
 /** A fixed observation camera for one look, in `dev camera set` form. */
 export interface LookCamera {
   readonly name?: string;
+  /** Optional relative output filename inside `outputDir` (auto-appends `.png` if omitted). */
+  readonly file?: string;
   readonly position: readonly number[];
   readonly target: readonly number[];
   readonly up?: readonly number[];
@@ -30,6 +33,16 @@ export interface LookRequest {
   readonly viewports?: readonly LookViewport[];
   /** Hide the game's DOM UI and the host status strip so the image shows the scene alone. */
   readonly hideUi?: boolean;
+  /**
+   * When true and at most one viewport is captured, emit `${lens}.png` instead of
+   * `01-1280x720-${lens}.png` (deduplicating collisions with `-2`).
+   */
+  readonly flatNames?: boolean;
+  /**
+   * Explicit extra settle frames after each cut/resize (0..120). When omitted, keeps full
+   * `temporalSettleFrames()` on fast/hardware GPUs and caps settle time on severely slow GPUs.
+   */
+  readonly settleFrames?: number;
   /**
    * `luminance` also writes a pre-tonemap HDR luminance heat map per view,
    * banded in whole stops around the camera bloom threshold. Default `final`.
@@ -78,6 +91,8 @@ export interface LookView {
 
 export interface LookResult {
   readonly views: readonly LookView[];
+  /** Extra temporal settle frames applied per view. */
+  readonly settleFrames?: number;
   /** Reflection probes still without a first capture when the views were taken; absent when none. */
   readonly pendingReflectionProbes?: number;
 }
@@ -122,7 +137,11 @@ export class LookRequestError extends Error {
 
 const MAX_VIEWS = 8;
 const MAX_SAMPLES = 32;
+const MAX_SETTLE_FRAMES = 120;
 const FRAME_WAIT_MS = 10_000;
+const SLOW_FRAME_THRESHOLD_MS = 200;
+const SLOW_SETTLE_BUDGET_MS = 3_000;
+const MIN_CAPPED_SETTLE_FRAMES = 2;
 
 function isVector(value: unknown): value is readonly number[] {
   return Array.isArray(value) && value.length >= 3 && value.every((item) => Number.isFinite(item));
@@ -180,6 +199,39 @@ function validateCameraLens(lens: unknown): void {
   validateCameraLensBounds(candidate);
 }
 
+function normalizeLookCameraFile(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    typeof raw !== 'string' ||
+    raw.trim().length === 0 ||
+    raw !== raw.trim() ||
+    raw.includes('\0')
+  )
+    throw new LookRequestError(
+      'live-look-invalid-file',
+      'A camera file must be a non-empty relative path inside the output directory.',
+    );
+  if (
+    isAbsolute(raw) ||
+    raw.startsWith('/') ||
+    raw.startsWith('\\') ||
+    /^[A-Za-z]:/.test(raw) ||
+    /[\\/]$/.test(raw)
+  )
+    throw new LookRequestError(
+      'live-look-invalid-file',
+      `Camera file "${raw}" must be a relative file path inside the output directory.`,
+    );
+  const segments = raw.split(/[\\/]/);
+  if (segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..'))
+    throw new LookRequestError(
+      'live-look-invalid-file',
+      `Camera file "${raw}" must not contain empty, ".", or ".." path segments.`,
+    );
+  const normalized = segments.join('/');
+  return /\.png$/i.test(normalized) ? normalized : `${normalized}.png`;
+}
+
 function parseCamera(value: unknown): LookCamera {
   const camera = value as Partial<LookCamera> | null;
   if (camera === null || typeof camera !== 'object' || !isVector(camera.position))
@@ -188,8 +240,9 @@ function parseCamera(value: unknown): LookCamera {
     throw new LookRequestError('live-look-invalid-camera', 'Each camera needs target [x,y,z].');
   if (camera.up !== undefined && !isVector(camera.up))
     throw new LookRequestError('live-look-invalid-camera', 'A camera up must be [x,y,z].');
+  const file = normalizeLookCameraFile(camera.file);
   validateCameraLens(camera.lens);
-  return camera as LookCamera;
+  return file === undefined ? (camera as LookCamera) : { ...(camera as LookCamera), file };
 }
 
 function parseList<T>(value: unknown, name: string, parse: (item: unknown) => T): T[] | undefined {
@@ -220,11 +273,63 @@ function parseViewports(value: unknown): readonly LookViewport[] | undefined {
   return parsed.value;
 }
 
+function assertUniqueCameraFiles(
+  cameras: readonly LookCamera[] | undefined,
+  viewportCount: number,
+): void {
+  if (cameras === undefined) return;
+  const seenFiles = new Set<string>();
+  for (const camera of cameras) {
+    if (camera.file === undefined) continue;
+    if (viewportCount > 1)
+      throw new LookRequestError(
+        'live-look-file-collision',
+        `Camera file "${camera.file}" cannot be combined with multiple --viewports; omit camera.file or capture one viewport at a time.`,
+      );
+    const key = camera.file.toLowerCase();
+    if (seenFiles.has(key))
+      throw new LookRequestError(
+        'live-look-file-collision',
+        `Duplicate camera file target "${camera.file}"; each view must write a unique filename.`,
+      );
+    seenFiles.add(key);
+  }
+}
+
+function parseOptionalBooleanFlag(value: unknown, code: string, flag: string): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean')
+    throw new LookRequestError(code, `${flag} expects true or false.`);
+  return value;
+}
+
+function parseSettleFramesOption(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > MAX_SETTLE_FRAMES
+  )
+    throw new LookRequestError(
+      'live-look-invalid-settle-frames',
+      `--settle-frames expects an integer between 0 and ${MAX_SETTLE_FRAMES}.`,
+    );
+  return value;
+}
+
+function parseLookViewMode(value: unknown): LookViewMode | undefined {
+  if (value === undefined || value === 'final') return undefined;
+  if (value === 'luminance') return 'luminance';
+  throw new LookRequestError('live-look-invalid-view', "--view expects 'final' or 'luminance'.");
+}
+
 /** Validate `dev look` arguments before the live instance is touched. */
 export function parseLookRequest(input: Readonly<Record<string, unknown>>): LookRequest {
   const cameras = parseList(input.cameras, 'cameras', parseCamera);
   const viewports = parseViewports(input.viewports);
-  if ((cameras?.length ?? 1) * (viewports?.length ?? 1) > MAX_VIEWS)
+  const viewportCount = viewports?.length ?? 1;
+  if ((cameras?.length ?? 1) * viewportCount > MAX_VIEWS)
     throw new LookRequestError(
       'live-look-too-many-views',
       `cameras x viewports is at most ${MAX_VIEWS}; split the look.`,
@@ -235,15 +340,22 @@ export function parseLookRequest(input: Readonly<Record<string, unknown>>): Look
       'live-look-too-many-samples',
       `A look samples at most ${MAX_SAMPLES} pixels per view; split the look.`,
     );
-  if (input.hideUi !== undefined && typeof input.hideUi !== 'boolean')
-    throw new LookRequestError('live-look-invalid-hide-ui', '--hide-ui expects true or false.');
-  if (input.view !== undefined && input.view !== 'final' && input.view !== 'luminance')
-    throw new LookRequestError('live-look-invalid-view', "--view expects 'final' or 'luminance'.");
+  const hideUi = parseOptionalBooleanFlag(input.hideUi, 'live-look-invalid-hide-ui', '--hide-ui');
+  const flatNames = parseOptionalBooleanFlag(
+    input.flatNames,
+    'live-look-invalid-flat-names',
+    '--flat-names',
+  );
+  const settleFrames = parseSettleFramesOption(input.settleFrames);
+  const view = parseLookViewMode(input.view);
+  assertUniqueCameraFiles(cameras, viewportCount);
   return {
     ...(cameras ? { cameras } : {}),
     ...(viewports ? { viewports } : {}),
-    ...(input.hideUi === true ? { hideUi: true } : {}),
-    ...(input.view === 'luminance' ? { view: 'luminance' as const } : {}),
+    ...(hideUi ? { hideUi: true } : {}),
+    ...(flatNames ? { flatNames: true } : {}),
+    ...(settleFrames === undefined ? {} : { settleFrames }),
+    ...(view === undefined ? {} : { view }),
     ...(samples ? { samples } : {}),
   };
 }
@@ -258,6 +370,67 @@ function viewName(
   const lens = camera === undefined ? 'game' : (camera.name ?? `camera-${cameraIndex + 1}`);
   const slug = `${size}-${lens}`.replace(/[^A-Za-z0-9._-]+/g, '-');
   return `${String(index).padStart(2, '0')}-${slug}`;
+}
+
+interface ResolvedViewOutput {
+  readonly name: string;
+  readonly screenshot: string;
+  readonly luminanceBase: string;
+}
+
+function resolveViewOutput(
+  outputDir: string,
+  index: number,
+  viewport: LookViewport | undefined,
+  viewportCount: number,
+  camera: LookCamera | undefined,
+  cameraIndex: number,
+  flatNames: boolean,
+  usedFiles: Set<string>,
+): ResolvedViewOutput {
+  if (camera?.file !== undefined) {
+    const relativeFile = normalizeLookCameraFile(camera.file);
+    if (relativeFile === undefined)
+      throw new LookRequestError(
+        'live-look-invalid-file',
+        'A camera file must be a non-empty relative path inside the output directory.',
+      );
+    const screenshot = resolve(outputDir, relativeFile);
+    if (!isFilesystemPathWithin(outputDir, screenshot) || screenshot === resolve(outputDir))
+      throw new LookRequestError(
+        'live-look-invalid-file',
+        `Camera file "${camera.file}" resolves outside the output directory.`,
+      );
+    const stem = relativeFile.replace(/\.png$/i, '');
+    return {
+      name: camera.name ?? stem,
+      screenshot,
+      luminanceBase: resolve(outputDir, stem),
+    };
+  }
+  if (flatNames && viewportCount <= 1) {
+    const lens = camera === undefined ? 'game' : (camera.name ?? `camera-${cameraIndex + 1}`);
+    const base = lens.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || `view-${index}`;
+    let stem = base;
+    let suffix = 2;
+    while (usedFiles.has(`${stem}.png`.toLowerCase())) {
+      stem = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedFiles.add(`${stem}.png`.toLowerCase());
+    return {
+      name: stem,
+      screenshot: resolve(outputDir, `${stem}.png`),
+      luminanceBase: resolve(outputDir, stem),
+    };
+  }
+  const name = viewName(index, viewport, camera, cameraIndex);
+  usedFiles.add(`${name}.png`.toLowerCase());
+  return {
+    name,
+    screenshot: resolve(outputDir, `${name}.png`),
+    luminanceBase: resolve(outputDir, name),
+  };
 }
 
 /** Default wait for a starting game to clear its startup overlay (the capture budget starts after it). */
@@ -326,14 +499,8 @@ async function awaitStartupOverlayGone(driver: LookDriver, waitMs: number): Prom
   }
 }
 
-/**
- * At least two submissions: the first may predate a resize or camera change.
- * When `extraFrames > 0` (e.g. draining the render-worker queue and converging
- * temporal AA such as UE 5.8 TSR's 16-sample history), wait for those additional
- * submitted frames before capturing.
- */
-async function awaitFreshFrames(driver: LookDriver, extraFrames = 0): Promise<void> {
-  const total = 2 + Math.max(0, Math.trunc(extraFrames));
+async function awaitExactFrames(driver: LookDriver, count: number): Promise<void> {
+  const total = Math.max(1, Math.trunc(count));
   try {
     if (driver.waitForFrames !== undefined) {
       await driver.waitForFrames(total, FRAME_WAIT_MS);
@@ -348,6 +515,16 @@ async function awaitFreshFrames(driver: LookDriver, extraFrames = 0): Promise<vo
       hint: `The game submitted no new frame within ${FRAME_WAIT_MS} ms, so the requested view was not captured; read dev status for the runtime state.`,
     });
   }
+}
+
+/**
+ * At least two submissions: the first may predate a resize or camera change.
+ * When `extraFrames > 0` (e.g. draining the render-worker queue and converging
+ * temporal AA such as UE 5.8 TSR's 16-sample history), wait for those additional
+ * submitted frames before capturing.
+ */
+async function awaitFreshFrames(driver: LookDriver, extraFrames = 0): Promise<void> {
+  await awaitExactFrames(driver, 2 + Math.max(0, Math.trunc(extraFrames)));
 }
 
 export const LOOK_REFLECTION_WAIT_MS = 30_000;
@@ -385,25 +562,24 @@ export function pngExtent(png: Uint8Array): LookViewport {
 
 async function captureView(
   driver: LookDriver,
-  name: string,
+  output: ResolvedViewOutput,
   extent: LookViewport,
   deadline: number,
-  settleFrames: number,
   mode: LookViewMode = 'final',
   points: readonly LookSamplePoint[] = [],
 ): Promise<LookView> {
-  await awaitFreshFrames(driver, settleFrames);
   // Loaded on use, like every browser owner the live daemon reaches.
   const { captureBrowserExecutionSurface } = await import('./browser-capture.js');
   const png = await captureBrowserExecutionSurface(driver.execution, deadline, extent);
   const size = pngExtent(png);
-  const screenshot = resolve(driver.outputDir, `${name}.png`);
-  await writeFile(screenshot, png);
-  const luminance = mode === 'luminance' ? await captureLuminance(driver, name) : undefined;
+  await mkdir(dirname(output.screenshot), { recursive: true });
+  await writeFile(output.screenshot, png);
+  const luminance =
+    mode === 'luminance' ? await captureLuminance(driver, output.luminanceBase) : undefined;
   const samples = await sampleView(driver, size, points);
   return {
-    name,
-    screenshot,
+    name: output.name,
+    screenshot: output.screenshot,
     digest: `sha256:${contentSha256(png)}`,
     width: size.width,
     height: size.height,
@@ -436,7 +612,7 @@ async function sampleView(
 }
 
 /** Write the heat map and a plane-free JSON summary beside the final-frame PNG. */
-async function captureLuminance(driver: LookDriver, name: string): Promise<LookLuminance> {
+async function captureLuminance(driver: LookDriver, luminanceBase: string): Promise<LookLuminance> {
   if (driver.luminance === undefined)
     throw new LookRequestError(
       'live-look-luminance-unavailable',
@@ -445,12 +621,13 @@ async function captureLuminance(driver: LookDriver, name: string): Promise<LookL
   const observation = await driver.luminance();
   const { encodePng } = await import('@forgeax/engine-image/png');
   const image = renderLuminanceHeatmap(observation);
-  const heatmap = resolve(driver.outputDir, `${name}-luminance.png`);
-  const summary = resolve(driver.outputDir, `${name}-luminance.json`);
+  const heatmap = `${luminanceBase}-luminance.png`;
+  const summary = `${luminanceBase}-luminance.json`;
   const { planes: _planes, ...facts } = observation;
   const legend = legendLines(observation);
   const png = encodePng(image.width, image.height, image.rgba);
   const json = `${JSON.stringify({ ...facts, legend }, null, 2)}\n`;
+  await mkdir(dirname(heatmap), { recursive: true });
   await writeFile(heatmap, png);
   await writeFile(summary, json);
   const sha256 = (bytes: Uint8Array | string) => `sha256:${contentSha256(bytes)}`;
@@ -546,8 +723,35 @@ export async function lookAtLive(
   // Headed native windows (viewport null) are only captured at their own size.
   const original = page.viewportSize() ?? (await currentViewport(page));
   let activeViewport = original;
-  const settleFrames =
-    driver.temporalSettleFrames === undefined ? 0 : await driver.temporalSettleFrames();
+  const explicitSettleFrames = request.settleFrames;
+  const baseSettleFrames =
+    explicitSettleFrames !== undefined
+      ? explicitSettleFrames
+      : driver.temporalSettleFrames === undefined
+        ? 0
+        : await driver.temporalSettleFrames();
+  let resolvedSettleFrames: number | undefined =
+    explicitSettleFrames !== undefined || baseSettleFrames <= MIN_CAPPED_SETTLE_FRAMES
+      ? baseSettleFrames
+      : undefined;
+  const usedFiles = new Set<string>();
+  for (const camera of cameras) {
+    if (camera?.file === undefined) continue;
+    const normalized = normalizeLookCameraFile(camera.file);
+    if (normalized === undefined) continue;
+    if (viewports.length > 1)
+      throw new LookRequestError(
+        'live-look-file-collision',
+        `Camera file "${camera.file}" cannot be combined with multiple --viewports; omit camera.file or capture one viewport at a time.`,
+      );
+    const key = normalized.toLowerCase();
+    if (usedFiles.has(key))
+      throw new LookRequestError(
+        'live-look-file-collision',
+        `Duplicate camera file target "${camera.file}"; each view must write a unique filename.`,
+      );
+    usedFiles.add(key);
+  }
   const views: LookView[] = [];
   try {
     await withUiHidden(driver.execution.realm, request.hideUi === true, async () => {
@@ -558,18 +762,34 @@ export async function lookAtLive(
         }
         for (const [cameraIndex, camera] of cameras.entries()) {
           if (camera !== undefined) await driver.setCamera(camera);
-          const name = viewName(views.length + 1, viewport, camera, cameraIndex);
+          const output = resolveViewOutput(
+            driver.outputDir,
+            views.length + 1,
+            viewport,
+            viewports.length,
+            camera,
+            cameraIndex,
+            request.flatNames === true,
+            usedFiles,
+          );
+          if (resolvedSettleFrames === undefined) {
+            const probeStart = performance.now();
+            await awaitExactFrames(driver, 2);
+            const perFrameMs = (performance.now() - probeStart) / 2;
+            resolvedSettleFrames =
+              perFrameMs >= SLOW_FRAME_THRESHOLD_MS
+                ? Math.max(
+                    MIN_CAPPED_SETTLE_FRAMES,
+                    Math.min(baseSettleFrames, Math.floor(SLOW_SETTLE_BUDGET_MS / perFrameMs)),
+                  )
+                : baseSettleFrames;
+            if (resolvedSettleFrames > 0) await awaitExactFrames(driver, resolvedSettleFrames);
+          } else {
+            await awaitFreshFrames(driver, resolvedSettleFrames);
+          }
           const extent = viewport ?? original;
           views.push(
-            await captureView(
-              driver,
-              name,
-              extent,
-              deadline,
-              settleFrames,
-              request.view,
-              request.samples,
-            ),
+            await captureView(driver, output, extent, deadline, request.view, request.samples),
           );
         }
       }
@@ -579,7 +799,11 @@ export async function lookAtLive(
     if (request.viewports !== undefined && !sameViewport(activeViewport, original))
       await page.setViewportSize(original).catch(() => undefined);
   }
-  return { views, ...(pendingReflectionProbes === 0 ? {} : { pendingReflectionProbes }) };
+  return {
+    views,
+    settleFrames: resolvedSettleFrames ?? baseSettleFrames,
+    ...(pendingReflectionProbes === 0 ? {} : { pendingReflectionProbes }),
+  };
 }
 
 async function currentViewport(page: BrowserExecutionTarget['ownerPage']): Promise<LookViewport> {

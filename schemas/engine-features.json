@@ -582,7 +582,7 @@
                   "ownerPackage": "render",
                   "audience": "consumer",
                   "status": "stable",
-                  "summary": "Directional sun CSM, Kelvin color temperature, clustered point/spot/rect lights, and per-mesh shadow participation.",
+                  "summary": "Directional sun CSM, directional light shafts (occlusion and radial sun-shaft bloom), Kelvin color temperature, clustered point/spot/rect lights, and per-mesh shadow participation.",
                   "doc": "packages/render/features/cascaded-shadows.md",
                   "exports": [
                     "@forgeax/engine/render#DirectionalLight",

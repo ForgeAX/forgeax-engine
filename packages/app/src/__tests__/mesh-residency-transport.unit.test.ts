@@ -1294,3 +1294,100 @@ it('does not reuse unconfirmed release credits until a matching ACK arrives', as
   expect(f.source.hasUnreleasedMeshes).toBe(false);
   f.assets.dispose();
 });
+
+it.each([
+  false,
+  true,
+])('recovers a missing mesh release ACK without another physical release (evict %s)', async (evict) => {
+  vi.useFakeTimers();
+  const f = sourceFixture();
+  const release = vi.fn();
+  let withheld: MeshResidencyResponse | undefined;
+  const receiver = new RenderMeshResidency(
+    {
+      preparePublishedMeshResidency: async () => ok({ deviceGeneration: 7, release }),
+      currentDeviceGeneration: () => 7,
+    } as unknown as Renderer,
+    identity,
+    (message) => {
+      if (message.kind === 'mesh-released' && !withheld) withheld = message;
+      else f.source.receive(message);
+    },
+  );
+  const prepared = f.source.prepare(f.input);
+  const prepare = f.messages[0];
+  if (prepare?.kind !== 'mesh-prepare') throw Error('missing preparation');
+  await receiver.receive(prepare);
+  const lease = (await prepared).unwrap();
+  const fence = lease.release(evict);
+  const first = f.messages[1];
+  if (first?.kind !== 'mesh-release') throw Error('missing release');
+  await receiver.receive(first);
+  expect(release).toHaveBeenCalledWith(evict);
+  expect(withheld?.kind).toBe('mesh-released');
+  await vi.advanceTimersByTimeAsync(14_999);
+  expect(f.source.hasUnreleasedMeshes).toBe(true);
+  expect(f.messages).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(1);
+  const retry = f.messages[2];
+  expect(retry).toEqual(first);
+  if (retry?.kind !== 'mesh-release') throw Error('missing retry');
+  // A retry is a request for confirmation, never proof of retirement.
+  expect(f.source.hasUnreleasedMeshes).toBe(true);
+  await receiver.receive(retry);
+  await fence;
+  expect(f.source.hasUnreleasedMeshes).toBe(false);
+  expect(release).toHaveBeenCalledOnce();
+  if (withheld) f.source.receive(withheld);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.messages).toHaveLength(3);
+  expect(vi.getTimerCount()).toBe(0);
+  await receiver.dispose();
+  f.assets.dispose();
+});
+
+it('does not replay a release into a replacement device or extend its deadline', async () => {
+  vi.useFakeTimers();
+  const f = sourceFixture();
+  const prepared = f.source.prepare(f.input);
+  f.respond('mesh-ready');
+  const lease = (await prepared).unwrap();
+  const fence = lease.release(false);
+  if (!fence) throw Error('missing fence');
+  const outcome = fence.catch((reason: unknown) => reason);
+  f.session({ ...identity, generation: 8 });
+  await vi.advanceTimersByTimeAsync(29_999);
+  expect(f.messages).toHaveLength(2);
+  expect(f.source.hasUnreleasedMeshes).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await outcome).toMatchObject({
+    detail: { actual: 'mesh release fence timed out', generation: 7 },
+  });
+  expect(f.messages).toHaveLength(2);
+  expect(vi.getTimerCount()).toBe(0);
+  f.source.confirmRetirement();
+  f.assets.dispose();
+});
+
+it('retries the escalated eviction only once and keeps a silent receiver fenced', async () => {
+  vi.useFakeTimers();
+  const f = sourceFixture();
+  const prepared = f.source.prepare(f.input);
+  f.respond('mesh-ready');
+  const lease = (await prepared).unwrap();
+  const fence = lease.release(false);
+  if (!fence) throw Error('missing fence');
+  expect(lease.release(true)).toBe(fence);
+  const outcome = fence.catch((reason: unknown) => reason);
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(f.messages[3]).toEqual(f.messages[2]);
+  expect(f.messages[3]).toMatchObject({ kind: 'mesh-release', evict: true, requestId: 1 });
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(await outcome).toMatchObject({ detail: { actual: 'mesh release fence timed out' } });
+  expect(f.messages).toHaveLength(4);
+  expect(f.source.hasUnreleasedMeshes).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+  f.respond('mesh-released');
+  expect(f.source.hasUnreleasedMeshes).toBe(false);
+  f.assets.dispose();
+});

@@ -80,6 +80,7 @@ function standardTextureReads(
   standardPbrOnly: boolean,
   uniform: boolean,
   surfaceInputs: boolean,
+  additionalMap: boolean,
 ) {
   // An unspecified mask is the general program used by shared pass overrides
   // and custom Surface hooks. Zero is a real material with no textures.
@@ -93,7 +94,7 @@ function standardTextureReads(
   const occ = uses(Slot.occlusion, skipStd?.occlusion);
   const alpha = uses(Slot.alpha, skipStd?.occlusion);
   const emissive = uses(Slot.emissive, skipStd?.emissive);
-  const sample = albedo || normal || mr || occ || alpha || emissive;
+  const sample = additionalMap || albedo || normal || mr || occ || alpha || emissive;
   const gradient = normal || bump;
   // SurfaceInput always carries the UV footprint, even with only custom maps.
   const deriv =
@@ -226,6 +227,7 @@ export function buildStandardPbrSampleBlocks(
   uniform = false,
   defaultOpaque = false,
   surfaceInputs = false,
+  additionalMap = false,
 ) {
   const textures = standardTextureReads(
     skipStd,
@@ -233,6 +235,7 @@ export function buildStandardPbrSampleBlocks(
     standardPbrOnly,
     uniform,
     surfaceInputs,
+    additionalMap,
   );
   const { setup, reads } = standardSampleCoordinates(textures, uniform, defaultOpaque);
   appendStandardTextureSamples(reads, textures, defaultOpaque, uniform);

@@ -3,6 +3,7 @@
     let fb_sh_max = max(fb_sheen_color.r, max(fb_sheen_color.g, fb_sheen_color.b));
     ambient = ambient * saturate(1.0 - fb_sheen * fb_sh_max * fb_sh_alb) + env_irr * fb_sheen_color * fb_sheen * fb_sh_alb * ao;
   }
+__FX_COAT_INDIRECT__
   if (fb_clearcoat > 0.0) {
     let fb_cc_dfg = env_approximate_dfg(fb_cc_rough, ndotv);
     let fb_f_cc = 0.04 * fb_cc_dfg.x + fb_cc_dfg.y;

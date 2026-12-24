@@ -262,6 +262,50 @@ startupProgress`,
       { loading: { html: '', script: 'import x from "x";' } },
     ])
       expect(() => validateStartupUi(input)).toThrow();
+    expect(() => validateStartupUi({ title: 'My Game', theme: 'dark' })).toThrow(
+      'devkitAppOptions.startupUi must contain only loading and failure (unexpected: title, theme)',
+    );
+  });
+
+  it('prepends concise rootCause and first user stack frame ahead of nested startup diagnostics', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const page = fixture({});
+    try {
+      const leaf = Object.assign(new Error('Invalid UV buffer length'), {
+        code: 'procedural-geometry-invalid',
+        expected: 'uvs.length === vertexCount * 2',
+        hint: 'Check UV emission in buildArch().',
+        stack: [
+          'Error: Invalid UV buffer length',
+          '    at bootstrap (http://127.0.0.1:5173/node_modules/@forgeax/engine-app/execution-bootstrap.ts:44:7)',
+          '    at buildArch (http://127.0.0.1:5173/src/arch.ts:62:9)',
+        ].join('\n'),
+      });
+      page.startup.fail({
+        code: 'app-execution-bootstrap-failed',
+        message: 'Bootstrap failed',
+        detail: {
+          cause: {
+            code: 'plugin-fiber-failed',
+            message: 'Fiber failed',
+            detail: { cause: leaf },
+          },
+        },
+      });
+      const diagnostics = String(page.startup.inspect().diagnostics);
+      const lines = diagnostics.split('\n');
+      const rootLineIndex = lines.findIndex((line) => line.startsWith('rootCause: '));
+      const treeLineIndex = lines.findIndex((line) =>
+        line.includes('app-execution-bootstrap-failed'),
+      );
+      expect(rootLineIndex).toBeGreaterThanOrEqual(0);
+      expect(treeLineIndex).toBeGreaterThan(rootLineIndex);
+      expect(lines[rootLineIndex]).toContain('procedural-geometry-invalid');
+      expect(lines[rootLineIndex]).toContain('uvs.length === vertexCount * 2');
+      expect(diagnostics).toContain('at: at buildArch (http://127.0.0.1:5173/src/arch.ts:62:9)');
+    } finally {
+      page.startup.destroy();
+    }
   });
 });
 

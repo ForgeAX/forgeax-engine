@@ -18,8 +18,26 @@ fn fogHeightIntegral(t: f32) -> f32 {
 
 fn fogOpticalDepth(params: FogViewParams, ray: FogRay) -> f32 {
   let rho = params.density * exp(clamp(-params.heightFalloff * ray.origin.y, -60.0, 60.0));
-  let t = clamp(params.heightFalloff * ray.direction.y * ray.distance, -60.0, 60.0);
-  return clamp(rho * ray.distance * fogHeightIntegral(t), 0.0, 80.0);
+  return height_segment_depth(rho, ray.distance, params.heightFalloff * ray.direction.y * ray.distance);
+}
+
+fn height_segment_depth(rho: f32, distance: f32, t: f32) -> f32 {
+  return clamp(rho * distance * fogHeightIntegral(clamp(t, -60.0, 60.0)), 0.0, 80.0);
+}
+
+// A perspective segment starting at the eye has one density per view.
+// Offset 325 is private to atmosphere composition (not the shared scene View).
+fn height_fog_from_eye(v: View, worldPos: vec3<f32>, source:vec3<f32>) -> FogSample {
+  let delta = worldPos - v.cameraPos;
+  let distance = length(delta);
+  if distance < 0.00001 { return FogSample(vec3<f32>(0.0), 1.0); }
+  let depth = height_segment_depth(v.ssrQuality.y, distance, v.fogHeightOpacity.x * delta.y);
+  return height_fog_sample(source, v.fogHeightOpacity.y, depth);
+}
+
+fn height_fog_sample(source: vec3<f32>, maxOpacity: f32, depth: f32) -> FogSample {
+  let opacity = maxOpacity * (1.0 - exp(-depth));
+  return FogSample(source * opacity, 1.0 - opacity);
 }
 
 // Three.js laws use camera view depth (Three's vFogDepth): clip w under a
@@ -89,8 +107,7 @@ fn height_fog_with_source(v: View, worldPos: vec3<f32>, source:vec3<f32>) -> Fog
   }
   let params = FogViewParams(v.fogColorDensity.xyz, v.fogColorDensity.w,
     v.fogHeightOpacity.x, v.fogHeightOpacity.y);
-  let opacity = params.maxOpacity * (1.0 - exp(-fogOpticalDepth(params, FogRay(origin, delta / distance, distance))));
-  return FogSample(source * opacity, 1.0 - opacity);
+  return height_fog_sample(source, params.maxOpacity, fogOpticalDepth(params, FogRay(origin, delta / distance, distance)));
 }
 
 fn height_fog(v:View, worldPos:vec3<f32>)->FogSample {

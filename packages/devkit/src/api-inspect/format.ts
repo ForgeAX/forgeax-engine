@@ -270,6 +270,12 @@ function appendRelatedWithinBudget(
         omittedDocs = true;
       }
     }
+    if (allowCondense && usedBytes + sepBytes + utf8Bytes(candidate) > budgetForRelated) {
+      const packed = packDeclarationWhitespace(candidate, 110);
+      if (utf8Bytes(packed) < utf8Bytes(candidate)) {
+        candidate = packed;
+      }
+    }
     const addition = sepBytes + utf8Bytes(candidate);
     if (usedBytes + addition > budgetForRelated) continue;
     keptRelated.push(candidate);

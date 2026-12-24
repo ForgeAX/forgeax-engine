@@ -1205,6 +1205,7 @@ interface CaptureLaunch {
 interface RetainedBrowserPool {
   readonly browsers: Map<string, Promise<Browser>>;
   readonly autoBackend: Map<string, CaptureBackend>;
+  closed: boolean;
 }
 
 async function launchCaptureChromium(launch: LaunchOptions): Promise<Browser> {
@@ -2511,46 +2512,176 @@ async function openBrowserCaptureSession(
   }
 }
 
-async function warmupRetainedBrowser(
-  root: string,
-  options: BrowserCaptureOpenOptions,
+const WARMUP_GPU_PROBE_URL = 'http://127.0.0.1/__forgeax-gpu-probe__';
+
+async function probeWarmupBrowserAdapter(
+  browser: Browser,
+): Promise<{ readonly secureContext: boolean; readonly observed: CaptureBackendObserved }> {
+  const context = await browser.newContext().catch(() => undefined);
+  if (context === undefined) return { secureContext: false, observed: 'unknown' };
+  try {
+    const page = await context.newPage();
+    // about:blank has an opaque origin (isSecureContext === false in Chromium, hiding navigator.gpu).
+    // Probe on a routed loopback document first (zero network I/O, guaranteed secure context),
+    // falling back to about:blank if routing is unavailable.
+    await page
+      .route(WARMUP_GPU_PROBE_URL, (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: '<!doctype html><title>probe</title>',
+        }),
+      )
+      .catch(() => undefined);
+    await page
+      .goto(WARMUP_GPU_PROBE_URL, { waitUntil: 'commit', timeout: 3_000 })
+      .catch(() => undefined);
+    const result = await beforeDeadline(
+      page.evaluate(async () => {
+        if (!globalThis.isSecureContext) return { secureContext: false, adapter: null };
+        try {
+          const gpuAdapter = await navigator.gpu?.requestAdapter();
+          if (gpuAdapter === null || gpuAdapter === undefined)
+            return { secureContext: true, adapter: null };
+          const { vendor, architecture, device, description } = gpuAdapter.info;
+          return { secureContext: true, adapter: { vendor, architecture, device, description } };
+        } catch {
+          return { secureContext: true, adapter: null };
+        }
+      }),
+      5_000,
+      () => ({ secureContext: false, adapter: null }),
+    );
+    const adapter =
+      result.adapter !== null &&
+      typeof result.adapter === 'object' &&
+      !Array.isArray(result.adapter)
+        ? (result.adapter as Record<string, unknown>)
+        : null;
+    return {
+      secureContext: result.secureContext === true,
+      observed: classifyCaptureAdapter(adapter),
+    };
+  } catch {
+    return { secureContext: false, observed: 'unknown' };
+  } finally {
+    await context.close().catch(() => undefined);
+  }
+}
+
+async function resolveWarmupLaunchPlan(
+  cfg: CaptureSessionConfig,
   retained: RetainedBrowserPool,
-): Promise<void> {
-  if (options.carrier !== undefined || needsChromiumPrivilegeDrop()) return;
-  const cfg = await resolveCaptureSessionConfig(root, options);
-  if (cfg.borrowsCarrier || !cfg.headless) return;
+): Promise<{
+  readonly autoBackendKey: string;
+  readonly diskKey: string | undefined;
+  readonly needsProbe: boolean;
+  readonly launchBackend: CaptureBackend;
+}> {
   const autoBackendKey = JSON.stringify([
     cfg.headless,
     cfg.launchProfile,
     cfg.nativeWindow,
     cfg.browserPath ?? '',
   ]);
-  let cachedAutoBackend =
-    cfg.backend === 'auto' ? retained.autoBackend.get(autoBackendKey) : undefined;
-  if (cachedAutoBackend === undefined && cfg.backend === 'auto') {
-    const diskKey = await gpuProbeDiskKey(
+  if (cfg.backend !== 'auto') {
+    return {
+      autoBackendKey,
+      diskKey: undefined,
+      needsProbe: false,
+      launchBackend: cfg.backend === 'software' ? 'software' : 'hardware',
+    };
+  }
+  let cached = retained.autoBackend.get(autoBackendKey);
+  let diskKey: string | undefined;
+  if (cached === undefined) {
+    diskKey = await gpuProbeDiskKey(
       cfg.headless,
       cfg.launchProfile,
       cfg.nativeWindow,
       cfg.browserPath,
     );
     const diskObserved = await readDiskGpuProbe(cfg.facts.root, diskKey);
-    if (diskObserved === 'software') {
-      cachedAutoBackend = 'software';
-      retained.autoBackend.set(autoBackendKey, 'software');
+    if (diskObserved === 'software' || diskObserved === 'hardware') {
+      cached = diskObserved;
+      retained.autoBackend.set(autoBackendKey, diskObserved);
     }
   }
-  const launchBackend: CaptureBackend =
-    cfg.backend === 'software' || cachedAutoBackend === 'software' ? 'software' : 'hardware';
-  await retainedBrowser(
-    {
-      headless: cfg.headless,
-      env: chromiumEnvironment(launchBackend === 'software', undefined),
-      args: browserLaunchArgs(launchBackend, cfg.launchProfile, cfg.nativeWindow),
-      ...(cfg.browserPath === undefined ? {} : { executablePath: cfg.browserPath }),
-    },
-    retained,
+  const launchBackend: CaptureBackend = cached === 'software' ? 'software' : 'hardware';
+  return {
+    autoBackendKey,
+    diskKey,
+    needsProbe: cached === undefined && launchBackend === 'hardware',
+    launchBackend,
+  };
+}
+
+function warmupLaunchOptions(
+  cfg: CaptureSessionConfig,
+  launchBackend: CaptureBackend,
+): LaunchOptions {
+  return {
+    headless: cfg.headless,
+    env: chromiumEnvironment(launchBackend === 'software', undefined),
+    args: browserLaunchArgs(launchBackend, cfg.launchProfile, cfg.nativeWindow),
+    ...(cfg.browserPath === undefined ? {} : { executablePath: cfg.browserPath }),
+  };
+}
+
+async function probeWarmupAndFallbackToSoftware(
+  cfg: CaptureSessionConfig,
+  retained: RetainedBrowserPool,
+  launched: { readonly key: string; readonly browser: Browser },
+  autoBackendKey: string,
+  diskKey: string | undefined,
+): Promise<void> {
+  const probed = await traceDevStartup('browser-warmup-gpu-probe', () =>
+    probeWarmupBrowserAdapter(launched.browser),
   );
+  if (retained.closed) {
+    await launched.browser.close().catch(() => undefined);
+    return;
+  }
+  if (!probed.secureContext) return;
+  if (probed.observed === 'hardware') {
+    retained.autoBackend.set(autoBackendKey, 'hardware');
+    if (diskKey !== undefined) void writeDiskGpuProbe(cfg.facts.root, diskKey, 'hardware');
+    return;
+  }
+  // No hardware WebGPU adapter available: evict the hardware browser and warm the software
+  // browser during pack cooking so session open avoids a second Chromium launch + app reload.
+  const current = await retained.browsers.get(launched.key)?.catch(() => undefined);
+  if (current === launched.browser) retained.browsers.delete(launched.key);
+  await launched.browser.close().catch(() => undefined);
+  retained.autoBackend.set(autoBackendKey, 'software');
+  if (diskKey !== undefined) void writeDiskGpuProbe(cfg.facts.root, diskKey, 'software');
+  if (retained.closed) return;
+  const software = await retainedBrowser(warmupLaunchOptions(cfg, 'software'), retained);
+  if (retained.closed) await software.browser.close().catch(() => undefined);
+}
+
+async function warmupRetainedBrowser(
+  root: string,
+  options: BrowserCaptureOpenOptions,
+  retained: RetainedBrowserPool,
+): Promise<void> {
+  if (retained.closed || options.carrier !== undefined || needsChromiumPrivilegeDrop()) return;
+  const cfg = await resolveCaptureSessionConfig(root, options);
+  if (retained.closed || cfg.borrowsCarrier || !cfg.headless) return;
+  const plan = await resolveWarmupLaunchPlan(cfg, retained);
+  const launched = await retainedBrowser(warmupLaunchOptions(cfg, plan.launchBackend), retained);
+  if (retained.closed) {
+    await launched.browser.close().catch(() => undefined);
+    return;
+  }
+  if (plan.needsProbe)
+    await probeWarmupAndFallbackToSoftware(
+      cfg,
+      retained,
+      launched,
+      plan.autoBackendKey,
+      plan.diskKey,
+    );
 }
 
 /**
@@ -2563,7 +2694,7 @@ export function createBrowserCapture(
 ): BrowserCapture {
   const sessions = new Set<BrowserCaptureSession>();
   const retained: RetainedBrowserPool | undefined = options.retainBrowser
-    ? { browsers: new Map(), autoBackend: new Map() }
+    ? { browsers: new Map(), autoBackend: new Map(), closed: false }
     : undefined;
   return {
     async open(openOptions) {
@@ -2576,6 +2707,7 @@ export function createBrowserCapture(
       await warmupRetainedBrowser(root, openOptions, retained).catch(() => undefined);
     },
     async close() {
+      if (retained !== undefined) retained.closed = true;
       await Promise.allSettled([...sessions].map((session) => session.close()));
       sessions.clear();
       const browsers = [...(retained?.browsers.values() ?? [])];

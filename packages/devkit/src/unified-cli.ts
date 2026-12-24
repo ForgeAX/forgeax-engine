@@ -74,8 +74,8 @@ function isOwnerControl({ path, args, helpRequested }: ParsedCli): boolean {
   );
 }
 
-function needsModelingCommands({ path, helpRequested }: ParsedCli): boolean {
-  return helpRequested || path.length === 0 || path[0] === 'model';
+function needsModelingCommands({ path, tree }: ParsedCli): boolean {
+  return path.length === 0 || path[0] === 'model' || tree;
 }
 
 function flagKey(value: string): string {
@@ -272,6 +272,37 @@ function strictInputSchema(schema: ToolJsonSchema | undefined): ToolJsonSchema |
   return { ...schema, additionalProperties: false };
 }
 
+function buildValidatedCommandArgs(
+  command: string,
+  commandPath: readonly string[],
+  parsed: ParsedCli,
+  effectiveSchema: ToolJsonSchema | undefined,
+): unknown {
+  const positional = positionalArgs(command, parsed.args, parsed.path.slice(commandPath.length));
+  // The global selector remains an argument only for commands declaring it.
+  // Project plugins must receive the same selected root as built-in commands.
+  const namedArgs =
+    effectiveSchema?.properties?.root === undefined
+      ? positional
+      : { ...positional, root: positional.root ?? resolve(parsed.root) };
+  const args =
+    parsed.input === undefined ? coerceNamedArgs(namedArgs, effectiveSchema) : parsed.input;
+  // Global output policy reaches only owners that declare it, including --input calls.
+  if (
+    effectiveSchema?.properties?.json !== undefined &&
+    args !== null &&
+    typeof args === 'object' &&
+    !Array.isArray(args)
+  ) {
+    Object.assign(args, { json: parsed.json });
+  }
+  if (effectiveSchema !== undefined) {
+    const checked = parseToolJsonSchema(args, effectiveSchema);
+    if (!checked.ok) throw new Error(checked.error);
+  }
+  return args;
+}
+
 export async function runUnifiedCli(
   argv: readonly string[],
   options: UnifiedCliOptions = {},
@@ -318,28 +349,7 @@ export async function runUnifiedCli(
         value: client.help(commandPath, parsed.tree),
       });
     const effectiveSchema = strictInputSchema(leaf.inputSchema as ToolJsonSchema | undefined);
-    const positional = positionalArgs(command, parsed.args, parsed.path.slice(commandPath.length));
-    // The global selector remains an argument only for commands declaring it.
-    // Project plugins must receive the same selected root as built-in commands.
-    const namedArgs =
-      effectiveSchema?.properties?.root === undefined
-        ? positional
-        : { ...positional, root: positional.root ?? resolve(parsed.root) };
-    const rawArgs: unknown = parsed.input ?? namedArgs;
-    const args = parsed.input === undefined ? coerceNamedArgs(namedArgs, effectiveSchema) : rawArgs;
-    // Global output policy reaches only owners that declare it, including --input calls.
-    if (
-      effectiveSchema?.properties?.json !== undefined &&
-      args !== null &&
-      typeof args === 'object' &&
-      !Array.isArray(args)
-    )
-      Object.assign(args, { json: parsed.json });
-    const schema = effectiveSchema;
-    if (schema !== undefined) {
-      const checked = parseToolJsonSchema(args, schema);
-      if (!checked.ok) throw new Error(checked.error);
-    }
+    const args = buildValidatedCommandArgs(command, commandPath, parsed, effectiveSchema);
     const terminal = await client.runPath(command, args);
     return present(terminalResult(command, terminal), args);
   } catch (error) {

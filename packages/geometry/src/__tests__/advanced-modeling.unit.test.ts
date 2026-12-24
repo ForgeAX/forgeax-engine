@@ -288,4 +288,41 @@ describe('advanced polygon modeling', () => {
       ).ok,
     ).toBe(false);
   });
+  it('reports actionable hole-bevel diagnostics distinguishing outer and adjacent hole collisions', () => {
+    const holeOuterCollision = createExtrusionGeometry(outer, 2, {
+      holes: [hole],
+      bevelSize: 0.75,
+    });
+    expect(holeOuterCollision.ok).toBe(false);
+    if (!holeOuterCollision.ok) {
+      expect(holeOuterCollision.error.hint).toContain('2 * bevelSize < gap');
+      expect(holeOuterCollision.error.hint).toContain('bevelMode: "outset"');
+      expect(holeOuterCollision.error.expected).toContain('contourIndex=1');
+      expect(holeOuterCollision.error.expected).toContain('outer contour');
+    }
+
+    const mullionOuter = rectangle(-4, -2, 8, 4);
+    const leftHole = rectangle(-3, -1, 2.8, 2);
+    const rightHole = rectangle(0.2, -1, 2.8, 2);
+    const holePairCollision = createExtrusionGeometry(mullionOuter, 2, {
+      holes: [leftHole, rightHole],
+      bevelSize: 0.25,
+    });
+    expect(holePairCollision.ok).toBe(false);
+    if (!holePairCollision.ok) {
+      expect(holePairCollision.error.hint).toContain('2 * bevelSize < gap');
+      expect(holePairCollision.error.hint).toContain('bevelMode: "outset"');
+      expect(holePairCollision.error.expected).toContain('adjacent hole');
+      expect(holePairCollision.error.expected).toContain('contourIndex=2');
+      expect(holePairCollision.error.expected).toContain('otherContourIndex=1');
+    }
+
+    expect(
+      createExtrusionGeometry(mullionOuter, 2, {
+        holes: [leftHole, rightHole],
+        bevelSize: 0.25,
+        bevelMode: 'outset',
+      }).ok,
+    ).toBe(true);
+  });
 });

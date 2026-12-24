@@ -10,6 +10,7 @@ export interface PolygonShape {
 export interface GeometryErrorContext {
   readonly operation?: string;
   readonly contourIndex?: number;
+  readonly otherContourIndex?: number;
   readonly edgeIndex?: number;
   readonly otherEdgeIndex?: number;
   readonly pointIndex?: number;
@@ -34,6 +35,8 @@ export function geometryError(
   const parts: string[] = [];
   if (context?.operation !== undefined) parts.push(`operation=${context.operation}`);
   if (context?.contourIndex !== undefined) parts.push(`contourIndex=${context.contourIndex}`);
+  if (context?.otherContourIndex !== undefined)
+    parts.push(`otherContourIndex=${context.otherContourIndex}`);
   if (context?.edgeIndex !== undefined) parts.push(`edgeIndex=${context.edgeIndex}`);
   if (context?.otherEdgeIndex !== undefined) parts.push(`otherEdgeIndex=${context.otherEdgeIndex}`);
   if (context?.pointIndex !== undefined) parts.push(`pointIndex=${context.pointIndex}`);
@@ -598,6 +601,8 @@ function validateOffsetTopology(
     }
   }
 
+  const holeBevelHint =
+    'reduce bevelSize below half the minimum wall/mullion thickness (2 * bevelSize < gap), or use bevelMode: "outset"';
   const outerCap = capLoops[0] as readonly Vec2Point[];
   for (let i = 1; i < capLoops.length; i++) {
     const hole = capLoops[i] as readonly Vec2Point[];
@@ -607,6 +612,7 @@ function validateOffsetTopology(
           contourIndex: i,
           pointIndex: 0,
           minEdgeLength: globalMinEdge,
+          hint: holeBevelHint,
         }),
       );
     }
@@ -617,18 +623,31 @@ function validateOffsetTopology(
         (contains(other, hole[0] as Vec2Point) || contains(hole, other[0] as Vec2Point))
       ) {
         return err(
-          bevelOffsetError('offset causes holes to overlap', errBase, { contourIndex: i }),
+          bevelOffsetError('offset causes holes to overlap', errBase, {
+            contourIndex: i,
+            otherContourIndex: j,
+            minEdgeLength: globalMinEdge,
+            hint: holeBevelHint,
+          }),
         );
       }
       const hit = findLoopPairIntersection(hole, other);
       if (hit !== undefined) {
         return err(
-          bevelOffsetError('offset causes hole and contour boundaries to intersect', errBase, {
-            contourIndex: i,
-            edgeIndex: hit.edgeIndex,
-            otherEdgeIndex: hit.otherEdgeIndex,
-            minEdgeLength: globalMinEdge,
-          }),
+          bevelOffsetError(
+            j === 0
+              ? 'offset causes hole and outer contour boundaries to intersect'
+              : 'offset causes adjacent hole boundaries to intersect',
+            errBase,
+            {
+              contourIndex: i,
+              ...(j > 0 ? { otherContourIndex: j } : {}),
+              edgeIndex: hit.edgeIndex,
+              otherEdgeIndex: hit.otherEdgeIndex,
+              minEdgeLength: globalMinEdge,
+              hint: holeBevelHint,
+            },
+          ),
         );
       }
     }

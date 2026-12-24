@@ -22,7 +22,13 @@ import { backendHeapEnv, stopChildProcess } from './child-process.js';
 import { liveDevBrowserHeadless } from './chromium-sandbox.js';
 import { pruneCompileCache } from './compile-cache.js';
 import { environmentExecutionWorkers } from './execution-workers.js';
-import { executionHealth, failureSummary } from './failure-summary.js';
+import {
+  executionHealth,
+  extractRootCause,
+  failureSummary,
+  formatRootCauseSummary,
+  isGenericWrapperCode,
+} from './failure-summary.js';
 import { isFilesystemPathWithin, writeFileAtomic } from './filesystem-path.js';
 import { observeBrowserStartup, readStartupObservation } from './host/startup-ui.js';
 import { LIVE_BRIDGE_OWNER_PARAM, ownerPageUrl } from './live-bridge-url.js';
@@ -105,6 +111,14 @@ import type {
 import type { CommandError } from './types.js';
 import { completeCommand, rejectCommand } from './types.js';
 
+export type LiveDevStartupStage =
+  | 'scanning-inputs'
+  | 'building-packs'
+  | 'starting-vite'
+  | 'launching-browser'
+  | 'waiting-first-frame'
+  | 'connecting-bridge';
+
 export interface LiveDevStatus {
   readonly schemaVersion: '1.0.0';
   readonly inputVersion?: string;
@@ -116,6 +130,7 @@ export interface LiveDevStatus {
   readonly revision: string;
   readonly loadId: string;
   readonly phase: 'starting' | 'ready' | 'waiting' | 'reloading' | 'failed' | 'stopped';
+  readonly startupStage?: LiveDevStartupStage | undefined;
   readonly url: string | undefined;
   readonly unfinishedEval: boolean;
   readonly frameId: number | undefined;
@@ -381,20 +396,44 @@ function operationError(error: unknown, code: string, hint: string): CommandErro
     error !== null && typeof error === 'object'
       ? (error as Partial<Record<keyof CommandError, unknown>>)
       : undefined;
+  const resolvedCode = typeof diagnostic?.code === 'string' ? diagnostic.code : code;
+  const baseHint = typeof diagnostic?.hint === 'string' ? diagnostic.hint : hint;
+  const baseDetail =
+    diagnostic?.detail !== null &&
+    typeof diagnostic?.detail === 'object' &&
+    !Array.isArray(diagnostic.detail)
+      ? (diagnostic.detail as Record<string, unknown>)
+      : {};
+  const rootCause = extractRootCause(error);
+  const attachRootCause =
+    rootCause !== undefined &&
+    (isGenericWrapperCode(resolvedCode) ||
+      (rootCause.code !== undefined && rootCause.code !== resolvedCode));
+  const hoistedLead =
+    isGenericWrapperCode(resolvedCode) && rootCause !== undefined
+      ? formatRootCauseSummary(rootCause)
+      : undefined;
+  const resolvedHint =
+    hoistedLead !== undefined && hoistedLead.length > 0 && !baseHint.includes(hoistedLead)
+      ? `${hoistedLead}; ${baseHint}`
+      : baseHint;
   return {
-    code: typeof diagnostic?.code === 'string' ? diagnostic.code : code,
+    code: resolvedCode,
     expected:
       typeof diagnostic?.expected === 'string'
         ? diagnostic.expected
         : 'the live DevKit service to accept the request',
-    hint: typeof diagnostic?.hint === 'string' ? diagnostic.hint : hint,
+    hint: resolvedHint,
     detail:
-      diagnostic?.detail !== null &&
-      typeof diagnostic?.detail === 'object' &&
-      !Array.isArray(diagnostic.detail)
-        ? (diagnostic.detail as Record<string, unknown>)
-        : {},
+      !attachRootCause || baseDetail.rootCause !== undefined
+        ? baseDetail
+        : { ...baseDetail, rootCause },
   };
+}
+
+function setStartupStage(state: LiveDevDaemonState, stage: LiveDevStartupStage | undefined): void {
+  if (isStopped(state) || state.status.startupStage === stage) return;
+  state.status = { ...state.status, startupStage: stage };
 }
 
 async function synchronizeSessionRecord(
@@ -469,11 +508,25 @@ export async function waitForFirstFrame(
     return false;
   }
   const result = await readStartupObservation(observation);
-  if (typeof result === 'string')
-    throw Object.assign(new Error(`live-startup-failed: ${result}`), {
-      code: 'live-startup-failed',
-      detail: { reason: result },
-    });
+  if (typeof result === 'string') {
+    const rootCause = extractRootCause(result);
+    const hoistedLead = rootCause === undefined ? undefined : formatRootCauseSummary(rootCause);
+    throw Object.assign(
+      new Error(
+        hoistedLead !== undefined && hoistedLead.length > 0
+          ? `live-startup-failed: ${hoistedLead}`
+          : `live-startup-failed: ${result}`,
+      ),
+      {
+        code: 'live-startup-failed',
+        ...(hoistedLead === undefined || hoistedLead.length === 0 ? {} : { hint: hoistedLead }),
+        detail: {
+          reason: result,
+          ...(rootCause === undefined ? {} : { rootCause }),
+        },
+      },
+    );
+  }
   return result === true;
 }
 
@@ -906,6 +959,46 @@ async function refreshBridgeStatus(state: LiveDevDaemonState): Promise<boolean> 
   return true;
 }
 
+function failedOwnerBridgeError(state: LiveDevDaemonState) {
+  if (state.status.shaderError !== undefined) {
+    return commandError('live-render-failed', state.status.shaderError.message, {
+      revision: state.status.revision,
+      shaderError: state.status.shaderError,
+    });
+  }
+  const rootCause = extractRootCause(state.status.errorDetail ?? state.status.error);
+  const baseHint = state.status.error ?? 'Project startup failed.';
+  const hoistedLead = rootCause === undefined ? undefined : formatRootCauseSummary(rootCause);
+  const hint =
+    hoistedLead !== undefined && hoistedLead.length > 0 && !baseHint.includes(hoistedLead)
+      ? `${hoistedLead}; ${baseHint}`
+      : baseHint;
+  return commandError('live-not-ready', hint, {
+    ...(state.status.errorDetail === undefined ? {} : { errorDetail: state.status.errorDetail }),
+    ...(rootCause === undefined ? {} : { rootCause }),
+  });
+}
+
+function isOwnerReloading(state: LiveDevDaemonState): boolean {
+  return (
+    state.reloadInFlight !== undefined ||
+    state.reloadRequested !== false ||
+    state.status.phase === 'reloading'
+  );
+}
+
+function bridgeRefreshError(error: unknown) {
+  const code =
+    typeof (error as { readonly code?: unknown })?.code === 'string'
+      ? (error as { readonly code: string }).code
+      : 'live-app-bridge-unavailable';
+  const hint =
+    error instanceof Error
+      ? error.message
+      : 'The actual App execution realm is not available for this request.';
+  return commandError(code, hint);
+}
+
 async function requireCurrentBridge(
   state: LiveDevDaemonState,
   replyFailure: LiveReply,
@@ -928,11 +1021,7 @@ async function requireCurrentBridge(
       );
       return false;
     }
-    if (
-      state.reloadInFlight !== undefined ||
-      state.reloadRequested ||
-      state.status.phase === 'reloading'
-    ) {
+    if (isOwnerReloading(state)) {
       replyFailure(
         409,
         commandError('live-not-ready', 'Project inputs changed; wait for the new runtime.'),
@@ -940,39 +1029,12 @@ async function requireCurrentBridge(
       return false;
     }
     if (state.status.phase === 'failed') {
-      if (state.status.shaderError !== undefined) {
-        replyFailure(
-          409,
-          commandError('live-render-failed', state.status.shaderError.message, {
-            revision: state.status.revision,
-            shaderError: state.status.shaderError,
-          }),
-        );
-        return false;
-      }
-      replyFailure(
-        409,
-        commandError('live-not-ready', state.status.error ?? 'Project startup failed.', {
-          ...(state.status.errorDetail === undefined
-            ? {}
-            : { errorDetail: state.status.errorDetail }),
-        }),
-      );
+      replyFailure(409, failedOwnerBridgeError(state));
       return false;
     }
     if (await refreshBridgeStatus(state)) return true;
   } catch (error) {
-    replyFailure(
-      409,
-      commandError(
-        typeof (error as { readonly code?: unknown })?.code === 'string'
-          ? ((error as { readonly code: string }).code ?? 'live-app-bridge-unavailable')
-          : 'live-app-bridge-unavailable',
-        error instanceof Error
-          ? error.message
-          : 'The actual App execution realm is not available for this request.',
-      ),
-    );
+    replyFailure(409, bridgeRefreshError(error));
     return false;
   }
   replyFailure(
@@ -1359,6 +1421,7 @@ async function finalizeOpenedSessionStatus(
     state.status = {
       ...state.status,
       phase: firstError !== undefined ? 'failed' : 'waiting',
+      startupStage: undefined,
       url: session.url,
       frameId: await submittedFrameId(session),
       ...(shaderError === undefined ? {} : { shaderError }),
@@ -1373,6 +1436,7 @@ async function finalizeOpenedSessionStatus(
     state.status = {
       ...state.status,
       phase: 'failed',
+      startupStage: undefined,
       url: session.url,
       frameId: await submittedFrameId(session),
       ...(shaderFault.shaderError === undefined ? {} : { shaderError: shaderFault.shaderError }),
@@ -1385,6 +1449,7 @@ async function finalizeOpenedSessionStatus(
   state.status = {
     ...state.status,
     phase: state.reloadRequested ? 'reloading' : 'ready',
+    startupStage: undefined,
     shaderError: undefined,
     error: undefined,
     errorDetail: undefined,
@@ -1463,11 +1528,15 @@ async function handleOpenSessionError(
       state.session = undefined;
     }
   }
+  if (state.inputs === undefined && !state.snapshot && !stopped()) {
+    state.inputs = await checkProjectInputs(state).catch(() => undefined);
+  }
   state.revisionConflictRetries = 0;
   state.lastConflictFailureAt = isSourceRevisionConflictError(error) ? Date.now() : undefined;
   state.status = {
     ...state.status,
     phase: 'failed',
+    startupStage: undefined,
     error: summary,
     errorDetail: structuredError,
   };
@@ -1606,6 +1675,7 @@ async function openSession(
     loadId,
     generation: state.status.generation + 1,
     phase: 'starting',
+    startupStage: options.projectMode === 'keep' ? 'launching-browser' : 'building-packs',
     bridgeConnected: false,
     worldIdentity: undefined,
     frameId: undefined,
@@ -1651,6 +1721,7 @@ async function openSession(
     };
     const [projectOutcome] = await Promise.all([projectPromise, prepareBrowser()]);
     if (stopped()) return;
+    setStartupStage(state, 'launching-browser');
     await ensureSessionBrowserCapture(state, stopped);
     if (stopped()) return;
     state.bridgeToken = randomUUID();
@@ -1684,10 +1755,12 @@ async function openSession(
       await activeSession.page.bringToFront();
     const startupPolicy = await readStartupBudget(state.executionRoot, DEV_EXECUTION_TIMEOUT_MS);
     if (!startupPolicy.ok) throw startupPolicy.error;
+    setStartupStage(state, 'waiting-first-frame');
     const firstFrame = await traceDevStartup('first-frame', () =>
       waitForFirstFrame(activeSession, startupPolicy.value),
     );
     if (stopped()) return;
+    setStartupStage(state, 'connecting-bridge');
     const connected =
       firstFrame &&
       (await traceDevStartup('bridge-status', () => refreshBridgeStatus(state).catch(() => false)));
@@ -1892,6 +1965,22 @@ async function resolveReloadInputs(
   }
 }
 
+function selectReloadPlan(
+  state: LiveDevDaemonState,
+  pageOnly: boolean,
+  served: string | undefined,
+): {
+  readonly keepProject: boolean;
+  readonly tryInPlace: boolean;
+  readonly canReuseSession: boolean;
+} {
+  const keepProject = pageOnly && projectChildServes(state, served);
+  if (served !== undefined && state.inputs !== served) state.revisionConflictRetries = 0;
+  const tryInPlace = !keepProject && !state.snapshot && projectHostAlive(state);
+  const canReuseSession = canReuseBrowserSessionForReload(state, keepProject, tryInPlace);
+  return { keepProject, tryInPlace, canReuseSession };
+}
+
 async function reloadSessionOwned(
   state: LiveDevDaemonState,
   pageOnly = false,
@@ -1899,11 +1988,9 @@ async function reloadSessionOwned(
 ): Promise<void> {
   if (state.status.phase === 'stopped') return;
   const served = state.inputs;
+  setStartupStage(state, 'scanning-inputs');
   if (!(await resolveReloadInputs(state, observedInputs))) return;
-  const keepProject = pageOnly && projectChildServes(state, served);
-  if (served !== undefined && state.inputs !== served) state.revisionConflictRetries = 0;
-  const tryInPlace = !keepProject && !state.snapshot && projectHostAlive(state);
-  const canReuseSession = canReuseBrowserSessionForReload(state, keepProject, tryInPlace);
+  const { keepProject, tryInPlace, canReuseSession } = selectReloadPlan(state, pageOnly, served);
   if (isStopped(state)) return;
   state.observation = undefined;
   state.status = {
@@ -1927,7 +2014,7 @@ async function reloadSessionOwned(
   const current = await reconcileProjectInputs(state);
   const accepted = dischargeCoveredReloadRequest(state, current);
   if (current && accepted && !state.reloadRequested && state.status.phase === 'reloading')
-    state.status = { ...state.status, phase: 'ready' };
+    state.status = { ...state.status, phase: 'ready', startupStage: undefined };
   await writeSessionFile(state);
 }
 
@@ -1971,6 +2058,7 @@ function failProjectInputs(state: LiveDevDaemonState, error: unknown): void {
   state.status = {
     ...state.status,
     phase: 'failed',
+    startupStage: undefined,
     error: `live-inputs-unavailable: ${error instanceof Error ? error.message : String(error)}`,
   };
 }
@@ -2293,6 +2381,7 @@ async function replaceProjectInProcess(
                   },
                   (paths) => {
                     inputPaths = paths;
+                    setStartupStage(state, 'starting-vite');
                   },
                   (session) => {
                     sessionController = session;
@@ -2332,8 +2421,8 @@ async function replaceProjectInProcess(
         pendingReload: state.reloadRequested || 'none',
       });
       state.projectInputPaths = inputPaths;
-      state.inputs = inputVersion;
     }
+    state.inputs = inputVersion;
     state.inProcessProject = {
       ...(sessionController?.refreshInPlace === undefined
         ? {}
@@ -2759,7 +2848,7 @@ function lookDriver(
       return value?.control === 'observer' ? 'observer' : 'game';
     },
     setCamera: async (preset) => {
-      const { name: _name, ...pose } = preset;
+      const { name: _name, file: _file, ...pose } = preset;
       await camera(`return simulation.observation?.camera.set(${JSON.stringify(pose)});`);
     },
     releaseCamera: async () => {
@@ -2843,6 +2932,7 @@ function lookResponse(
       revision: status.revision,
       frameId: status.frameId,
       elapsedMs,
+      ...(look.settleFrames === undefined ? {} : { settleFrames: look.settleFrames }),
       ...(look.pendingReflectionProbes === undefined
         ? {}
         : { pendingReflectionProbes: look.pendingReflectionProbes }),
@@ -3605,6 +3695,7 @@ function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
     state.status = {
       ...state.status,
       phase: 'stopped',
+      startupStage: undefined,
       generation: state.status.generation + 1,
       revision: randomUUID(),
       loadId: randomUUID(),
@@ -3714,6 +3805,7 @@ export async function runLiveDevDaemon(
       revision: randomUUID(),
       loadId: randomUUID(),
       phase: 'starting',
+      startupStage: 'scanning-inputs',
       url: undefined,
       frameId: undefined,
       worldIdentity: undefined,

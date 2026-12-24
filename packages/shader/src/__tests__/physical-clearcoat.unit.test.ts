@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { buildKernelUniformPbrWgsl } from '../kernel/core-pipeline-wgsl.js';
+import { StandardMaterialLayer } from '../kernel/standard-material-slots.js';
 
 const source = (name: string) =>
   readFileSync(new URL(`../material/physical/${name}`, import.meta.url), 'utf8');
@@ -86,14 +88,16 @@ describe('clearcoat physical shader layer', () => {
       'evaluateClearcoatDirect(ClearcoatLayer(clearcoat_factor, clearcoat_rough, clearcoat_rough * clearcoat_rough, clearcoat_n), v, spec_l, _d_energy)',
     );
 
-    const sharedPbr = readFileSync(
-      new URL('../kernel/pipeline-assets/pbr/shared/hdr-guard-d-ggx.wgsl', import.meta.url),
-      'utf8',
-    );
-    expect(sharedPbr).toContain(
-      'punctual_specular_source(l, cc_to_light, cc_source_ext, n, v, cc_a)',
-    );
-    expect(sharedPbr).toContain('let alpha = max(alpha_r, 0.001);');
+    // Check the programs that consume the assembled lobe, including the shared fallback.
+    const coatSource = 'punctual_specular_source(l, cc_to_light, cc_source_ext, n, v, cc_a)';
+    for (const program of [
+      buildKernelUniformPbrWgsl({ layerBits: StandardMaterialLayer.clearcoat }),
+      buildKernelUniformPbrWgsl(),
+    ]) {
+      expect(program).toContain(coatSource);
+      expect(program).toContain('let alpha = max(alpha_r, 0.001);');
+    }
+    expect(buildKernelUniformPbrWgsl({ standardPbrOnly: true })).not.toContain(coatSource);
 
     const perLight = readFileSync(
       new URL('../kernel/pipeline-assets/material/standard/per-light.wgsl', import.meta.url),

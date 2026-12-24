@@ -49,6 +49,25 @@ world
     { component: PointLight, data: { color: srgbToLinear('#22e6ff'), intensity: 10, range: 8 } },
   )
   .unwrap();
+// Optional directional light shafts (occlusion modulates fog/atmosphere scattering; bloom adds radial sun shafts)
+world
+  .spawn({
+    component: DirectionalLight,
+    data: {
+      direction: [-0.45, -0.25, -0.85],
+      intensity: 4.0,
+      castShadow: true,
+      lightShaftOcclusion: true,
+      occlusionMaskDarkness: 0.05,
+      occlusionDepthRange: 1000,
+      lightShaftBloom: true,
+      bloomScale: 0.2,
+      bloomThreshold: 0,
+      bloomMaxBrightness: 100,
+      bloomTint: [1, 1, 1],
+    },
+  })
+  .unwrap();
 ```
 
 ## Parameters & Defaults
@@ -60,14 +79,16 @@ world
 | `DirectionalLight.direction` | World-space travel vector (fallback `[0, -1, 0]`) | Normalized travel direction from light toward scene. Any explicit non-zero `direction` is authoritative even if `Transform` is attached; when omitted/zero, a rotated `Transform` aims along world `-Z`, while an identity or absent `Transform` falls back straight down `[0, -1, 0]`. |
 | `DirectionalLight.castShadow` | `false` | First shadow-casting directional light is the sole CSM sun and drives `Atmosphere` |
 | `DirectionalLight.shadowFilter` / `shadowAngularRadius` / `maxPenumbraTexels` | `auto` / `0.00465` / `32` | `DirectionalShadowFilterValue` (`pcfMobile3`, `pcf3`, `pcfSoft`, `pcfVogel`, `pcssMedium`, `pcssHigh`); `shadowAngularRadius` and `maxPenumbraTexels` apply only to `pcssMedium`/`pcssHigh` |
-| `DirectionalLight.lightShaftOcclusion` / `lightShaftBloom` | `false`, `false` | Pre-TAA scattering occlusion mask and pre-TAA radial sun-shaft bloom (`StandardProfile.lightShafts`) |
+| `DirectionalLight.lightShaftOcclusion` / `occlusionMaskDarkness` / `occlusionDepthRange` | `false` / `0.05` (`[0, 1]`) / `1000` m (`[0, 1e7]`) | Pre-TAA scattering occlusion mask (`StandardProfile.lightShafts.enabled` defaults to `true`); values closer to `0` darken occluded atmosphere/fog shafts more strongly, while `1` disables darkening |
+| `DirectionalLight.lightShaftBloom` / `bloomScale` / `bloomThreshold` / `bloomMaxBrightness` / `bloomTint` | `false` / `0.2` / `0` / `100` / `[1, 1, 1]` (linear RGB) | Pre-TAA radial sun-shaft bloom (`StandardProfile.lightShafts.enabled` defaults to `true`); extracts highlights above `bloomThreshold`, clamps at `bloomMaxBrightness`, and scales by `bloomScale * bloomTint` |
+| `DirectionalLight.lightShaftOverrideDirection` | `[0, 0, 0]` | Non-zero world-space travel vector overriding `DirectionalLight.direction` for light-shaft screen projection only; `[0, 0, 0]` uses `direction` |
 | `PointLight.range` / `SpotLight.range` | Meters | Tighter ranges improve clustered light-culling performance |
 | `SpotLight.innerConeDeg` / `outerConeDeg` | Degrees | Smooth angular falloff between inner and outer cones |
 | `ShadowParticipation` (`cast`, `receive`) | `true`, `true` | Disable `cast` on huge ground planes or tiny decorative decals |
 
 ## Limits & Diagnostics
 
-- To check directional light shafts, use a perspective camera with post-processing and `StandardProfile.lightShafts.enabled`. Direct output, capture views and orthographic views skip these effects. `direction` points along the light's travel. The camera must face the half-space containing the source (`dot(cameraForward, -direction) > 0`). A nonzero `lightShaftOverrideDirection` replaces the travel vector for shaft projection only.
+- `StandardProfile.lightShafts.enabled` defaults to `true`, so enabling `lightShaftOcclusion` or `lightShaftBloom` on a `DirectionalLight` activates directional light shafts on perspective cameras with post-processing without extra profile configuration. Direct output, capture views, and orthographic views skip these effects. `direction` points along the light's travel; the camera must face the half-space containing the source (`dot(cameraForward, -direction) > 0`). A nonzero `lightShaftOverrideDirection` replaces the travel vector for shaft projection only.
 - Occlusion modulates scattering from atmosphere, analytic fog or volumetric fog. It needs an active scattering consumer and `occlusionMaskDarkness` below one. For radial bloom, check `bloomScale`, `bloomTint` and whether scene highlights exceed `bloomThreshold`. To see shadows crossing a volume from a side view, inspect `VolumetricFog` and the shadow map.
 
 - Secondary `DirectionalLight` entities illuminate the scene without casting shadows.

@@ -896,6 +896,7 @@ export interface FallbackMeshRecordLike {
 }
 
 export interface FallbackMaterialRecordLike {
+  readonly uniformLayers?: KernelUniformFallbackDraw['uniformLayers'];
   readonly uniformStandardOnly?: boolean | undefined;
   readonly standardParent?:
     | import('./standard-renderer-resources.js').StandardMaterialParent
@@ -1015,6 +1016,7 @@ function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCap
     uvTransform: mi.uvTransform,
     standardLayout: mat.standardParent?.layout,
     uniformStandardOnly: mat.uniformStandardOnly,
+    uniformLayers: mat.uniformLayers,
     baseColorTexId: mat.baseColorTexId,
     normalTexId: mat.normalTexId,
     metallicRoughnessTexId: mat.metallicRoughnessTexId,

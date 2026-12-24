@@ -1,4 +1,7 @@
-import { SHARED_CLEARCOAT_MAP } from '../kernel/standard-material-slots.js';
+import {
+  StandardMaterialLayer as Layer,
+  SHARED_CLEARCOAT_MAP,
+} from '../kernel/standard-material-slots.js';
 import {
   type KernelShadingModel,
   resolveStandardMaterialSlotIndex,
@@ -99,7 +102,7 @@ export function standardForwardTextureMask(
 
 // Use the same bindings and legacy aliases as the texture layout. The kernel
 // also receives uncooked materials without a program key.
-function kernelLayerTextureMask(input: KernelStandardMaterialInput): number {
+export function kernelLayerTextureMask(input: KernelStandardMaterialInput): number {
   let mask = extendedTextureMask(input.extendedMaps);
   if (input.displacementTextureKey !== undefined) mask |= 1 << Slot.displacement;
   for (let slot: number = Slot.clearcoat; slot <= Slot.matcap; slot++) {
@@ -126,7 +129,7 @@ function computeUpperLayerBits(
       ((1 << Slot.clearcoat) | (1 << Slot.clearcoatRoughness) | (1 << Slot.clearcoatNormal))) !==
       0
   ) {
-    bits |= 1;
+    bits |= Layer.clearcoat;
   }
   const sc = input.sheenColor;
   const hasSheenCol = sc !== undefined && sc[0] + sc[1] + sc[2] > 0;
@@ -135,13 +138,13 @@ function computeUpperLayerBits(
     hasSheenCol ||
     (mask & ((1 << Slot.sheenColor) | (1 << Slot.sheenRoughness))) !== 0
   )
-    bits |= 2;
+    bits |= Layer.sheen;
   if (shadingModel === 'cloth' || (input.clothWeight ?? 0) > 0) bits |= 4;
   if (
     Math.abs(input.anisotropy ?? input.anisotropyStrength ?? 0) > 0 ||
     (mask & (1 << Slot.anisotropy)) !== 0
   )
-    bits |= 8;
+    bits |= Layer.anisotropy;
   return bits;
 }
 
@@ -162,7 +165,7 @@ function computeTransmissionAndSubsurfaceBits(
     (input.iridescence ?? 0) > 0 ||
     (mask & ((1 << Slot.iridescence) | (1 << Slot.iridescenceThickness))) !== 0
   ) {
-    bits |= 16;
+    bits |= Layer.iridescence;
   }
   if (
     (input.transmission ?? 0) > 0 ||
@@ -310,6 +313,15 @@ export function usesDefaultOpaqueInputs(
     value.blendMode !== 'additive' &&
     !('masked' in value && value.masked === true) &&
     !('noBlending' in value && value.noBlending === true)
+  );
+}
+
+// Opaque output and the active BRDF layers are independent decisions.
+// Shared and custom programs have no built-in layout proof.
+export function usesDefaultUniformOpaqueInputs(draw: KernelUniformFallbackDraw): boolean {
+  return (
+    (draw.uniformStandardOnly === true || draw.uniformLayers !== undefined) &&
+    usesDefaultOpaqueInputs(draw)
   );
 }
 

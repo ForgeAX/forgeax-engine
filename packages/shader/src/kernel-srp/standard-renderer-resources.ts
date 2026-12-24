@@ -17,9 +17,13 @@ import {
 } from '../kernel/forward-pass-variant.js';
 import { UNIFORM_OIT_PROGRAM_MASK, UNIFORM_PBR_PROGRAM_MASK } from '../kernel/shared-pbr-wgsl.js';
 import {
+  coatTextureCount,
   coreTextureBinding,
   StandardMaterialTextureSlot as Slot,
   standardBoundTextureMask,
+  UNIFORM_COAT_BINDING,
+  UNIFORM_COAT_ROUGHNESS_BINDING,
+  type UniformCoatMap,
   usesMobileBrdf,
 } from '../kernel/standard-material-slots.js';
 import { LTC_TABLE_HEIGHT, LTC_TABLE_WIDTH, LTC_TABLES } from '../ltc/tables.js';
@@ -229,6 +233,12 @@ import type {
   UniformPbrOitVariantKind,
   UniformPbrVariantKind,
 } from './types.js';
+import { admittedCoatMap, resolveUniformMaterialLayers } from './uniform-material-layers.js';
+
+type UniformShading = Pick<
+  import('./types.js').KernelUniformFallbackDraw,
+  'specularAa' | 'mobileBrdf' | 'uniformLayers'
+>;
 
 export function topologyToMeshCode(topology: KernelStandardMeshInput['topology']): number {
   if (topology === 'line-list') return 1;
@@ -270,6 +280,7 @@ export { canUseStandardOpaquePbr };
 
 /** Each record is one instance. Only the renderer's built-in Standard path owns this parent. */
 export interface CachedMaterialRecord {
+  uniformLayers?: UniformShading['uniformLayers'];
   uniformStandardOnly?: boolean | undefined;
   standardParent?: StandardMaterialParent | undefined;
   materialId: MaterialId;
@@ -596,6 +607,7 @@ export function buildUniformPbrBindGroupLayouts(
   float16Filterable = true,
   featureFlags: number = UNIFORM_PBR_FLAGS_ALL,
   textureMask?: number,
+  coat: UniformCoatMap = 'none',
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
   const screenMasks = uniformUsesScreenMasks(featureFlags);
   const slots = standardBoundTextureMask(textureMask);
@@ -683,6 +695,18 @@ export function buildUniformPbrBindGroupLayouts(
   if (hasSsr) {
     entries.push({ binding: 28, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } });
   }
+  if (coatTextureCount(coat) > 0)
+    entries.push({
+      binding: UNIFORM_COAT_BINDING,
+      visibility: STAGE_FRAGMENT,
+      texture: { sampleType: 'float' },
+    });
+  if (coat === 'separate')
+    entries.push({
+      binding: UNIFORM_COAT_ROUGHNESS_BINDING,
+      visibility: STAGE_FRAGMENT,
+      texture: { sampleType: 'float' },
+    });
   return [entries];
 }
 
@@ -693,13 +717,20 @@ export function getCachedUniformPbrBgl(
   float16Filterable: boolean,
   featureFlags: number,
   textureMask?: number,
+  coat: UniformCoatMap = 'none',
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
   const layoutFlags =
     featureFlags & (UNIFORM_PBR_FLAGS_ALL | UNIFORM_GATHER_CSM | UNIFORM_NO_SCREEN_MASKS);
-  const key = `${mode}:${float16Filterable ? 1 : 0}:${layoutFlags}:${standardBoundTextureMask(textureMask)}`;
+  const key = `${mode}:${float16Filterable ? 1 : 0}:${layoutFlags}:${standardBoundTextureMask(textureMask)}:${coatTextureCount(coat)}`;
   const cached = UNIFORM_PBR_BGL_CACHE.get(key);
   if (cached !== undefined) return cached;
-  const built = buildUniformPbrBindGroupLayouts(mode, float16Filterable, featureFlags, textureMask);
+  const built = buildUniformPbrBindGroupLayouts(
+    mode,
+    float16Filterable,
+    featureFlags,
+    textureMask,
+    coat,
+  );
   UNIFORM_PBR_BGL_CACHE.set(key, built);
   return built;
 }
@@ -829,11 +860,14 @@ function buildUniformPbrVariantProgramDesc(
   standardOnly = false,
   flatShading?: boolean,
   defaultOpaque?: boolean,
-  shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
+  shading?: UniformShading,
 ): KernelShaderProgramDesc {
   const spec = UNIFORM_PBR_VARIANT_SPECS[kind];
+  const coat = admittedCoatMap(shading?.uniformLayers, textureMask, flags);
   const base = {
     code: buildKernelUniformPbrWgsl({
+      layerBits: shading?.uniformLayers?.bits,
+      coatMap: coat,
       textureMask,
       flatShading,
       defaultOpaque,
@@ -850,12 +884,18 @@ function buildUniformPbrVariantProgramDesc(
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: spec.routeB ? 'fs_forward_screen' : 'fs_opaque',
     layoutFamilyId: 0,
-    bindGroupLayouts: getCachedUniformPbrBgl(spec.mode, float16Filterable, flags, textureMask),
+    bindGroupLayouts: getCachedUniformPbrBgl(
+      spec.mode,
+      float16Filterable,
+      flags,
+      textureMask,
+      coat,
+    ),
     vertexBufferLayouts: spec.skinned
       ? KERNEL_VERTEX_LAYOUT_SKINNED
       : KERNEL_VERTEX_LAYOUT_STANDARD,
     ...(spec.topology === undefined ? {} : { primitiveTopology: spec.topology }),
-    label: `${spec.label}.v${flags}${textureMask === undefined ? '' : `.t${textureMask}`}${filter ? `.f${filter}` : ''}${standardOnly ? '.standard' : ''}${flatShading ? '.flat' : ''}${defaultOpaque ? '.opaque' : ''}`,
+    label: `${spec.label}.v${flags}${textureMask === undefined ? '' : `.t${textureMask}`}${filter ? `.f${filter}` : ''}${shading?.uniformLayers ? `.layers${shading.uniformLayers.bits}.${coat}` : ''}${standardOnly ? '.standard' : ''}${flatShading ? '.flat' : ''}${defaultOpaque ? '.opaque' : ''}`,
   };
   return spec.transparent
     ? { ...base, ...alphaState }
@@ -1006,7 +1046,7 @@ export interface StandardMaterialParent {
     standardOnly?: boolean,
     flatShading?: boolean,
     defaultOpaque?: boolean,
-    shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
+    shading?: UniformShading,
   ) => ShaderProgramId;
 }
 
@@ -1784,14 +1824,18 @@ function standardPrograms(
     standardOnly = false,
     flatShading?: boolean,
     defaultOpaque?: boolean,
-    shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
+    shading?: UniformShading,
   ): ShaderProgramId => {
     const mask =
       kind === 'transparent' || kind === 'transparent-skinned'
         ? UNIFORM_OIT_PROGRAM_MASK
         : UNIFORM_PBR_PROGRAM_MASK;
     const flags = featureFlags & mask;
-    const variant = `${kind}:${flags}:${filter}:${+standardOnly}${flatShading ? ':flat' : shading?.specularAa === false ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${shading?.mobileBrdf ? ':mobile-brdf' : ''}`;
+    const layers = shading?.uniformLayers;
+    const material = layers
+      ? `:l${layers.bits}:${admittedCoatMap(layers, textureMask, flags)}`
+      : '';
+    const variant = `${kind}:${flags}${material}:${filter}:${+standardOnly}${flatShading ? ':flat' : shading?.specularAa === false ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${shading?.mobileBrdf ? ':mobile-brdf' : ''}`;
     const key =
       depth === undefined
         ? variant
@@ -1870,7 +1914,7 @@ function standardPrograms(
     standardOnly?: boolean,
     flatShading?: boolean,
     defaultOpaque?: boolean,
-    shading?: Pick<KernelStandardMaterialInput, 'specularAa' | 'mobileBrdf'>,
+    shading?: UniformShading,
   ): ShaderProgramId =>
     textureMask === undefined
       ? uniformProgram(uniformPassPrograms, undefined, kind, flags)
@@ -3363,7 +3407,9 @@ export function resolveNewMaterialSetup(
   allowNoDiscardOpaque = false,
   defaultMaterialSampler?: SamplerId,
   getStandardParent?: (textureMask: number) => StandardMaterialParent,
+  uniformForward = false,
 ): {
+  readonly uniformLayers: UniformShading['uniformLayers'];
   readonly standardParent: StandardMaterialParent | undefined;
   readonly transparent: boolean;
   readonly masked: boolean;
@@ -3446,6 +3492,7 @@ export function resolveNewMaterialSetup(
   );
   return {
     standardParent,
+    uniformLayers: uniformForward ? resolveUniformMaterialLayers(input, textures) : undefined,
     transparent,
     masked,
     canDiscard,

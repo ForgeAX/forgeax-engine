@@ -8,25 +8,22 @@ import {
   uniformUsesScreenMasks,
 } from '../kernel/forward-pass-variant.js';
 import {
-  StandardMaterialTextureSlot as Slot,
-  STANDARD_MATERIAL_CORE_TIER0_MASK,
-  standardBoundTextureMask,
-} from '../kernel/standard-material-slots.js';
-import {
   dielectricReflectance,
   environmentScale,
   materialIor,
   resolveDefaultSheen,
   unitWeight,
 } from './shared-shaders.js';
+import { bindFallbackMaterialSlots } from './standard-fallback-bindings.js';
 import {
   bindFallbackCustomSurfaceResources,
   resolveEffectiveCustomSurfaceVariantFlags,
 } from './standard-fallback-custom-surface.js';
 import {
   standardForwardTextureMask,
-  usesDefaultOpaqueInputs,
+  usesDefaultUniformOpaqueInputs,
 } from './standard-material-features.js';
+import { sameUniformLayers } from './uniform-material-layers.js';
 
 // Internal pass-builder helpers for Standard 3D PBR RenderPipeline.
 // Holds shadow/sky/depth/forward/opaque/transparent/transmission/bloom/tonemap/FXAA/overlay
@@ -594,7 +591,7 @@ function selectFallbackShader(
       frame.forwardShadowFilter,
       draw.uniformStandardOnly,
       draw.flatShading,
-      draw.uniformStandardOnly === true && usesDefaultOpaqueInputs(draw),
+      usesDefaultUniformOpaqueInputs(draw),
       draw,
     );
   }
@@ -916,41 +913,6 @@ function bindFallbackOptionalSsrAndAo(
   }
 }
 
-function fallbackMaterialTextureSlots(
-  frame: KernelStandardPipelineFrame,
-  draw: KernelUniformFallbackDraw,
-  oit: boolean,
-): number {
-  const shared =
-    oit || (draw.customSurface === undefined && frame.getUniformPbrShader === undefined);
-  return shared
-    ? STANDARD_MATERIAL_CORE_TIER0_MASK
-    : (draw.standardLayout?.boundTextureMask ??
-        standardBoundTextureMask(standardForwardTextureMask(draw)));
-}
-
-function bindFallbackMaterialSlots(
-  builder: ReturnType<KernelGraphFrameResources['beginBindingSet']>,
-  frame: KernelStandardPipelineFrame,
-  draw: KernelUniformFallbackDraw,
-  sceneSlice: UniformSliceRef,
-  slots: number,
-): void {
-  const whiteTex = frame.defaultWhiteTexture;
-  if ((slots & (1 << Slot.baseColor)) !== 0)
-    builder.bindTexture(1, draw.baseColorTexId ?? whiteTex);
-  builder
-    .bindSampler(2, draw.samplerId ?? frame.defaultMaterialSampler)
-    .bindUniformSlice(3, sceneSlice.offset, sceneSlice.length);
-  if ((slots & (1 << Slot.normal)) !== 0)
-    builder.bindTexture(4, draw.normalTexId ?? frame.defaultFlatNormalTexture);
-  if ((slots & (1 << Slot.metallicRoughness)) !== 0)
-    builder.bindTexture(5, draw.metallicRoughnessTexId ?? whiteTex);
-  if ((slots & (1 << Slot.emissive)) !== 0) builder.bindTexture(6, draw.emissiveTexId ?? whiteTex);
-  if ((slots & (1 << Slot.occlusion)) !== 0)
-    builder.bindTexture(7, draw.occlusionTexId ?? whiteTex);
-}
-
 function bindFallbackDrawResources(
   frame: KernelStandardPipelineFrame,
   res: Parameters<
@@ -971,9 +933,8 @@ function bindFallbackDrawResources(
   oit = false,
 ): BindingSetId {
   const whiteTex = frame.defaultWhiteTexture;
-  const slots = fallbackMaterialTextureSlots(frame, draw, oit);
   const builder = res.beginBindingSet().bindUniformSlice(0, u.offset, u.length);
-  bindFallbackMaterialSlots(builder, frame, draw, sceneSlice, slots);
+  bindFallbackMaterialSlots(builder, frame, draw, sceneSlice, variantFlags, oit);
   if (shadowDepth !== undefined) res.bindTexture(builder, 8, shadowDepth);
   else builder.bindTexture(8, frame.csmShadowTextureId ?? frame.defaultShadowTexture);
   builder.bindSampler(
@@ -1211,6 +1172,7 @@ function sameFallbackDrawMaterialBindings(
 ): boolean {
   return (
     a.uniformStandardOnly === b.uniformStandardOnly &&
+    sameUniformLayers(a.uniformLayers, b.uniformLayers) &&
     a.standardLayout?.textureMask === b.standardLayout?.textureMask &&
     a.baseColorTexId === b.baseColorTexId &&
     a.normalTexId === b.normalTexId &&
@@ -2333,7 +2295,7 @@ function selectFallbackInstancedShader(
       frame.forwardShadowFilter,
       draw.uniformStandardOnly,
       draw.flatShading,
-      draw.uniformStandardOnly === true && usesDefaultOpaqueInputs(draw),
+      usesDefaultUniformOpaqueInputs(draw),
       draw,
     );
   }

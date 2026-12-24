@@ -54,6 +54,7 @@ import {
   TANGENT_FRAME32_WGSL,
   TBN_NORMAL_BUMP_WGSL,
 } from './shader-deps.js';
+import { StandardMaterialLayer as Layer } from './standard-material-slots.js';
 
 export {
   KERNEL_LTC_CORE_WGSL,
@@ -219,7 +220,44 @@ export const KERNEL_WGSL_PBR_BRDF_STANDARD = (BRDF_STD_TPL ?? '')
   .replaceAll('__FX_TPL_2__', String(EVAL_DISTANCE_ATTENUATION_WGSL))
   .replaceAll('__FX_TPL_3__', String(KERNEL_LTC_CORE_WGSL));
 
-export const KERNEL_WGSL_PBR_BRDF = `${String(PHYSICAL_IRIDESCENCE_WGSL)}\n${KERNEL_WGSL_PBR_BRDF_STANDARD}\n${BRDF_PHYS_TPL}`;
+// Use the same isotropic evaluation as Standard. Only anisotropic
+// materials require the extended distribution and visibility functions.
+export function physicalBrdfWgsl(bits: number): string {
+  const aniso = (bits & Layer.anisotropy) !== 0;
+  const sheen = (bits & Layer.sheen) !== 0;
+  const coat = (bits & Layer.clearcoat) !== 0;
+  const irid = (bits & Layer.iridescence) !== 0;
+  const common = irid
+    ? `${String(PHYSICAL_IRIDESCENCE_WGSL)}\n${KERNEL_WGSL_PBR_BRDF_STANDARD}`
+    : KERNEL_WGSL_PBR_BRDF_STANDARD;
+  if (!aniso && !sheen && !coat) return common;
+  const physical = BRDF_PHYS_TPL.replace(
+    '__FX_BRDF_ANISOTROPY__',
+    aniso ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-anisotropy'] : '',
+  )
+    .replace('__FX_BRDF_EXTENDED__', aniso ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-extended'] : '')
+    .replace('__FX_BRDF_SHEEN__', sheen ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-sheen'] : '')
+    .replace(
+      '__FX_BRDF_SHEEN_LIGHTING__',
+      sheen ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-sheen-lighting'] : '',
+    )
+    .replace(
+      '__FX_BRDF_BASE__',
+      aniso
+        ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-base']
+        : '  var out = eval_pbr_brdf_standard(n,v,l,spec_l,spec_energy,base_diff,f0,spec_f90,roughness,ndotv,ms_comp,kd_f0_d,kd_one_minus_m);',
+    )
+    .replace(
+      '__FX_BRDF_DIRECT_SHEEN__',
+      sheen ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-direct-sheen'] : '',
+    )
+    .replace(
+      '__FX_BRDF_DIRECT_COAT__',
+      coat ? PIPELINE_WGSL_ASSETS['pbr/shared/brdf-direct-coat'] : '',
+    );
+  return `${common}\n${physical}`;
+}
+export const KERNEL_WGSL_PBR_BRDF = physicalBrdfWgsl(-1);
 
 export function kernelWgslTransformUv(matUniform: string, fnName = 'transform_mat_uv'): string {
   return PIPELINE_WGSL_ASSETS['pbr/shared/fx-tpl-0']

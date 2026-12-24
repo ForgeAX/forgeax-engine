@@ -699,4 +699,64 @@ describe('live command transport', () => {
       error: { code: 'live-revision-stale', detail: { revision: 'new' } },
     });
   });
+
+  it('streams startupStage transitions to stderr without touching stdout during detached dev start', async () => {
+    const root = await project();
+    const entry = join(root, 'daemon-stages.mjs');
+    await writeFile(
+      entry,
+      `
+      import { createServer } from 'node:http';
+      import { mkdir, writeFile } from 'node:fs/promises';
+      const root = process.argv[3], port = Number(process.argv[4]);
+      const states = [
+        { phase: 'starting', startupStage: 'building-packs' },
+        { phase: 'starting', startupStage: 'building-packs' },
+        { phase: 'starting', startupStage: 'launching-browser' },
+        { phase: 'starting', startupStage: 'waiting-first-frame' },
+        { phase: 'ready', revision: 'staged-ready' },
+      ];
+      let index = 0;
+      const server = createServer((req, res) => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/stop') { res.end('{}'); server.close(() => process.exit(0)); return; }
+        const state = states[Math.min(index++, states.length - 1)];
+        res.end(JSON.stringify({ ok: true, value: state }));
+      });
+      await new Promise(resolve => server.listen(port, '127.0.0.1', resolve));
+      await mkdir(root + '/.forgeax', { recursive: true });
+      await writeFile(root + '/.forgeax/dev-session.json', JSON.stringify({
+        root, endpoint: 'http://127.0.0.1:' + port, pid: process.pid,
+      }));
+      setTimeout(() => process.exit(1), 10000).unref();
+    `,
+    );
+    daemonFixture.entry = entry;
+    const stderrLines: string[] = [];
+    const stdoutLines: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      stderrLines.push(String(chunk));
+      return true;
+    });
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      stdoutLines.push(String(chunk));
+      return true;
+    });
+    try {
+      expect(await startLiveDev(root)).toMatchObject({
+        ok: true,
+        value: { phase: 'ready', revision: 'staged-ready' },
+      });
+      expect(stdoutLines).toEqual([]);
+      const stageLogs = stderrLines.filter((line) => line.startsWith('[forgeax] dev start: '));
+      expect(stageLogs).toHaveLength(3);
+      expect(stageLogs[0]).toMatch(/^\[forgeax\] dev start: building-packs \(\d+\.\ds\)\n$/);
+      expect(stageLogs[1]).toMatch(/^\[forgeax\] dev start: launching-browser \(\d+\.\ds\)\n$/);
+      expect(stageLogs[2]).toMatch(/^\[forgeax\] dev start: waiting-first-frame \(\d+\.\ds\)\n$/);
+    } finally {
+      stderrSpy.mockRestore();
+      stdoutSpy.mockRestore();
+      daemonFixture.entry = undefined;
+    }
+  });
 });

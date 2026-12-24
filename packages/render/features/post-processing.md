@@ -77,6 +77,7 @@ world.spawn(
 - **Why Bloom looks invisible**: If `bloomThreshold` is set above `1.0` while emissive materials use SDR-scale `emissiveIntensity <= 1.0`, almost no pixels cross threshold. Also note threshold uses Rec.709 luminance (`0.2126 R + 0.7152 G + 0.0722 B`), so saturated pure-red or pure-blue emissives need higher `emissiveIntensity` (`3.5–6.0`) or lower `bloomThreshold` (`-1` physical bloom or `0.5–0.7`) to produce strong colored halation. Verify scene-linear luminance ranges with `pnpm exec forgeax dev look --view luminance --json`.
 - **Temporal AA capture settlement**: `pnpm exec forgeax dev look` automatically advances temporal settle frames before capturing when `ANTIALIAS_TSR` or `ANTIALIAS_TAA` is active (including when inherited via `ANTIALIAS_INHERIT`).
 - **Post-effect ordering**: Bloom runs in linear HDR before tone mapping and color grading; `TAA`/`TSR` resolve in pre-tonemap linear HDR; `LensEffects` vignette/grain and `FXAA`/`SMAA` run at output resolution after tone mapping.
+- **Directional light-shaft bloom**: Pre-TAA radial sun-shaft bloom is configured per sun via `DirectionalLight.lightShaftBloom` (independent of camera pyramid `Camera.bloom`; see [cascaded-shadows.md](cascaded-shadows.md)).
 - Observation cameras (`setActiveCamera(world, observer, gameCam)`) inherit companion post effects from `gameCam`.
 
 ## Ambient occlusion

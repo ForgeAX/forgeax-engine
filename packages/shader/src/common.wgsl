@@ -246,7 +246,7 @@ struct View {
   fogSky : vec4<f32>,
   // SSR trace scale, per-ray steps, rays per pixel and temporal sample phase.
   // Dedicated fullscreen analytic-fog and atmosphere-compose views carry
-  // Fog.sunScatter in x and frame PreExposure in w.
+  // Fog.sunScatter in x, fixed-eye height density in y and frame PreExposure in w.
   ssrQuality : vec4<f32>,
   // Index + 1 is the compact GBuffer subsurface profile ID; zero entries are unused.
   subsurfaceProfiles : array<vec4<u32>, 4>,

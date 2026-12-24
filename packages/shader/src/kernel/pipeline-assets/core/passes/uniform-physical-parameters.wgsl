@@ -1,8 +1,10 @@
-  let fb_clearcoat = saturate(u_draw.physical0.x);
-  let fb_cc_rough = clamp(specularAntiAliasedRoughness(max(u_draw.physical0.y, 0.045), fb_normal_spread), 0.045, 1.0);
+  let fb_clearcoat = saturate(u_draw.physical0.x__FX_COAT_FACTOR__);
+  let fb_cc_rough = clamp(specularAntiAliasedRoughness(max(u_draw.physical0.y__FX_COAT_ROUGHNESS__, 0.045), fb_normal_spread), 0.045, 1.0);
+__FX_SHEEN_PARAMS__
   let fb_sheen = u_draw.physical1.w;
   let fb_sheen_color = u_draw.physical1.rgb;
   let fb_sheen_rough = clamp(u_draw.physical0.z, 0.07, 1.0);
+__FX_ANISO_PARAMS__
   let fb_aniso_signed = clamp(u_draw.physical2.x, -1.0, 1.0);
   let fb_aniso = abs(fb_aniso_signed);
   let fb_aniso_rot = u_draw.physical2.y;

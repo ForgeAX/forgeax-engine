@@ -405,7 +405,7 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       type: 'array',
       maxItems: 8,
       description:
-        'Fixed observation cameras, each {name?, position, target, up?, lens?} as for dev camera set (lens.fov is vertical FOV in radians within (0, pi)); omit for the game camera.',
+        'Fixed observation cameras, each {name?, file?, position, target, up?, lens?} as for dev camera set (lens.fov is vertical FOV in radians within (0, pi); file is an optional relative output path inside --output); omit for the game camera.',
       items: { type: 'object' },
     },
     viewports: described(
@@ -413,6 +413,14 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       'WxH[,WxH...] CSS viewports, as for project play (headless dev page only); omit for the current size.',
     ),
     hideUi: described(boolean, 'Hide #game-ui while capturing so the image shows the scene alone.'),
+    flatNames: described(
+      boolean,
+      'When capturing at most one viewport, write <lens>.png instead of 01-1280x720-<lens>.png (deduplicating collisions with -2).',
+    ),
+    settleFrames: described(
+      { type: 'integer', minimum: 0, maximum: 120 },
+      'Explicit extra temporal settle frames after each camera/viewport cut (0..120). Omit to use full temporalSettleFrames() on fast GPUs with an automatic wall-time cap on severely slow software GPUs.',
+    ),
     view: described(
       enumStr(['final', 'luminance']),
       'luminance also writes a pre-tonemap HDR luminance heat map banded in stops around the bloom threshold.',

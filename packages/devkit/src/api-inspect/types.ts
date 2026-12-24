@@ -144,6 +144,6 @@ export const DEFAULT_LIMIT = 40;
 export const MAX_DECL_CHARS = 16_000;
 export const MAX_RELATED_TYPES = 24;
 export const BATCH_MAX_RELATED_TYPES = 4;
-export const BATCH_MAX_RELATED_DECL_CHARS = 900;
+export const BATCH_MAX_RELATED_DECL_CHARS = 3_200;
 export const BATCH_CONCISE_TARGET_CHARS = 8_800;
 export const BATCH_JSON_TARGET_CHARS = 9_600;

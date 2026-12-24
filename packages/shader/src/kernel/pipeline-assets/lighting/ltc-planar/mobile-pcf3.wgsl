@@ -10,10 +10,11 @@ fn mobile_csm_pcf3(
 ) -> f32 {
   let footprint = origin_px - vec2<f32>(0.5);
   let phase = fract(footprint);
-  let start = vec2<i32>(floor(footprint)) - vec2<i32>(1);
-  let offsets = vec4<i32>(0, 1, 2, 3);
-  let xs = clamp(vec4<i32>(start.x) + offsets, vec4<i32>(0), vec4<i32>(i32(dims_px.x) - 1));
-  let ys = clamp(vec4<i32>(start.y) + offsets, vec4<i32>(0), vec4<i32>(i32(dims_px.y) - 1));
+  // Gather uses normalized UVs. Only the load fallback needs integer texel coordinates.
+  let start = vec2<__FX_GRID__>(floor(footprint)) - vec2<__FX_GRID__>(1);
+  let offsets = vec4<__FX_GRID__>(0, 1, 2, 3);
+  let xs = clamp(vec4<__FX_GRID__>(start.x) + offsets, vec4<__FX_GRID__>(0), vec4<__FX_GRID__>(__FX_GRID__(dims_px.x) - 1));
+  let ys = clamp(vec4<__FX_GRID__>(start.y) + offsets, vec4<__FX_GRID__>(0), vec4<__FX_GRID__>(__FX_GRID__(dims_px.y) - 1));
   let wx = vec4<f32>(1.0 - phase.x, 1.0, 1.0, phase.x);
   let wy = vec4<f32>(1.0 - phase.y, 1.0, 1.0, phase.y);
   let ref_z = vec4<f32>(max(reference, 1e-5));

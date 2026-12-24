@@ -330,6 +330,13 @@ import W_material_standard_unpack_vs_uvs from './pipeline-assets/material/standa
 import W_material_standard_vs_out_local_pos from './pipeline-assets/material/standard/vs-out-local-pos.wgsl?raw';
 import W_material_standard_world_pos from './pipeline-assets/material/standard/world-pos.wgsl?raw';
 import W_pbr_shared_bindings_body from './pipeline-assets/pbr/shared/bindings-body.wgsl?raw';
+import W_pbr_shared_brdf_anisotropy from './pipeline-assets/pbr/shared/brdf-anisotropy.wgsl?raw';
+import W_pbr_shared_brdf_base from './pipeline-assets/pbr/shared/brdf-base.wgsl?raw';
+import W_pbr_shared_brdf_direct_coat from './pipeline-assets/pbr/shared/brdf-direct-coat.wgsl?raw';
+import W_pbr_shared_brdf_direct_sheen from './pipeline-assets/pbr/shared/brdf-direct-sheen.wgsl?raw';
+import W_pbr_shared_brdf_extended from './pipeline-assets/pbr/shared/brdf-extended.wgsl?raw';
+import W_pbr_shared_brdf_sheen from './pipeline-assets/pbr/shared/brdf-sheen.wgsl?raw';
+import W_pbr_shared_brdf_sheen_lighting from './pipeline-assets/pbr/shared/brdf-sheen-lighting.wgsl?raw';
 import W_pbr_shared_build_kernel_unbiased_shadow_cull from './pipeline-assets/pbr/shared/build-kernel-unbiased-shadow-cull.wgsl?raw';
 import W_pbr_shared_channel_filter from './pipeline-assets/pbr/shared/channel-filter.wgsl?raw';
 import W_pbr_shared_cloud_shadow from './pipeline-assets/pbr/shared/cloud-shadow.wgsl?raw';
@@ -906,6 +913,13 @@ export const PIPELINE_WGSL_ASSETS = {
   'pbr/shared/fullscreen-output': W_pbr_shared_fullscreen_output,
   'pbr/shared/fullscreen-vertex': W_pbr_shared_fullscreen_vertex,
   'pbr/shared/fx-tpl-0': W_pbr_shared_fx_tpl_0,
+  'pbr/shared/brdf-anisotropy': W_pbr_shared_brdf_anisotropy,
+  'pbr/shared/brdf-sheen': W_pbr_shared_brdf_sheen,
+  'pbr/shared/brdf-extended': W_pbr_shared_brdf_extended,
+  'pbr/shared/brdf-sheen-lighting': W_pbr_shared_brdf_sheen_lighting,
+  'pbr/shared/brdf-base': W_pbr_shared_brdf_base,
+  'pbr/shared/brdf-direct-sheen': W_pbr_shared_brdf_direct_sheen,
+  'pbr/shared/brdf-direct-coat': W_pbr_shared_brdf_direct_coat,
   'pbr/shared/hdr-guard-d-ggx': forwardBrdfTemplate(W_pbr_shared_hdr_guard_d_ggx),
   'pbr/shared/hdr-guard-sanitize-hdr': W_pbr_shared_hdr_guard_sanitize_hdr,
   'pbr/shared/ibl-energy-comp': forwardBrdfTemplate(W_pbr_shared_ibl_energy_comp),

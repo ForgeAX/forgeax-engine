@@ -30,7 +30,11 @@ import {
   ATMOSPHERE_LUTS_FRAGMENT_WGSL,
 } from '../../atmosphere-source.js';
 import { SKY_SH_WGSL } from '../../embedded-wgsl.js';
-import { createAtmosphereCompositionBindings } from '../atmosphere-composition-bindings.js';
+import {
+  createAtmosphereCompositionBindings,
+  type FastComposition,
+  fastCompositionEntry,
+} from '../atmosphere-composition-bindings.js';
 import { extractProjectionNearFar } from '../depth-pyramid.js';
 import { groundSolarTransmittance } from '../ground-solar.js';
 import type {
@@ -1799,7 +1803,6 @@ export function createAtmosphereSkyKernelFeature(
   const composeInscEntry = supportsCompute
     ? 'atmosphere_inscatter_fs'
     : 'atmosphere_packed_inscatter_fs';
-  const composeFastEntry = supportsCompute ? 'atmosphere_fast_fs' : 'atmosphere_packed_fast_fs';
 
   const getComposeExtShader = lazyShader(() =>
     regRaster(
@@ -1834,7 +1837,7 @@ export function createAtmosphereSkyKernelFeature(
   const getComposeExtMsaaShader = (sampleCount: 1 | 4 = 1) =>
     sampleCount === 4 ? getComposeExtMsaa4Shader() : getComposeExtMsaa1Shader();
   const composeVariant = (
-    fast: boolean,
+    fast: FastComposition | false,
     msaa: boolean,
     occlusion: boolean,
     sampleCount: 1 | 4 = 1,
@@ -1849,14 +1852,14 @@ export function createAtmosphereSkyKernelFeature(
             ? ATMOSPHERE_COMPOSE_MSAA_WGSL
             : ATMOSPHERE_COMPOSE_WGSL,
         'atmosphere_compose_vs',
-        fast ? composeFastEntry : composeInscEntry,
+        fast ? fastCompositionEntry(fast, supportsCompute) : composeInscEntry,
         [{ format: hdrFormat, blendState: fast ? fastBlend : inscatterBlend }],
-        `${prefix}.compose-${fast ? 'fast' : 'inscatter'}${msaa ? (sampleCount === 4 ? '-msaa4' : '-msaa') : ''}${occlusion ? '-occlusion' : ''}`,
+        `${prefix}.compose-${fast || 'inscatter'}${msaa ? (sampleCount === 4 ? '-msaa4' : '-msaa') : ''}${occlusion ? '-occlusion' : ''}`,
         sampleCount === 4 ? 4 : undefined,
       ),
     );
 
-  const composeShaders = (fast: boolean, occlusion: boolean) => {
+  const composeShaders = (fast: FastComposition | false, occlusion: boolean) => {
     const single = composeVariant(fast, false, occlusion, 1);
     const multi1 = composeVariant(fast, true, occlusion, 1);
     const multi4 = composeVariant(fast, true, occlusion, 4);
@@ -1864,7 +1867,8 @@ export function createAtmosphereSkyKernelFeature(
       (msaa ? (sampleCount === 4 ? multi4() : multi1()) : undefined) ?? single();
   };
   const composePrograms = (occlusion: boolean) => ({
-    fast: composeShaders(true, occlusion),
+    fast: composeShaders('fast', occlusion),
+    'fast-height': composeShaders('fast-height', occlusion),
     inscatter: composeShaders(false, occlusion),
   });
   const plainCompose = composePrograms(false);
@@ -3560,13 +3564,19 @@ export function createAtmosphereSkyKernelFeature(
           ownsOpaqueFog ?? frame.externalOpaqueFog === true,
         );
         packFogExclusion(viewUboF32, frame, targets);
-        bindings.prepare(frame, res, viewUboBytes, state.aerialPerspectiveQuality === 'fast');
+        bindings.prepare(
+          frame,
+          res,
+          viewUboF32,
+          viewUboBytes,
+          state.aerialPerspectiveQuality === 'fast',
+        );
       },
       encode: (pass, frame) => {
         if (bindings.scatterBg === 0) return;
         const msaa = frame.sampleCount === 4;
         if (state.aerialPerspectiveQuality === 'fast') {
-          const fastShader = programs.fast(msaa, colorSamples);
+          const fastShader = programs[bindings.fastKind](msaa, colorSamples);
           if (fastShader !== undefined) {
             pass.drawFullscreen(fastShader, bindings.scatterBg);
           }

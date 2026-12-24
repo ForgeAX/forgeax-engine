@@ -214,7 +214,13 @@ Two Base Color instances may bind different textures and roughness values. Repla
 
 Omitting `shadowFilter` stores `DirectionalShadowFilterChoice.auto` until extraction; Android and iOS browser/native Forward views resolve it to `pcfMobile3`, while other views retain `pcfVogel`. Explicit numeric `DirectionalShadowFilterValue` entries retain their meaning across views (legacy scenes storing `6` stay on Vogel); clear overrides with `DirectionalShadowFilterChoice.auto`.
 
-`pcfMobile3` evaluates a 3×3 kernel across 16 depth texels with fractional outer weights and a soft reverse-Z test using the first cascade's transition width. With receiver-plane correction enabled, each sample uses its own receiver-plane depth offset to preserve lit slopes without shifting shadows off casters; projection, blend, shadow strength, caster/receiver offsets, and point/spot shadows remain unchanged. `pcf3` keeps its nine taps, `pcfSoft` keeps its existing comparisons, and only `pcssMedium`/`pcssHigh` consume `shadowAngularRadius` and `maxPenumbraTexels`.
+The [shadow quality group](../app/features/app-runtime.md#device-defaults-and-explicit-quality) controls whether a shadow map is available. Android Low defaults to off. With a map enabled, the filter choice is independent of the cascade budget.
+
+`pcfMobile3` evaluates a 3×3 kernel across 16 depth texels with fractional outer weights and a soft reverse-Z test using the first cascade's transition width. With receiver-plane correction enabled, each sample uses its own receiver-plane depth offset to preserve lit slopes without shifting shadows off casters; projection, blend, shadow strength, caster/receiver offsets, and point/spot shadows remain unchanged.
+
+The renderer selects the read operation when building the shader. Four raw depth gathers cover the footprint on the storage-buffer scene path. Uniform receivers use the same gathers on capable backends, including GLES 3.1 and 3.2, for opaque, sorted transparent and OIT draws. WebGL2 (GLSL ES 3.00) and uniform paths without a usable raw sampler read those texels individually. Both forms share the depth comparison and weights. Neither the cascade count nor the quality tier selects the read operation.
+
+`pcf3` keeps its nine taps, `pcfSoft` keeps its existing comparisons, and only `pcssMedium`/`pcssHigh` consume `shadowAngularRadius` and `maxPenumbraTexels`.
 
 ### Height fog range check, direct-light units, and temporal visibility
 

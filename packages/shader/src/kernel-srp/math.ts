@@ -746,11 +746,23 @@ export function hasPositiveLightRadiance(lt: {
   );
 }
 
-/** Scene packing and the forward view must agree on the first eligible shadow caster. */
-export function isDirectionalShadowCaster(light: {
-  readonly kind: string;
+interface ShadowLight {
+  readonly kind?: string | undefined;
   readonly castShadow?: boolean | undefined;
-  readonly intensity: number;
-}): boolean {
-  return light.kind === 'directional' && light.castShadow === true && light.intensity > 0;
+  readonly intensity?: number | undefined;
+  readonly cascadeCount?: number | undefined;
+}
+
+/** A zero directional budget disables CSM. Local lights use the field as a slot hint. */
+export function isSceneShadowCaster(light: ShadowLight): boolean {
+  return (
+    light.castShadow === true &&
+    (light.intensity ?? 0) > 0 &&
+    (light.kind !== 'directional' || light.cascadeCount !== 0)
+  );
+}
+
+/** Scene packing and the forward view must agree on the first eligible shadow caster. */
+export function isDirectionalShadowCaster(light: ShadowLight): boolean {
+  return light.kind === 'directional' && isSceneShadowCaster(light);
 }

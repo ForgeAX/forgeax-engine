@@ -3,8 +3,13 @@ import {
   FORWARD_NO_LOCALS,
   FORWARD_PASS_LIGHTING_WGSL,
   FORWARD_PRIMARY_ONLY,
+  UNIFORM_CSM_MASK,
+  UNIFORM_GATHER_CSM,
+  UNIFORM_NO_SCREEN_MASKS,
+  UNIFORM_PER_PIXEL_SUN,
 } from './forward-pass-variant.js';
 import {
+  directionalCascadeReceiver,
   KERNEL_LTC_CORE_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
@@ -421,6 +426,7 @@ ${ltcWgsl}
 ${solarWgsl}`;
   }
   return PIPELINE_WGSL_ASSETS['pbr/shared/solar']
+    .replaceAll('__FX_CASCADE_RECEIVER__', directionalCascadeReceiver(options?.passShadowFilter))
     .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
     .replaceAll('__FX_TPL_0__', String(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL))
     .replaceAll('__FX_TPL_1__', String(DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL))
@@ -1047,8 +1053,21 @@ export function kernelDebugLinesShader(): string {
   return PIPELINE_WGSL_ASSETS['pbr/shared/debug-view-uniform'];
 }
 
+// Ground attenuation is already in the light row. Only an explicitly
+// position-dependent sun needs the optical integration in the fragment stage.
+export function uniformSolarIntegration(flags: number) {
+  if ((flags & UNIFORM_PER_PIXEL_SUN) === 0) return undefined;
+  return {
+    functions: kernelSolarTransmittanceWgsl('u_scene', 'fb_eval_solar_transmittance'),
+    modulate: `      if (li == (u32(u_scene.shadow_pcss_params.z) >> 2u)) {
+        radiance *= fb_eval_solar_transmittance(in.world_pos, l_dir);
+      }`,
+  };
+}
+
 /** Both opaque and OIT consume the same UBO order and the same clustered index spans. */
 export function kernelUniformDirectLighting(options: {
+  readonly solar: ReturnType<typeof uniformSolarIntegration>;
   readonly brdf: string;
   readonly ltc: string;
   readonly contact: boolean;
@@ -1056,7 +1075,7 @@ export function kernelUniformDirectLighting(options: {
 }): string {
   const directional = PIPELINE_WGSL_ASSETS['core/passes/uniform-directional']
     .replaceAll('__FX_TPL_0__', options.contact ? '        atten = atten * fb_contact_vis;' : '')
-    .replaceAll('__FX_TPL_1__', String(KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE))
+    .replaceAll('__FX_SOLAR__', options.solar?.modulate ?? '')
     .replaceAll('__FX_TPL_2__', options.brdf);
   const local = options.locals
     ? PIPELINE_WGSL_ASSETS['core/passes/uniform-local']
@@ -1078,6 +1097,15 @@ export const UNIFORM_PBR_FLAG_NO_LOCAL = 8;
 export const UNIFORM_PBR_FLAGS_OIT_ALL =
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION | UNIFORM_PBR_FLAG_RECT_AREA_LTC;
 export const UNIFORM_PBR_FLAGS_ALL = UNIFORM_PBR_FLAG_INLINE_SSR | UNIFORM_PBR_FLAGS_OIT_ALL;
+export const UNIFORM_PBR_PROGRAM_MASK =
+  UNIFORM_PBR_FLAGS_ALL |
+  UNIFORM_PBR_FLAG_NO_LOCAL |
+  UNIFORM_CSM_MASK |
+  UNIFORM_GATHER_CSM |
+  UNIFORM_PER_PIXEL_SUN |
+  UNIFORM_NO_SCREEN_MASKS;
+export const UNIFORM_OIT_PROGRAM_MASK =
+  UNIFORM_PBR_FLAGS_OIT_ALL | UNIFORM_GATHER_CSM | UNIFORM_PER_PIXEL_SUN;
 
 export const KERNEL_VIEW_FLAG_IS_ORTHO = 32768;
 

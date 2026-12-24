@@ -629,7 +629,6 @@ impl WgpuKernelExecutor {
     }
 
     fn init_scene_4bgl(
-        backend: &str,
         adapter: Option<&wgpu::Adapter>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -663,7 +662,6 @@ impl WgpuKernelExecutor {
                 forward_extras,
                 point_shadow,
                 filterable_f16,
-                backend == "Vulkan",
             ))
         } else {
             None
@@ -756,7 +754,6 @@ impl WgpuKernelExecutor {
         rhi_tape_recorder: Option<forgeax_rhi_tape_recorder::RhiTapeRecorderController>,
     ) -> Self {
         let scene_4bgl = Self::init_scene_4bgl(
-            &backend_name,
             adapter.as_ref(),
             &device,
             &queue,
@@ -989,7 +986,7 @@ impl WgpuKernelExecutor {
                 format,
             }
         });
-        let scene_4bgl = Self::init_scene_4bgl(&format!("{:?}", info.backend), Some(&adapter), &device, &queue, None, None);
+        let scene_4bgl = Self::init_scene_4bgl(Some(&adapter), &device, &queue, None, None);
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_cache = crate::pipeline_cache::PersistentPipelineCache::load(&adapter, &device);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2043,7 +2040,7 @@ impl WgpuKernelExecutor {
                 rec.reinstall_after_recovery(&device, default_fmt);
             }
         }
-        self.scene_4bgl = Self::init_scene_4bgl(&self.backend_name, self.adapter.as_ref(), &device, &queue, None, None);
+        self.scene_4bgl = Self::init_scene_4bgl(self.adapter.as_ref(), &device, &queue, None, None);
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(mut old_pc) = self.pipeline_cache.take() {

@@ -416,15 +416,15 @@ describe('engine startup configuration', () => {
     expect(capped.effectiveGroups.globalIllumination).toBe('off');
     expect(capped.rendering.profile.gi).toEqual({ mode: 'off' });
 
-    const invalidNonGiOff = resolveEngineStartup(
+    const invalidResolutionOff = resolveEngineStartup(
       {
         quality: {
           base: { kind: 'preset', preset: 'high' },
-          groups: { shadows: 'off' as never },
+          groups: { resolution: 'off' as never },
         },
       },
       ios,
     );
-    expect(invalidNonGiOff.ok).toBe(false);
+    expect(invalidResolutionOff.ok).toBe(false);
   });
 });

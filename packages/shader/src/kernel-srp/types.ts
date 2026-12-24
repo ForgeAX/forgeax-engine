@@ -541,7 +541,7 @@ export interface KernelStandardAtmosphereAerialInput {
   readonly skyAtmosphereAffectsHeightFog?: boolean | undefined;
   /** Optional UE ground-reference minimum light elevation clamp in degrees (default `-90`). */
   readonly transmittanceMinLightElevationDegrees?: number | undefined;
-  /** Optional precomputed ground-level RGB solar transmittance for Surface Cache & HWRT Hit Lighting. */
+  /** Optional precomputed ground-level RGB solar transmittance for surface lighting. */
   readonly groundSolarTransmittance?: readonly [number, number, number] | undefined;
   /** Optional index of the atmosphere-selected sun light in `lights` (resolved automatically if omitted). */
   readonly sunLightIndex?: number | undefined;
@@ -1670,6 +1670,8 @@ export interface KernelStandardPipelineFrame {
   readonly postSampler: SamplerId;
   readonly defaultMaterialSampler: SamplerId;
   readonly defaultShadowSampler: SamplerId;
+  readonly uniformPerPixelSun?: boolean | undefined;
+  readonly uniformShadowGatherSampler?: SamplerId | undefined;
   readonly shaders: {
     readonly shadow: ShaderProgramId;
     readonly shadowMasked: ShaderProgramId;
@@ -2035,6 +2037,8 @@ export interface KernelStandardPipelineFrame {
   readonly hasSceneReflectionBindings?: boolean | undefined;
   /** Actual CSM receiver algorithm, independent of material and shadow bias. */
   readonly forwardShadowFilter?: number | undefined;
+  /** Primary directional cascades only. Other lights can occupy adjacent atlas slots. */
+  readonly forwardPrimaryCascades?: number | undefined;
   readonly simpleMobileView?: boolean | undefined;
   /** The counts used to build this view's directional and local index spans. */
   readonly forwardLightCounts?:

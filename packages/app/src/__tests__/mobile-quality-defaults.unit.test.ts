@@ -104,7 +104,7 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     'low',
     'medium',
     'high',
-  ] as const)('honors explicit mobile Forward AO at %s', (preset) => {
+  ] as const)('applies the mobile Forward AO ceiling at %s', (preset) => {
     const facts = { platform: 'android', runtime: 'native' } as const;
     const quality = { base: { kind: 'preset', preset } } as const;
     for (const rendering of [
@@ -114,7 +114,7 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     ]) {
       const plan = resolveEngineStartup({ quality, settings: { rendering } }, facts).unwrap();
       const profile = plan.rendering.profile;
-      expect(profile.ambientOcclusion.enabled).toBe(true);
+      expect(profile.ambientOcclusion.enabled).toBe(preset !== 'low');
       expect(profile.forwardPrepass).toBe('profile' in rendering ? true : 'auto');
       expect(profile.quality?.ambientOcclusion.resolutionScale).toBe(preset === 'high' ? 1 : 0.5);
     }
@@ -155,6 +155,61 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     expect(off.rendering.profile.ambientOcclusion.enabled).toBe(false);
   });
 
+  it.each([
+    ['android', 'browser'],
+    ['android', 'native'],
+    ['ios', 'browser'],
+    ['ios', 'native'],
+  ] as const)('limits requested screen effects by the effective groups on %s %s', (platform, runtime) => {
+    const facts = { platform, runtime };
+    const rendering = { ambientOcclusion: { enabled: true, radius: 1.5 }, contactShadows: true };
+    const settings = { rendering };
+    const base = { kind: 'preset', preset: 'low' } as const;
+    const low = resolveEngineStartup({ quality: { base }, settings }, facts).unwrap();
+    expect(low.settings.rendering).toMatchObject(rendering);
+    expect(projectEngineStartup(low).standardProfile).toMatchObject({
+      ambientOcclusion: { enabled: false },
+      contactShadows: false,
+      forwardPrepass: 'auto',
+    });
+    const custom = (groups: Record<string, string>) =>
+      resolveEngineStartup({ settings, quality: { base, groups } }, facts).unwrap().rendering
+        .profile;
+    expect(custom({ shadows: 'low', ambientOcclusion: 'medium' })).toMatchObject({
+      quality: { shadowCascades: 1, shadowMapSize: 512 },
+      contactShadows: false,
+      ambientOcclusion: { enabled: true, radius: 1.5 },
+    });
+    expect(custom({ shadows: 'medium' })).toMatchObject({
+      ambientOcclusion: { enabled: false },
+      contactShadows: true,
+    });
+  });
+
+  it('restores authored screen effects on a live return from Low without editing the scene', async () => {
+    const config = {
+      settings: {
+        rendering: { ambientOcclusion: { enabled: true, radius: 1.5 }, contactShadows: true },
+      },
+    };
+    const initial = resolveEngineStartup(config, { platform: 'ios', runtime: 'native' }).unwrap();
+    const control = createEngineConfigurationControl(config, initial, {
+      apply: async () => ok(undefined),
+    });
+    for (const preset of ['low', 'medium', 'low'] as const) {
+      const plan = (
+        await control.setQuality({
+          base: { kind: 'preset', preset },
+          groups: { textures: 'medium' },
+        })
+      ).unwrap();
+      expect(plan.rendering.profile).toMatchObject({
+        ambientOcclusion: { enabled: preset === 'medium', radius: 1.5 },
+        contactShadows: preset === 'medium',
+      });
+    }
+  });
+
   it('propagates low -> medium -> high live quality transitions ( keeping textures fixed for hot apply )', async () => {
     const initial = resolveEngineStartup({}, { platform: 'android', runtime: 'browser' }).unwrap();
     const appliedPlans: Array<
@@ -179,8 +234,8 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     expect(low.rendering.profile.quality).toMatchObject({
       resolutionScale: 1,
       sceneShortSide: 540,
-      shadowMapSize: 512,
-      shadowCascades: 1,
+      shadowMapSize: 0,
+      shadowCascades: 0,
       renderPipelineCapacity: 2,
     });
 
@@ -226,6 +281,78 @@ describe('hardware recommendations are defaults only', () => {
     logicalCores: 8,
     graphicsBackend: 'gles',
   } as const;
+  it.each([
+    'native',
+    'browser',
+  ] as const)('disables maps on Android Low until the shadows group opts in (%s)', (runtime) => {
+    const device = { ...facts, runtime };
+    const automatic = resolveEngineStartup({}, device).unwrap();
+    expect(automatic.preset).toBe('low');
+    expect(automatic.effectiveGroups.shadows).toBe('off');
+    expect(automatic.rendering.profile.quality).toMatchObject({
+      shadowMapSize: 0,
+      shadowCascades: 0,
+      sceneShortSide: 540,
+    });
+    const base = { kind: 'preset', preset: 'low' } as const;
+    const requested = resolveEngineStartup(
+      { quality: { base, groups: { shadows: 'low' } } },
+      device,
+    ).unwrap();
+    expect(requested.preset).toBe('custom');
+    expect(requested.effectiveGroups.shadows).toBe('low');
+    expect(requested.rendering.profile.quality).toMatchObject({
+      shadowMapSize: 512,
+      shadowCascades: 1,
+      defaultDirectionalShadowFilter: 'pcfMobile3',
+    });
+    expect(
+      resolveEngineStartup({}, device, { base, groups: { shadows: 'low' } }).unwrap()
+        .effectiveGroups.shadows,
+    ).toBe('low');
+    for (const other of [
+      { platform: 'ios' },
+      { platform: 'windows' },
+      { platform: 'android', runtime: 'wechat' },
+    ] as const) {
+      expect(
+        resolveEngineStartup({ quality: { base } }, other).unwrap().rendering.profile.quality
+          ?.shadowCascades,
+      ).toBe(1);
+    }
+  });
+  it('honors project overrides, device ceilings and a live reset without reusing previous shadow settings', async () => {
+    const definition = {
+      deviceProfiles: [
+        { id: 'android-game', extends: 'Android', defaults: { groups: { shadows: 'low' } } },
+      ],
+      deviceProfile: 'android-game',
+    } as const;
+    expect(resolveEngineStartup(definition, facts).unwrap().effectiveGroups.shadows).toBe('low');
+    const plan = resolveEngineStartup({}, facts).unwrap();
+    const control = createEngineConfigurationControl({}, plan, {
+      apply: async () => ok(undefined),
+    });
+    const base = { kind: 'device-default' } as const;
+    for (const shadows of ['low', 'off', 'low'] as const) {
+      const change = (await control.setQuality({ base, groups: { shadows } })).unwrap();
+      expect(change.rendering.profile.quality?.shadowCascades).toBe(shadows === 'off' ? 0 : 1);
+    }
+    expect((await control.setQuality({ base })).unwrap().effectiveGroups.shadows).toBe('off');
+    const cap = resolveEngineStartup(
+      {
+        ...definition,
+        deviceProfiles: [
+          { ...definition.deviceProfiles[0], constraints: { maximumQuality: { shadows: 'off' } } },
+        ],
+        quality: { base, groups: { shadows: 'high' } },
+      },
+      facts,
+    ).unwrap();
+    expect(cap.requestedGroups.shadows).toBe('high');
+    expect(cap.effectiveGroups.shadows).toBe('off');
+    expect(cap.rendering.profile.quality?.shadowMapSize).toBe(0);
+  });
   it('uses hardware, not model or FPS, and preserves desktop and unknown defaults', () => {
     expect(resolveEngineStartup({}, facts).unwrap().preset).toBe('low');
     expect(resolveEngineStartup({}, { ...facts, platform: 'windows' }).unwrap().preset).toBe(

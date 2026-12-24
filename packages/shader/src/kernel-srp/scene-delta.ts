@@ -690,9 +690,10 @@ export class SceneDeltaWriter {
     l: SceneLight,
     isPrimaryDir: boolean,
     nonPointSlots: number,
+    castShadow: boolean,
   ): { readonly slotMeta: number; readonly nextNonPointSlots: number } {
     const base = resolveLightSlotMeta(l);
-    if (l.castShadow !== true || l.intensity <= 0) {
+    if (!castShadow || l.intensity <= 0) {
       return { slotMeta: base, nextNonPointSlots: nonPointSlots };
     }
     if (isPrimaryDir) {
@@ -725,10 +726,13 @@ export class SceneDeltaWriter {
     const raw = 'lightId' in l;
     const position = l.position ?? ORIGIN;
     const direction = l.direction ?? DOWN;
+    const castShadow =
+      l.kind === 'directional' ? isDirectionalShadowCaster(l) : l.castShadow === true;
     const { slotMeta, nextNonPointSlots } = this.resolveLightSlotMeta(
       l,
       isPrimaryDir,
       nonPointSlots,
+      castShadow,
     );
     const hasIndirectIntensity = l.indirectLightingIntensity !== undefined;
     const indirectIntensity = hasIndirectIntensity
@@ -738,7 +742,7 @@ export class SceneDeltaWriter {
     this.dv.setUint32(
       p + 4,
       ((lightKind(l.kind) & 0xff) |
-        ((l.castShadow ? 1 : 0) << 8) |
+        ((castShadow ? 1 : 0) << 8) |
         ((slotMeta & 0xff) << 16) |
         (hasIndirectIntensity ? 1 << 24 : 0)) >>>
         0,

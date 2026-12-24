@@ -75,6 +75,8 @@ import {
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
   type KernelViewUniform,
   materialMipBias,
+  VIEW_ATMOSPHERE_OFFSET,
+  VIEW_SHADOW_PCSS_OFFSET,
   writeKernelMaterialUniform,
 } from './shared-shaders.js';
 import type {
@@ -1610,7 +1612,7 @@ export function packStandardViewTailUniforms(
   packStandardViewEnvAndInvVpTail(f, input);
   const solarSunLightIdx = packAtmosphereAerialUniform(
     f,
-    420,
+    VIEW_ATMOSPHERE_OFFSET,
     input.waterUnderwater === true ? undefined : input.atmosphereAerial,
     tailExtras?.solarTransmittance === true ? input.lights : undefined,
   );
@@ -1627,7 +1629,7 @@ export function packStandardViewTailUniforms(
   packForwardSsrViewUniform(f, 452, input, forwardSsrUniform);
   packShadowPcssViewUniform(
     f,
-    476,
+    VIEW_SHADOW_PCSS_OFFSET,
     shadowLight,
     tailExtras?.hwrtDirectionalShadowActive === true,
     solarSunLightIdx,

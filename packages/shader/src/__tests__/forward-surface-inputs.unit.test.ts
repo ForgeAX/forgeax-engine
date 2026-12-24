@@ -5,11 +5,17 @@ import {
   buildKernelUniformPbrWgsl,
   stripUnsupportedForwardExtrasWgsl,
 } from '../kernel/core-pipeline-wgsl.js';
-import { linkForwardPass } from '../kernel/forward-pass-variant.js';
+import {
+  FORWARD_PASS_ALLOWS_SSR_WGSL,
+  FORWARD_PASS_SIMPLE_VIEW_WGSL,
+  linkForwardPass,
+} from '../kernel/forward-pass-variant.js';
 import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '../kernel/forward-screen-shadow-wgsl.js';
+import { buildKernelUniformPbrOitWgsl } from '../kernel/oit-pbr-wgsl.js';
 import { PIPELINE_WGSL_ASSETS } from '../kernel/pipeline-wgsl-assets.js';
 import { KERNEL_VIEW_FLAG_IS_ORTHO } from '../kernel/shared-pbr-wgsl.js';
 import { SubmittedSkyIrradiance } from '../kernel-srp/features/atmosphere-sky-feature.js';
+import type { KernelGraphTextureHandle } from '../kernel-srp/kernel-interfaces.js';
 import type { BufferId } from '../kernel-srp/kernel-primitives.js';
 
 import { KernelViewUniform, writeKernelMaterialUniform } from '../kernel-srp/shared-shaders.js';
@@ -18,6 +24,7 @@ import {
   FALLBACK_SCENE_UBO_FLOATS,
   packFallbackSceneUniform,
 } from '../kernel-srp/standard-fallback-uniforms.js';
+import { resolveUniformPbrFeatureFlags } from '../kernel-srp/standard-graph-passes.js';
 import { buildStandardMaterial4BglWgsl } from '../kernel-srp/standard-material-shader.js';
 import {
   encodeStandardViewRenderFlags,
@@ -26,7 +33,11 @@ import {
   packAtmosphereAerialUniform,
   packMaterialParams,
 } from '../kernel-srp/standard-renderer-helpers.js';
-import type { KernelStandardCameraInput } from '../kernel-srp/types.js';
+import { getCachedUniformPbrBgl } from '../kernel-srp/standard-renderer-resources.js';
+import type {
+  KernelStandardCameraInput,
+  KernelStandardPipelineFrame,
+} from '../kernel-srp/types.js';
 
 const opaque = { noDiscard: true, standardPbrOnly: true, passShadowFilter: true, textureMask: 1 };
 const code = buildKernel4BglPbrWgsl(opaque);
@@ -150,7 +161,7 @@ describe('Forward surface inputs', () => {
     expect(body(buildKernel4BglPbrWgsl({ ...opaque, standardPbrOnly: false }))).toContain('ior_r');
   });
   it('specializes inline SSR independently of AO, reflection probes and translucency', () => {
-    const guard = '((fx_pass_variant & 56u) != 56u) && u_view.ssr_params.x';
+    const guard = `${FORWARD_PASS_ALLOWS_SSR_WGSL} && u_view.ssr_params.x`;
     for (const noDiscard of [true, false]) {
       const source = buildKernel4BglPbrWgsl({ ...opaque, noDiscard });
       expect(source).toContain(guard);
@@ -202,6 +213,71 @@ describe('Forward surface inputs', () => {
     expect(out[27]).toBeCloseTo(1.65);
     expect([out[11], out[14], out[34]]).toEqual([0, 2, 3]);
   });
+  it('omits only missing screen masks and restores the shared layout when either is produced', () => {
+    const frame = {
+      getUniformPbrShader: () => 1,
+      getFallbackBiasedShader: () => 1,
+    } as unknown as KernelStandardPipelineFrame;
+    const mask = { id: 0 } as KernelGraphTextureHandle;
+    const flags = (contact?: KernelGraphTextureHandle, ao?: KernelGraphTextureHandle) =>
+      resolveUniformPbrFeatureFlags(frame, false, undefined, undefined, contact, ao);
+    const off = flags();
+    const on = flags(mask, mask);
+    expect(flags(mask)).toBe(on);
+    expect(flags(undefined, mask)).toBe(on);
+    expect(resolveUniformPbrFeatureFlags({ ...frame, forwardScreenRoute: 'route-b' }, false)).toBe(
+      on,
+    );
+    expect(resolveUniformPbrFeatureFlags({} as KernelStandardPipelineFrame, false)).toBe(on);
+    expect(resolveUniformPbrFeatureFlags(frame, true)).toBe(on);
+    for (const mode of ['standard', 'skinned', 'instanced'] as const) {
+      const layout = (features: number) => getCachedUniformPbrBgl(mode, true, features);
+      const slots = (features: number) =>
+        layout(features)
+          .flat()
+          .map((entry) => entry.binding);
+      expect(slots(on)).toEqual(expect.arrayContaining([10, 15]));
+      expect(slots(off)).toEqual(slots(on).filter((slot) => slot !== 10 && slot !== 15));
+      expect(layout(flags(mask))).toBe(layout(on));
+      const source = (featureFlags: number) =>
+        buildKernelUniformPbrWgsl({
+          featureFlags,
+          skinned: mode === 'skinned',
+          instanced: mode === 'instanced',
+        });
+      const disabled = source(off);
+      const enabled = source(on);
+      expect(disabled).not.toMatch(/t_contact_mask|t_ssao_mask|fb_contact_vis/);
+      expect(disabled).toMatch(/\(\s*t_occlusion\s*,/);
+      expect(enabled).toContain('textureLoad(t_ssao_mask');
+      expect(enabled).toContain('textureLoad(t_contact_mask');
+    }
+  });
+
+  it('only includes optical integration for a per-pixel sun and shares the uniform layout', () => {
+    for (const transparent of [false, true]) {
+      const flags = (uniformPerPixelSun: boolean) =>
+        resolveUniformPbrFeatureFlags(
+          { uniformPerPixelSun } as KernelStandardPipelineFrame,
+          transparent,
+        );
+      const ground = flags(false);
+      const pixel = flags(true);
+      expect(getCachedUniformPbrBgl('standard', true, pixel)).toBe(
+        getCachedUniformPbrBgl('standard', true, ground),
+      );
+      const generators = transparent
+        ? [buildKernelUniformPbrWgsl, buildKernelUniformPbrOitWgsl]
+        : [buildKernelUniformPbrWgsl];
+      for (const generate of generators) {
+        expect(generate({ featureFlags: ground })).not.toContain('fb_eval_solar_transmittance');
+        expect(generate({ featureFlags: pixel })).toContain(
+          'fb_eval_solar_transmittance(in.world_pos',
+        );
+      }
+    }
+  });
+
   it('bounds aerial inputs in their stored units and resets disabled aerial data', () => {
     const f = new Float32Array(28);
     const aerial = {
@@ -415,8 +491,6 @@ describe('Forward surface inputs', () => {
     expect(reject).toBeGreaterThan(0);
     expect(reject).toBeLessThan(receiver.indexOf('textureDimensions(t_shadow_csm'));
     expect(receiver).toContain('return vec2<f32>(1.0, 0.0);');
-    expect(code).toContain('want_blend || s0.y <= 0.5');
-    expect(code).toContain('mix(s0.x, s1.x, t)');
     expect(receiver.match(/u_view\.cascade_vp\[cascade_idx\]/g)).toHaveLength(1);
     expect(receiver).toContain('if (use_plane_grad)');
     expect(receiver).not.toContain('calc_receiver_plane_gradient(cascade_idx, n)');
@@ -443,10 +517,10 @@ it('specializes by final view inputs and restores the dynamic path on the same v
   expect(isSimpleMobileView(f, u)).toBe(true);
   expect(code.match(/textureGather\(t_shadow_csm,/g)).toHaveLength(4);
   expect(code).toContain('fx_pass_variant & 64u');
-  expect(code).toContain('!((fx_pass_variant & 64u) != 0u) && (u_view.view_flags.x & 1024u)');
+  expect(code).toContain(`!${FORWARD_PASS_SIMPLE_VIEW_WGSL} && (u_view.view_flags.x & 1024u)`);
   const generic = buildKernel4BglPbrWgsl({ ...opaque, passShadowFilter: false });
-  expect(generic).toContain('textureLoad(t_shadow_csm,');
-  expect(generic).not.toContain('s_shadow_raw');
+  expect(generic.match(/textureGather\(t_shadow_csm,/g)).toHaveLength(4);
+  expect(generic).toContain('@group(2) @binding(28) var s_shadow_raw: sampler;');
   expect(generic).not.toContain('fx_pass_variant & 64u');
 });
 

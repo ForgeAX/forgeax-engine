@@ -56,7 +56,8 @@ export class EngineConfigurationError extends Error {
 
 export const QUALITY_LEVELS = ['low', 'medium', 'high'] as const;
 export type QualityLevel = (typeof QUALITY_LEVELS)[number];
-export const GLOBAL_ILLUMINATION_QUALITY_LEVELS = ['off', ...QUALITY_LEVELS] as const;
+const OPTIONAL_QUALITY_LEVELS = ['off', ...QUALITY_LEVELS] as const;
+export const GLOBAL_ILLUMINATION_QUALITY_LEVELS = OPTIONAL_QUALITY_LEVELS;
 export type GlobalIlluminationQualityLevel = (typeof GLOBAL_ILLUMINATION_QUALITY_LEVELS)[number];
 export const QUALITY_GROUPS = [
   'resolution',
@@ -69,8 +70,11 @@ export const QUALITY_GROUPS = [
   'shading',
 ] as const;
 export type QualityGroup = (typeof QUALITY_GROUPS)[number];
-export type QualityGroupLevel<G extends QualityGroup = QualityGroup> =
-  G extends 'globalIllumination' ? GlobalIlluminationQualityLevel : QualityLevel;
+export type QualityGroupLevel<G extends QualityGroup = QualityGroup> = G extends
+  | 'shadows'
+  | 'globalIllumination'
+  ? (typeof OPTIONAL_QUALITY_LEVELS)[number]
+  : QualityLevel;
 export type QualityGroups = {
   readonly [G in QualityGroup]: QualityGroupLevel<G>;
 };
@@ -310,7 +314,7 @@ type Rule =
   | readonly (string | number | boolean)[]
   | { readonly [key: string]: Rule };
 const qualityLevelsForGroup = (group: QualityGroup): readonly string[] =>
-  group === 'globalIllumination' ? GLOBAL_ILLUMINATION_QUALITY_LEVELS : QUALITY_LEVELS;
+  group === 'shadows' || group === 'globalIllumination' ? OPTIONAL_QUALITY_LEVELS : QUALITY_LEVELS;
 const groupsRule = Object.fromEntries(
   QUALITY_GROUPS.map((key) => [key, qualityLevelsForGroup(key)]),
 );
@@ -537,9 +541,25 @@ const DEFAULT_PROFILES: readonly DeviceProfileDefinition[] = freezeConfiguration
   { id: 'Linux', extends: 'Desktop', match: { platform: 'linux' } },
 ]);
 
-export function qualityPreset(level: QualityLevel): QualityGroups {
+function presetGroup(
+  group: QualityGroup,
+  level: QualityLevel,
+  facts?: HostDeviceFacts,
+): QualityGroupLevel {
+  // Apply this default before merging device, project or saved group choices.
+  if (
+    group === 'shadows' &&
+    level === 'low' &&
+    facts?.platform === 'android' &&
+    facts.runtime !== 'wechat'
+  )
+    return 'off';
+  return level;
+}
+
+export function qualityPreset(level: QualityLevel, facts?: HostDeviceFacts): QualityGroups {
   return Object.fromEntries(
-    QUALITY_GROUPS.map((group) => [group, level]),
+    QUALITY_GROUPS.map((group) => [group, presetGroup(group, level, facts)]),
   ) as unknown as QualityGroups;
 }
 
@@ -625,6 +645,7 @@ function selectProfile(
 
 /** Device recommendations, explicit intent and inherited ceilings share one group projection. */
 function resolveQuality(
+  facts: HostDeviceFacts,
   chain: readonly DeviceProfileDefinition[],
   selection: QualitySelection,
   intentSource: 'project' | 'user',
@@ -644,7 +665,7 @@ function resolveQuality(
   const base =
     selection.base.kind === 'preset' ? selection.base.preset : (defaults.preset ?? 'high');
   const requestedGroups = {
-    ...qualityPreset(base),
+    ...qualityPreset(base, facts),
     ...(selection.base.kind === 'device-default' ? defaults.groups : {}),
     ...selection.groups,
   };
@@ -679,7 +700,7 @@ function resolveQuality(
   }
   const preset =
     QUALITY_LEVELS.find((level) =>
-      QUALITY_GROUPS.every((group) => requestedGroups[group] === level),
+      QUALITY_GROUPS.every((group) => requestedGroups[group] === presetGroup(group, level, facts)),
     ) ?? 'custom';
   return { basePreset: base, requestedGroups, effectiveGroups, preset, constraints };
 }
@@ -745,6 +766,7 @@ export function resolveEngineStartup(
     const project = definition.quality;
     const { selection, useSaved } = selectStartupQuality(project, saved);
     const { basePreset, ...quality } = resolveQuality(
+      facts,
       chain,
       selection,
       useSaved ? 'user' : 'project',

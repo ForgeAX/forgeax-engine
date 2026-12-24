@@ -8,7 +8,15 @@ import {
   type StandardOutputV2EntryPoint,
 } from '../embedded-wgsl.js';
 import { buildDecalGBufferWgsl } from '../kernel/core-pipeline-wgsl.js';
-import { linkForwardPass, type SceneShaderSource } from '../kernel/forward-pass-variant.js';
+import {
+  linkForwardPass,
+  MOBILE_PCF3,
+  type SceneShaderSource,
+  UNIFORM_GATHER_CSM,
+  UNIFORM_NO_SCREEN_MASKS,
+  uniformUsesScreenMasks,
+} from '../kernel/forward-pass-variant.js';
+import { UNIFORM_OIT_PROGRAM_MASK, UNIFORM_PBR_PROGRAM_MASK } from '../kernel/shared-pbr-wgsl.js';
 import {
   coreTextureBinding,
   StandardMaterialTextureSlot as Slot,
@@ -97,6 +105,7 @@ import {
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureFormatCode,
 } from './kernel-primitives.js';
+import { isSceneShadowCaster } from './math.js';
 import {
   buildKernel4BglPbrOitWgsl,
   buildKernel4BglPbrProgram,
@@ -110,7 +119,6 @@ import {
   KERNEL_WGSL_IBL_MULTISCATTER,
   KERNEL_WGSL_SPECULAR_AA,
   UNIFORM_PBR_FLAG_INLINE_SSR,
-  UNIFORM_PBR_FLAG_NO_LOCAL,
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_ALL,
@@ -460,6 +468,7 @@ export function resolveEffectiveShadowTileDim(
     readonly kind?: string | undefined;
     readonly castShadow?: boolean | undefined;
     readonly intensity?: number | undefined;
+    readonly cascadeCount?: number | undefined;
     readonly shadowMapSize?: number | undefined;
   }[],
   defaultShadowMapSize: number,
@@ -470,7 +479,7 @@ export function resolveEffectiveShadowTileDim(
   let requested = 0;
   for (let i = 0; i < lights.length; i++) {
     const l = lights[i];
-    if (l === undefined || l.castShadow !== true || (l.intensity ?? 0) <= 0) continue;
+    if (l === undefined || !isSceneShadowCaster(l)) continue;
     if (l.kind === 'point') continue;
     const sz = l.shadowMapSize;
     if (sz !== undefined && Number.isFinite(sz) && sz > requested) {
@@ -585,6 +594,7 @@ export function buildUniformPbrBindGroupLayouts(
   featureFlags: number = UNIFORM_PBR_FLAGS_ALL,
   textureMask?: number,
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
+  const screenMasks = uniformUsesScreenMasks(featureFlags);
   const slots = standardBoundTextureMask(textureMask);
   const ltcSampleType = float16Filterable ? 'float' : 'unfilterable-float';
   const hasSsr = (featureFlags & UNIFORM_PBR_FLAG_INLINE_SSR) !== 0;
@@ -614,9 +624,18 @@ export function buildUniformPbrBindGroupLayouts(
       visibility: STAGE_FRAGMENT,
       texture: { sampleType: 'depth', viewDimension: '2d-array' },
     },
-    { binding: 9, visibility: STAGE_FRAGMENT, sampler: { type: 'comparison' } },
-    { binding: 10, visibility: STAGE_FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+    {
+      binding: 9,
+      visibility: STAGE_FRAGMENT,
+      sampler: { type: (featureFlags & UNIFORM_GATHER_CSM) !== 0 ? 'non-filtering' : 'comparison' },
+    },
   );
+  if (screenMasks)
+    entries.push({
+      binding: 10,
+      visibility: STAGE_FRAGMENT,
+      texture: { sampleType: 'unfilterable-float' },
+    });
   if (mode === 'skinned' || mode === 'instanced') {
     entries.push({ binding: 11, visibility: STAGE_VERTEX, buffer: { type: 'uniform' } });
   }
@@ -635,14 +654,17 @@ export function buildUniformPbrBindGroupLayouts(
       texture: { sampleType: 'unfilterable-float' },
     });
   }
-  entries.push(
-    { binding: 15, visibility: STAGE_FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
-    {
-      binding: 22,
+  if (screenMasks)
+    entries.push({
+      binding: 15,
       visibility: STAGE_FRAGMENT,
-      texture: { sampleType: 'depth', viewDimension: '2d-array' },
-    },
-  );
+      texture: { sampleType: 'unfilterable-float' },
+    });
+  entries.push({
+    binding: 22,
+    visibility: STAGE_FRAGMENT,
+    texture: { sampleType: 'depth', viewDimension: '2d-array' },
+  });
   if (hasLtc) {
     entries.push(
       { binding: 24, visibility: STAGE_FRAGMENT, texture: { sampleType: ltcSampleType } },
@@ -669,7 +691,9 @@ export function getCachedUniformPbrBgl(
   featureFlags: number,
   textureMask?: number,
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
-  const key = `${mode}:${float16Filterable ? 1 : 0}:${featureFlags}:${standardBoundTextureMask(textureMask)}`;
+  const layoutFlags =
+    featureFlags & (UNIFORM_PBR_FLAGS_ALL | UNIFORM_GATHER_CSM | UNIFORM_NO_SCREEN_MASKS);
+  const key = `${mode}:${float16Filterable ? 1 : 0}:${layoutFlags}:${standardBoundTextureMask(textureMask)}`;
   const cached = UNIFORM_PBR_BGL_CACHE.get(key);
   if (cached !== undefined) return cached;
   const built = buildUniformPbrBindGroupLayouts(mode, float16Filterable, featureFlags, textureMask);
@@ -1761,8 +1785,8 @@ function standardPrograms(
   ): ShaderProgramId => {
     const mask =
       kind === 'transparent' || kind === 'transparent-skinned'
-        ? UNIFORM_PBR_FLAGS_OIT_ALL
-        : UNIFORM_PBR_FLAGS_ALL | UNIFORM_PBR_FLAG_NO_LOCAL;
+        ? UNIFORM_OIT_PROGRAM_MASK
+        : UNIFORM_PBR_PROGRAM_MASK;
     const flags = featureFlags & mask;
     const variant = `${kind}:${flags}:${filter}:${+standardOnly}${flatShading ? ':flat' : shading?.specularAa === false ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${shading?.mobileBrdf ? ':mobile-brdf' : ''}`;
     const key =
@@ -1862,7 +1886,7 @@ function standardPrograms(
     kind: UniformPbrOitVariantKind,
     featureFlags: number,
   ): ShaderProgramId => {
-    const flags = featureFlags & UNIFORM_PBR_FLAGS_OIT_ALL;
+    const flags = featureFlags & UNIFORM_OIT_PROGRAM_MASK;
     const key = `${kind}:${flags}`;
     const existing = uniformOitCache.get(key);
     if (existing !== undefined) return existing;
@@ -3001,6 +3025,10 @@ export type StandardResources = ReturnType<typeof standardPrograms> & {
   readonly postSampler: SamplerId;
   readonly defaultMaterialSampler: SamplerId;
   readonly defaultShadowSampler: SamplerId;
+  readonly getUniformShadowGatherSampler: (
+    filter: number | undefined,
+    cascades: number | undefined,
+  ) => SamplerId | undefined;
   readonly defaultWhiteTexture: TextureId;
   readonly defaultFlatNormalTexture: TextureId;
   readonly defaultShadowTexture: TextureId;
@@ -3647,6 +3675,27 @@ export function createStandardResources(
       supportsCompute,
       capabilities,
     );
+    // Gather reads unfiltered depth. Reuse the existing uniform sampler slot
+    // and allocate nothing for views without a mobile shadow receiver.
+    let rawShadowSampler: SamplerId | null | undefined;
+    const getUniformShadowGatherSampler = (
+      filter: number | undefined,
+      cascades: number | undefined,
+    ) => {
+      if (filter !== MOBILE_PCF3 || cascades === 0) return undefined;
+      if (rawShadowSampler === undefined) {
+        const result = assets.createSampler({
+          magFilter: 'nearest',
+          minFilter: 'nearest',
+          addressModeU: 'clamp-to-edge',
+          addressModeV: 'clamp-to-edge',
+          label: 'standard.raw-shadow-sampler',
+        });
+        rawShadowSampler = result.ok ? result.value : null;
+      }
+      return rawShadowSampler ?? undefined;
+    };
+
     const dispose = (): void => {
       programs.disposeShaders();
       assets.destroyTexture(defaultWhiteTexture);
@@ -3663,11 +3712,13 @@ export function createStandardResources(
       assets.destroySampler(postSampler);
       assets.destroySampler(defaultMaterialSampler);
       assets.destroySampler(defaultShadowSampler);
+      if (rawShadowSampler != null) assets.destroySampler(rawShadowSampler);
     };
     return {
       postSampler,
       defaultMaterialSampler,
       defaultShadowSampler,
+      getUniformShadowGatherSampler,
       defaultWhiteTexture,
       defaultFlatNormalTexture,
       defaultShadowTexture,

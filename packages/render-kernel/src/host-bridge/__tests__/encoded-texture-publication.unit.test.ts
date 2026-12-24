@@ -65,3 +65,19 @@ it('retires a placeholder if the asset disappears before the decoded upload', as
   expect(uploads).toEqual([1]);
   expect(bridge.hasPendingEncodedTextures()).toBe(false);
 });
+
+it('keeps the shared placeholder alive when another material looks up a decoded texture before sync', async () => {
+  const { bridge, uploads, begin, sync } = fixture();
+  expect(begin()).toBe(411);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(begin()).toBe(411);
+  expect(uploads).toEqual([1]);
+  expect(bridge.hasPendingEncodedTextures()).toBe(true);
+  sync();
+  expect(uploads).toEqual([1, 2]);
+  expect(bridge.hasPendingEncodedTextures()).toBe(false);
+  begin();
+  sync();
+  expect(uploads).toEqual([1, 2]);
+});

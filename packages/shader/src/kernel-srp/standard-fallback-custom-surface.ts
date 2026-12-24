@@ -110,7 +110,13 @@ export function buildUniformCustomSurfaceBindGroupLayouts(
         visibility: STAGE_FRAGMENT,
         texture: {
           sampleType: tex.sampleType ?? 'float',
-          ...(tex.cubeView === true ? { viewDimension: 'cube' as const } : {}),
+          ...(tex.cubeView === true
+            ? { viewDimension: 'cube' as const }
+            : tex.wgslType === 'texture_2d_array<f32>'
+              ? { viewDimension: '2d-array' as const }
+              : tex.wgslType === 'texture_3d<f32>'
+                ? { viewDimension: '3d' as const }
+                : {}),
         },
       },
       {
@@ -268,6 +274,9 @@ export function bindFallbackCustomSurfaceResources(
       (tex.cubeView === true ? (frame.envCubeTextureId ?? frame.defaultEnvCubeTexture) : whiteTex);
     if (tex.cubeView === true) {
       builder.bindTextureView(texBinding, texId, { dimension: 'cube' });
+    } else if (tex.wgslType === 'texture_2d_array<f32>') {
+      // A single-layer palette still requires an array view for textureSample(..., layer).
+      builder.bindTextureView(texBinding, texId, { dimension: '2d-array' });
     } else {
       builder.bindTexture(texBinding, texId);
     }

@@ -3,14 +3,14 @@
   "policy": "engine-public-source/1",
   "producerSha256": "4b237880e0f2a3878a4ad36a0fd79878d4654e15525c7ac3df82cf510819c2e6",
   "release": {
-    "version": "0.8.0-dev.18.5771350f8601",
+    "version": "0.8.0-dev.19.2a9c1d640013",
     "channel": "next",
-    "candidateSha256": "98d013a5f5612d331da271ba01598477fa9ce7dbdd9e06ec699b97c2bc2420f7"
+    "candidateSha256": "3a3426e7a5ae7acc2a574660bc0b4ceb50921782e43651f45242b1048fbba06a"
   },
   "sources": [
     {
       "root": ".",
-      "commit": "5771350f8601c438d30e0eb1af2ae97c80d5e61d"
+      "commit": "2a9c1d6400135860e0d3c1c83d2edace87fea82b"
     },
     {
       "root": "forgeax-engine-assets",
@@ -48161,9 +48161,9 @@
     },
     {
       "path": "packages/render-kernel/src/host-bridge/__tests__/encoded-texture-publication.unit.test.ts",
-      "bytes": 2046,
+      "bytes": 2581,
       "executable": false,
-      "sha256": "6689e41b1a2182af2a52f86e305e9a6eff4499a2d9402784fb7287c6601a1264"
+      "sha256": "e22a46d53784874f663bea2eb4f082402b98171ef2487c0ee9db05f8b31e5a0b"
     },
     {
       "path": "packages/render-kernel/src/host-bridge/__tests__/instances-ue59-custom-data.unit.test.ts",
@@ -48178,10 +48178,16 @@
       "sha256": "e7b9d95e0835ecf16e8d510f487cd59425a676916ba65a6f1fa83f622784a12e"
     },
     {
-      "path": "packages/render-kernel/src/host-bridge/asset-bridge-core.ts",
-      "bytes": 120806,
+      "path": "packages/render-kernel/src/host-bridge/__tests__/uniform-surface-views.unit.test.ts",
+      "bytes": 2701,
       "executable": false,
-      "sha256": "9e07abf4156e431195f5346574a807dc3cedef7dd0184a0e5889e15b26c2273a"
+      "sha256": "316e0d4daf015080ef5843f2aedc16a6d047e640939f1ac767208f359f4e1f79"
+    },
+    {
+      "path": "packages/render-kernel/src/host-bridge/asset-bridge-core.ts",
+      "bytes": 121452,
+      "executable": false,
+      "sha256": "c08e620dbc57cd5afb3cd1f56fc2ae38ee4b2004dbd17249d9e91f00c666fc5a"
     },
     {
       "path": "packages/render-kernel/src/host-bridge/autowire-sync.ts",
@@ -48497,9 +48503,9 @@
     },
     {
       "path": "packages/render-kernel/src/host-bridge/custom-surface-sync.ts",
-      "bytes": 84321,
+      "bytes": 84466,
       "executable": false,
-      "sha256": "671886349ec3e50505469850fbaac2d4b17c29c0e273127f3d1ac586433f61eb"
+      "sha256": "d949d40b75122aa21738ecbaace77be74f3055a106672fa9b527876093fc087e"
     },
     {
       "path": "packages/render-kernel/src/host-bridge/deformation-passes.ts",
@@ -61169,9 +61175,9 @@
     },
     {
       "path": "packages/shader/src/kernel-srp/standard-fallback-custom-surface.ts",
-      "bytes": 12876,
+      "bytes": 13344,
       "executable": false,
-      "sha256": "3df01b65c1baf0a423c6d7476ce8887e07fcc95577c937159c0112c8d40f96d8"
+      "sha256": "a2c4250ef53e20e6ce295ec492ae73a8d7e122d07ae9a4545c3183e770a83738"
     },
     {
       "path": "packages/shader/src/kernel-srp/standard-fallback-depth-passes.ts",

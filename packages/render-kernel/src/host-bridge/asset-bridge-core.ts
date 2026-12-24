@@ -1165,6 +1165,13 @@ export class KernelAssetBridgeCore {
     reg: KernelAssetBridgeRegistryLike | undefined,
     handle: T.AssetHandle,
   ): KernelResourceKey | undefined {
+    return this.ensureTextureRevision(reg, handle, false);
+  }
+  private ensureTextureRevision(
+    reg: KernelAssetBridgeRegistryLike | undefined,
+    handle: T.AssetHandle,
+    duringSweep: boolean,
+  ): KernelResourceKey | undefined {
     const key = Number(handle);
     if (!(key > 0)) return undefined;
     if (this.manual.texs.has(key)) return key;
@@ -1172,7 +1179,14 @@ export class KernelAssetBridgeCore {
     this.ensureMeshObserver(reg);
     const rr = reg.revision?.(handle);
     const rev = rr?.ok ? rr.value : 0;
-    if (this.revs.tex.get(key) === rev) return key;
+    const previous = this.revs.tex.get(key);
+    if (previous === rev) return key;
+    // A second material can look up this texture between decode and the next sweep.
+    // Publishing here would retire the handle still bound by earlier materials and
+    // consume the dirty revision before the sweep can rebuild their bindings.
+    if (!duringSweep && previous === -1 && this.placeholderEncodedTextures.get(key) === rev) {
+      return key;
+    }
     const asset = readAssetOnce<T.TextureAsset | T.GpuTextureAsset | { readonly kind: string }>(
       this.hooks.copyAsset,
       reg,
@@ -2280,7 +2294,7 @@ export class KernelAssetBridgeCore {
       const rr = reg.revision?.(tk as unknown as T.AssetHandle);
       if (!rr?.ok) retired.push(tk);
       else if (rr.value !== prev) {
-        this.ensureCoreTexture(reg, tk as unknown as T.AssetHandle);
+        this.ensureTextureRevision(reg, tk as unknown as T.AssetHandle, true);
         replaced.push(tk);
       }
     }

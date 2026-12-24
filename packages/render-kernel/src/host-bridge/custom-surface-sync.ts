@@ -83,6 +83,7 @@ export interface MaterialTemplateSourcesLike {
 }
 
 export interface CustomTextureParamBinding {
+  readonly wgslType?: string | undefined;
   readonly binding: number;
   readonly name: string;
   readonly cubeView?: boolean | undefined;
@@ -657,7 +658,12 @@ function buildExtraTextureParamLayout(
     const info = classifyExtraTextureParam(param.type, param.name);
     if (!info) continue;
     const [texB, smpB] = [nextBinding++, nextBinding++];
-    params.push({ binding: texB, name: param.name, ...(info.cubeView ? { cubeView: true } : {}) });
+    params.push({
+      binding: texB,
+      name: param.name,
+      wgslType: info.wgslType,
+      ...(info.cubeView ? { cubeView: true } : {}),
+    });
     wgslLines.push(`@group(1) @binding(${texB}) var ${param.name}: ${info.wgslType};`);
     wgslLines.push(`@group(1) @binding(${smpB}) var ${param.name}_sampler: sampler;`);
     layout.push({ binding: texB, visibility: 'fragment', kind: info.layoutKind });
@@ -668,7 +674,7 @@ function buildExtraTextureParamLayout(
         params,
         wgsl: wgslLines.join('\n'),
         layout,
-        sig: params.map((p) => `${p.name}@${p.binding}`).join(','),
+        sig: params.map((p) => `${p.name}@${p.binding}:${p.wgslType}`).join(','),
       }
     : undefined;
 }
@@ -1067,6 +1073,7 @@ function buildUniformFallbackSurfaceSpec(
       : {
           customTextures: extraTex.params.map((pt) => ({
             name: pt.name,
+            wgslType: pt.wgslType,
             ...(pt.cubeView === true ? { cubeView: true } : {}),
           })),
         }),

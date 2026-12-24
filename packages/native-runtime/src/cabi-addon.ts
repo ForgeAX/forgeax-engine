@@ -374,6 +374,7 @@ export interface CabiRenderKernelHandle {
     cullsBytes: Uint8Array,
     inputCmds: Uint32Array,
     uniformBytes: Uint8Array,
+    deltaBytes?: Uint8Array,
   ): void;
   finishFrame(wait: boolean): unknown;
   submitPipelinedFrameAsync(
@@ -1008,6 +1009,8 @@ export function createCabiNativeAddon(
       return JSON.parse(raw);
     }
 
+    readonly supportsQueuedSceneDelta = true;
+
     enqueueFrame(
       frameId: number,
       width: number,
@@ -1015,6 +1018,7 @@ export function createCabiNativeAddon(
       cullsBytes: Uint8Array,
       inputCmds: Uint32Array,
       uniformBytes: Uint8Array,
+      deltaBytes?: Uint8Array,
     ): void {
       requireFn(host, 'kernelEnqueueFrame')(
         this[FORGEAX_NATIVE_HANDLE],
@@ -1024,6 +1028,7 @@ export function createCabiNativeAddon(
         viewAsBytes(cullsBytes),
         viewAsBytes(inputCmds),
         viewAsBytes(uniformBytes),
+        viewAsBytes(deltaBytes),
       );
     }
 

@@ -1214,16 +1214,15 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         isComp,
         visActive,
       );
-      if (queueFrame) {
-        // Overlap CPU view preparation with the previous native present. Still
-        // acknowledge the scene before this frame can be admitted or rejected.
-        const committed = this.renderer.flushStagedSceneDelta();
-        if (!committed.ok) {
-          this.ecsSource.notifyFrameReceipt('failed');
-          return committed;
-        }
-      }
       if (!dispRes.ok) {
+        // No composite submission will consume the staged partition on this path.
+        if (queueFrame) {
+          const committed = this.renderer.flushStagedSceneDelta();
+          if (!committed.ok) {
+            this.ecsSource.notifyFrameReceipt('failed');
+            return committed;
+          }
+        }
         this.ecsSource.notifyFrameReceipt('failed');
         return dispRes;
       }

@@ -478,6 +478,27 @@ export class KernelSceneSource {
     if (this.objects.upserts.length > 0) this.objects.write(writer);
   }
 
+  /** Resolve the same scoped assets as a visible row, without allocating an object or a skin. */
+  prepareSurfacePipelines(
+    meshKey: KernelResourceKey,
+    primary: KernelResourceKey,
+    extra?: readonly KernelResourceKey[],
+  ): void {
+    if (this.isDisposed || !this.host.supportsScene4Bgl || !this.assetApi.prewarmSurfacePipeline)
+      return;
+    const mesh = this.resolveResourceKey(meshKey, this.ownedMeshKeys);
+    const count = 1 + (extra?.length ?? 0);
+    for (let pass = 0; pass < count; pass++) {
+      const key = pass === 0 ? primary : extra?.[pass - 1];
+      if (!key) continue;
+      const material = this.resolveResourceKey(key, this.ownedMaterialKeys);
+      const binding = this.host.resolveObjectBinding(mesh, material, undefined);
+      if (binding && !binding.nonSurfaceTopology) {
+        this.assetApi.prewarmSurfacePipeline(binding.meshId, binding.materialId, binding.queue);
+      }
+    }
+  }
+
   scopeKey(localKey: KernelResourceKey): string {
     return `${this.namespace}:${String(localKey)}`;
   }

@@ -103,7 +103,7 @@ import type {
 } from '../contract.js';
 import { pendingFrameSubmission } from '../contract.js';
 import { gpuTextureFormatToCode } from '../dynamic-texture.js';
-import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
+import { type KernelError, kernelErr, ok, RejectedSceneDelta, type Result } from '../errors.js';
 import { type OcclusionBoundsRowSource, PersistentObjectBoundsTable } from '../gpu-driven-batch.js';
 import { KernelGraphCache } from '../graph/cache.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
@@ -144,11 +144,14 @@ import {
   type DisplaySubmission,
   disposeStandardRendererSubsystems,
   ensureStandardUiTarget,
+  expandStandardFrame,
   FrameBatchNotificationTracker,
   type PacketAdmission,
   type RecordingTarget,
   requiresSynchronousReadback,
   type ScenePacket,
+  type StagedScene,
+  type StandardFrameShorthand,
   type StandardUiOverlayUploadState,
   supportsRecording,
   uploadStandardDebugLines,
@@ -2716,77 +2719,8 @@ export class KernelStandardSceneRenderer {
    * Shorthand frame submission helper accepting flat camera/sun/draws fields
    * (used by WebGL2 uniform PBR & parity test harnesses).
    */
-  render(input: {
-    readonly width: number;
-    readonly height: number;
-    readonly viewMatrix?: Float32Array | undefined;
-    readonly projMatrix?: Float32Array | undefined;
-    readonly viewProjMatrix: Float32Array;
-    readonly cameraPos: readonly [number, number, number];
-    readonly clearColor?: readonly [number, number, number, number] | undefined;
-    readonly sunDirection?: readonly [number, number, number] | undefined;
-    readonly sunColor?: readonly [number, number, number] | undefined;
-    readonly sunIntensity?: number | undefined;
-    readonly lights?: readonly KernelStandardLightInput[] | undefined;
-    readonly draws?:
-      | readonly {
-          readonly id: number;
-          readonly meshKey: KernelResourceKey;
-          readonly materialKey: KernelResourceKey;
-          readonly transform: Float32Array;
-        }[]
-      | undefined;
-    readonly objects?: readonly KernelStandardRenderObjectInput[] | undefined;
-    readonly readbackTicketId?: number | undefined;
-    readonly clippingPlanes?: readonly ArrayLike<number>[] | undefined;
-    readonly deferredPath?: boolean | undefined;
-    readonly compactGbuffer?: boolean | undefined;
-    readonly visibilityBuffer?: boolean | undefined;
-  }): Result<FrameSubmitReceipt, KernelError> {
-    const planes = input.clippingPlanes?.map(
-      (cp) => [cp[0] ?? 0, cp[1] ?? 0, cp[2] ?? 0, cp[3] ?? 0] as const,
-    );
-    const lights: KernelStandardLightInput[] = input.lights
-      ? [...input.lights]
-      : input.sunDirection !== undefined
-        ? [
-            {
-              id: 0,
-              kind: 'directional',
-              direction: input.sunDirection,
-              color: input.sunColor ?? [1, 1, 1],
-              intensity: input.sunIntensity ?? 1,
-            },
-          ]
-        : [];
-    const objects: KernelStandardRenderObjectInput[] = input.objects
-      ? [...input.objects]
-      : (input.draws ?? []).map((d) => ({
-          entityId: d.id,
-          meshKey: d.meshKey,
-          materialKey: d.materialKey,
-          worldMatrix: d.transform,
-        }));
-    return this.renderFrame({
-      width: input.width,
-      height: input.height,
-      camera: {
-        viewProj: input.viewProjMatrix,
-        ...(input.viewMatrix !== undefined ? { view: input.viewMatrix } : {}),
-        ...(input.projMatrix !== undefined ? { proj: input.projMatrix } : {}),
-        position: input.cameraPos,
-        ...(input.clearColor !== undefined ? { clearColor: input.clearColor } : {}),
-        ...(planes?.[0] !== undefined ? { clippingPlane: planes[0] } : {}),
-        ...(planes?.[1] !== undefined ? { clippingPlane1: planes[1] } : {}),
-        ...(planes !== undefined && planes.length > 0 ? { clippingPlanes: planes } : {}),
-      },
-      lights,
-      objects,
-      ...(input.readbackTicketId !== undefined ? { readbackTicketId: input.readbackTicketId } : {}),
-      ...(input.deferredPath !== undefined ? { deferredPath: input.deferredPath } : {}),
-      ...(input.compactGbuffer !== undefined ? { compactGbuffer: input.compactGbuffer } : {}),
-      ...(input.visibilityBuffer !== undefined ? { visibilityBuffer: input.visibilityBuffer } : {}),
-    });
+  render(input: StandardFrameShorthand): Result<FrameSubmitReceipt, KernelError> {
+    return this.renderFrame(expandStandardFrame(input));
   }
 
   private aggregateSceneSourceState(
@@ -2842,6 +2776,27 @@ export class KernelStandardSceneRenderer {
     return this.renderPreparedFrame(input, agg.hasTransparent, agg.skinnedCount, agg.fallbackDraws);
   }
 
+  private takeStagedScene(): StagedScene {
+    const kernel = this.kernel;
+    let stagedDelta = this.stagedPartitionDelta;
+    const stagedShadow = this.stagedPartitionShadowChanged;
+    this.stagedPartitionDelta = undefined;
+    this.stagedPartitionShadowChanged = false;
+    if (this.pendingMaterialParamUpdates.size > 0) {
+      if (stagedDelta === undefined && kernel.beginSceneDelta !== undefined) {
+        stagedDelta = kernel.beginSceneDelta();
+        this.publication.begin(stagedDelta);
+      }
+      if (stagedDelta !== undefined) {
+        this.pendingMaterialParamUpdates.flushToWriter(stagedDelta);
+      } else {
+        this.pendingMaterialParamUpdates.flushDirect(this.assets);
+      }
+    }
+
+    return { delta: stagedDelta, shadowChanged: stagedShadow };
+  }
+
   /** Deferred scene changes are safe only for a view without synchronous consumers.
    * An admission-only transport cannot advance a feature's visual history. */
   private scenePacketTarget(
@@ -2888,7 +2843,6 @@ export class KernelStandardSceneRenderer {
       input.skinnedObjectCount ?? 0,
       input.fallbackDraws,
     );
-    const kernel = this.kernel;
     const target = this.scenePacketTarget(input, agg.fallbackDraws.length);
     if (!target) {
       return this.renderPreparedFrame(
@@ -2903,22 +2857,6 @@ export class KernelStandardSceneRenderer {
     const height = Math.max(1, input.height | 0);
     const lighting = this.stageViewLighting(input, width, height);
     if (!lighting.ok) return lighting;
-    let stagedDelta = this.stagedPartitionDelta;
-    const stagedShadow = this.stagedPartitionShadowChanged;
-    this.stagedPartitionDelta = undefined;
-    this.stagedPartitionShadowChanged = false;
-    if (this.pendingMaterialParamUpdates.size > 0) {
-      if (stagedDelta === undefined && kernel.beginSceneDelta !== undefined) {
-        stagedDelta = kernel.beginSceneDelta();
-        this.publication.begin(stagedDelta);
-      }
-      if (stagedDelta !== undefined) {
-        this.pendingMaterialParamUpdates.flushToWriter(stagedDelta);
-      } else {
-        this.pendingMaterialParamUpdates.flushDirect(this.assets);
-      }
-    }
-
     const admitted = this.recordStandardFrame(
       {
         input,
@@ -2929,7 +2867,7 @@ export class KernelStandardSceneRenderer {
         fallbackDraws: agg.fallbackDraws,
         forceWitnessRgba8: false,
       },
-      { kind: 'packet', culls: [], target, delta: stagedDelta, shadowChanged: stagedShadow },
+      { kind: 'packet', culls: [], target, ...this.takeStagedScene() },
     );
     if (!admitted.ok) return admitted;
     const receipt = buildAsyncExternalReceipt(admitted.value.frameId, this.publication.revision);
@@ -2963,22 +2901,44 @@ export class KernelStandardSceneRenderer {
       );
     }
     this.syncClipCapsState(input.camera);
-    const lightsCommit = this.commitPartitionedDelta(
-      (writer) => {
-        if (this.pendingMaterialRebinds.size === 0) return;
-        for (const source of this.sceneSources.values()) {
-          source.rebindMaterials(this.pendingMaterialRebinds, writer);
-        }
-        this.pendingMaterialRebinds.clear();
-      },
-      {
-        elapsedSeconds: input.elapsedSeconds,
-        deltaSeconds: input.deltaSeconds,
-        lights: input.lights,
-      },
-    );
-    if (!lightsCommit.ok) return lightsCommit;
     const normalizedInput = input.lights === undefined ? { ...input, lights: [] } : input;
+    const display =
+      allowQueue &&
+      supportsRecording(this.kernel, 'enqueueFrame') &&
+      input.outputTextureId === undefined &&
+      !requiresSynchronousReadback(normalizedInput)
+        ? this.kernel
+        : undefined;
+    const bundle =
+      this.supportsScene4Bgl &&
+      display?.supportsQueuedSceneDelta === true &&
+      input.occlusionCulling !== true &&
+      input.occlusionCandidates !== true &&
+      !hasActiveGpuDrivenCpuPrep(
+        normalizedInput,
+        this.visibilityBuffer.hasRetainedState(),
+        this.clusterLod.hadQueueOverrides,
+        this.virtualShadowMap.hasRetainedState(),
+      );
+    // Only append to this view's staged partition. An authored light table can
+    // differ from the culled table; acknowledge it before deriving the next one.
+    const staged =
+      bundle && !this.publication.hasStagedLights ? this.stagedPartitionDelta : undefined;
+    if (staged) {
+      this.rebindSceneMaterials(staged);
+      if (input.lights !== undefined) this.publication.lights(staged, input.lights);
+    } else {
+      const lightsCommit = this.commitPartitionedDelta(
+        (writer) => this.rebindSceneMaterials(writer),
+        {
+          elapsedSeconds: input.elapsedSeconds,
+          deltaSeconds: input.deltaSeconds,
+          lights: input.lights,
+          deferCommit: bundle,
+        },
+      );
+      if (!lightsCommit.ok) return lightsCommit;
+    }
     const agg = this.aggregateSceneSourceState(
       normalizedInput.hasTransparent === true,
       normalizedInput.skinnedObjectCount ?? 0,
@@ -2990,8 +2950,17 @@ export class KernelStandardSceneRenderer {
       agg.skinnedCount,
       agg.fallbackDraws,
       false,
-      allowQueue,
+      display,
+      bundle,
     );
+  }
+
+  private rebindSceneMaterials(writer: SceneDeltaWriter): void {
+    if (this.pendingMaterialRebinds.size === 0) return;
+    for (const source of this.sceneSources.values()) {
+      source.rebindMaterials(this.pendingMaterialRebinds, writer);
+    }
+    this.pendingMaterialRebinds.clear();
   }
 
   private flushPendingMipGens(
@@ -3248,7 +3217,7 @@ export class KernelStandardSceneRenderer {
       else f?.onFrameDiscarded?.();
     }
   }
-  private discardPreparedFrame(packet?: ScenePacket): void {
+  private discardPreparedFrame(packet?: StagedScene): void {
     if (packet?.delta) this.publication.reject(packet.delta, packet.shadowChanged);
     this.historyPool.discardPendingFrame();
     this.passes.discardSubmittedElapsedTime();
@@ -3400,7 +3369,8 @@ export class KernelStandardSceneRenderer {
     skinnedObjectCount: number,
     fallbackDraws: readonly KernelUniformFallbackDraw[],
     forceWitnessRgba8: boolean,
-    allowQueue: boolean,
+    display: RecordingTarget<'enqueueFrame'> | undefined,
+    bundle: boolean,
   ): Result<FrameSubmitReceipt | PendingFrameSubmission, KernelError>;
   private renderPreparedFrame(
     input: Omit<KernelStandardFrameInput, 'objects'>,
@@ -3408,20 +3378,23 @@ export class KernelStandardSceneRenderer {
     skinnedObjectCount: number,
     fallbackDraws: readonly KernelUniformFallbackDraw[],
     forceWitnessRgba8 = false,
-    allowQueue = false,
+    display?: RecordingTarget<'enqueueFrame'>,
+    bundle = false,
   ): Result<FrameSubmitReceipt | PendingFrameSubmission, KernelError> {
     const width = Math.max(1, input.width | 0);
     const height = Math.max(1, input.height | 0);
     const lighting = this.stageViewLighting(input, width, height);
     if (!lighting.ok) return lighting;
-    const flushed = this.flushStagedSceneDelta();
-    if (!flushed.ok) return flushed;
-    const flushedMatParams = this.pendingMaterialParamUpdates.flushSync(
-      this.kernel,
-      this.publication,
-      this.assets,
-    );
-    if (!flushedMatParams.ok) return flushedMatParams;
+    if (!bundle) {
+      const flushed = this.flushStagedSceneDelta();
+      if (!flushed.ok) return flushed;
+      const flushedMatParams = this.pendingMaterialParamUpdates.flushSync(
+        this.kernel,
+        this.publication,
+        this.assets,
+      );
+      if (!flushedMatParams.ok) return flushedMatParams;
+    }
     this.clusterLod.syncQueues({
       opt: input.clusterLod,
       camera: input.camera,
@@ -3442,11 +3415,6 @@ export class KernelStandardSceneRenderer {
       hasTransparent = this.passes.transparentFallbackDraws.length > 0;
     }
 
-    const display =
-      allowQueue &&
-      supportsRecording(this.kernel, 'enqueueFrame') &&
-      input.outputTextureId === undefined &&
-      !requiresSynchronousReadback(input);
     return this.recordStandardFrame(
       {
         input,
@@ -3457,7 +3425,9 @@ export class KernelStandardSceneRenderer {
         fallbackDraws,
         forceWitnessRgba8,
       },
-      display ? { kind: 'display', culls: [], target: this.kernel } : 'immediate',
+      display
+        ? { kind: 'display', culls: [], target: display, ...this.takeStagedScene() }
+        : 'immediate',
     );
   }
 
@@ -3483,8 +3453,7 @@ export class KernelStandardSceneRenderer {
       fallbackDraws,
       forceWitnessRgba8,
     } = view;
-    const scenePacket =
-      transport !== 'immediate' && transport.kind === 'packet' ? transport : undefined;
+    const scenePacket = transport !== 'immediate' ? transport : undefined;
     const hadShadowAtlasBeforeFrame = this.passes.snapshotPrevShadowStateForPlanar(
       input.planarCaptures,
     );
@@ -3571,13 +3540,27 @@ export class KernelStandardSceneRenderer {
       this.passes.discardSubmittedElapsedTime();
       return ok({ frameId: submitted.value, mergedPassCount: graphMerged });
     }
-    const queued = transport.target.enqueueFrame(rec, transport.culls);
-    if (!queued.ok) return this.finishPreparedFrame(queued, graphMerged);
+    const queued = transport.delta
+      ? transport.target.enqueueFrame(rec, transport.culls, transport.delta)
+      : transport.target.enqueueFrame(rec, transport.culls);
+    if (!queued.ok) {
+      this.discardPreparedFrame(transport);
+      return queued;
+    }
     const submission = queued.value;
     return ok(
       pendingFrameSubmission((wait) => {
         const receipt = submission.finish(wait);
-        return receipt && this.finishPreparedFrame(receipt, graphMerged);
+        if (!receipt) return undefined;
+        if (transport.delta) {
+          if (!receipt.ok && receipt.error instanceof RejectedSceneDelta) {
+            this.publication.reject(transport.delta, transport.shadowChanged);
+          } else {
+            // Scene publication precedes plan/execute; failed draws still consume the revision.
+            this.publication.accept(transport.delta, transport.shadowChanged);
+          }
+        }
+        return this.finishPreparedFrame(receipt, graphMerged);
       }),
     );
   }

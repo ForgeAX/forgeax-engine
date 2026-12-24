@@ -3,6 +3,8 @@ import {
   linkForwardPass,
   mobileForwardBrdf,
   type SceneShaderSource,
+  UNIFORM_NO_CLIP,
+  UNIFORM_PRIMARY_ONLY,
   UNIFORM_SCENE_COLOR_ONLY,
   uniformUsesScreenMasks,
 } from './forward-pass-variant.js';
@@ -2332,6 +2334,12 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
     fsSetup,
   );
   const body = PIPELINE_WGSL_ASSETS['core/passes/ext-opaque-fog-expr']
+    .replaceAll(
+      '__FX_CLIP_PLANES__',
+      (featureFlags & UNIFORM_NO_CLIP) === 0
+        ? PIPELINE_WGSL_ASSETS['core/passes/uniform-clip-planes']
+        : '',
+    )
     .replaceAll('__FX_UNIFORM_DFG__', s.dfg)
     .replaceAll('__FX_UNIFORM_DFG_SETUP__', s.dfgSetup)
     .replaceAll('__FX_ALPHA_HASH__', s.alphaHash)
@@ -2401,6 +2409,7 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
       kernelUniformDirectLighting({
         solar,
         locals,
+        extraDirectionals: (featureFlags & UNIFORM_PRIMARY_ONLY) === 0,
         contact: screenMasks,
         ltc: opt.ltcEval,
         brdf: s.directBrdf,

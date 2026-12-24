@@ -1072,6 +1072,10 @@ export class KernelScenePublication {
     this.lightLength = this.clusterLength = 0;
   }
 
+  get hasStagedLights(): boolean {
+    return this.lightLength > 0;
+  }
+
   lights(writer: SceneDeltaWriter, lights: readonly SceneLight[]): void {
     this.lightOffset = writer.byteLength;
     this.lightLength = writer.setChangedLights(lights, this.previousLights)?.byteLength ?? 0;

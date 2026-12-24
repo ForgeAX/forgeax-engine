@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0xdf21935e1a283569
+// ABI_HASH: 0x31bb05006a874002
 
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
@@ -9,7 +9,7 @@ use crate::abi_types::{clear_last_error, set_last_error, ForgeaxByteSlice, Forge
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub const FORGEAX_NATIVE_ABI_VERSION: u32 = 2;
-pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0xdf21935e1a283569;
+pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0x31bb05006a874002;
 
 pub const HANDLE_TAG_KERNEL: u8 = 1;
 pub const HANDLE_TAG_UIDOC: u8 = 2;
@@ -862,10 +862,10 @@ pub unsafe extern "C" fn forgeax_kernel_submit_frame_sync_json(kernel: u64, cmd_
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn forgeax_kernel_enqueue_frame(kernel: u64, frame_id: u64, width: u32, height: u32, culls_bytes: ForgeaxByteSlice, cmd_bytes: ForgeaxByteSlice, uniform_bytes: ForgeaxByteSlice) -> i32 {
+pub unsafe extern "C" fn forgeax_kernel_enqueue_frame(kernel: u64, frame_id: u64, width: u32, height: u32, culls_bytes: ForgeaxByteSlice, cmd_bytes: ForgeaxByteSlice, uniform_bytes: ForgeaxByteSlice, delta_bytes: ForgeaxByteSlice) -> i32 {
     clear_last_error();
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
-        abi_impl::kernel_enqueue_frame(kernel, frame_id, width, height, unsafe { culls_bytes.as_slice() }, unsafe { cmd_bytes.as_slice() }, unsafe { uniform_bytes.as_slice() })?;
+        abi_impl::kernel_enqueue_frame(kernel, frame_id, width, height, unsafe { culls_bytes.as_slice() }, unsafe { cmd_bytes.as_slice() }, unsafe { uniform_bytes.as_slice() }, unsafe { delta_bytes.as_slice() })?;
         Ok(())
     }));
     match result {

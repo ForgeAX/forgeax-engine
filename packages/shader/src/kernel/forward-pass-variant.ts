@@ -12,12 +12,16 @@ export function forwardCascadeMode(count: number | undefined): ForwardCascadeMod
 export const UNIFORM_NO_CSM = 16;
 export const UNIFORM_SINGLE_CSM = 32;
 export const UNIFORM_CSM_MASK = UNIFORM_NO_CSM | UNIFORM_SINGLE_CSM;
+// Program-only. A view can opt out only while the draw also has no material plane.
+export const UNIFORM_NO_CLIP = 64;
 export const UNIFORM_GATHER_CSM = 256;
 export const UNIFORM_PER_PIXEL_SUN = 512;
 // The plain opaque path omits the pair together. Either producer keeps the shared layout.
 export const UNIFORM_NO_SCREEN_MASKS = 1024;
 // Program-only bit. Scene color and direct output have identical bindings.
 export const UNIFORM_SCENE_COLOR_ONLY = 2048;
+// Only the primary-only family omits the extra directional loop. No layout or draw bits.
+export const UNIFORM_PRIMARY_ONLY = 4096;
 
 export function uniformUsesScreenMasks(flags: number): boolean {
   return (flags & UNIFORM_NO_SCREEN_MASKS) === 0;

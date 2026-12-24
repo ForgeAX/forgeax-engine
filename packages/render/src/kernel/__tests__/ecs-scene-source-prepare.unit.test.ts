@@ -29,7 +29,15 @@ function createHarness() {
     keys.add(input.key);
     return ok(1 as never);
   };
+  const requests: { mesh: string | number; materials: readonly (string | number)[] }[] = [];
   const source = {
+    prepareSurfacePipelines(
+      mesh: string | number,
+      primary: string | number,
+      extra: readonly (string | number)[] = [],
+    ) {
+      requests.push({ mesh, materials: [primary, ...extra] });
+    },
     namespace: 'prepare',
     hasMesh: (key: string | number) => keys.has(key),
     ensureMesh: ensure,
@@ -69,7 +77,7 @@ function createHarness() {
     const prepared = scene.prepareEntityResources(world, entity);
     return { prepared, created };
   };
-  return { world, scene, spawnDisabled, sync, prepare, assets };
+  return { world, scene, spawnDisabled, sync, prepare, assets, requests };
 }
 
 it('uploads a prepared Disabled entity before its first row and nothing after', () => {
@@ -88,6 +96,37 @@ it('uploads a prepared Disabled entity before its first row and nothing after', 
   world.removeComponent(member, Disabled).unwrap();
   expect(sync()).toEqual({ created: [], upserts: 1 });
   scene.dispose();
+});
+
+it('prepares the extra forward passes emitted by the same visible submesh', () => {
+  const { world, assets, scene, spawnDisabled, sync, requests } = createHarness();
+  try {
+    const member = spawnDisabled(false);
+    const base = Materials.unlit([1, 1, 1, 1]);
+    if (base.parent !== undefined || !base.passes?.[0]) throw new Error('expected a root pass');
+    const handle = assets
+      .create({
+        ...base,
+        passes: [base.passes[0], { ...base.passes[0], name: 'glow' }],
+      })
+      .unwrap();
+    world.removeComponent(member, Disabled).unwrap();
+    world
+      .addComponent(member, { component: Visibility, data: { state: VisibilityStateValue.hidden } })
+      .unwrap();
+    world.set(member, MeshRenderer, { materials: [handle], preparePipelines: true }).unwrap();
+    expect(sync().upserts).toBe(0);
+    expect(requests).toEqual([
+      {
+        mesh: Number(world.get(member, MeshFilter).unwrap().assetHandle),
+        materials: [Number(handle), `matpass:${Number(handle)}:1`],
+      },
+    ]);
+    world.removeComponent(member, Visibility).unwrap();
+    expect(sync().upserts).toBe(2);
+  } finally {
+    scene.dispose();
+  }
 });
 
 it('creates an unprepared entity resources at its first row', () => {
@@ -125,7 +164,7 @@ it.each([
   'initial',
   'changed',
 ])('prepares a hidden mesh on an explicit %s request without drawing it', (when) => {
-  const { world, scene, spawnDisabled, sync } = createHarness();
+  const { world, scene, spawnDisabled, sync, requests } = createHarness();
   try {
     const member = spawnDisabled();
     world.removeComponent(member, Disabled).unwrap();
@@ -137,7 +176,13 @@ it.each([
       .unwrap();
     if (when === 'changed') expect(sync()).toEqual({ created: [], upserts: 0 });
     world.set(member, MeshRenderer, { preparePipelines: true }).unwrap();
+    expect(requests).toHaveLength(0);
     const loading = sync();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.mesh).toBe(Number(world.get(member, MeshFilter).unwrap().assetHandle));
+    expect(requests[0]?.materials).toEqual(
+      Array.from(world.get(member, MeshRenderer).unwrap().materials, Number),
+    );
     expect(loading.upserts).toBe(0);
     expect(loading.created.length).toBeGreaterThanOrEqual(2);
     expect(sync()).toEqual({ created: [], upserts: 0 });
@@ -145,6 +190,7 @@ it.each([
     expect(sync()).toEqual({ created: [], upserts: 0 });
     world.removeComponent(member, Visibility).unwrap();
     expect(sync()).toEqual({ created: [], upserts: 1 });
+    expect(requests).toHaveLength(1);
   } finally {
     scene.dispose();
   }

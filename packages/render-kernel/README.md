@@ -208,8 +208,8 @@ out of this key when they leave the graph structure unchanged.
 
 `KernelScenePublication` owns the accepted scene revision, light and cluster
 tables, sort configuration and shadow invalidation. A rejected delta retains
-its bytes and shadow change for retry before later edits. A successful FIFO
-handoff advances the published scene. The external async API marks this
+its bytes and shadow change for retry before later edits. In the external async API, a successful FIFO
+handoff advances the published scene. This API marks the
 acknowledgement with `queued: true` and keeps its existing admission status.
 It has no executed draw counts. Use `flush()` to check deferred errors.
 Readbacks and consumers of submission history require a real receipt.
@@ -218,9 +218,14 @@ Readbacks and consumers of submission history require a real receipt.
 
 The Android V8 player opts into `queueDisplaySubmission` for single-view
 display draws. The render thread receives culls, commands and uniforms in
-one packet. Uniform forward rendering selects visible draws on the CPU before
-recording and submits the same packet with an empty GPU cull list. It does
-not defer scene updates. One outstanding receipt can overlap the next game update. The
+one packet. Uniform Forward selects draws on the CPU before recording and
+sends an empty GPU cull list. With a GPU scene and no synchronous consumers,
+the same packet can carry a scene delta. The render thread applies it before
+culling. The host retains the writer until the reply. Failed admission or
+a rejected delta keeps the change for retry. Later planning or drawing errors
+consume the accepted scene revision and discard visual history.
+
+One outstanding receipt can overlap the next game update. The
 next draw joins before reusing frame state. A timer polls the last receipt
 when no further draw arrives. Resizes, batched views, offscreen targets and
 synchronous readbacks use the immediate path.
@@ -267,9 +272,14 @@ For a single-view stream, each intermediate finish, queue submission and
 blocking poll is counted in HAL encoding, submission and GPU wait respectively.
 These are host-clock intervals. A wait can include earlier queued work and
 does not replace a GPU timestamp. Android GLES keeps the one-operation limit
-on cold, compiling, post-trim and batched frames. Warm render passes use a
-four-operation threshold. Transfer, mip-generation and compute thresholds
-and the blocking drain at each boundary are unchanged.
+on cold, compiling, post-trim and batched frames. Warm queued display frames group up to
+eight render operations before a blocking drain. Only pending Vello work
+reserves space at frame start. When the last pass targets an acquired
+surface and no scene acceleration work remains, the regular final submit
+also carries that pass and any in-place overlay. The queue keeps its
+in-flight limit and owns presentation. Other warm GLES frames, including
+capture, pass timing and readback, keep the four-operation threshold.
+Transfer, mip-generation and compute thresholds are unchanged.
 
 ## SDK & Native Binary Distribution Contract
 

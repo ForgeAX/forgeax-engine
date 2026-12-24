@@ -19,7 +19,7 @@ import {
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
 } from '../desktop/index.js';
-import { kernelErr, ok } from '../errors.js';
+import { err, kernelErr, ok, RejectedSceneDelta } from '../errors.js';
 import { KernelTransformSlab, SceneDeltaWriter } from '../index.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import { KernelScenePublication, OP_SET_CLUSTER_DATA } from '../scene-delta.js';
@@ -30,6 +30,19 @@ function makeCamera() {
     position: [0, 1, 3] as const,
   };
 }
+
+it('reads the accepted sort key after the receiver grows Wasm memory', () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const writer = new SceneDeltaWriter();
+  const storage = () => new Uint8Array(memory.buffer, 64);
+  writer.bindExternal(storage(), storage);
+  const publication = new KernelScenePublication();
+  publication.begin(writer, 0, 0, 37);
+  writer.finish();
+  memory.grow(1);
+  publication.accept(writer);
+  expect(publication.hasSortConfigChange(37)).toBe(false);
+});
 
 it('keeps shadow invalidation with its rejected delta until acceptance', () => {
   const publication = new KernelScenePublication();
@@ -223,6 +236,74 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         checkTable(0);
         renderer.submitIncrementalFrameAsync({ ...view, lights: [] }).unwrap();
         expect(submit.mock.calls.at(-1)?.[1]?.delta).toBeUndefined();
+      } finally {
+        session.dispose();
+      }
+    });
+
+    it.each([
+      'enqueue',
+      'scene',
+      'plan',
+    ] as const)('joins scene and display without replaying accepted bytes after a %s failure', (failure) => {
+      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
+      const { renderer, kernel } = session;
+      const source = renderer.createSceneSource('three-direct').unwrap();
+      const commit = kernel.commitSceneDelta.bind(kernel);
+      const sync = vi.spyOn(kernel, 'commitSceneDelta');
+      const revisions: number[] = [];
+      const enqueue = vi.fn((_rec: unknown, _culls: unknown, delta?: SceneDeltaWriter) => {
+        if (!delta) throw new Error('missing staged scene');
+        const bytes = delta.finish();
+        revisions.push(new DataView(bytes.buffer, bytes.byteOffset).getUint32(12, true));
+        if (failure === 'enqueue')
+          return kernelErr('kernel-backend-runtime-error', 'enqueue', 'accepted', 'full');
+        return ok({
+          finish(wait: boolean) {
+            if (!wait) return undefined;
+            if (failure === 'scene')
+              return err(
+                new RejectedSceneDelta({
+                  code: 'kernel-delta-malformed',
+                  owner: 'commit',
+                  expected: 'valid',
+                  hint: 'rejected',
+                }),
+              );
+            commit(delta).unwrap();
+            return kernelErr('kernel-backend-runtime-error', 'plan', 'valid', 'failed');
+          },
+        });
+      });
+      Object.defineProperties(kernel, {
+        enqueueFrame: { value: enqueue, configurable: true },
+        supportsQueuedSceneDelta: { value: true, configurable: true },
+      });
+      try {
+        // A changed sort key alone still needs to advance the revision.
+        source
+          .commitSceneDelta(() => {}, {
+            sortConfigBits: 1,
+            deferCommit: true,
+            meta: { hasTransparent: false, shadowCastersChanged: true },
+          })
+          .unwrap();
+        const input = { width: 16, height: 16, camera: makeCamera(), lights: [] };
+        const res = renderer.renderCompositeFrame(input, true);
+        expect(sync).not.toHaveBeenCalled();
+        if (failure === 'enqueue') expect(res.ok).toBe(false);
+        else {
+          const pending = res.unwrap();
+          if (!('finish' in pending)) throw new Error('expected display reply');
+          expect(pending.finish(false)).toBeUndefined();
+          expect(sync).not.toHaveBeenCalled();
+          expect(pending.finish(true)?.ok).toBe(false);
+          expect(pending.finish(true)?.ok).toBe(false);
+        }
+        expect(revisions).toEqual([1]);
+        const next = renderer.renderCompositeFrame(input).unwrap();
+        expect(next.sceneRevision).toBe(1);
+        expect(sync).toHaveBeenCalledTimes(failure === 'plan' ? 0 : 1);
       } finally {
         session.dispose();
       }

@@ -5,8 +5,10 @@ import {
   FORWARD_PRIMARY_ONLY,
   UNIFORM_CSM_MASK,
   UNIFORM_GATHER_CSM,
+  UNIFORM_NO_CLIP,
   UNIFORM_NO_SCREEN_MASKS,
   UNIFORM_PER_PIXEL_SUN,
+  UNIFORM_PRIMARY_ONLY,
   UNIFORM_SCENE_COLOR_ONLY,
 } from './forward-pass-variant.js';
 import {
@@ -1073,6 +1075,7 @@ export function kernelUniformDirectLighting(options: {
   readonly ltc: string;
   readonly contact: boolean;
   readonly locals: boolean;
+  readonly extraDirectionals: boolean;
 }): string {
   const directional = PIPELINE_WGSL_ASSETS['core/passes/uniform-directional']
     .replaceAll('__FX_TPL_0__', options.contact ? '        atten = atten * fb_contact_vis;' : '')
@@ -1083,7 +1086,11 @@ export function kernelUniformDirectLighting(options: {
         .replaceAll('__FX_TPL_0__', options.ltc)
         .replaceAll('__FX_TPL_1__', options.brdf)
     : '';
+  const extra = options.extraDirectionals
+    ? PIPELINE_WGSL_ASSETS['core/passes/uniform-extra-directionals']
+    : '';
   return PIPELINE_WGSL_ASSETS['core/passes/uniform-direct']
+    .replaceAll('__FX_EXTRA_DIRECTIONALS__', extra)
     .replaceAll('__FX_TPL_0__', options.locals ? 'u_scene.cluster_grid.x > 0u' : 'false')
     .replaceAll('__FX_TPL_1__', directional)
     .replaceAll('__FX_TPL_2__', local);
@@ -1105,6 +1112,8 @@ export const UNIFORM_PBR_PROGRAM_MASK =
   UNIFORM_GATHER_CSM |
   UNIFORM_PER_PIXEL_SUN |
   UNIFORM_NO_SCREEN_MASKS |
+  UNIFORM_PRIMARY_ONLY |
+  UNIFORM_NO_CLIP |
   UNIFORM_SCENE_COLOR_ONLY;
 export const UNIFORM_OIT_PROGRAM_MASK =
   UNIFORM_PBR_FLAGS_OIT_ALL | UNIFORM_GATHER_CSM | UNIFORM_PER_PIXEL_SUN;

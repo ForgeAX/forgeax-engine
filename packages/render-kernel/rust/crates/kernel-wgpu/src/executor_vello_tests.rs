@@ -102,7 +102,11 @@ fn vello_chunk_budget_tracks_pending_ui_across_frames() {
     let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
         return;
     };
-    for (passes, expected) in [(95, 1), (96, 1), (127, 1), (128, 2)] {
+    let limit =
+        executor_dispatch::encoder_op_limit(false, exec.backend_name.eq_ignore_ascii_case("metal"));
+    // A queued Vello scene accounts for 32 encoder operations, even when clearing.
+    let with_ui = limit - 32;
+    for (passes, expected) in [(with_ui - 1, 1), (with_ui, 1), (limit - 1, 1), (limit, 2)] {
         assert_eq!(command_buffers(&mut exec, passes), expected, "{passes} passes");
     }
 
@@ -127,9 +131,9 @@ fn vello_chunk_budget_tracks_pending_ui_across_frames() {
         });
     };
     queue(&mut exec, scene, resources);
-    assert_eq!(command_buffers(&mut exec, 96), 2);
+    assert_eq!(command_buffers(&mut exec, with_ui), 2);
     let (mut scene, resources) = recycled.try_recv().unwrap();
-    assert_eq!(command_buffers(&mut exec, 96), 1);
+    assert_eq!(command_buffers(&mut exec, with_ui), 1);
     assert_eq!(exec.vello_ui_raster_count(), 1);
     let pixels = readback_rgba8_tex(&exec, &exec.dynamic_textures[&tex_id].texture, 16, 16);
     assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
@@ -137,7 +141,7 @@ fn vello_chunk_budget_tracks_pending_ui_across_frames() {
     // A queued scene with no shapes still clears the previous contents.
     scene.reset();
     queue(&mut exec, scene, resources);
-    assert_eq!(command_buffers(&mut exec, 96), 2);
+    assert_eq!(command_buffers(&mut exec, with_ui), 2);
     assert_eq!(exec.vello_ui_raster_count(), 2);
     let pixels = readback_rgba8_tex(&exec, &exec.dynamic_textures[&tex_id].texture, 16, 16);
     assert!(pixels.iter().all(|&byte| byte == 0));

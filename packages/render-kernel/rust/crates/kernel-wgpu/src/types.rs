@@ -7,6 +7,7 @@ pub enum NativeKernelError {
     AdapterUnavailable,
     DeviceCreation(String),
     CoreError(String),
+    SceneDeltaRejected(&'static str),
     MalformedPhysicalStream(String),
     ResourceNotFound(String),
     ReadbackFailed(String),
@@ -19,6 +20,7 @@ impl std::fmt::Display for NativeKernelError {
         match self {
             Self::AdapterUnavailable => write!(f, "no native wgpu adapter available"),
             Self::DeviceCreation(msg) => write!(f, "wgpu device creation failed: {msg}"),
+            Self::SceneDeltaRejected(code) => write!(f, "scene delta rejected: {code}"),
             Self::CoreError(msg) => write!(f, "render kernel core error: {msg}"),
             Self::MalformedPhysicalStream(msg) => write!(f, "malformed physical stream: {msg}"),
             Self::ResourceNotFound(msg) => write!(f, "resource not found: {msg}"),

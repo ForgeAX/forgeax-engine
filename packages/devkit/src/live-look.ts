@@ -264,6 +264,26 @@ function viewName(
 export const LOOK_STARTUP_WAIT_MS = 120_000;
 
 /**
+ * Minimum first-frame / startup-overlay wait granted once a live reload has
+ * reached `ready`, so a slow reload near the end of the caller's readiness
+ * budget does not starve first-frame presentation.
+ */
+export const LOOK_FIRST_FRAME_FLOOR_MS = 25_000;
+
+/**
+ * Compute the startup-overlay / first-frame wait budget for `dev look`.
+ * When the caller's overall readiness budget is at least `LOOK_FIRST_FRAME_FLOOR_MS`,
+ * guarantee at least `LOOK_FIRST_FRAME_FLOOR_MS` once the runtime is admitted;
+ * shorter explicit budgets (such as test timeouts or `0`) remain strictly respected.
+ */
+export function resolveLookStartupWaitMs(remainingMs: number, overallBudgetMs: number): number {
+  const remaining = Math.max(0, remainingMs);
+  return overallBudgetMs >= LOOK_FIRST_FRAME_FLOOR_MS
+    ? Math.max(remaining, LOOK_FIRST_FRAME_FLOOR_MS)
+    : remaining;
+}
+
+/**
  * A fresh revision shows its startup overlay until the game's first presentation,
  * which a loaded or software-GPU machine can take minutes to reach. The look is
  * of the game, so wait for the generated host to remove it, on a budget of its

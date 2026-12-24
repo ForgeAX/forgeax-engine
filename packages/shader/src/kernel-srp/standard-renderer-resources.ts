@@ -4,7 +4,6 @@ import {
   BLOOM_DOWNSAMPLE_4_WGSL,
   createNeutralStandardOutputCandidateBytes,
   POST_SCENE_COLOR_HALF_WGSL,
-  STANDARD_OUTPUT_V2_WGSL,
   type StandardOutputV2EntryPoint,
 } from '../embedded-wgsl.js';
 import { buildDecalGBufferWgsl } from '../kernel/core-pipeline-wgsl.js';
@@ -24,6 +23,7 @@ import {
   usesMobileBrdf,
 } from '../kernel/standard-material-slots.js';
 import { LTC_TABLE_HEIGHT, LTC_TABLE_WIDTH, LTC_TABLES } from '../ltc/tables.js';
+import { standardOutputGradeMode, standardOutputProgramWgsl } from '../standard-output-source.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 import {
   buildBloomDownsampleComputeShader,
@@ -2839,22 +2839,31 @@ function standardPrograms(
   const getStandardOutputV2Shader = (
     entryPoint: StandardOutputV2EntryPoint,
     format: GPUTextureFormat,
+    packedToneMode?: number,
   ): ShaderProgramId => {
-    const key = `${entryPoint}:${format}`;
+    const mode = standardOutputGradeMode(entryPoint, packedToneMode);
+    const suffix = mode === undefined ? '' : `.tone${mode}`;
+    const key = `${entryPoint}:${format}${suffix}`;
     const existing = v2Cache.get(key);
     if (existing !== undefined) return existing;
     const res = assets.registerShaderProgram({
-      code: STANDARD_OUTPUT_V2_WGSL,
+      code: standardOutputProgramWgsl(mode),
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: entryPoint,
       layoutFamilyId: 0,
       colorFormats: [format],
-      label: `standard.output-v2.${entryPoint}.${format}`,
+      label: `standard.output-v2.${entryPoint}.${format}${suffix}`,
     });
-    const id = res.ok ? res.value : (0 as ShaderProgramId);
-    v2Cache.set(key, id);
-    if (id !== 0) allocatedShaders.push(id);
-    return id;
+    if (!res.ok || res.value === 0) {
+      // Retain the entry's bindings and let the same pass select its curve at runtime.
+      const fallback =
+        mode === undefined ? (0 as ShaderProgramId) : getStandardOutputV2Shader(entryPoint, format);
+      v2Cache.set(key, fallback);
+      return fallback;
+    }
+    v2Cache.set(key, res.value);
+    allocatedShaders.push(res.value);
+    return res.value;
   };
   const bloomComputeCache = new Map<number, ShaderProgramId>();
   const getBloomDownsampleComputeShader = (quality: number | undefined): ShaderProgramId => {

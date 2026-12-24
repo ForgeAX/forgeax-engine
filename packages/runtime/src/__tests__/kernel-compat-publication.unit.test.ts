@@ -2,9 +2,17 @@
 // Render Worker bridge (`packages/app/src/__tests__/worker-kernel-cutover.unit.test.ts`).
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { copyAssetData } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import { createWorldReplicaSource } from '@forgeax/engine-ecs/replica';
-import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import {
+  copyMeshAttribute,
+  createBoxGeometry,
+  createMeshBuilder,
+  createPrimitiveMesh,
+  interleavedMesh,
+  packMeshTangentFrame32,
+} from '@forgeax/engine-geometry';
 import {
   Materials,
   MeshFilter,
@@ -17,7 +25,12 @@ import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { KernelCompatPublicationReceiver } from '../kernel-compat-publication';
 import { encodeRenderPublication, RENDER_WORLD_COMPONENTS } from '../publication/index';
-import type { RenderPublication } from '../publication/record';
+import { createReceivedAssetTable } from '../publication/received-asset-table';
+import {
+  packedRowsEligible,
+  type RenderPublication,
+  trimToPackedRows,
+} from '../publication/record';
 
 function basePacket(overrides: Partial<RenderPublication>): RenderPublication {
   return {
@@ -307,4 +320,42 @@ describe('KernelCompatPublicationReceiver', () => {
     expect(calls).toEqual(['install', 'reconcile', 'reconcile', 'dispose']);
     source.assets.dispose();
   });
+});
+
+it('admits transferred packed rows with secondary UVs and colors without duplicating channels', () => {
+  const box = createBoxGeometry(1, 1, 1).unwrap();
+  const uv1 = new Float32Array((box.attributes.position.length / 3) * 2).fill(0.25);
+  const color = new Float32Array((box.attributes.position.length / 3) * 4).fill(0.75);
+  const full = createMeshBuilder({ ...box, attributes: { ...box.attributes, uv1, color } })
+    .build()
+    .unwrap();
+  for (const mesh of [full, interleavedMesh(full), packMeshTangentFrame32(full).unwrap()]) {
+    expect(packedRowsEligible(mesh)).toBe(true);
+    const trimmed = trimToPackedRows(mesh, copyAssetData);
+    const received = structuredClone(trimmed, {
+      transfer: [trimmed.vertices.buffer as ArrayBuffer],
+    });
+    expect(mesh.vertices.byteLength).toBeGreaterThan(0);
+    const table = createReceivedAssetTable({
+      assets: new AssetRegistry(),
+      targetSource: () => undefined,
+      preparedMesh: () => received,
+    });
+    try {
+      table.accept(basePacket({ preparedAssets: [{ handle: 31, revision: 7 }] })).unwrap();
+      expect(table.refused()).toEqual([]);
+      expect(table.handles.has(31)).toBe(true);
+      const local = table.mesh(31);
+      if (!local) throw new Error('Expected a resident mesh');
+      expect(local.attributes.tangentFrame?.constructor).toBe(
+        mesh.attributes.tangentFrame?.constructor,
+      );
+      expect(local.attributes.uv1?.byteLength).toBe(0);
+      expect(local.attributes.color?.byteLength).toBe(0);
+      expect(copyMeshAttribute(local, 'uv1')).toEqual(uv1);
+      expect(copyMeshAttribute(local, 'color')).toEqual(color);
+    } finally {
+      table.dispose();
+    }
+  }
 });

@@ -15,6 +15,7 @@ export { decodeMeshBinary, normalizeMeshPayload } from './assets/mesh-binary';
 export { meshAssetContribution, meshAssetDecoder } from './assets/mesh-decoder';
 export * from './assets/primitive-mesh';
 export { MeshBinAssetError, type UnpackedMeshBin, unpackMeshBin } from './assets/unpack-mesh-bin';
+export { GeometryBatcher } from './batcher';
 export {
   createBoxGeometry,
   meshFromInterleaved,
@@ -61,6 +62,7 @@ export { distanceFieldTexel } from './distance-field-bricks';
 export { createEdgesGeometry, createWireframeGeometry } from './edges';
 export { createExtrusionGeometry, type ExtrusionOptions } from './extrusion';
 export { type BakeFleshOptions, bakeFlesh, fleshAssetContribution } from './flesh';
+export { InstanceBatcher } from './instance-batcher';
 export { isFiniteAabb, withMeshAabb } from './mesh-aabb.js';
 export * from './mesh-builder';
 export * from './mesh-card-artifact';
@@ -77,7 +79,10 @@ export {
   type DisplaceGeometryOptions,
   type DisplaceVertexFn,
   displaceGeometry,
+  type GeometryTransformTRS,
   mergeGeometries,
+  type OrientGeometryBetweenOptions,
+  orientGeometryBetween,
   type RecomputeNormalsOptions,
   recomputeNormals,
   remapBoxFaceUvs,
@@ -99,6 +104,11 @@ export {
   skinWeightDenominator,
 } from './mesh-storage';
 export { packMeshTangentFrame32 } from './pack-tangent-frame32';
+export {
+  createParametricGridGeometry,
+  type ParametricGridOptions,
+  type ParametricGridSample,
+} from './parametric-grid';
 export { createPlaneGeometry } from './plane';
 export * from './polyhedron';
 export * from './procedural';

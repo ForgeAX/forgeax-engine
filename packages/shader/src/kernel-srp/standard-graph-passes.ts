@@ -915,7 +915,8 @@ function fallbackMaterialTextureSlots(
   draw: KernelUniformFallbackDraw,
   oit: boolean,
 ): number {
-  const shared = oit || draw.customSurface !== undefined || frame.getUniformPbrShader === undefined;
+  const shared =
+    oit || (draw.customSurface === undefined && frame.getUniformPbrShader === undefined);
   return shared
     ? STANDARD_MATERIAL_CORE_TIER0_MASK
     : (draw.standardLayout?.boundTextureMask ??

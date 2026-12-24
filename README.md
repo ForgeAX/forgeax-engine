@@ -87,14 +87,16 @@ ForgeAX focuses on 3D games. Agents write game-specific behavior in the project.
 <a id="get-started"></a>
 ## Get started
 
-With Node.js and pnpm available, install Engine from the development channel, create a project and start development.
+With Node.js and pnpm available, install the latest stable release of Engine, create a project and start development.
 
 ```bash
-npm install -g @forgeax/engine@next
+npm install -g @forgeax/engine
 forgeax project new my-game --template game-3d
 cd my-game
 forgeax dev start
 ```
+
+To try upcoming changes, install the development channel with `npm install -g @forgeax/engine@next`.
 
 For a visual workspace, run `forgeax project view --json` in the project and open the returned URL. Project creation installs the Agent guide and skills.
 

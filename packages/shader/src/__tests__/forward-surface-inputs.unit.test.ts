@@ -213,6 +213,42 @@ describe('Forward surface inputs', () => {
     expect(out[27]).toBeCloseTo(1.65);
     expect([out[11], out[14], out[34]]).toEqual([0, 2, 3]);
   });
+  it('specializes only proven intermediate opaque draws without changing their bindings', () => {
+    const frame = {} as KernelStandardPipelineFrame;
+    const direct = resolveUniformPbrFeatureFlags(frame, false);
+    const intermediate = { ...frame, uniformSceneColorOnly: true };
+    const scene = resolveUniformPbrFeatureFlags(intermediate, false);
+    expect(scene).not.toBe(direct);
+    expect(resolveUniformPbrFeatureFlags(intermediate, true)).toBe(direct);
+    for (const mode of ['standard', 'skinned', 'instanced'] as const) {
+      expect(getCachedUniformPbrBgl(mode, true, scene)).toBe(
+        getCachedUniformPbrBgl(mode, true, direct),
+      );
+      for (const defaultOpaque of [false, true]) {
+        const source = (featureFlags: number) =>
+          buildKernelUniformPbrWgsl({
+            ...opaque,
+            defaultOpaque,
+            skinned: mode === 'skinned',
+            instanced: mode === 'instanced',
+            featureFlags,
+            flatShading: false,
+          });
+        const linear = source(scene);
+        expect(linear).not.toMatch(
+          /kernel_encode_direct_output|fn mapTone|u_scene\.direct_output_params|fb_skip_tm/,
+        );
+        expect(linear).toContain('kernel_sanitize_hdr(hdr)');
+        expect(linear).toContain('fb_apply_fog(');
+        if (!defaultOpaque) {
+          expect(linear).toContain('kernel_sanitize_signed_hdr(hdr)');
+          expect(linear).toContain('is_premul');
+        }
+        expect(source(direct)).toContain('kernel_encode_direct_output_rgba(');
+      }
+    }
+  });
+
   it('omits only missing screen masks and restores the shared layout when either is produced', () => {
     const frame = {
       getUniformPbrShader: () => 1,

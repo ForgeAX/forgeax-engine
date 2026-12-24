@@ -3,7 +3,7 @@
 // Operates on canonical MeshAsset values (unpacked, interleaved, static-streams,
 // or packed tangentFrame) without mutating inputs, returning Result<MeshAsset, AssetError>.
 
-import { box3 } from '@forgeax/engine-math';
+import { box3, type EulerOrder, type Mat4, mat4, type Quat, quat } from '@forgeax/engine-math';
 import {
   type AssetError,
   err,
@@ -255,18 +255,179 @@ function copyAndReflectIndices(
   return indices;
 }
 
+/** Ergonomic translation / rotation / scale descriptor accepted by `transformGeometry`. */
+export interface GeometryTransformTRS {
+  readonly pos?: readonly [number, number, number];
+  readonly quat?: readonly [number, number, number, number];
+  /** Intrinsic Euler rotation in radians (mutually exclusive with `quat`). */
+  readonly euler?: readonly [number, number, number];
+  /** Intrinsic Euler rotation order when `euler` is provided (default `'XYZ'`). */
+  readonly eulerOrder?: EulerOrder;
+  /** Uniform scalar or per-axis `[sx, sy, sz]` scale (default `1`). */
+  readonly scale?: number | readonly [number, number, number];
+}
+
+/** Options for `orientGeometryBetween`. */
+export interface OrientGeometryBetweenOptions {
+  /**
+   * Scale applied to the two local axes perpendicular to `axis` (default `1`).
+   * Pass a single positive number for uniform cross-section scaling or `[scaleA, scaleB]`.
+   */
+  readonly radiusScale?: number | readonly [number, number];
+  /** Local mesh axis aligned along `to - from` (default `'y'`). */
+  readonly axis?: 'x' | 'y' | 'z';
+}
+
+const VALID_EULER_ORDERS: ReadonlySet<string> = new Set(['XYZ', 'XZY', 'YXZ', 'YZX', 'ZXY', 'ZYX']);
+
+const AXIS_UNIT_VECTORS: Readonly<Record<'x' | 'y' | 'z', readonly [number, number, number]>> = {
+  x: [1, 0, 0],
+  y: [0, 1, 0],
+  z: [0, 0, 1],
+};
+
+function isMatrixLike(value: unknown): value is Readonly<ArrayLike<number>> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'length' in value &&
+    typeof (value as ArrayLike<number>).length === 'number'
+  );
+}
+
+function validateFiniteTuple3(
+  value: readonly [number, number, number],
+  field: string,
+  operation: string,
+): Result<readonly [number, number, number], AssetError> {
+  if (
+    value.length !== 3 ||
+    !Number.isFinite(value[0]) ||
+    !Number.isFinite(value[1]) ||
+    !Number.isFinite(value[2])
+  ) {
+    return err(geometryError(field, 'must be 3 finite numbers [x, y, z]', { operation }));
+  }
+  return ok(value);
+}
+
+function parseTrsRotation(trs: GeometryTransformTRS): Result<Quat, AssetError> {
+  if (trs.quat !== undefined && trs.euler !== undefined) {
+    return err(
+      geometryError('transform', 'provide either quat or euler, not both', {
+        operation: 'transformGeometry',
+      }),
+    );
+  }
+  if (trs.quat !== undefined) {
+    const q = trs.quat;
+    if (
+      q.length !== 4 ||
+      !Number.isFinite(q[0]) ||
+      !Number.isFinite(q[1]) ||
+      !Number.isFinite(q[2]) ||
+      !Number.isFinite(q[3])
+    ) {
+      return err(
+        geometryError('quat', 'must be 4 finite numbers [x, y, z, w]', {
+          operation: 'transformGeometry',
+        }),
+      );
+    }
+    const lenSq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (lenSq < 1e-12) {
+      return err(
+        geometryError('quat', 'must have non-zero length', { operation: 'transformGeometry' }),
+      );
+    }
+    return ok(quat.normalize(quat.create(), q));
+  }
+  if (trs.euler !== undefined) {
+    const eulerRes = validateFiniteTuple3(trs.euler, 'euler', 'transformGeometry');
+    if (!eulerRes.ok) return eulerRes;
+    const order = trs.eulerOrder ?? 'XYZ';
+    if (!VALID_EULER_ORDERS.has(order)) {
+      return err(
+        geometryError('eulerOrder', `unknown Euler order '${String(order)}'`, {
+          operation: 'transformGeometry',
+        }),
+      );
+    }
+    return ok(quat.fromEuler(quat.create(), trs.euler[0], trs.euler[1], trs.euler[2], order));
+  }
+  return ok(quat.identity(quat.create()));
+}
+
+function parseTrsScale(
+  scale: GeometryTransformTRS['scale'],
+): Result<readonly [number, number, number], AssetError> {
+  if (scale === undefined) return ok([1, 1, 1]);
+  if (typeof scale === 'number') {
+    if (!Number.isFinite(scale) || Math.abs(scale) < 1e-12) {
+      return err(
+        geometryError('scale', 'must be finite and non-zero', { operation: 'transformGeometry' }),
+      );
+    }
+    return ok([scale, scale, scale]);
+  }
+  const tupleRes = validateFiniteTuple3(scale, 'scale', 'transformGeometry');
+  if (!tupleRes.ok) return tupleRes;
+  if (Math.abs(scale[0]) < 1e-12 || Math.abs(scale[1]) < 1e-12 || Math.abs(scale[2]) < 1e-12) {
+    return err(
+      geometryError('scale', 'all scale axes must be non-zero', { operation: 'transformGeometry' }),
+    );
+  }
+  return ok(scale);
+}
+
+export function composeTrsMatrix(trs: GeometryTransformTRS): Result<Mat4, AssetError> {
+  const posRes =
+    trs.pos !== undefined
+      ? validateFiniteTuple3(trs.pos, 'pos', 'transformGeometry')
+      : ok([0, 0, 0] as const);
+  if (!posRes.ok) return posRes;
+  const rotRes = parseTrsRotation(trs);
+  if (!rotRes.ok) return rotRes;
+  const scaleRes = parseTrsScale(trs.scale);
+  if (!scaleRes.ok) return scaleRes;
+  return ok(mat4.compose(mat4.create(), posRes.value, rotRes.value, scaleRes.value));
+}
+
+function resolveTransformInput(
+  matrixOrTrs: Readonly<ArrayLike<number>> | GeometryTransformTRS,
+): Result<InvertibleTransform, AssetError> {
+  if (isMatrixLike(matrixOrTrs)) {
+    return parseInvertibleMatrix(matrixOrTrs);
+  }
+  if (typeof matrixOrTrs !== 'object' || matrixOrTrs === null) {
+    return err(
+      geometryError(
+        'transform',
+        'expected a 16-entry column-major matrix or GeometryTransformTRS',
+        {
+          operation: 'transformGeometry',
+        },
+      ),
+    );
+  }
+  const composed = composeTrsMatrix(matrixOrTrs);
+  if (!composed.ok) return composed;
+  return parseInvertibleMatrix(composed.value);
+}
+
 /**
- * Return a new `MeshAsset` transformed by a column-major 4x4 matrix.
- * Transforms positions by `matrix`, normals by the inverse-transpose upper 3x3,
+ * Return a new `MeshAsset` transformed by either a column-major 4x4 matrix or an
+ * ergonomic `GeometryTransformTRS` (`{ pos, quat | euler, eulerOrder, scale }`).
+ * Transforms positions by the matrix, normals by the inverse-transpose upper 3x3,
  * tangents by the upper 3x3 (re-orthogonalized against the transformed normal),
  * flips triangle winding and tangent handedness on negative-determinant reflections,
  * and recomputes the local AABB. Never mutates `mesh`.
  */
 export function transformGeometry(
   mesh: MeshAsset,
-  matrix: Readonly<ArrayLike<number>>,
+  matrixOrTrs: Readonly<ArrayLike<number>> | GeometryTransformTRS,
 ): Result<MeshAsset, AssetError> {
-  const parsed = parseInvertibleMatrix(matrix);
+  const parsed = resolveTransformInput(matrixOrTrs);
   if (!parsed.ok) return parsed;
   const transform = parsed.value;
 
@@ -308,6 +469,100 @@ export function transformGeometry(
     materialSlots: mesh.materialSlots.map((slot) => ({ ...slot })),
     aabb: box3.fromPositions(box3.create(), position),
   });
+}
+
+function parseRadiusScale(
+  radiusScale: OrientGeometryBetweenOptions['radiusScale'],
+): Result<readonly [number, number], AssetError> {
+  if (radiusScale === undefined) return ok([1, 1]);
+  if (typeof radiusScale === 'number') {
+    if (!Number.isFinite(radiusScale) || radiusScale <= 0) {
+      return err(
+        geometryError('radiusScale', 'must be a finite positive number', {
+          operation: 'orientGeometryBetween',
+        }),
+      );
+    }
+    return ok([radiusScale, radiusScale]);
+  }
+  if (
+    radiusScale.length !== 2 ||
+    !Number.isFinite(radiusScale[0]) ||
+    radiusScale[0] <= 0 ||
+    !Number.isFinite(radiusScale[1]) ||
+    radiusScale[1] <= 0
+  ) {
+    return err(
+      geometryError('radiusScale', 'must be two finite positive numbers [scaleA, scaleB]', {
+        operation: 'orientGeometryBetween',
+      }),
+    );
+  }
+  return ok(radiusScale);
+}
+
+/**
+ * Orient, stretch, and position a unit-length origin-centered `MeshAsset`
+ * (such as `createCylinderGeometry(1, 1, 1)` or `createBoxGeometry(1, 1, 1)`)
+ * so its local `+axis` (default `'+y'`) spans from `from` to `to`.
+ * Positions the mesh at `(from + to) / 2`, scales `axis` by `|to - from|`,
+ * and scales the two perpendicular axes by `radiusScale` (default `1`).
+ * Handles anti-parallel vectors cleanly and never mutates `mesh`.
+ */
+export function orientGeometryBetween(
+  mesh: MeshAsset,
+  from: readonly [number, number, number],
+  to: readonly [number, number, number],
+  options: OrientGeometryBetweenOptions = {},
+): Result<MeshAsset, AssetError> {
+  const matrix = composeBetweenMatrix(from, to, options);
+  if (!matrix.ok) return matrix;
+  return transformGeometry(mesh, matrix.value);
+}
+
+export function composeBetweenMatrix(
+  from: readonly [number, number, number],
+  to: readonly [number, number, number],
+  options: OrientGeometryBetweenOptions = {},
+): Result<Mat4, AssetError> {
+  const fromRes = validateFiniteTuple3(from, 'from', 'orientGeometryBetween');
+  if (!fromRes.ok) return fromRes;
+  const toRes = validateFiniteTuple3(to, 'to', 'orientGeometryBetween');
+  if (!toRes.ok) return toRes;
+
+  const axis = options.axis ?? 'y';
+  if (axis !== 'x' && axis !== 'y' && axis !== 'z') {
+    return err(
+      geometryError('axis', "must be 'x', 'y', or 'z'", { operation: 'orientGeometryBetween' }),
+    );
+  }
+  const radRes = parseRadiusScale(options.radiusScale);
+  if (!radRes.ok) return radRes;
+  const [rA, rB] = radRes.value;
+
+  const dx = to[0] - from[0];
+  const dy = to[1] - from[1];
+  const dz = to[2] - from[2];
+  const length = Math.hypot(dx, dy, dz);
+  if (!Number.isFinite(length) || length < 1e-8) {
+    return err(
+      geometryError('from/to', 'endpoints must be distinct (distance >= 1e-8)', {
+        operation: 'orientGeometryBetween',
+      }),
+    );
+  }
+
+  const dir: readonly [number, number, number] = [dx / length, dy / length, dz / length];
+  const mid: readonly [number, number, number] = [
+    (from[0] + to[0]) * 0.5,
+    (from[1] + to[1]) * 0.5,
+    (from[2] + to[2]) * 0.5,
+  ];
+  const rotation = quat.fromUnitVectors(quat.create(), AXIS_UNIT_VECTORS[axis], dir);
+  const scale: readonly [number, number, number] =
+    axis === 'x' ? [length, rA, rB] : axis === 'y' ? [rA, length, rB] : [rA, rB, length];
+
+  return ok(mat4.compose(mat4.create(), mid, rotation, scale));
 }
 
 interface ExtractedMesh {

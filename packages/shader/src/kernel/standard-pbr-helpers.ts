@@ -79,6 +79,7 @@ function standardTextureReads(
   textureMask: number | undefined,
   standardPbrOnly: boolean,
   uniform: boolean,
+  surfaceInputs: boolean,
 ) {
   // An unspecified mask is the general program used by shared pass overrides
   // and custom Surface hooks. Zero is a real material with no textures.
@@ -94,8 +95,9 @@ function standardTextureReads(
   const emissive = uses(Slot.emissive, skipStd?.emissive);
   const sample = albedo || normal || mr || occ || alpha || emissive;
   const gradient = normal || bump;
-  // Full scene lighting may still need UV derivatives for anisotropy.
-  const deriv = gradient || (!uniform && (!standardPbrOnly || (generic && !skipStd?.uvDeriv)));
+  // SurfaceInput always carries the UV footprint, even with only custom maps.
+  const deriv =
+    surfaceInputs || gradient || (!uniform && (!standardPbrOnly || (generic && !skipStd?.uvDeriv)));
   // Custom Surface hooks consume mat_uv independently of the built-in reads.
   const uv = generic || sample || bump || deriv;
   return { albedo, normal, bump, mr, occ, alpha, emissive, generic, sample, gradient, deriv, uv };
@@ -135,11 +137,11 @@ function standardSampleCoordinates(
           '  let sample_duv_dy = select(duv_dy, vec2<f32>(duv_dy.x, -duv_dy.y), flip_y);',
         );
     }
-    if (sample)
-      reads.push(
-        `  let surface_mip_bias = ${uniform ? 'u_scene.shadow_pcss_params.w' : 'bitcast<f32>(u_view.view_flags.z)'};`,
-      );
   }
+  if (sample || (uniform && deriv))
+    reads.push(
+      `  let surface_mip_bias = ${uniform ? 'u_scene.shadow_pcss_params.w' : 'bitcast<f32>(u_view.view_flags.z)'};`,
+    );
   return { setup, reads };
 }
 
@@ -223,8 +225,15 @@ export function buildStandardPbrSampleBlocks(
   textureMask?: number,
   uniform = false,
   defaultOpaque = false,
+  surfaceInputs = false,
 ) {
-  const textures = standardTextureReads(skipStd, textureMask, standardPbrOnly, uniform);
+  const textures = standardTextureReads(
+    skipStd,
+    textureMask,
+    standardPbrOnly,
+    uniform,
+    surfaceInputs,
+  );
   const { setup, reads } = standardSampleCoordinates(textures, uniform, defaultOpaque);
   appendStandardTextureSamples(reads, textures, defaultOpaque, uniform);
   const { normal, bump, sample, uv, gradient } = textures;

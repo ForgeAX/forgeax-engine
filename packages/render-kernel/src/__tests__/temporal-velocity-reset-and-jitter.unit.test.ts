@@ -257,7 +257,15 @@ describe('Single-varying clipDelta scene velocity (V2P-P0-3, VTX-P0-5)', () => {
     expect(SCENE_VELOCITY_SKINNED_UNIFORM_WGSL).toContain(
       'var<uniform> u_prev_joints : array<mat4x4<f32>, 255>',
     );
-    expect(SCENE_VELOCITY_SKINNED_UNIFORM_WGSL).toContain('min(u32(max(raw, 0.0)), 254u)');
+    expect(SCENE_VELOCITY_SKINNED_UNIFORM_WGSL).toContain('min(u32(max(raw, 0.0) + 0.5), 254u)');
+    for (const source of [
+      SCENE_VELOCITY_WRITER_WGSL,
+      SCENE_VELOCITY_INSTANCED_WGSL,
+      SCENE_VELOCITY_MASKED_WGSL,
+    ]) {
+      expect(source).not.toContain('skinBase :');
+    }
+    expect(SCENE_VELOCITY_SKINNED_WGSL).toContain('skinBase : vec4<f32>');
     expect(SCENE_VELOCITY_MASKED_WGSL).toContain('fn fs_scene_depth_masked');
     expect(SCENE_VELOCITY_MASKED_WGSL).toContain('fn fs_scene_velocity_masked');
     expect(SCENE_VELOCITY_MASKED_WGSL).toContain('discard;');

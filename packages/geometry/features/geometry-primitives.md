@@ -2,69 +2,96 @@
 
 ## Overview
 
-> Need walls with arched/window cutouts (`boolean`), recessed coffers/doorways/panels (`inset` + `extrude`), multi-material beveled hero shells (`bevel` + per-face `material`), NURBS/lofting, or auto-UVs? Use `@forgeax/engine/modeling` (feature doc `assets-modeling-procedural.md`, source [procedural-modeling.md](../../modeling/features/procedural-modeling.md), Feature Tree ID `assets.modeling.procedural`).
+> Need boolean solids (`boolean`), recessed panels (`inset` + `extrude`), beveled hero shells (`bevel` + per-face `material`), NURBS/lofting, or auto-UVs? Use `@forgeax/engine/modeling` (feature doc `assets-modeling-procedural.md`, source [procedural-modeling.md](../../modeling/features/procedural-modeling.md), Feature Tree ID `assets.modeling.procedural`).
 
-`@forgeax/engine/geometry` is the sync, zero-WASM source of truth for procedural mesh primitives (`createBoxGeometry`, `createRoundedBoxGeometry`, `createSphereGeometry`, `createCylinderGeometry`, `createPlaneGeometry`, `createRingGeometry`, `createCircleGeometry`, `createTorusGeometry`, `createCapsuleGeometry`), 2D contour building (`createShape2D`), flat filled shapes (`createShapeGeometry`), arc-safe beveled extrusions, elliptical/world-UV Catmull-Rom sweeps, vertex displacement and normal recomputation (`displaceGeometry`, `recomputeNormals`), metric box UV projection (`projectBoxUvs`), per-face box UV remapping (`remapBoxFaceUvs`), mesh transforms and merging (`transformGeometry`, `mergeGeometries`), indexed `MeshBuilder` sections, vertex attribute layouts, tangent generation, collision cooking (`buildMeshCollision`), and skeletal skinning helpers (`@forgeax/engine/geometry/skinning`).
+`@forgeax/engine/geometry` is the sync, zero-WASM source of truth for procedural mesh primitives (`createBoxGeometry`, `createRoundedBoxGeometry`, `createSphereGeometry`, `createCylinderGeometry`, `createPlaneGeometry`, `createRingGeometry`, `createCircleGeometry`, `createTorusGeometry`, `createCapsuleGeometry`), 2D contour building (`createShape2D`), flat filled shapes (`createShapeGeometry`), arc-safe beveled extrusions (`createExtrusionGeometry`), parametric quad-grid surfaces (`createParametricGridGeometry`), Catmull-Rom sweeps (`createSweepGeometry`), lathe revolutions (`createRevolutionGeometry`), vertex displacement and normal recomputation (`displaceGeometry`, `recomputeNormals`), metric box UV projection (`projectBoxUvs`), per-face box UV remapping (`remapBoxFaceUvs`), ergonomic TRS and point-to-point transforms (`transformGeometry`, `orientGeometryBetween`), mesh merging by key (`GeometryBatcher`), shared-mesh placements (`InstanceBatcher`), merging (`mergeGeometries`), indexed `MeshBuilder` sections, vertex stream access (`meshAttributeWindow`), collision cooking (`buildMeshCollision`), and skinning (`@forgeax/engine/geometry/skinning`).
 
 ## Minimal Usage
 
 ```ts
 import {
   createBoxGeometry,
+  createCylinderGeometry,
   createExtrusionGeometry,
   createMeshBuilder,
+  createParametricGridGeometry,
+  createPlaneGeometry,
   createRoundedBoxGeometry,
   createShape2D,
   createShapeGeometry,
   createSphereGeometry,
   createSweepGeometry,
   displaceGeometry,
-  mergeGeometries,
+  GeometryBatcher,
+  InstanceBatcher,
+  meshAttributeWindow,
+  orientGeometryBetween,
   projectBoxUvs,
   remapBoxFaceUvs,
   transformGeometry,
   withVertexColor,
 } from '@forgeax/engine/geometry';
-import { mat4 } from '@forgeax/engine/math';
 
-const crate = remapBoxFaceUvs(createBoxGeometry(1, 1, 1).unwrap(), {
-  '+z': [0, 0, 0.5, 0.5],
-  '-z': [0.5, 0, 1, 0.5],
+// Horizontal ground: createPlaneGeometry lies in XY (+Z normal); rotate -PI/2 around X for XZ ground.
+const ground = transformGeometry(createPlaneGeometry(12, 12, 4, 4).unwrap(), {
+  euler: [-Math.PI / 2, 0, 0],
 }).unwrap();
-const rounded = projectBoxUvs(
-  createRoundedBoxGeometry(0.24, 3.2, 0.24, 0.02, 2).unwrap(),
-  { scale: 0.5, alignAxis: 'longest' },
-).unwrap();
-const contour = createShape2D()
-  .absarc(-0.5, 0, 0.25, Math.PI / 2, (Math.PI * 3) / 2)
-  .absarc(0.5, 0, 0.25, -Math.PI / 2, Math.PI / 2)
-  .closePath()
-  .getPoints(16);
-const flatPane = createShapeGeometry(contour, { uvScale: 0.5 }).unwrap();
-const extruded = createExtrusionGeometry(contour, 0.4, {
-  bevelSize: 0.05,
-  bevelThickness: 0.08,
-  bevelSegments: 4,
-  bevelMode: 'outset',
-}).unwrap();
+
+// Flat wall with arched doorway cutout via createExtrusionGeometry ({ holes }, Z-centered [-depth/2, +depth/2]):
+const wallOuter = createShape2D()
+  .moveTo(-2, 0).lineTo(2, 0).lineTo(2, 3).lineTo(-2, 3).closePath().getPoints();
+const archHole = createShape2D()
+  .moveTo(-0.7, 0.05).lineTo(0.7, 0.05).lineTo(0.7, 1.5)
+  .absarc(0, 1.5, 0.7, 0, Math.PI).closePath().getPoints(16);
+const archWall = createExtrusionGeometry(wallOuter, 0.35, { holes: [archHole] }).unwrap();
+
+// Tapered Catmull-Rom sweep: radiusScaleFn is a dimensionless multiplier on radius (radiusFn is absolute meters).
 const root = createSweepGeometry(
   [[0, 0, 0], [0.4, 0.2, 0.6], [0.9, 0, 1.4]],
   0.14,
   16,
-  { catmullRom: true, crossSectionScale: [1.0, 0.55], uvMode: 'world-length', uvScale: 0.5 },
-).unwrap();
-const rock = displaceGeometry(
-  createSphereGeometry(0.4, 24, 16).unwrap(),
-  (p, n) => {
-    const bump = 0.05 * Math.sin(p[0] * 6) * Math.cos(p[2] * 6);
-    return [p[0] + n[0] * bump, p[1] + n[1] * bump, p[2] + n[2] * bump];
-  },
+  { catmullRom: true, radiusScaleFn: (t) => 1 - 0.75 * t, crossSectionScale: [1.0, 0.55], uvMode: 'world-length' },
 ).unwrap();
 
-const shifted = transformGeometry(rock, mat4.fromTranslation(mat4.create(), [0, 0.5, 0])).unwrap();
-const merged = mergeGeometries([withVertexColor(rounded, [0.9, 0.85, 0.8, 1]).unwrap(), shifted]).unwrap();
+// Parametric quad-grid surface (default XZ winding faces +Y; smooth welded normals + tangents + AABB):
+const canopy = createParametricGridGeometry(12, 8, (u, v) => {
+  const x = (u - 0.5) * 3;
+  const z = (v - 0.5) * 2;
+  return { position: [x, 0.25 * Math.cos(x) * Math.cos(z), z] };
+}).unwrap();
 
-// Multi-submesh MeshAsset (materialSlot matches MeshRenderer.materials[slot]):
+// Pure-data multi-bucket batching with TRS + point-to-point strut orientation:
+const unitBeam = createCylinderGeometry(1, 1, 1, 12).unwrap();
+const batcher = new GeometryBatcher<'stone' | 'wood'>();
+batcher.add('stone', archWall);
+batcher.addTransformed('stone', createRoundedBoxGeometry(0.4, 3.0, 0.4, 0.03, 2).unwrap(), {
+  pos: [-2.1, 1.5, 0],
+  euler: [0, Math.PI / 4, 0],
+  scale: [1, 1, 1],
+}).unwrap();
+batcher.addBetween('wood', unitBeam, [-1.5, 2.2, 0], [1.5, 2.8, 0], { radiusScale: 0.06 }).unwrap();
+const strut = orientGeometryBetween(unitBeam, [0, 0, 0], [0, 2, 1], { radiusScale: [0.05, 0.08] }).unwrap();
+const batchedMeshes = batcher.build().unwrap();
+
+// For repeated copies of the same unitBeam and material, keep one mesh.
+const beams = new InstanceBatcher();
+beams.add({ pos: [0, 1, 0], scale: [0.06, 2, 0.06] }).unwrap();
+beams.addBetween([0, 2, 0], [1, 3, 0], {
+  radiusScale: 0.06,
+  color: [1, 0.75, 0.5],
+}).unwrap();
+const instanceData = beams.build(); // { component: Instances, data: instanceData }
+
+// Direct attribute inspection + displacement + UV helpers + MeshBuilder:
+const crate = remapBoxFaceUvs(createBoxGeometry(1, 1, 1).unwrap(), { '+z': [0, 0, 0.5, 0.5] }).unwrap();
+const pillar = projectBoxUvs(createBoxGeometry(0.3, 3, 0.3).unwrap(), { scale: 0.5, alignAxis: 'longest' }).unwrap();
+const flatPane = createShapeGeometry(wallOuter, { uvScale: 0.5 }).unwrap();
+const rock = displaceGeometry(createSphereGeometry(0.4, 24, 16).unwrap(), (p, n) => {
+  const b = 0.04 * Math.sin(p[0] * 6) * Math.cos(p[2] * 6);
+  return [p[0] + n[0] * b, p[1] + n[1] * b, p[2] + n[2] * b];
+}).unwrap();
+const posWindow = meshAttributeWindow(rock, 'position');
+const tinted = withVertexColor(rock, [0.9, 0.85, 0.8, 1]).unwrap();
 const builder = createMeshBuilder();
 builder.appendVertices({
   position: new Float32Array([-1, 0, 0, 1, 0, 0, 0, 1, 0]),
@@ -73,29 +100,31 @@ builder.appendVertices({
 builder.appendIndices([0, 1, 2]).unwrap();
 builder.addSubmesh({ indexOffset: 0, indexCount: 3, materialSlot: 0 }).unwrap();
 const tri = builder.build().unwrap();
-void [crate, flatPane, extruded, root, merged, tri];
+void [ground, root, canopy, strut, batchedMeshes, crate, pillar, flatPane, posWindow, tinted, tri];
 ```
 
 ## Parameters & Defaults
 
-| Export / Subpath | Role | Notes |
+| Export / Subpath | Role | Orientation / Unit Contract & Notes |
 |:--|:--|:--|
-| `createBoxGeometry` / `createRoundedBoxGeometry` / `createPlaneGeometry` / `createRingGeometry` / `createCircleGeometry` | Planar & box `MeshAsset` factories | Right-handed Y-up, meters, complete `position`, `normal`, `uv`, and vec4 `tangent` streams; `createRoundedBoxGeometry(w?, h?, d?, radius?, segments?)` produces smooth bevel/corner normals |
-| `createSphereGeometry` / `createTorusGeometry` / `createCylinderGeometry` / `createConeGeometry` / `createCapsuleGeometry` | Curved & partial-arc `MeshAsset` factories | `createSphereGeometry` accepts optional `(phiStart, phiLength, thetaStart, thetaLength)` for domes/sectors; `createTorusGeometry` accepts optional `arc` in `(0, 2π]` |
-| `createShape2D()` / `Shape2D` | Fluent 2D contour builder | `moveTo`, `lineTo`, `absarc`, `arc`, `quadraticCurveTo`, `bezierCurveTo`, `closePath`, `getPoints(curveSegments?)`, `getTuples(curveSegments?)`; auto-deduplicates near-coincident points (`1e-6`) and closing seam |
-| `createShapeGeometry(contour, options?)` | Flat 2D filled triangulated mesh | XY plane (`+Z` normal) with optional `{ holes, uvScale }`, valid tangents & AABB |
-| `createExtrusionGeometry` / `createProfileSweepGeometry` / `createSweepGeometry` / `createRevolutionGeometry` | Extrusion, sweep & lathe builders | `createExtrusionGeometry`: arc-safe `'inset' \| 'outset'` bevels, independent `bevelThickness`, `{ bevelSize: 0, bevelSegments: 0 }` allowed, `creaseAngleRad` (default `Math.PI / 4`). `createSweepGeometry`: `{ catmullRom, tubularSegments, radiusFn, radialModulation, crossSectionScale, uvMode, uvScale, closed, capped }` |
-| `displaceGeometry(mesh, fn, options?)` / `recomputeNormals(mesh, options?)` | Pure-TS vertex displacement & normal rebuild | Non-mutating; works on indexed and non-indexed meshes; smooth angle-weighted normals by default or optional `creaseAngleRad` with recomputed tangents & AABB |
-| `projectBoxUvs(mesh, options?)` | Physical-scale box UV projection | Projects meter-based UVs per triangle (`scale`, `offset`, `alignAxis?: 'none' \| 'longest' \| 'x' \| 'y' \| 'z'`, `origin?: 'origin' \| 'aabb-min'`) with seam-safe vertex splits on bevels and recomputed tangents; eliminates UV stretch on elongated or non-uniformly scaled primitives |
-| `remapBoxFaceUvs(mesh, faceRects)` | Per-face box atlas UV remapper | Maps any subset of `'+x' \| '-x' \| '+y' \| '-y' \| '+z' \| '-z'` to `[u0, v0, u1, v1]` sub-rects and recomputes tangents |
-| `transformGeometry(mesh, matrix)` / `mergeGeometries(meshes)` | Pure-TS transform & merge utilities | Column-major 4x4 transform (inverse-transpose normals, tangent re-ortho, reflection winding flip, recomputed AABB); `mergeGeometries` combines compatible meshes |
-| `createMeshBuilder(options?)` / `meshFromInterleaved` / `meshAttributeWindow` | Multi-submesh builder & stream access | `PROCEDURAL_FLOATS_PER_VERTEX` (12 floats); `meshAttributeWindow` reads/writes `position`, `normal`, `uv`, `tangent`, `color` |
-| `withVertexColor` / `withVertexColors` / `buildMeshCollision` / `bakeClothSurface` | Vertex color, collision & cloth helpers | Linear RGBA vertex colors, convex-hull/trimesh physics cooking, and cloth proxy weights |
-| `@forgeax/engine/geometry/skinning` | Joint binding & skinning helpers | Canonical 4-joint weight layout, inverse bind matrices, and validation |
+| `createPlaneGeometry` | Planar quad grid | Lies in the **XY plane (`+Z` normal)**; rotate `-Math.PI / 2` around X (`{ euler: [-Math.PI / 2, 0, 0] }`) for horizontal XZ ground |
+| `createBoxGeometry` / `createRoundedBoxGeometry` / `createRingGeometry` / `createCircleGeometry` | Box & disc `MeshAsset` factories | Right-handed Y-up, meters, complete `position`, `normal`, `uv`, vec4 `tangent`; `createRoundedBoxGeometry(w?, h?, d?, r?, segs?)` gives smooth bevel normals |
+| `createSphereGeometry` / `createTorusGeometry` / `createCylinderGeometry` / `createConeGeometry` / `createCapsuleGeometry` | Curved & partial-arc factories | `createSphereGeometry` accepts `(phiStart, phiLength, thetaStart, thetaLength)`; `createTorusGeometry` accepts `arc` in `(0, 2π]` |
+| `createShape2D()` / `createShapeGeometry(contour, opts?)` | 2D contour & flat filled mesh | Auto-deduplicates near-coincident points (`1e-6`); `createShapeGeometry` emits XY plane (`+Z` normal) with optional `{ holes, uvScale }` |
+| `createExtrusionGeometry(contour, depth, opts?)` | 2D contour extrusion | **Z-centered `[-depth/2, +depth/2]`**; supports `{ holes }` for flat walls with cutouts, arc-safe `'inset' \| 'outset'` bevels, `bevelThickness`, `creaseAngleRad` (default `Math.PI / 4`) |
+| `createSweepGeometry(path, radius, segs?, opts?)` | 3D path tube / root / branch | `radius` (number or `(t) => meters`) and `options.radiusFn(t)` are **absolute meters** (`radiusFn` overrides `radius`); `options.radiusScaleFn(t)` is a **dimensionless multiplier** (`>= 0`) on the base radius; `options.radialModulation(t, theta)` is an angular multiplier |
+| `createRevolutionGeometry(profile, segs?)` | Lathe / revolved surface | Revolves a 2D `(x = radius, y = height)` profile around **`+Y`** |
+| `createParametricGridGeometry(uSegs, vSegs, evalFn, opts?)` | Parametric quad-grid surface | Evaluates `(u, v) => { position, uv?, color? }`; supports `{ closedU, closedV, flipWinding, creaseAngleRad, computeTangents }`, welded normals, tangents, and AABB |
+| `transformGeometry(mesh, matrixOrTrs)` / `orientGeometryBetween(mesh, from, to, opts?)` | Pure-TS mesh transforms | Accepts column-major 4x4 matrix OR `{ pos, quat \| euler, eulerOrder, scale }`; `orientGeometryBetween` aligns local `+axis` (default `'y'`) from `from` to `to` with `{ radiusScale }` and midpoint placement |
+| `InstanceBatcher` | Repeated placements of one mesh and material | `add({ pos, euler, scale, color })` accepts `quat` in place of `euler`. `addBetween(from, to, { axis, radiusScale, color })` expects a centered mesh of unit length along the selected axis (default Y). Both return a Result and leave the batch unchanged on failure. `build()` returns a snapshot of local column-major `Float32Array` transforms and optional linear RGB colors for `Instances` from `@forgeax/engine/render`. Untinted rows use white in mixed batches. `clear()` resets the batch. |
+| `GeometryBatcher<K>` / `mergeGeometries(meshes)` | Multi-bucket batching & merge | Pure-data `add`, `addTransformed`, `addBetween`, `build` (`Map<K, MeshAsset>`, omits empty buckets, returns single-mesh buckets directly, merges multi-mesh buckets), `keys`, `count`, `clear` |
+| `displaceGeometry` / `recomputeNormals` / `projectBoxUvs` / `remapBoxFaceUvs` | Deformation, normals & UVs | Non-mutating; angle-weighted or creased normals, metric box UV projection (`alignAxis`, `origin`), per-face atlas rects |
+| `createMeshBuilder` / `meshFromInterleaved` / `meshAttributeWindow(mesh, key)` | Multi-submesh & stream access | `meshAttributeWindow(mesh, 'position')` reads/modifies vertex streams (`position`, `normal`, `uv`, `tangent`, `color`); `PROCEDURAL_FLOATS_PER_VERTEX` = 12 |
+| `withVertexColor` / `withVertexColors` / `buildMeshCollision` / `bakeClothSurface` / `geometry/skinning` | Colors, physics, cloth & skinning | Linear RGBA vertex colors, convex-hull/trimesh cooking, cloth proxy weights, and 4-joint skinning helpers |
 
 ## Limits & Diagnostics
 
-- Primitives, transforms, merges, displacement, and builders return `Result<MeshAsset, AssetError>`—check `.ok` or `.unwrap()` before registering with `assets.create(...)`.
+- Primitives, transforms, merges, batcher builds, displacement, and builders return `Result<MeshAsset, AssetError>`—check `.ok` or `.unwrap()` before registering with `assets.create(...)`.
 - Invalid contours/extrusions report structured `detail.value` fields (`operation`, `contourIndex`, `edgeIndex`, `minEdgeLength`, `bevelSize`, `pointIndex`).
 - Standard PBR materials require `normal`, `uv`, and vec4 `tangent` streams; triangle-list factories and `createMeshBuilder` derive omitted ones automatically, while custom topologies (`line-list`, `point-list`) must author them explicitly.
-- Use `pnpm exec forgeax api "createShapeGeometry,displaceGeometry,recomputeNormals,projectBoxUvs,remapBoxFaceUvs,createExtrusionGeometry"` for exact signatures.
+- Use `pnpm exec forgeax api "createSweepGeometry,transformGeometry,orientGeometryBetween,createParametricGridGeometry,GeometryBatcher,InstanceBatcher"` for exact signatures.

@@ -82,6 +82,54 @@ async function resolveApiInspectStore(
   return { store: createDiskIndexStore(root, enginePkgPath, index), facadeEntries };
 }
 
+async function dispatchApiInspectQuery(
+  options: ApiInspectOptions,
+  queryText: string,
+  searchText: string,
+  facadeEntries: readonly (readonly [string, IndexedFacadeRecord])[],
+  store: IndexStore,
+  enginePkgPath: string,
+  limit: number,
+): Promise<CommandResult<unknown>> {
+  if (queryText.length === 0 && searchText.length === 0) {
+    const first = facadeEntries[0];
+    return first
+      ? listFacadeExportsFromIndex(first[0], first[1], limit)
+      : failCommand('api-facade-not-found', 'a valid facade', 'Pass --facade.', {});
+  }
+  if (queryText.length > 0 && searchText.length > 0) {
+    const queryRes = await querySymbolsFromIndex(
+      queryText,
+      facadeEntries,
+      Boolean(options.facade),
+      options.values === true,
+      store,
+      enginePkgPath,
+      options.docs === true,
+      options.expand === true,
+    );
+    const searchRes = searchIndex(searchText, facadeEntries, store, limit);
+    return completeCommand({
+      query: queryText,
+      queryResult: queryRes.ok ? queryRes.value : { query: queryText, error: queryRes.error },
+      searchResult: searchRes.ok ? searchRes.value : { search: searchText, error: searchRes.error },
+    });
+  }
+  if (searchText.length > 0) {
+    return searchIndex(searchText, facadeEntries, store, limit);
+  }
+  return querySymbolsFromIndex(
+    queryText,
+    facadeEntries,
+    Boolean(options.facade),
+    options.values === true,
+    store,
+    enginePkgPath,
+    options.docs === true,
+    options.expand === true,
+  );
+}
+
 export async function apiInspectCommand(
   options: ApiInspectOptions = {},
 ): Promise<CommandResult<unknown>> {
@@ -117,7 +165,9 @@ export async function apiInspectCommand(
       { facade: options.facade },
     );
   }
-  if (!options.query && !options.search && !options.facade) {
+  const queryText = options.query?.trim() ?? '';
+  const searchText = options.search?.trim() ?? '';
+  if (queryText.length === 0 && searchText.length === 0 && !options.facade) {
     const topLevel = defaultFacades.filter((f) => !f.facade.includes('/'));
     return completeCommand({
       enginePackage: enginePkgPath,
@@ -138,25 +188,14 @@ export async function apiInspectCommand(
     defaultFacades,
     targetFacade,
   );
-
-  if (!options.query && !options.search && options.facade) {
-    const first = facadeEntries[0];
-    return first
-      ? listFacadeExportsFromIndex(first[0], first[1], limit)
-      : failCommand('api-facade-not-found', 'a valid facade', 'Pass --facade.', {});
-  }
-  if (options.search) {
-    return searchIndex(options.search, facadeEntries, store, limit);
-  }
-  return querySymbolsFromIndex(
-    options.query ?? '',
+  return dispatchApiInspectQuery(
+    options,
+    queryText,
+    searchText,
     facadeEntries,
-    Boolean(options.facade),
-    options.values === true,
     store,
     enginePkgPath,
-    options.docs === true,
-    options.expand === true,
+    limit,
   );
 }
 

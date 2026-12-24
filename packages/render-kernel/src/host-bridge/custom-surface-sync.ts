@@ -687,11 +687,11 @@ function rewriteUniformFallbackParamRefs(wgsl: string): string {
     .replace(/\bu_mat\.pbr_params\b/g, 'u_draw.pbr_params');
 }
 
-function buildSurfaceUvExprs(extraUvs: readonly number[], hasDeformVertex: boolean): string {
+function buildSurfaceUvExprs(extraUvs: readonly number[]): string {
   const extraSet = new Set(extraUvs);
   const uvExprs = ['mat_uv'];
   for (let k = 1; k <= 7; k++) {
-    uvExprs.push(hasDeformVertex && extraSet.has(k) ? `in._fx_uv${k}` : 'mat_uv');
+    uvExprs.push(extraSet.has(k) ? `in._fx_uv${k}` : 'mat_uv');
   }
   return uvExprs.join(',\n    ');
 }
@@ -709,11 +709,7 @@ const SURFACE_EVAL_ASSIGN_WGSL = `  let _fx_surf = evaluate_surface(_fx_in);
     alpha_cutoff = _fx_surf.alphaClipThreshold;
   }`;
 
-function buildSurfaceV1FsHookWgsl(
-  extraUvs: readonly number[],
-  hasDeformVertex: boolean,
-  skinnedBasis: boolean,
-): string {
+function buildSurfaceV1FsHookWgsl(extraUvs: readonly number[], skinnedBasis: boolean): string {
   const basis = skinnedBasis
     ? '  let _fx_obj_to_world = mat3x3<f32>(in._fx_wc0, in._fx_wc1, in._fx_wc2);'
     : '  let _fx_obj_m = s_objects[in.obj_meta.w].world;\n  let _fx_obj_to_world = mat3x3<f32>(_fx_obj_m[0].xyz, _fx_obj_m[1].xyz, _fx_obj_m[2].xyz);';
@@ -730,7 +726,7 @@ ${basis}
     raw_n,
     in.world_t,
     _fx_view_dir,
-    ${buildSurfaceUvExprs(extraUvs, hasDeformVertex)},
+    ${buildSurfaceUvExprs(extraUvs)},
     vec4<f32>(in.v_color, in.v_alpha),
     is_front,
     _fx_uv_fp,
@@ -749,7 +745,6 @@ ${SURFACE_EVAL_ASSIGN_WGSL}
 
 function buildUniformSurfaceV1FsHookWgsl(
   extraUvs: readonly number[],
-  hasDeformVertex: boolean,
   skinnedBasis: boolean,
   timeExpr: string,
 ): string {
@@ -768,7 +763,7 @@ ${basis}
     raw_n,
     in.world_t,
     _fx_view_dir,
-    ${buildSurfaceUvExprs(extraUvs, hasDeformVertex)},
+    ${buildSurfaceUvExprs(extraUvs)},
     in.v_color,
     is_front,
     _fx_uv_fp,
@@ -994,6 +989,8 @@ function buildSurfaceV1VaryingsAndDeform(
   if (hasDeformVertex) {
     vsExtraLines.push('  out.uv = _fx_vs_out.uv0;');
     for (const k of extraUvs) vsExtraLines.push(`  out._fx_uv${k} = _fx_vs_out.uv${k};`);
+  } else {
+    for (const k of extraUvs) vsExtraLines.push(`  out._fx_uv${k} = _fx_mesh_uv${k};`);
   }
   if (skinnedBasis)
     vsExtraLines.push('  out._fx_wc0 = c0;', '  out._fx_wc1 = c1;', '  out._fx_wc2 = c2;');
@@ -1045,7 +1042,6 @@ function buildUniformFallbackSurfaceSpec(
   extraVec4Count: number,
   helperWgsl: string,
   extraUvs: readonly number[],
-  hasDeformVertex: boolean,
   skinnedBasis: boolean,
   uniformTimeExpr: string,
   vd: ReturnType<typeof buildSurfaceV1VaryingsAndDeform>,
@@ -1056,12 +1052,7 @@ function buildUniformFallbackSurfaceSpec(
     key: `ecs.uf.surface:${sig}`,
     extraVec4Count,
     helperWgsl: rewriteUniformFallbackParamRefs(helperWgsl),
-    fsSurfaceWgsl: buildUniformSurfaceV1FsHookWgsl(
-      extraUvs,
-      hasDeformVertex,
-      skinnedBasis,
-      uniformTimeExpr,
-    ),
+    fsSurfaceWgsl: buildUniformSurfaceV1FsHookWgsl(extraUvs, skinnedBasis, uniformTimeExpr),
     ...(vd.vsDeformWgsl === undefined
       ? {}
       : { vsDeformWgsl: rewriteUniformFallbackParamRefs(vd.vsDeformWgsl) }),
@@ -1173,7 +1164,9 @@ function buildSurfaceV1Plan(
   const isSkinned = detectSurfaceAssetSkinned(asset);
   const switches = readSurfacePreambleSwitches(asset);
   const switchSig = `${Number(Boolean(switches.eye))}${Number(Boolean(switches.hair))}${Number(Boolean(switches.thinTranslucent))}${Number(Boolean(switches.subsurface))}`;
-  const extraUvs = hasDeformVertex ? detectReferencedExtraUvs(preprocessed) : [];
+  const referencedUvs = detectReferencedExtraUvs(cleanPreprocessed);
+  const meshUvMask = hasDeformVertex ? 0 : referencedUvs.reduce((mask, k) => mask | (1 << k), 0);
+  const extraUvs = hasDeformVertex ? referencedUvs : [];
   const skinnedBasis = isSkinned && /\bobjectToWorld\b/.test(preprocessed);
   const timeSlot = usesTime ? slots.length : undefined;
   const extraVec4Count = Math.max(1, slots.length + (usesTime ? 1 : 0));
@@ -1213,6 +1206,11 @@ function buildSurfaceV1Plan(
   return {
     sig,
     key: `ecs.surface:${sig}`,
+    meshUvMask,
+    meshUvChannels: [] as readonly number[],
+    motion,
+    timeExpr,
+    skinnedBasis,
     visibilitySurfaceSpec,
     slots,
     extraTex,
@@ -1226,13 +1224,12 @@ function buildSurfaceV1Plan(
     helperWgsl,
     rtHelperWgsl,
     vertexHelperWgsl,
-    fsHookWgsl: `  let _fx_frame_time = ${timeExpr};\n${buildSurfaceV1FsHookWgsl(extraUvs, hasDeformVertex, skinnedBasis)}`,
+    fsHookWgsl: `  let _fx_frame_time = ${timeExpr};\n${buildSurfaceV1FsHookWgsl(extraUvs, skinnedBasis)}`,
     uniformFallbackSurface: buildUniformFallbackSurfaceSpec(
       sig,
       extraVec4Count,
       uniformHelperWgsl,
       extraUvs,
-      hasDeformVertex,
       skinnedBasis,
       uniformTimeExpr,
       { ...vd, vsDeformWgsl: uniformVsDeformWgsl },
@@ -1244,6 +1241,7 @@ function buildSurfaceV1Plan(
 }
 
 export class KernelCustomSurfaceSync {
+  private readonly uvPlans = new Map<KernelResourceKey, ReturnType<typeof buildSurfaceV1Plan>>();
   private readonly compiledShaders = new Map<string, KernelResourceKey>();
   private readonly shaderSlots = new Map<KernelResourceKey, readonly CustomSurfaceParamSlot[]>();
   private readonly shaderTimeSlots = new Map<KernelResourceKey, number>();
@@ -1286,6 +1284,7 @@ export class KernelCustomSurfaceSync {
   getTimeSlot = (k: KernelResourceKey): number | undefined => this.shaderTimeSlots.get(k);
 
   clear(): void {
+    this.uvPlans.clear();
     this.compiledShaders.clear();
     this.shaderSlots.clear();
     this.shaderTimeSlots.clear();
@@ -1426,6 +1425,7 @@ export class KernelCustomSurfaceSync {
   } {
     const opts = {
       skinned: plan.isSkinned,
+      meshUvChannels: plan.meshUvChannels,
       extraVec4Count: plan.extraVec4Count,
       ...(plan.extraTex === undefined ? {} : { extraGroup1BindingsWgsl: plan.extraTex.wgsl }),
       helperWgsl: plan.helperWgsl,
@@ -1586,6 +1586,7 @@ export class KernelCustomSurfaceSync {
     if (cached !== undefined) return cached;
     const fullWgsl = buildKernel4BglCustomSurfaceProgram({
       skinned: plan.isSkinned,
+      meshUvChannels: plan.meshUvChannels,
       forwardExtras,
       extraVec4Count: plan.extraVec4Count,
       ...(plan.extraTex === undefined ? {} : { extraGroup1BindingsWgsl: plan.extraTex.wgsl }),
@@ -1621,6 +1622,34 @@ export class KernelCustomSurfaceSync {
     return plan.key;
   }
 
+  meshUvMask(key: KernelResourceKey): number {
+    return this.uvPlans.get(key)?.meshUvMask ?? 0;
+  }
+
+  /** A Surface can be shared by meshes with different UV streams. Only require
+   * attributes present in this draw. Missing channels retain the UV0 fallback. */
+  resolveMeshUvs(source: KernelSceneSource, key: KernelResourceKey, mask: number) {
+    const base = this.uvPlans.get(key);
+    if (base === undefined || !(mask & base.meshUvMask)) return undefined;
+    const active = mask & base.meshUvMask;
+    const channels: number[] = [];
+    for (let k = 1; k <= 7; ++k) if (active & (1 << k)) channels.push(k);
+    const sig = `${base.sig}|uv:${active}`;
+    const plan = {
+      ...base,
+      sig,
+      key: `ecs.surface:${sig}`,
+      meshUvChannels: channels,
+      ...buildSurfaceV1VaryingsAndDeform(channels, base.motion, base.skinnedBasis, base.timeExpr),
+      fsHookWgsl: `  let _fx_frame_time = ${base.timeExpr};\n${buildSurfaceV1FsHookWgsl(channels, base.skinnedBasis)}`,
+    };
+    const forwardExtras =
+      (source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !== false;
+    const customShaderKey = this.ensureMainRegistered(source, plan, forwardExtras);
+    if (customShaderKey === undefined) return undefined;
+    return { customShaderKey, ...this.registerGbufferCompanions(source, plan.key, plan) };
+  }
+
   private resolveWithProvider(
     source: KernelSceneSource,
     asset: MaterialAsset,
@@ -1651,6 +1680,7 @@ export class KernelCustomSurfaceSync {
     );
     const shaderKey = this.ensureMainRegistered(source, plan, forwardExtras);
     if (shaderKey === undefined) return undefined;
+    if (plan.meshUvMask !== 0) this.uvPlans.set(shaderKey, plan);
     const hasAlphaOrClip =
       plan.mentionsAlphaClip ||
       (typeof vals.alphaCutoff === 'number' && vals.alphaCutoff > 0) ||

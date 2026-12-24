@@ -7,7 +7,8 @@
 //   2. `fallbackTexWords` (`group(0) binding(13)` `t_cluster_data: texture_2d<u32>`, rgba32uint width=1024) for WebGL2
 //   3. `stats` (`KernelClusterLightingStats`) for `standardLighting` inspection.
 
-import { partitionForwardLightRows } from './forward-light-rows.js';
+import { applyGroundSunIlluminance, partitionForwardLightRows } from './forward-light-rows.js';
+import type { KernelViewUniform } from './shared-shaders.js';
 import type { KernelStandardCameraInput, KernelStandardLightInput } from './types.js';
 
 export interface KernelClusterGridSize {
@@ -56,6 +57,8 @@ export interface KernelClusterFallbackTextureMeta {
   readonly gridWordOffset: number;
   readonly indexWordOffset: number;
   readonly dirWordOffset: number;
+  /** Directional ordinal, including suns moved past the local admission limit. */
+  readonly sunDirectionRow?: number;
   readonly dirCount: number;
   readonly near: number;
   readonly far: number;
@@ -1358,6 +1361,7 @@ export class KernelClusterLightingBuilder {
   packFallbackTexture(
     lights: readonly KernelStandardLightInput[],
     spotShadowSlots?: readonly { readonly lightIndex: number; readonly slot: number }[],
+    view?: KernelViewUniform,
   ): KernelClusterFallbackTextureMeta {
     const meta = this.lastFallbackMeta;
     if (!meta.active) {
@@ -1413,6 +1417,8 @@ export class KernelClusterLightingBuilder {
       u32.set(this.lightIndexList.subarray(0, indexWordCount), indexWordOffset);
     }
     let next = prefix;
+    const sun = view?.atmosphereSunIndex ?? -1;
+    let sunDirectionRow = -1;
     for (let d = 0; d < dirWordCount; d++) {
       const source = this.dirIndices[d] as number;
       if (source < prefix) {
@@ -1428,6 +1434,15 @@ export class KernelClusterLightingBuilder {
         );
         next++;
       }
+      if (source === sun && view) {
+        sunDirectionRow = d;
+        const packed = u32[dirWordOffset + d] as number;
+        applyGroundSunIlluminance(
+          f32,
+          packed * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS + 8,
+          view.atmosphere,
+        );
+      }
     }
 
     this.lastFallbackMeta = Object.freeze({
@@ -1437,6 +1452,7 @@ export class KernelClusterLightingBuilder {
       gridWordOffset,
       indexWordOffset,
       dirWordOffset,
+      sunDirectionRow,
     });
     return this.lastFallbackMeta;
   }

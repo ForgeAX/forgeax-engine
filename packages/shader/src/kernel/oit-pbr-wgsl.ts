@@ -47,7 +47,6 @@ import {
   kernelPbrDirectLighting,
   kernelPbrLighting,
   kernelPbrVertex,
-  kernelSolarTransmittanceWgsl,
   kernelUniformDirectLighting,
   kernelUniformFallbackReverseZShadowWgsl,
   kernelWgslApplyFog,
@@ -57,6 +56,7 @@ import {
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_OIT_ALL,
+  uniformSolarIntegration,
 } from './shared-pbr-wgsl.js';
 
 const OIT_SPECULAR_AA_WGSL = SPECULAR_AA_WGSL.replace(/^\s*#define_import_path\s+[^\n]*\n?/, '');
@@ -248,7 +248,9 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
   }
   const skinned = options.skinned === true;
   const instanced = options.instanced === true;
-  const flags = (options.featureFlags ?? UNIFORM_PBR_FLAGS_OIT_ALL) & UNIFORM_PBR_FLAGS_OIT_ALL;
+  const features = options.featureFlags ?? UNIFORM_PBR_FLAGS_OIT_ALL;
+  const flags = features & UNIFORM_PBR_FLAGS_OIT_ALL;
+  const solar = uniformSolarIntegration(features);
   const opt = buildUniformOitOptionalSections(flags, options.ltcManualBilinear === true);
   const skin = buildUniformOitSkinHeader(skinned, instanced);
   return PIPELINE_WGSL_ASSETS['material/oit/skin']
@@ -267,20 +269,18 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
       '__FX_TPL_11__',
       String(kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial')),
     )
-    .replaceAll(
-      '__FX_TPL_12__',
-      String(kernelSolarTransmittanceWgsl('u_scene', 'fb_eval_solar_transmittance')),
-    )
+    .replaceAll('__FX_TPL_12__', solar?.functions ?? '')
     .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
     .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_PBR_BRDF))
     .replaceAll('__FX_TPL_15__', String(opt.ltcHelper))
     .replaceAll('__FX_TPL_16__', String(opt.planarHelper))
-    .replaceAll('__FX_TPL_17__', String(kernelUniformFallbackReverseZShadowWgsl()))
+    .replaceAll('__FX_TPL_17__', kernelUniformFallbackReverseZShadowWgsl(0, features))
     .replaceAll('__FX_TPL_18__', String(OIT_ACCUMULATE_WGSL_HELPER))
     .replaceAll('__FX_TPL_19__', String(OIT_DISPATCH_HELPER_WGSL))
     .replaceAll(
       '__FX_TPL_20__',
       kernelUniformDirectLighting({
+        solar,
         brdf: 'eval_pbr_brdf(n, v, l_dir, base, f0, 1.0, roughness, metallic, ndotv)',
         ltc: opt.ltcEval,
         contact: false,

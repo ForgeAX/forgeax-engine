@@ -1,42 +1,89 @@
-// Ordinary PSOs retain their original keys. A receiver and one mutually exclusive
-// lighting family share six bits with the zero (dynamic receiver) fallback.
-// One independent bit covers a coherent view, not a product of per-effect switches.
-const SIMPLE_MOBILE_VIEW = 64;
+// The draw command carries seven bits. Preserve previously emitted keys and
+// share the same three receiver shapes with the GLES material program cache.
+export type ForwardCascadeMode = 'none' | 'single' | 'cascaded';
+export function forwardCascadeMode(count: number | undefined): ForwardCascadeMode {
+  if (count === 0) return 'none';
+  if (count === 1) return 'single';
+  // Unknown counts retain the general receiver, including its live count.
+  return 'cascaded';
+}
+
+// These flags select the GLES source within its existing parent material.
+export const UNIFORM_NO_CSM = 16;
+export const UNIFORM_SINGLE_CSM = 32;
+export const UNIFORM_CSM_MASK = UNIFORM_NO_CSM | UNIFORM_SINGLE_CSM;
+export const UNIFORM_GATHER_CSM = 256;
+export const UNIFORM_PER_PIXEL_SUN = 512;
+// The plain opaque path omits the pair together. Either producer keeps the shared layout.
+export const UNIFORM_NO_SCREEN_MASKS = 1024;
+
+export function uniformUsesScreenMasks(flags: number): boolean {
+  return (flags & UNIFORM_NO_SCREEN_MASKS) === 0;
+}
+
+export function uniformCascadeFlags(count: number | undefined): number {
+  const mode = forwardCascadeMode(count);
+  return mode === 'none' ? UNIFORM_NO_CSM : mode === 'single' ? UNIFORM_SINGLE_CSM : 0;
+}
+
+const HIGH_BIT = 64;
 export const FORWARD_PRIMARY_ONLY = 8;
 export const FORWARD_NO_EXTRA_DIRECTIONALS = 16;
 export const FORWARD_NO_LOCALS = 32;
 export const MOBILE_PCF3 = 8;
 
-// No valid light family combines these two bits. In this range the low three
-// bits encode the lighting family instead, leaving all previous keys unchanged.
-const MOBILE_PCF3_TAG = FORWARD_NO_EXTRA_DIRECTIONALS | FORWARD_NO_LOCALS;
-// With no inline SSR, the four unused patterns in the PCF3 bank encode the
-// same lighting families without local captures. The family is zero or one
-// hot, so its three-bit complement is unambiguous. Preserve all older keys.
-const NO_INLINE_SSR = 8;
+// Old keys 0..7, 8..15, 16..23 and 32..39 carry the light family
+// directly. The remaining banks carry a zero or one-hot family in bits
+// 0..2. The complement is available for a second meaning in each bank.
+//                     one-hot          complemented          bit 6
+//   24 (no SSR)       no CSM           also no captures      simple view
+//   40 (no SSR)       single PCF3      also no captures      simple view
+//   48 (SSR)          PCF3             no CSM                single PCF3
+//   56 (no SSR)       cascaded PCF3    also no captures      simple view
+// SSR/captures still follow the view even if the atlas is absent.
+const NO_CSM_NO_SSR = 24;
+const SINGLE_NO_SSR = 40;
+const PCF3_WITH_SSR = 48;
+const CASCADED_NO_SSR = 56;
 const FAMILY_MASK = 7;
+const BANK_MASK = 56;
+
 export function forwardPassVariant(
   filter: number,
   lighting: number,
   noInlineSsr = false,
   noCaptures = false,
   simpleView = false,
+  primaryCascades?: number,
 ): number {
-  if (filter !== MOBILE_PCF3) return (filter & 7) | lighting;
   const family = lighting >>> 3;
-  if (!noInlineSsr) return MOBILE_PCF3_TAG | family;
-  const view = simpleView && lighting === FORWARD_PRIMARY_ONLY ? SIMPLE_MOBILE_VIEW : 0;
-  return view | noInlineSsrTag | (noCaptures ? family ^ FAMILY_MASK : family);
+  const mode = forwardCascadeMode(primaryCascades);
+  const single = mode === 'single';
+  if (mode === 'none' || filter === MOBILE_PCF3) {
+    if (noInlineSsr) {
+      const bank = mode === 'none' ? NO_CSM_NO_SSR : single ? SINGLE_NO_SSR : CASCADED_NO_SSR;
+      const view = simpleView && lighting === FORWARD_PRIMARY_ONLY ? HIGH_BIT : 0;
+      return view | bank | (noCaptures ? family ^ FAMILY_MASK : family);
+    }
+    if (mode === 'none') return PCF3_WITH_SSR | (family ^ FAMILY_MASK);
+    return PCF3_WITH_SSR | family | (single ? HIGH_BIT : 0);
+  }
+  return (filter & FAMILY_MASK) | lighting | (single ? HIGH_BIT : 0);
 }
 
-const noInlineSsrTag = MOBILE_PCF3_TAG | NO_INLINE_SSR;
-export const FORWARD_PASS_ALLOWS_SSR_WGSL = `((fx_pass_variant & ${noInlineSsrTag}u) != ${noInlineSsrTag}u)`;
-
-const isMobilePcf3 = `((fx_pass_variant & ${MOBILE_PCF3_TAG}u) == ${MOBILE_PCF3_TAG}u)`;
-export const FORWARD_PASS_SKIP_CAPTURES_WGSL = `(!${FORWARD_PASS_ALLOWS_SSR_WGSL} && countOneBits(fx_pass_variant & ${FAMILY_MASK}u) > 1u)`;
-const family = `select(fx_pass_variant, fx_pass_variant ^ ${FAMILY_MASK}u, ${FORWARD_PASS_SKIP_CAPTURES_WGSL})`;
-export const FORWARD_PASS_LIGHTING_WGSL = `select(fx_pass_variant, ${family} << 3u, ${isMobilePcf3})`;
-export const FORWARD_PASS_FILTER_WGSL = `select(fx_pass_variant & 7u, ${MOBILE_PCF3}u, ${isMobilePcf3})`;
+const bank = `(fx_pass_variant & ${BANK_MASK}u)`;
+const high = `((fx_pass_variant & ${HIGH_BIT}u) != 0u)`;
+const complemented = `(countOneBits(fx_pass_variant & ${FAMILY_MASK}u) > 1u)`;
+const mobile = `(${bank} >= ${SINGLE_NO_SSR}u)`;
+const noSsr = `(${bank} == ${NO_CSM_NO_SSR}u || (fx_pass_variant & ${SINGLE_NO_SSR}u) == ${SINGLE_NO_SSR}u)`;
+export const FORWARD_PASS_NO_CSM_WGSL = `(${bank} == ${NO_CSM_NO_SSR}u || (${bank} == ${PCF3_WITH_SSR}u && ${complemented}))`;
+export const FORWARD_PASS_ALLOWS_SSR_WGSL = `!${noSsr}`;
+export const FORWARD_PASS_SINGLE_CSM_WGSL = `(${bank} == ${SINGLE_NO_SSR}u || (${high} && !${noSsr}))`;
+export const FORWARD_PASS_SIMPLE_VIEW_WGSL = `(${high} && ${noSsr})`;
+export const FORWARD_PASS_SKIP_CAPTURES_WGSL = `(${noSsr} && ${complemented})`;
+const family = `select(fx_pass_variant, fx_pass_variant ^ ${FAMILY_MASK}u, ${complemented})`;
+export const FORWARD_PASS_LIGHTING_WGSL = `select(fx_pass_variant, ${family} << 3u, ${mobile} || ${bank} == ${NO_CSM_NO_SSR}u)`;
+export const FORWARD_PASS_FILTER_WGSL = `select(select(fx_pass_variant & 7u, ${MOBILE_PCF3}u, ${mobile}), 0u, ${FORWARD_PASS_NO_CSM_WGSL})`;
 
 // Keep the receiver plane, edge weights and row math identical. WGSL gather
 // channels are lower-left, lower-right, upper-right, upper-left.
@@ -84,17 +131,12 @@ export function linkForwardPass(source: SceneShaderSource, specialize: boolean, 
   // The literal default keeps these shared helpers valid in standalone,
   // deferred, uniform and non-specialized modules.
   let body = source.forwardBody;
-  // Finish inserting global bindings before emitting module directives.
-  if (body.includes('__FX_PCF3_ROWS__')) body = mobilePcf3Shader(body, specialize);
   // An active device capability, independent of filterable texture support.
   if (shaderF16 && body.includes(DFG_SCALAR)) {
     body = `enable f16;\n${body.replace(DFG_SCALAR, 'alias MobileDfgScalar = f16;')}`;
   }
   if (specialize)
-    body = body.replaceAll(
-      '/*__FX_SIMPLE_VIEW__*/false',
-      `((fx_pass_variant & ${SIMPLE_MOBILE_VIEW}u) != 0u)`,
-    );
+    body = body.replaceAll('/*__FX_SIMPLE_VIEW__*/false', FORWARD_PASS_SIMPLE_VIEW_WGSL);
   const declaration = specialize ? 'override' : 'const';
   return {
     code: `${body}\n${declaration} fx_pass_variant: u32 = 0u;\n`,

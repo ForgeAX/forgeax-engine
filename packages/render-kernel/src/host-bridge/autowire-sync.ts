@@ -980,10 +980,13 @@ export class KernelAutowireSync<TWorld = unknown> {
     isComp: boolean,
     opts?: { readonly [P in 'disablePrepassEffects' | 'disableSsr' | 'disableGtao']?: boolean },
   ): void {
-    const aoQ = world.query({ read: [this.comps.AmbientOcclusion] });
+    const aoQ =
+      isComp || opts?.disablePrepassEffects || opts?.disableGtao
+        ? undefined
+        : world.query({ read: [this.comps.AmbientOcclusion] });
     let nextAo: KernelAmbientOcclusionInput | undefined;
     const inh = this.comps.aoInherit;
-    if (!isComp && !opts?.disablePrepassEffects && !opts?.disableGtao && aoQ.ok) {
+    if (aoQ?.ok) {
       aoQ.value.forEach((r) => {
         if (nextAo) return;
         const ao = r.get(this.comps.AmbientOcclusion) as Record<string, unknown>;

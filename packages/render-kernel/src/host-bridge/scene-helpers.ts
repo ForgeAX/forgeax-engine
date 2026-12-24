@@ -1353,6 +1353,7 @@ export function buildDirectionalLightKernelInput(
   lightEntityId?: number,
   worldMatrix?: ArrayLike<number>,
 ): KernelStandardLightInput {
+  const cascadeCount = Math.max(0, Math.min(4, Math.round(fin(dl.cascadeCount, 1) ?? 1)));
   return {
     id,
     kind: 'directional',
@@ -1361,9 +1362,9 @@ export function buildDirectionalLightKernelInput(
     direction: resolveDirectionalDirection(dl.direction, worldMatrix),
     color: resolveLightLinearColor(dl.color, dl.useTemperature, dl.temperature),
     intensity: Number(dl.intensity ?? 1),
-    castShadow: dl.castShadow === true,
+    castShadow: dl.castShadow === true && cascadeCount > 0,
     perPixelAtmosphereTransmittance: dl.perPixelAtmosphereTransmittance === true,
-    cascadeCount: Math.max(1, Math.min(4, Math.round(Number(dl.cascadeCount || 1)))),
+    cascadeCount,
     cascadeBlend: fin(dl.cascadeBlend, 0) ?? 0,
     shadowDistance: Number(dl.shadowDistance) > 0 ? Number(dl.shadowDistance) : 24,
     shadowIntensity: fin(dl.shadowIntensity, 1) ?? 1,

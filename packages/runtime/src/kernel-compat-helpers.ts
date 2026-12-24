@@ -35,7 +35,10 @@ import type {
   KernelGraphResourceOrigin,
   PendingFrameSubmission,
 } from '@forgeax/engine-render-kernel';
-import { decodeGeometryRoutingPixelReadback } from '@forgeax/engine-render-kernel';
+import {
+  decodeGeometryRoutingPixelReadback,
+  qualityAllowsAmbientOcclusion,
+} from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 
 type CompatBufferHandle = object;
@@ -1033,6 +1036,7 @@ export function isAmbientOcclusionActive(
   profile: RenderProfile,
   gtaoState?: CompatGtaoState,
 ): boolean {
+  if (!qualityAllowsAmbientOcclusion(profile.quality)) return false;
   if (world !== undefined) {
     const q = world.query({ read: [AmbientOcclusion] });
     if (q.ok) {
@@ -1098,8 +1102,7 @@ export function createCompatGtaoState(): CompatGtaoState {
   };
 }
 
-export function readEffectiveAmbientOcclusion(world: World | undefined, profile: RenderProfile) {
-  const aoProfile = profile.ambientOcclusion;
+function queryEcsAmbientOcclusion(world: World | undefined, allowed: boolean) {
   let ecsAo:
     | {
         readonly enabled?: boolean | undefined;
@@ -1109,7 +1112,7 @@ export function readEffectiveAmbientOcclusion(world: World | undefined, profile:
         readonly bias?: number | undefined;
       }
     | undefined;
-  if (world !== undefined) {
+  if (allowed && world !== undefined) {
     const q = world.query({ read: [AmbientOcclusion] });
     if (q.ok) {
       q.value.forEach((row) => {
@@ -1118,6 +1121,13 @@ export function readEffectiveAmbientOcclusion(world: World | undefined, profile:
       });
     }
   }
+  return ecsAo;
+}
+
+export function readEffectiveAmbientOcclusion(world: World | undefined, profile: RenderProfile) {
+  const aoProfile = profile.ambientOcclusion;
+  const allowed = qualityAllowsAmbientOcclusion(profile.quality);
+  const ecsAo = queryEcsAmbientOcclusion(world, allowed);
   const intensity =
     typeof ecsAo?.intensity === 'number' && Number.isFinite(ecsAo.intensity) && ecsAo.intensity >= 0
       ? ecsAo.intensity
@@ -1147,6 +1157,7 @@ export function readEffectiveAmbientOcclusion(world: World | undefined, profile:
   const temporalFilter = aoProfile?.gtao?.temporalFilter !== false;
   const useNormals = aoProfile?.gtao?.useNormals !== false;
   return {
+    allowed,
     ecsAo,
     intensity,
     quality,
@@ -1744,6 +1755,22 @@ export function applyStandardProfileOcclusion(
   state.refused = !state.installed;
 }
 
+function isStandardProfileGtaoSuppressed(
+  profile: RenderProfile,
+  resolved: ReturnType<typeof readEffectiveAmbientOcclusion>,
+  ecsEnabled: boolean,
+  ecsExplicit: boolean,
+): boolean {
+  const prepassDisabled =
+    profile.renderPath !== 'deferred' &&
+    (profile.forwardPrepass === false || profile.directOutput === true);
+  return (
+    !resolved.allowed ||
+    prepassDisabled ||
+    (!ecsEnabled && (ecsExplicit || profile.ambientOcclusion?.enabled === false))
+  );
+}
+
 export function applyStandardProfileGtao(
   host: KernelRenderHost,
   profile: RenderProfile,
@@ -1755,10 +1782,7 @@ export function applyStandardProfileGtao(
   const resolved = readEffectiveAmbientOcclusion(world, profile);
   const ecsExplicit = resolved.ecsAo !== undefined;
   const ecsEnabled = resolved.ecsAo !== undefined && resolved.ecsAo.enabled !== false;
-  const prepassDisabled =
-    profile.renderPath !== 'deferred' &&
-    (profile.forwardPrepass === false || profile.directOutput === true);
-  if (prepassDisabled || (!ecsEnabled && (ecsExplicit || ao?.enabled === false))) {
+  if (isStandardProfileGtaoSuppressed(profile, resolved, ecsEnabled, ecsExplicit)) {
     if (gtaoState.installed && gtaoState.active) {
       host.setFeatureEnabled('kernel.gtao', false);
       gtaoState.active = false;

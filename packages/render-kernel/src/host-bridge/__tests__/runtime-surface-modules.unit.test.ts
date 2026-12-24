@@ -1,7 +1,10 @@
 import type { KernelSceneSource } from '@forgeax/engine-shader/kernel-srp';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { KernelCustomSurfaceSync } from '../custom-surface-sync.js';
+import {
+  KernelCustomSurfaceSync,
+  resolveCustomSurfaceVelocityProgram,
+} from '../custom-surface-sync.js';
 
 const root = `#define_import_path sample::entry
 #import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}
@@ -61,4 +64,26 @@ describe('authored runtime Surface dependencies', () => {
     expect(second?.compiledWgsl).toContain('return v * 0.75;');
     expect(second?.customShaderKey).not.toBe(first?.customShaderKey);
   });
+});
+
+it('rechecks velocity hooks after surface module edits and ignores comments', () => {
+  const asset = { surface: { module: 'test::surface' } } as unknown as MaterialAsset;
+  const project: Record<string, string> = {
+    'test::surface': '#import test::vertex::{offset}\nfn evaluate_surface() { offset(); }',
+    'test::vertex': 'fn offset() {}',
+  };
+  const resolve = () => resolveCustomSurfaceVelocityProgram(asset, undefined, { project });
+  expect(resolve()).toBeUndefined();
+  project['test::vertex'] = 'fn offset() {} // fn deform_vertex() {}';
+  expect(resolve()).toBeUndefined();
+  project['test::surface'] += '\nfn deform_vertex() { offset(); }';
+  expect(resolve()?.hasAnimatedMotion).toBe(false);
+  project['test::surface'] += '\nfn deform_vertex_previous() { offset(); }';
+  expect(resolve()?.hasAnimatedMotion).toBe(true);
+  project['test::surface'] = 'fn evaluate_surface() {}\nfn deform_vertex_previous() {}';
+  expect(resolve()).toBeUndefined();
+  project['test::surface'] = 'fn evaluate_surface() {}\nfn deform_vertex() { let t = frameTime; }';
+  expect(resolve()?.hasAnimatedMotion).toBe(true);
+  project['test::surface'] = 'fn evaluate_surface() {}';
+  expect(resolve()).toBeUndefined();
 });

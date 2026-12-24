@@ -1,8 +1,14 @@
 import {
   FORWARD_PASS_FILTER_WGSL,
+  FORWARD_PASS_NO_CSM_WGSL,
+  FORWARD_PASS_SINGLE_CSM_WGSL,
   FORWARD_PASS_SKIP_CAPTURES_WGSL,
   MOBILE_PCF3,
   mobilePcf3Shader,
+  UNIFORM_CSM_MASK,
+  UNIFORM_GATHER_CSM,
+  UNIFORM_NO_CSM,
+  UNIFORM_SINGLE_CSM,
 } from './forward-pass-variant.js';
 import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
 // Shared WGSL building blocks for Waves B, C, and D core shaders:
@@ -14,6 +20,20 @@ import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
 // - Infinite Reverse-Z safe depth linearizer, per-pixel solar transmittance, and `surfaceMipBias`.
 
 import { DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL, PLANAR_REFLECTION_WGSL } from './shader-deps.js';
+
+function cascadeLayer(splits: 'u_view.cascade_splits' | 'u_scene.cascade_splits'): string {
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/cascade-layer'].replaceAll(
+    '__FX_SPLITS__',
+    splits,
+  );
+}
+
+export function directionalCascadeReceiver(specialized = false): string {
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/cascade-receiver']
+    .replaceAll('__FX_CASCADE_LAYER__', cascadeLayer('u_view.cascade_splits'))
+    .replaceAll('__FX_NO_CSM__', specialized ? FORWARD_PASS_NO_CSM_WGSL : 'false')
+    .replaceAll('__FX_SINGLE_CSM__', specialized ? FORWARD_PASS_SINGLE_CSM_WGSL : 'false');
+}
 
 /** Bit 13 of `ViewUniform.view_flags.x`: external `addOpaqueFogPasses` owns opaque fog (zero double-fogging). */
 export const KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG = 8192;
@@ -195,8 +215,16 @@ export function kernelSolarTransmittanceWgsl(
  * WebGL2 / GLES-safe 4-tap `textureLoad` bilinear depth compare on `texture_depth_2d_array`,
  * matching `packages/shader/src/shadow-pcf.wgsl:63-83` for Reverse-Z (`depthRef > stored`).
  */
-export const KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL =
-  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/shadow-manual-compare-2-d-array'];
+// A depth array passed through a function parameter becomes a comparison
+// sampler in mixed GLSL shaders. Refer to the spot map directly when CSM
+// uses Gather, so raw depth loads retain their ordinary sampler type.
+function manualShadowCompare(spotOnly: boolean): string {
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/shadow-manual-compare-2-d-array']
+    .replaceAll('__FX_MAP_PARAM__', spotOnly ? '' : '  shadow_map: texture_depth_2d_array,\n')
+    .replaceAll('__FX_DEPTH_MAP__', spotOnly ? 't_shadow_spot' : 'shadow_map');
+}
+
+export const KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL = manualShadowCompare(false);
 
 export interface KernelReverseZTypedShadowOptions {
   readonly passShadowFilter?: boolean | undefined;
@@ -245,13 +273,18 @@ export function kernelReverseZTypedShadowWgsl(options: KernelReverseZTypedShadow
   return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-body-lighting-channels-match']
     .replaceAll('__FX_CHANNELS_MATCH__', PIPELINE_WGSL_ASSETS['pbr/shared/lighting-channels-match'])
     .replaceAll('__FX_TPL_6__', csmPre)
+    .replaceAll(
+      '__FX_RECEIVER_GRADIENT__',
+      PIPELINE_WGSL_ASSETS['lighting/ltc-planar/receiver-plane-gradient'],
+    )
     .replaceAll('__FX_TPL_7__', csmMid)
     .replaceAll('__FX_TPL_8__', csmPost)
+    .replaceAll('__FX_CASCADE_RECEIVER__', directionalCascadeReceiver(options.passShadowFilter))
     .replaceAll(
       '__FX_MOBILE_PCF3__',
-      options.passShadowFilter
-        ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3']
-        : mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], false),
+      // All storage-buffer scene layouts bind raw depth at group 2, slot 28.
+      // Pass specialization changes control flow, never the sampling method.
+      mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], true),
     )
     .replaceAll(
       '__FX_CSM_FILTER__',
@@ -270,34 +303,82 @@ export function kernelReverseZTypedShadowWgsl(options: KernelReverseZTypedShadow
     .replaceAll('__FX_TPL_5__', String(pointShadowWgsl));
 }
 
+function uniformDirFilterBody(
+  filter: number,
+  specialized: boolean,
+  onlyMobile: boolean,
+  includeMobile: boolean,
+): string {
+  const mobile = `  let mobile_ref = saturate(sh_ndc.z + max(u_scene.shadow_meta.z, 0.0));
+  return vec2<f32>(mobile_csm_pcf3(suv * dims_px, dims_px, layer, mobile_ref, u_scene.shadow_pcss_params.x, grad * texel), 1.0);`;
+  if (onlyMobile) return mobile;
+  const profile = specialized ? `${filter}u` : 'filter_flags & 0xfu';
+  const fallback = PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-dir-filter'];
+  const mobileBranch = includeMobile
+    ? `  if (filter_profile == ${MOBILE_PCF3}u) {\n${mobile}\n  }\n`
+    : '';
+  return `  let filter_profile = ${profile};\n${mobileBranch}${fallback}`;
+}
+
+function uniformCascadeBody(flags: number): string {
+  if ((flags & UNIFORM_NO_CSM) !== 0) return '  return 1.0;';
+  if ((flags & UNIFORM_SINGLE_CSM) !== 0) {
+    return `  let first = fb_sample_dir_cascade(0u, world_pos, geom_n, pixel_xy);
+  return select(1.0, first.x, first.y > 0.5);`;
+  }
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-cascade-multi'];
+}
+
 /**
  * WebGL2 / GLES-safe Reverse-Z 2-typed-array shadow receiver for `uniformPbrShader`
  * (`t_shadow_csm: texture_depth_2d_array` + `t_shadow_spot: texture_depth_2d_array`):
- * - Uses 4-tap `textureLoad` manual depth compare (`shadow-pcf.wgsl:63-83`)
+ * - Uses manual depth comparisons, with optional raw gathers for mobile 3x3 PCF.
  * - Selects CSM cascades by signed view-space Z (`-viewZ`, `DTL-P0-6`)
  * - Positive Reverse-Z receiver bias + Reverse-Z PCSS blocker search.
  */
-export function kernelUniformFallbackReverseZShadowWgsl(filter = 0): string {
+export function kernelUniformFallbackReverseZShadowWgsl(filter = 0, flags = 0): string {
   const specialized =
     filter === 1 || filter === 4 || filter === 5 || filter === 6 || filter === MOBILE_PCF3;
-  const includeMobile = !specialized || filter === MOBILE_PCF3;
-  const profile = specialized ? `${filter}u` : 'filter_flags & 0xfu';
+  const enabled = (flags & UNIFORM_NO_CSM) === 0;
+  const gather = enabled && (flags & UNIFORM_GATHER_CSM) !== 0;
+  const onlyMobile = gather || filter === MOBILE_PCF3;
+  const includeMobile = enabled && (!specialized || onlyMobile);
+  // Select a single receiver before Naga sees the shader. A constant branch
+  // still puts incompatible depth-load and sampling paths in its call graph.
+  const filterBody = uniformDirFilterBody(filter, specialized, onlyMobile, includeMobile);
+  const sampler = gather ? '' : '@group(0) @binding(9) var s_shadow: sampler_comparison;';
   return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-calc-receiver-plane-gradient']
+    .replaceAll(
+      '__FX_RECEIVER_GRADIENT__',
+      enabled ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/receiver-plane-gradient'] : '',
+    )
+    .replaceAll(
+      '__FX_CASCADE_LAYER__',
+      flags & UNIFORM_CSM_MASK ? '' : cascadeLayer('u_scene.cascade_splits'),
+    )
+    .replaceAll('__FX_CASCADE_BODY__', uniformCascadeBody(flags))
+    .replaceAll(
+      '__FX_DIR_PCSS__',
+      enabled && !onlyMobile ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-dir-pcss'] : '',
+    )
+    .replaceAll(
+      '__FX_DIR_CASCADE__',
+      enabled
+        ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-dir-cascade'].replaceAll(
+            '__FX_DIR_FILTER__',
+            filterBody,
+          )
+        : '',
+    )
     .replaceAll(
       '__FX_TPL_2__',
       includeMobile
-        ? mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], false)
+        ? mobilePcf3Shader(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/mobile-pcf3'], gather, 0, 9)
         : '',
     )
+    .replaceAll('__FX_SPOT_MAP_ARG__', gather ? '' : 't_shadow_spot, ')
     .replaceAll(
-      '__FX_TPL_3__',
-      includeMobile
-        ? `  if (filter_profile == ${MOBILE_PCF3}u) {
-    let mobile_ref = saturate(sh_ndc.z + max(u_scene.shadow_meta.z, 0.0));
-    return vec2<f32>(mobile_csm_pcf3(suv * dims_px, dims_px, layer, mobile_ref, u_scene.shadow_pcss_params.x, grad * texel), 1.0);
-  }`
-        : '',
-    )
-    .replaceAll('__FX_TPL_1__', profile)
-    .replaceAll('__FX_TPL_0__', String(KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL));
+      '__FX_TPL_0__',
+      gather ? manualShadowCompare(true) : sampler + KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL,
+    );
 }

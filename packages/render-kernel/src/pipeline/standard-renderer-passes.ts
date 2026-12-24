@@ -27,12 +27,14 @@ import {
   type ForwardDirectionalShadowRouteAShaders,
   type ForwardScreenDataShaders,
   type ForwardScreenShadowConfig,
+  fallbackUsesPerPixelSun,
   formatClusterLodShadowCacheKey,
   forwardShadowFilter,
   getOrRegisterFallbackBiasedOrCustomShader,
   HWRT_DIR_SHADOW_UBO_FLOATS,
   hasRenderableDebugLines,
   isCameraReflected,
+  isSceneShadowCaster,
   isSimpleMobileView,
   type KernelCustomDeferredGbufferQueue,
   type KernelDeferredSsrShaders,
@@ -1319,8 +1321,7 @@ export class StandardRendererPasses {
     const hasExternalOutput =
       input.outputTextureId !== undefined ||
       (input.outputTextureIds !== undefined && input.outputTextureIds.length > 0);
-    const hasAnyShadowCastingLight =
-      input.lights?.some((l) => l.castShadow === true && l.intensity > 0) === true;
+    const hasAnyShadowCastingLight = input.lights?.some(isSceneShadowCaster) === true;
     // Offscreen render-target passes with no shadow-casting lights (e.g. LUT/env/procedural bakes)
     // must not destroy the main scene's persistent shadow array pool or invalidate its shadow cache.
     if (
@@ -2705,6 +2706,7 @@ export class StandardRendererPasses {
       prepared.sh.spotShadowSlots,
     );
     packFallbackSceneUniform(this.fallbackSceneUboF32, input, this.host.defaultAmbientColor, {
+      packedView: this.viewUniform,
       hasShadow: prepared.sh.hasShadowLight,
       shadowVp: this.cascadeVps[0],
       shadowVps: this.cascadeVps,
@@ -2978,10 +2980,23 @@ export class StandardRendererPasses {
       this.host.kernel.prefersSpecializedOpaquePbr === true &&
       this.host.assets.sceneLighting === undefined &&
       isSimpleMobileView(this.viewUniform.f32, this.viewUniform.u32);
+    // A fixed-slot light can still use the atlas without a primary receiver.
+    // Keep the general path until the last directional slot has gone.
+    out.forwardPrimaryCascades =
+      sh.dirCascadeCount === 0 && sh.csmSlotCount > 0 ? undefined : sh.dirCascadeCount;
     out.forwardShadowFilter = forwardShadowFilter(
       sh.shadowLightIdx >= 0 ? input.lights?.[sh.shadowLightIdx] : undefined,
       this.host.supportsScene4Bgl,
     );
+    out.uniformPerPixelSun =
+      !this.host.supportsScene4Bgl && fallbackUsesPerPixelSun(this.fallbackSceneUboF32);
+    out.uniformShadowGatherSampler =
+      !this.host.supportsScene4Bgl && this.host.kernel.supportsUniformShadowGather === true
+        ? this.host.resources.getUniformShadowGatherSampler(
+            out.forwardShadowFilter,
+            out.forwardPrimaryCascades,
+          )
+        : undefined;
     out.getStandardOutputV2Shader = this.host.resources.getStandardOutputV2Shader;
     out.getPresentBlitMsaaShader = this.host.resources.getPresentBlitMsaaShader;
     out.getBloomDownsampleComputeShader = this.host.resources.getBloomDownsampleComputeShader;
@@ -3528,7 +3543,7 @@ export class StandardRendererPasses {
     lights: readonly KernelStandardLightInput[],
     spotShadowSlots?: readonly { readonly lightIndex: number; readonly slot: number }[],
   ): KernelClusterFallbackTextureMeta {
-    return this.clusterController.uploadFallbackTexture(lights, spotShadowSlots);
+    return this.clusterController.uploadFallbackTexture(lights, spotShadowSlots, this.viewUniform);
   }
 
   updateClusterLightingForFrame(

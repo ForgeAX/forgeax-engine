@@ -1,5 +1,6 @@
 import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 import {
+  buildKernelUniformPbrWgsl,
   buildStandardTopologyKey,
   HWRT_DIR_SHADOW_UBO_FLOATS,
   type KernelStandardFrameInput,
@@ -102,9 +103,7 @@ describe('CSM receiver-plane gradient parity', () => {
     expect(
       PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-body-lighting-channels-match'],
     ).toContain('0.0872665');
-    expect(PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-calc-receiver-plane-gradient']).toContain(
-      '0.0872665',
-    );
+    expect(buildKernelUniformPbrWgsl({})).toContain('0.0872665');
     expect(PIPELINE_WGSL_ASSETS['pbr/shared/solar']).toContain('0.0872665');
   });
 });

@@ -1,30 +1,6 @@
-// Signed view-space Z depth (-viewZ) for CSM cascade selection (DTL-P0-6),
-// falling back to radial distance only when view_mat is zeroed.
-fn shadow_view_depth(world_pos: vec3<f32>, fallback_dist: f32) -> f32 {
-  let vz_row = vec3<f32>(u_view.view_mat[0].z, u_view.view_mat[1].z, u_view.view_mat[2].z);
-  if (dot(vz_row, vz_row) < 1e-6) {
-    return fallback_dist;
-  }
-  let view_z = (u_view.view_mat * vec4<f32>(world_pos, 1.0)).z;
-  return max(-view_z, 0.0);
-}
-
-fn pick_cascade_layer(view_depth: f32, count: u32) -> u32 {
-  var layer: u32 = count - 1u;
-  if (count > 1u) {
-    if (view_depth < u_view.cascade_splits.x) {
-      layer = 0u;
-    } else if (count > 2u && view_depth < u_view.cascade_splits.y) {
-      layer = 1u;
-    } else if (count > 3u && view_depth < u_view.cascade_splits.z) {
-      layer = 2u;
-    }
-  }
-  return layer;
-}
-
 __FX_TPL_3__
 __FX_MOBILE_PCF3__
+__FX_RECEIVER_GRADIENT__
 // __FX_CSM_SPLIT__
 fn sample_cascade_pcf(
   cascade_idx: u32,
@@ -80,7 +56,6 @@ fn sample_cascade_pcf(
     metrics = vec4<f32>(max(length(r0_sh), 1e-6), length(r1_sh), z, -1.0 / z);
   }
   let sx_sh = metrics.x;
-  let sy_sh = metrics.y;
   let sz_sh = metrics.z;
   let depth_span = -metrics.w;
   let world_texel = (2.0 / sx_sh) / dims_px.x;
@@ -89,17 +64,7 @@ fn sample_cascade_pcf(
   var grad = vec2<f32>(0.0);
   var bias_overlap = 0.0;
   if (use_plane_grad) {
-    // Isidoro receiver-plane gradient, reusing the cascade scale and signed cosine.
-    if (sx_sh > 1e-6 && sy_sh > 1e-6 && sz_sh > 1e-6) {
-      let num = vec2<f32>(
-        -2.0 * dot(r0_sh, n) * sz_sh / (sx_sh * sx_sh),
-        2.0 * dot(r1_sh, n) * sz_sh / (sy_sh * sy_sh),
-      );
-      let denom = max(abs_nz_sh, length(vec3<f32>(num, nz_sh)) * 0.0872665);
-      if (denom > 1e-6) {
-        grad = num * select(-1.0, 1.0, nz_sh >= 0.0) / denom;
-      }
-    }
+    grad = directionalReceiverGradient(r0_sh, r1_sh, n, nz_sh, metrics.xyz);
     if (effective_normal_bias > 0.0 && abs_nz_sh > 1e-4) {
       let caster_bias = directionalShadowCasterBias(abs_nz_sh, world_texel, depth_span);
       bias_overlap = min(caster_bias, effective_normal_bias * sz_sh / abs_nz_sh);
@@ -115,68 +80,7 @@ fn sample_cascade_pcf(
 __FX_TPL_4__
 }
 // __FX_CSM_SPLIT__
-fn eval_dir_shadow_unified(
-  world_pos: vec3<f32>,
-  n: vec3<f32>,
-  cam_dist: f32,
-  pixel_xy: vec2<f32>,
-  is_primary: bool,
-  fixed_slot: u32,
-  depth_bias: f32,
-  normal_bias: f32,
-) -> f32 {
-  if (u_view.light_meta.y == 0u) {
-    return 1.0;
-  }
-  let view_depth = shadow_view_depth(world_pos, cam_dist);
-  var chosen: u32 = fixed_slot;
-  var cascade_count: u32 = 1u;
-  var want_blend = false;
-  var blend_start = 0.0;
-  var split_dist = 1.0;
-  if (is_primary) {
-    cascade_count = max(1u, min(u_view.light_meta.w, 4u));
-    chosen = pick_cascade_layer(view_depth, cascade_count);
-    let blend_frac = u_view.cascade_splits.w;
-    var prev_dist = 0.0;
-    split_dist = u_view.cascade_splits.x;
-    if (chosen == 1u) {
-      prev_dist = u_view.cascade_splits.x;
-      split_dist = u_view.cascade_splits.y;
-    } else if (chosen == 2u) {
-      prev_dist = u_view.cascade_splits.y;
-      split_dist = u_view.cascade_splits.z;
-    }
-    let span = max(split_dist - prev_dist, 1e-4);
-    blend_start = split_dist - span * blend_frac;
-    want_blend = blend_frac > 0.001 && chosen + 1u < cascade_count && view_depth > blend_start && view_depth <= split_dist;
-  }
-  var s0 = vec2<f32>(1.0, 0.0);
-  var s1 = vec2<f32>(1.0, 0.0);
-  var need_second = false;
-  for (var pass_i: u32 = 0u; pass_i < 2u; pass_i = pass_i + 1u) {
-    if (pass_i == 1u && !need_second) {
-      break;
-    }
-    let sp = sample_cascade_pcf(
-      chosen + pass_i, world_pos, n, pixel_xy, true, depth_bias, normal_bias,
-    );
-    if (pass_i == 0u) {
-      s0 = sp;
-      need_second = is_primary && chosen + 1u < cascade_count && (want_blend || s0.y <= 0.5);
-    } else {
-      s1 = sp;
-    }
-  }
-  if (s0.y > 0.5) {
-    if (want_blend && s1.y > 0.5) {
-      let t = smoothstep(blend_start, split_dist, view_depth);
-      return mix(s0.x, s1.x, t);
-    }
-    return s0.x;
-  }
-  return select(1.0, s1.x, is_primary && s1.y > 0.5);
-}
+__FX_CASCADE_RECEIVER__
 
 // UE 5.9 ShadowFilteringCommon.ush (CalcTransmissionThickness) / shadow-pcf.wgsl:30:
 // Decodes real world-space blocker thickness in cm from reverse-Z CSM depth

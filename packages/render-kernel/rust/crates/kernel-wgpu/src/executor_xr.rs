@@ -40,7 +40,7 @@ impl WgpuKernelExecutor {
                 wgpu::TextureFormat::Rgba8Unorm,
             ),
         );
-        let scene_4bgl = Self::init_scene_4bgl(&backend_name, adapter.as_ref(), &device, &queue, None, None);
+        let scene_4bgl = Self::init_scene_4bgl(adapter.as_ref(), &device, &queue, None, None);
         let pipeline_cache = adapter
             .as_ref()
             .and_then(|a| crate::pipeline_cache::PersistentPipelineCache::load(a, &device));

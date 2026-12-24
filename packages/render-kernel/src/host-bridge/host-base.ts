@@ -256,6 +256,39 @@ export class KernelSrpHostBase<TWorld = unknown> {
   getDefaultAntialias(): number | undefined {
     return this.defaultAntialias;
   }
+  private applyQualityShadowBudgetToLight(
+    l: KernelStandardLightInput,
+    b: RenderQualityBudgets,
+    defaultMap: number | undefined,
+    maxMap: number | undefined,
+  ): KernelStandardLightInput {
+    if (b.shadowMapSize === 0) {
+      if (l.castShadow !== true && (l.contactShadowLength ?? 0) <= 0) return l;
+      return {
+        ...l,
+        castShadow: false,
+        ...(l.kind === 'directional' ? { cascadeCount: 0, contactShadowLength: 0 } : {}),
+      };
+    }
+    if (l.castShadow !== true) return l;
+    const nm =
+      maxMap !== undefined && l.kind !== 'point'
+        ? l.shadowMapSize === undefined
+          ? defaultMap
+          : Math.min(l.shadowMapSize, maxMap)
+        : l.shadowMapSize;
+    const nc =
+      l.kind === 'directional' ? Math.min(l.cascadeCount ?? 1, b.shadowCascades) : l.cascadeCount;
+    const disableCsm = l.kind === 'directional' && nc === 0;
+    if (!disableCsm && nm === l.shadowMapSize && nc === l.cascadeCount) return l;
+    return {
+      ...l,
+      ...(disableCsm ? { castShadow: false } : {}),
+      ...(nm === undefined ? {} : { shadowMapSize: nm }),
+      ...(nc === undefined ? {} : { cascadeCount: nc }),
+    };
+  }
+
   protected applyQualityShadowBudgets(
     lights: readonly KernelStandardLightInput[],
   ): readonly KernelStandardLightInput[] {
@@ -271,24 +304,11 @@ export class KernelSrpHostBase<TWorld = unknown> {
     let mut: KernelStandardLightInput[] | undefined;
     for (let i = 0; i < lights.length; i++) {
       const l = lights[i];
-      if (!l || l.castShadow !== true) continue;
-      const nm =
-        maxMap !== undefined && l.kind !== 'point'
-          ? l.shadowMapSize === undefined
-            ? defaultMap
-            : Math.min(l.shadowMapSize, maxMap)
-          : l.shadowMapSize;
-      const nc =
-        l.kind === 'directional' && l.cascadeCount !== undefined
-          ? Math.max(1, Math.min(l.cascadeCount, b.shadowCascades))
-          : l.cascadeCount;
-      if (nm !== l.shadowMapSize || nc !== l.cascadeCount) {
+      if (!l) continue;
+      const next = this.applyQualityShadowBudgetToLight(l, b, defaultMap, maxMap);
+      if (next !== l) {
         mut ??= lights.slice();
-        mut[i] = {
-          ...l,
-          ...(nm === undefined ? {} : { shadowMapSize: nm }),
-          ...(nc === undefined ? {} : { cascadeCount: nc }),
-        };
+        mut[i] = next;
       }
     }
     return mut ?? lights;

@@ -3,6 +3,8 @@ import {
   FORWARD_NO_LOCALS,
   FORWARD_PRIMARY_ONLY,
   forwardPassVariant,
+  UNIFORM_GATHER_CSM,
+  uniformUsesScreenMasks,
 } from '../kernel/forward-pass-variant.js';
 import {
   StandardMaterialTextureSlot as Slot,
@@ -82,7 +84,6 @@ import {
 import type { LensFlareConsumerKind } from './lens-post.js';
 import {
   UNIFORM_PBR_FLAG_INLINE_SSR,
-  UNIFORM_PBR_FLAG_NO_LOCAL,
   UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
 } from './shaders.js';
@@ -521,27 +522,9 @@ function fallbackDrawRenderStateBits(draw: KernelUniformFallbackDraw): number {
   return depthWrite | fallbackDrawDepthCompareBits(draw) | cull | fallbackDrawBlendBits(draw);
 }
 
-export function resolveUniformPbrFeatureFlags(
-  frame: KernelStandardPipelineFrame,
-  transparent: boolean,
-  forwardHzb?: KernelGraphTextureHandle,
-  ssrHistoryRead?: KernelGraphTextureHandle,
-): number {
-  const ssr =
-    !transparent && forwardHzb !== undefined && ssrHistoryRead !== undefined
-      ? UNIFORM_PBR_FLAG_INLINE_SSR
-      : 0;
-  const planar =
-    frame.planarReflectionTextureId !== undefined && frame.planarReflectionTextureId !== 0
-      ? UNIFORM_PBR_FLAG_PLANAR_REFLECTION
-      : 0;
-  const ltc = frame.hasRectAreaLights === true ? UNIFORM_PBR_FLAG_RECT_AREA_LTC : 0;
-  const noLocal =
-    !transparent && frame.lights?.every((light) => light.kind === 'directional')
-      ? UNIFORM_PBR_FLAG_NO_LOCAL
-      : 0;
-  return ssr | planar | ltc | noLocal;
-}
+import { resolveUniformPbrFeatureFlags } from './standard-fallback-uniforms.js';
+
+export { resolveUniformPbrFeatureFlags };
 
 function resolveFallbackPbrVariantKind(
   draw: KernelUniformFallbackDraw,
@@ -917,8 +900,10 @@ function bindFallbackOptionalSsrAndAo(
     if (forwardHzb !== undefined) res.bindTexture(builder, 14, forwardHzb);
     else builder.bindTexture(14, whiteTex);
   }
-  if (forwardSsaoMask !== undefined) res.bindTexture(builder, 15, forwardSsaoMask);
-  else builder.bindTexture(15, whiteTex);
+  if (uniformUsesScreenMasks(variantFlags)) {
+    if (forwardSsaoMask !== undefined) res.bindTexture(builder, 15, forwardSsaoMask);
+    else builder.bindTexture(15, whiteTex);
+  }
   if (hasSsr) {
     if (ssrHistoryRead !== undefined) res.bindTexture(builder, 28, ssrHistoryRead);
     else builder.bindTexture(28, whiteTex);
@@ -935,6 +920,28 @@ function fallbackMaterialTextureSlots(
     ? STANDARD_MATERIAL_CORE_TIER0_MASK
     : (draw.standardLayout?.boundTextureMask ??
         standardBoundTextureMask(standardForwardTextureMask(draw)));
+}
+
+function bindFallbackMaterialSlots(
+  builder: ReturnType<KernelGraphFrameResources['beginBindingSet']>,
+  frame: KernelStandardPipelineFrame,
+  draw: KernelUniformFallbackDraw,
+  sceneSlice: UniformSliceRef,
+  slots: number,
+): void {
+  const whiteTex = frame.defaultWhiteTexture;
+  if ((slots & (1 << Slot.baseColor)) !== 0)
+    builder.bindTexture(1, draw.baseColorTexId ?? whiteTex);
+  builder
+    .bindSampler(2, draw.samplerId ?? frame.defaultMaterialSampler)
+    .bindUniformSlice(3, sceneSlice.offset, sceneSlice.length);
+  if ((slots & (1 << Slot.normal)) !== 0)
+    builder.bindTexture(4, draw.normalTexId ?? frame.defaultFlatNormalTexture);
+  if ((slots & (1 << Slot.metallicRoughness)) !== 0)
+    builder.bindTexture(5, draw.metallicRoughnessTexId ?? whiteTex);
+  if ((slots & (1 << Slot.emissive)) !== 0) builder.bindTexture(6, draw.emissiveTexId ?? whiteTex);
+  if ((slots & (1 << Slot.occlusion)) !== 0)
+    builder.bindTexture(7, draw.occlusionTexId ?? whiteTex);
 }
 
 function bindFallbackDrawResources(
@@ -959,23 +966,19 @@ function bindFallbackDrawResources(
   const whiteTex = frame.defaultWhiteTexture;
   const slots = fallbackMaterialTextureSlots(frame, draw, oit);
   const builder = res.beginBindingSet().bindUniformSlice(0, u.offset, u.length);
-  if ((slots & (1 << Slot.baseColor)) !== 0)
-    builder.bindTexture(1, draw.baseColorTexId ?? whiteTex);
-  builder
-    .bindSampler(2, draw.samplerId ?? frame.defaultMaterialSampler)
-    .bindUniformSlice(3, sceneSlice.offset, sceneSlice.length);
-  if ((slots & (1 << Slot.normal)) !== 0)
-    builder.bindTexture(4, draw.normalTexId ?? frame.defaultFlatNormalTexture);
-  if ((slots & (1 << Slot.metallicRoughness)) !== 0)
-    builder.bindTexture(5, draw.metallicRoughnessTexId ?? whiteTex);
-  if ((slots & (1 << Slot.emissive)) !== 0) builder.bindTexture(6, draw.emissiveTexId ?? whiteTex);
-  if ((slots & (1 << Slot.occlusion)) !== 0)
-    builder.bindTexture(7, draw.occlusionTexId ?? whiteTex);
+  bindFallbackMaterialSlots(builder, frame, draw, sceneSlice, slots);
   if (shadowDepth !== undefined) res.bindTexture(builder, 8, shadowDepth);
   else builder.bindTexture(8, frame.csmShadowTextureId ?? frame.defaultShadowTexture);
-  builder.bindSampler(9, frame.defaultShadowSampler);
-  if (contactMask !== undefined) res.bindTexture(builder, 10, contactMask);
-  else builder.bindTexture(10, whiteTex);
+  builder.bindSampler(
+    9,
+    (variantFlags & UNIFORM_GATHER_CSM) !== 0
+      ? (frame.uniformShadowGatherSampler ?? frame.defaultShadowSampler)
+      : frame.defaultShadowSampler,
+  );
+  if (uniformUsesScreenMasks(variantFlags)) {
+    if (contactMask !== undefined) res.bindTexture(builder, 10, contactMask);
+    else builder.bindTexture(10, whiteTex);
+  }
   if (skinUniformSlice !== undefined) {
     builder.bindUniformSlice(11, skinUniformSlice.offset, skinUniformSlice.length);
   } else if (instancePageSlice !== undefined) {
@@ -2124,6 +2127,7 @@ export function forwardLightVariant(
   counts?: KernelStandardPipelineFrame['forwardLightCounts'],
   reflections?: Pick<
     KernelStandardPipelineFrame,
+    | 'forwardPrimaryCascades'
     | 'simpleMobileView'
     | 'ssrHistoryReadId'
     | 'deferredSsrConfig'
@@ -2154,6 +2158,7 @@ export function forwardLightVariant(
     noInlineSsr,
     noCaptures,
     reflections?.simpleMobileView,
+    reflections?.forwardPrimaryCascades,
   );
 }
 
@@ -2689,6 +2694,8 @@ function sceneDrawCommands(
         transparent,
         forwardHzb,
         ssrHistoryRead,
+        contactMask,
+        forwardSsaoMask,
       );
       const draws = resolveFallbackDrawsForPass(frame, transparent);
       const total = draws.length;

@@ -767,6 +767,8 @@ export interface RenderKernelExecutionTarget {
   readonly supportsScene4Bgl?: boolean | (() => boolean);
   /** Prefer separate opaque programs for materials without physical layers. */
   readonly prefersSpecializedOpaquePbr?: boolean;
+  /** Uniform shadow receivers can fetch raw depth quads with textureGather. */
+  readonly supportsUniformShadowGather?: boolean;
   /** The current device enabled WGSL shader-f16. */
   readonly supportsShaderF16?: boolean;
   /** False only for known empty scene probe and planar bindings. Unknown keeps the full path. */

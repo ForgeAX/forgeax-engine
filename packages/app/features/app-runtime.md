@@ -54,6 +54,13 @@ export const game: Plugin.Object<Record<string, never>> = {
 root-to-leaf, then project settings. A project preset overrides stored choices at startup. With device-default, a
 stored choice can replace the recommendation and explicit project groups take
 precedence individually. A later `setQuality` call supplies a new explicit selection.
+On Android browser and native hosts the Low preset starts with
+`shadows: 'off'`. A light's `castShadow` records its intent when shadows
+are available. Set `quality.groups.shadows` to `'low'` to enable dynamic
+shadows with one directional cascade and a 512-pixel map budget while
+keeping the other Low groups. Set it to `'off'` to disable shadow maps and
+contact shadows independently of the preset. This preserves direct lighting
+and the source lights so a later quality change can restore shadows.
 The Android and iOS browser and native Forward profiles supply
 `pcfMobile3` for directional shadows when the light uses automatic filtering.
 Switching quality adjusts the shadow budget independently. See the
@@ -76,11 +83,20 @@ Medium. This applies both to the device recommendation and to an explicit
 Medium preset. The project can select a different path at startup with
 `settings.rendering.renderPath`. Changing quality preserves that selection.
 
-Mobile Forward leaves ambient occlusion off unless the project requests it.
-Use `settings.rendering.ambientOcclusion: { enabled: true }` for SSAO. An authored
-profile or an AO parameter block also supplies its own choice. Low and Medium
-evaluate enabled SSAO at half the scene extent per axis. High uses the scene
-extent. An explicit prepass opt-out or direct output prevents this depth reader.
+Low disables screen-space ambient occlusion and directional contact shadows.
+The effective quality groups apply independently, including after a live change.
+An ambient occlusion budget of `'low'` blocks both project and camera requests.
+The `'low'` shadow group keeps one directional cascade available but blocks
+contact shadows even when the light requests a positive length. An explicit
+group selection of `'medium'` or `'high'` permits the corresponding effect again.
+The camera, lights and project settings retain their authored values.
+
+Mobile Forward leaves ambient occlusion off unless requested. At Medium or
+High, use `settings.rendering.ambientOcclusion: { enabled: true }` for SSAO.
+An authored profile, AO parameter block or enabled camera component can
+also request it. Medium evaluates SSAO at half the scene extent per axis.
+High uses the scene extent. Direct output or an explicit prepass opt-out
+prevents this depth reader.
 
 On Android and iOS browser and native hosts, the effective resolution group
 sets the scene short-side limit to 540 pixels for Low or 720 for Medium.

@@ -10,7 +10,6 @@ __FX_TPL_0__
 @group(0) @binding(6) var t_emissive: texture_2d<f32>;
 @group(0) @binding(7) var t_occlusion: texture_2d<f32>;
 @group(0) @binding(8) var t_shadow_csm: texture_depth_2d_array;
-@group(0) @binding(9) var s_shadow: sampler_comparison;
 @group(0) @binding(10) var t_contact_mask: texture_2d<f32>;__FX_TPL_1__
 @group(0) @binding(12) var t_env_cube: texture_cube<f32>;
 @group(0) @binding(13) var t_cluster_data: texture_2d<u32>;
@@ -206,8 +205,6 @@ fn shade_uniform_pbr_oit(in: VsOut, is_front: bool) -> vec4<f32> {
     }
 
     var direct = vec3<f32>(0.0);
-    let fb_filter_flags = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
-    let fb_extra_flags = u32(max(u_scene.shadow_pcss_params.z, 0.0) + 0.5);
 __FX_TPL_20__
 
     let hemi = mix(u_scene.ground_color_light_count.rgb, u_scene.sky_color_intensity.rgb, n.y * 0.5 + 0.5);

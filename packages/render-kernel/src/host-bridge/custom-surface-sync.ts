@@ -927,6 +927,10 @@ export function resolveCustomSurfaceVelocityProgram(
     templateSources,
     shaderRegistry,
   );
+  // Velocity collection asks for this once per visible row. The hook can
+  // come from an import, but cannot exist without this literal in the linked
+  // source. Only candidates need comment stripping and motion analysis.
+  if (!preprocessed.includes('deform_vertex')) return undefined;
   const motion = analyzeCustomSurfaceVertexMotion(preprocessed);
   if (!motion.hasDeformVertex) return undefined;
 

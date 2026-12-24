@@ -468,6 +468,8 @@ export interface KernelFrameReadbackPoolStats {
 }
 
 export interface KernelAssetApi extends KernelOwnedAssetApi {
+  /** Request preparation of a hidden forward surface without submitting an object or a draw. */
+  prewarmSurfacePipeline?(meshId: MeshId, materialId: MaterialId, queue: number): void;
   readonly sceneLighting?: KernelSceneLighting;
   readonly sceneCulling?: KernelSceneCulling;
   getShaderProgramCode?(id: ShaderProgramId): string | undefined;
@@ -791,10 +793,14 @@ export interface RenderKernelExecutionTarget {
   ): Result<FrameRecorder, KernelError>;
   cull(params: KernelCullParams): Result<KernelCullSummary, KernelError>;
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError>;
+  /** Opt in only when one acquired reply covers both scene publication and display.
+   * The caller must resolve it before another scene write or frame preparation. */
+  readonly supportsQueuedSceneDelta?: boolean;
   /** Optional final display handoff. Other consumers keep synchronous receipts. */
   enqueueFrame?(
     recorder: FrameRecorder,
     culls: readonly KernelCullParams[],
+    delta?: SceneDeltaWriter,
   ): Result<PendingFrameSubmission, KernelError>;
   /**
    * Names GPU passes by the label id they begin with (index 0 is the unnamed pass), so a

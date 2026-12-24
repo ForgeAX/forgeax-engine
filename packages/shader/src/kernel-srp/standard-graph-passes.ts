@@ -4,6 +4,7 @@ import {
   FORWARD_PRIMARY_ONLY,
   forwardPassVariant,
   UNIFORM_GATHER_CSM,
+  UNIFORM_NO_CLIP,
   uniformUsesScreenMasks,
 } from '../kernel/forward-pass-variant.js';
 import {
@@ -37,6 +38,7 @@ import {
   encodeClusterLodPairedIndirectDraws,
   prepareClusterLodRowSliceBindings,
 } from './cluster-lod/cluster-lod-graph-passes.js';
+import { hasOnlyPrimaryDirectional } from './forward-light-rows.js';
 import type {
   KernelGraphColorAttachment,
   KernelGraphFrameResources,
@@ -425,7 +427,7 @@ function packUniformDrawAnisoIridescenceClip(
   out[56] = Math.max(1, draw.iridescenceIor ?? 1.3);
   out[57] = draw.iridescenceThicknessMin ?? 100.0;
   out[58] = draw.iridescenceThicknessMax ?? 400.0;
-  const mcp = draw.clippingPlane ?? draw.clippingPlanes?.[0];
+  const mcp = uniformMaterialPlane(draw);
   out[60] = mcp?.[0] ?? 0.0;
   out[61] = mcp?.[1] ?? 0.0;
   out[62] = mcp?.[2] ?? 0.0;
@@ -525,6 +527,10 @@ function fallbackDrawRenderStateBits(draw: KernelUniformFallbackDraw): number {
 import { resolveUniformPbrFeatureFlags } from './standard-fallback-uniforms.js';
 
 export { resolveUniformPbrFeatureFlags };
+
+function uniformMaterialPlane(draw: KernelUniformFallbackDraw) {
+  return draw.clippingPlane ?? draw.clippingPlanes?.[0];
+}
 
 function resolveFallbackPbrVariantKind(
   draw: KernelUniformFallbackDraw,
@@ -2138,7 +2144,7 @@ export function forwardLightVariant(
   >,
 ): number {
   let lighting = 0;
-  if (lights?.length === 1 && lights[0]?.kind === 'directional') {
+  if (hasOnlyPrimaryDirectional(lights)) {
     lighting = FORWARD_PRIMARY_ONLY;
   } else if (lights && counts) {
     if (counts.admittedLocalLights === 0) lighting = FORWARD_NO_LOCALS;
@@ -2691,7 +2697,7 @@ function sceneDrawCommands(
       fallbackBytes ??= new Uint8Array(fallbackScratch.buffer);
       skinScratchBytes ??= new Uint8Array(SKIN_UNIFORM_TASK_BYTE_LENGTH);
       let sceneSlice: { readonly offset: number; readonly length: number } | undefined;
-      const variantFlags = resolveUniformPbrFeatureFlags(
+      const viewFlags = resolveUniformPbrFeatureFlags(
         frame,
         transparent,
         forwardHzb,
@@ -2710,6 +2716,8 @@ function sceneDrawCommands(
           di += 1;
           continue;
         }
+        const variantFlags =
+          uniformMaterialPlane(draw) === undefined ? viewFlags : viewFlags & ~UNIFORM_NO_CLIP;
         sceneSlice ??= res.writeUniform(frame.fallbackSceneUboBytes);
         if (canPage && isFallbackDrawInstancingEligible(draw)) {
           const nextIdx = !transparent

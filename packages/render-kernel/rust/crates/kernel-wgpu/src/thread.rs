@@ -1436,10 +1436,14 @@ impl DedicatedNativeRenderThread {
                                 |frame| frame.frame_id,
                             );
                             let t_plan = Instant::now();
+                            let mut rejected_delta = false;
                             let plan_res = (|| {
                                 if let Some(frame) = setup {
                                     if let Some(delta) = frame.delta_bytes.filter(|d| !d.is_empty()) {
-                                        core.commit_scene_delta(&delta)?;
+                                        if let Err(err) = core.commit_scene_delta(&delta) {
+                                            rejected_delta = true;
+                                            return Err(err);
+                                        }
                                     }
                                     core.begin_frame(frame.frame_id, frame.width, frame.height)?;
                                     *frame_cull_layer_mask = None;
@@ -1462,6 +1466,7 @@ impl DedicatedNativeRenderThread {
                             })();
                             let plan_ns = t_plan.elapsed().as_nanos() as u64;
                             let res = match plan_res {
+                                Err(e) if rejected_delta => Err(NativeKernelError::SceneDeltaRejected(e.code())),
                                 Err(e) => Err(NativeKernelError::CoreError(format!("{e:?}"))),
                                 Ok(stats) => {
                                     let t_exec = Instant::now();
@@ -2538,6 +2543,7 @@ impl DedicatedNativeRenderThread {
         frame_id: u64,
         width: u32,
         height: u32,
+        delta_bytes: Option<Vec<u8>>,
         culls: Vec<NativeCullRequest>,
         input_cmds: Vec<u32>,
         uniform_bytes: Vec<u8>,
@@ -2553,7 +2559,7 @@ impl DedicatedNativeRenderThread {
             width,
             height,
             culls,
-            delta_bytes: None,
+            delta_bytes,
         };
         *pending = Some(self.send_frame(Some(setup), input_cmds, uniform_bytes)?);
         Ok(())

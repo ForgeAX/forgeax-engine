@@ -935,15 +935,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     #[test]
+    fn queued_display_only_retries_unapplied_scene_deltas() {
+        let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
+            return;
+        };
+        let baseline = pack_fxk1(1, 1, 0, DELTA_FLAG_BASELINE, 0, &[]);
+        rt.enqueue_frame(1, 16, 16, Some(baseline), vec![], vec![], vec![]).unwrap();
+        assert_eq!(rt.finish_frame(true).unwrap().unwrap().scene_revision, 1);
+
+        let stale = pack_fxk1(1, 2, 9, 0, 0, &[]);
+        rt.enqueue_frame(2, 16, 16, Some(stale), vec![], vec![], vec![]).unwrap();
+        assert!(matches!(rt.finish_frame(true), Err(crate::NativeKernelError::SceneDeltaRejected(_))));
+
+        let valid = pack_fxk1(1, 2, 1, 0, 0, &[]);
+        rt.enqueue_frame(3, 16, 16, Some(valid), vec![], vec![0xffff_ffff], vec![]).unwrap();
+        assert!(matches!(rt.finish_frame(true), Err(crate::NativeKernelError::CoreError(_))));
+        rt.enqueue_frame(4, 16, 16, None, vec![], vec![], vec![]).unwrap();
+        assert_eq!(rt.finish_frame(true).unwrap().unwrap().scene_revision, 2);
+    }
+
+    #[test]
     fn queued_display_reply_is_single_use_and_retains_worker_errors() {
         let Ok(rt) = DedicatedNativeRenderThread::spawn_headless(2) else {
             return;
         };
         assert!(rt.finish_frame(false).is_err());
-        rt.enqueue_frame(70, 16, 16, vec![], Vec::new(), Vec::new())
+        rt.enqueue_frame(70, 16, 16, None, vec![], Vec::new(), Vec::new())
             .unwrap();
         assert!(rt
-            .enqueue_frame(71, 16, 16, vec![], Vec::new(), Vec::new())
+            .enqueue_frame(71, 16, 16, None, vec![], Vec::new(), Vec::new())
             .is_err());
         let receipt = rt
             .finish_frame(false)
@@ -953,10 +973,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         assert_eq!(receipt.executed_passes, 0);
         assert!(rt.finish_frame(true).is_err());
 
-        rt.enqueue_frame(71, 16, 16, vec![], vec![0xffff_ffff], Vec::new())
+        rt.enqueue_frame(71, 16, 16, None, vec![], vec![0xffff_ffff], Vec::new())
             .unwrap();
         assert!(rt.finish_frame(true).is_err());
-        rt.enqueue_frame(72, 16, 16, vec![], Vec::new(), Vec::new())
+        rt.enqueue_frame(72, 16, 16, None, vec![], Vec::new(), Vec::new())
             .unwrap();
         assert_eq!(rt.finish_frame(true).unwrap().unwrap().frame_id, 72);
         rt.begin_frame(73, 16, 16).unwrap();

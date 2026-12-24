@@ -58,6 +58,10 @@ The Grade pass selects its curve from the tone mode packed for the current frame
 
 On the uniform Forward path, opaque draws use a scene-color program when the packed direct-output mode is disabled. This removes inline tone mapping and display encoding while preserving fog, HDR guards and material alpha. Direct output, transparent draws and hosts without this information retain the general path. Both opaque programs share their binding layout.
 
+Opaque uniform Forward draws omit the clipping tests only when both the view and material have no planes. Changing either input selects the corresponding program without changing the parent material or the binding layout. A missing view description retains the general program.
+
+Uniform Forward uses the same primary-light test as storage-backed Forward. When the current view declares only one directional light, opaque draws omit both the extra directional loop and local lighting. A second directional light restores the loop. Local lights and unknown light lists retain the general program. Light counts within each family reuse the same program, and switching families preserves the binding layout. Transparent draws retain their general lighting path.
+
 Standard material `staticSwitches.specularAa` defaults to enabled on smooth surfaces. Select `false` only when normal variation needs no filtering. `staticSwitches.mobileBrdf` opts into approximate joint visibility and a fitted single-scatter environment response. Explicit BRDF or direct DFG LUTs retain their original evaluation. Only the fit can use half precision, and only when the active device enables it. Both switches participate in the material program key.
 
 `atmosphere.diffuseIrradiance` defaults to `'sh'`, using L2 spherical harmonics coefficients from the submitted physical sky once they match its current revision. Choosing `'cube'`, pending reads, and non-compute backends use the cosine-hemisphere irradiance mip of the GGX-prefiltered sky cubemap. A supplied sky polynomial takes precedence. The fitted BRDF uses the constant and linear bands.

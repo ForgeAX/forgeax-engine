@@ -28,6 +28,10 @@ Start with the owning per-feature docs (registered in [schemas/engine-features.j
 
 Set both `SpotLight.castShadow` and `SpotLight.castVolumetricShadow` to true to reuse the spot's surface shadow in a medium that selects it through `VolumetricFog.light` or the paired `spotLight` field. The volumetric flag defaults to false. It does not request another shadow map. An unavailable layer leaves the selected spot unshadowed. A paired point light remains independent. Automatically collected local lights do not use this selected-light path.
 
+## Preparing hidden mesh pipelines
+
+`MeshRenderer.preparePipelines` opts a hidden mesh into [Forward surface preparation](features/standard-pipeline.md#preparing-hidden-meshes) during loading. An eligible kernel can warm the resolved mesh and material passes without allocating a visible row. Clear the flag after preparation.
+
 ## Pipeline & Extensibility Contracts
 
 The ECS asset bridge copies one current record per synchronous read from the built-in registry. Material reads preserve the admitted shader projection and resolve texture handles separately. These consumer-owned copies do not reserve a fixed snapshot of the dependency tree. Registry storage and fixed snapshots still share the configured byte limit. Custom snapshot providers keep their own read and disposal semantics.

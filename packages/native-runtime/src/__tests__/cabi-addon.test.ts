@@ -205,8 +205,8 @@ describe('createCabiNativeAddon', () => {
     const seen: unknown[][] = [];
     const addon = createCabiNativeAddon({
       ...host,
-      kernelEnqueueFrame: (_, frame, width, height, culls, commands, uniforms) => {
-        seen.push([frame, width, height, [...culls], [...commands], [...uniforms]]);
+      kernelEnqueueFrame: (_, frame, width, height, culls, commands, uniforms, delta) => {
+        seen.push([frame, width, height, [...culls], [...commands], [...uniforms], [...delta]]);
       },
       kernelFinishFrameJson: (_, wait) => {
         if (!wait) return '';
@@ -224,9 +224,10 @@ describe('createCabiNativeAddon', () => {
         bytes.subarray(1, 3),
         new Uint32Array([1, 0x04030201, 5]).subarray(1, 2),
         bytes.subarray(3, 4),
+        bytes.subarray(1, 4),
       );
     enqueue();
-    expect(seen).toEqual([[13n, 320, 180, [2, 4], [1, 2, 3, 4], [6]]]);
+    expect(seen).toEqual([[13n, 320, 180, [2, 4], [1, 2, 3, 4], [6], [2, 4, 6]]]);
     expect(kernel.finishFrame(false)).toBeUndefined();
     expect(kernel.finishFrame(true)).toEqual({
       frameId: 13,

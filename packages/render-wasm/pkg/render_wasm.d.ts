@@ -153,6 +153,11 @@ export class WasmWgpuRenderKernel {
      * Returns the readback's pixels, or `undefined` while its map is outstanding.
      */
     poll_readback_ticket(ticket_id: number): any;
+    /**
+     * Mesh, material and queue triples from explicit loading requests. The frame
+     * just submitted supplies the target formats, never a guessed canvas format.
+     */
+    prewarm_surface_pipelines(words: Uint32Array): number;
     receipt_ptr(): number;
     register_shader_program(code: string, vertex_entry_point: string | null | undefined, fragment_entry_point: string | null | undefined, compute_entry_point: string | null | undefined, layout_family_id: number, vertex_layouts_json: string | null | undefined, color_formats_json: string | null | undefined, depth_format: string | null | undefined, sample_count: number, blend_mode?: string | null, primitive_topology?: string | null, label?: string | null, extra_state_json?: string | null): number;
     release_pass_timing(ticket: number): void;
@@ -478,6 +483,7 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_poll_pass_timing: (a: number, b: number) => [number, number, number, number];
     readonly wasmwgpurenderkernel_poll_read_buffer: (a: number, b: number) => [number, number, number];
     readonly wasmwgpurenderkernel_poll_readback_ticket: (a: number, b: number) => [number, number, number];
+    readonly wasmwgpurenderkernel_prewarm_surface_pipelines: (a: number, b: number, c: number) => number;
     readonly wasmwgpurenderkernel_receipt_ptr: (a: number) => number;
     readonly wasmwgpurenderkernel_register_shader_program: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number, v: number, w: number, x: number, y: number) => [number, number, number];
     readonly wasmwgpurenderkernel_release_pass_timing: (a: number, b: number) => void;
@@ -552,12 +558,12 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_write_texture_layer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly wasmwgpurenderkernel_write_texture_region: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h2fb05c60e7fc9293: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h2fb05c60e7fc9293_140: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h2fb05c60e7fc9293_141: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h1ddb8172ef900571: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h1ddb8172ef900571_141: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h1ddb8172ef900571_142: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h249207050f694105: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h249207050f694105_139: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h8c337f883f3f1900: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h8c337f883f3f1900_140: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

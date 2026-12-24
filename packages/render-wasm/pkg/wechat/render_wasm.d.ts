@@ -332,6 +332,11 @@ export class WasmWgpuRenderKernel {
      * Returns the readback's pixels, or `undefined` while its map is outstanding.
      */
     poll_readback_ticket(ticket_id: number): any;
+    /**
+     * Mesh, material and queue triples from explicit loading requests. The frame
+     * just submitted supplies the target formats, never a guessed canvas format.
+     */
+    prewarm_surface_pipelines(words: Uint32Array): number;
     receipt_ptr(): number;
     register_shader_program(code: string, vertex_entry_point: string | null | undefined, fragment_entry_point: string | null | undefined, compute_entry_point: string | null | undefined, layout_family_id: number, vertex_layouts_json: string | null | undefined, color_formats_json: string | null | undefined, depth_format: string | null | undefined, sample_count: number, blend_mode?: string | null, primitive_topology?: string | null, label?: string | null, extra_state_json?: string | null): number;
     release_pass_timing(ticket: number): void;
@@ -763,6 +768,7 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_poll_pass_timing: (a: number, b: number) => [number, number, number, number];
     readonly wasmwgpurenderkernel_poll_read_buffer: (a: number, b: number) => [number, number, number];
     readonly wasmwgpurenderkernel_poll_readback_ticket: (a: number, b: number) => [number, number, number];
+    readonly wasmwgpurenderkernel_prewarm_surface_pipelines: (a: number, b: number, c: number) => number;
     readonly wasmwgpurenderkernel_receipt_ptr: (a: number) => number;
     readonly wasmwgpurenderkernel_register_shader_program: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number, v: number, w: number, x: number, y: number) => [number, number, number];
     readonly wasmwgpurenderkernel_release_pass_timing: (a: number, b: number) => void;
@@ -842,12 +848,12 @@ export interface InitOutput {
     readonly Servo_NumericType_MatchesNumber: (a: number) => number;
     readonly Servo_NumericType_MatchesPercentage: (a: number) => number;
     readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___js_sys_355acd568762d170___Function_fn_wasm_bindgen_dac8079edfc1d8c6___JsValue_____wasm_bindgen_dac8079edfc1d8c6___sys__Undefined___js_sys_355acd568762d170___Function_fn_wasm_bindgen_dac8079edfc1d8c6___JsValue_____wasm_bindgen_dac8079edfc1d8c6___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_625ea9583c066bbf___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true_: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_625ea9583c066bbf___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true__241: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_625ea9583c066bbf___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true__244: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_625ea9583c066bbf___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true__245: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wgpu_625ea9583c066bbf___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wgpu_625ea9583c066bbf___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__243: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_59792c08d49e4312___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_59792c08d49e4312___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true__242: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_59792c08d49e4312___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true__245: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wasm_bindgen_dac8079edfc1d8c6___sys__JsNullable_wgpu_59792c08d49e4312___backend__webgpu__webgpu_sys__gen_GpuAdapter__GpuAdapter___core_608f92abc48d28da___result__Result_____wasm_bindgen_dac8079edfc1d8c6___JsError___true__246: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wgpu_59792c08d49e4312___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true_: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen_dac8079edfc1d8c6___convert__closures_____invoke___wgpu_59792c08d49e4312___backend__webgpu__webgpu_sys__gen_GpuDeviceLostInfo__GpuDeviceLostInfo______true__244: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

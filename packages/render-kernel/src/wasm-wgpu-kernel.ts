@@ -284,6 +284,7 @@ export interface RawWasmWgpuKernel {
   ensure_cmd_buffer(minWords: number): number;
   cmd_buffer_capacity(): number;
   submit_frame_words(wordLen: number, uniformData: Uint8Array): number;
+  prewarm_surface_pipelines?(bindings: Uint32Array): number;
   /** The first device error since the last call (a kernel that owns its device). */
   take_device_error?(): string | undefined;
   resolved_cmds_ptr(): number;
@@ -584,6 +585,7 @@ export class WasmWgpuRenderKernel
     [];
   private workDonePoll: ReturnType<typeof setTimeout> | undefined;
   private workDoneEmptyPolls = 0;
+  private readonly pendingSurfacePipelines: number[] = [];
   /** The browser queue that announces completion; `null` on a device without one. */
   private workDoneQueue: GPUQueue | null | undefined;
   /** Live headless WebGPU capture twin following a WebGL2 kernel, if any. */
@@ -1709,6 +1711,14 @@ export class WasmWgpuRenderKernel
   private createAssetApi(): KernelAssetApi {
     return {
       supportsSplitVertexStreams: typeof this.raw.set_mesh_vertex_streams === 'function',
+      ...(typeof this.raw.prewarm_surface_pipelines === 'function'
+        ? {
+            prewarmSurfacePipeline: (meshId: MeshId, materialId: MaterialId, queue: number) => {
+              if (!this.disposed && !this.rawPoisoned)
+                this.pendingSurfacePipelines.push(meshId, materialId, queue);
+            },
+          }
+        : {}),
       createMesh: (desc: KernelMeshDesc, vertexBytes: Uint8Array, indexBytes?: Uint8Array) => {
         if (this.disposed)
           return kernelErr('kernel-disposed', 'WasmWgpuRenderKernel', 'live kernel', 'disposed');
@@ -2152,6 +2162,7 @@ export class WasmWgpuRenderKernel
     const frameId = this.activeFrameId;
     this.activeFrameId = undefined;
     if (this.disposed || this.rawPoisoned) {
+      this.pendingSurfacePipelines.length = 0;
       this.frameReadbackPool.onFrameSubmitFailed();
       return kernelErr(
         'kernel-disposed',
@@ -2170,6 +2181,7 @@ export class WasmWgpuRenderKernel
 
     const fault = this.submitFault?.();
     if (fault !== undefined) {
+      this.pendingSurfacePipelines.length = 0;
       this.frameReadbackPool.onFrameSubmitFailed();
       this.raw.abandon_frame?.();
       return kernelErr(
@@ -2189,9 +2201,16 @@ export class WasmWgpuRenderKernel
       // A host target hands out its current texture per frame; a resize replaces it.
       if (this.hostSurfaceTexture !== undefined)
         this.raw.set_host_surface_texture?.(this.hostSurfaceTexture() ?? null);
-      return this.raw.submit_frame_words(slice.length, recorder.uniformDataSlice);
+      const executed = this.raw.submit_frame_words(slice.length, recorder.uniformDataSlice);
+      if (this.pendingSurfacePipelines.length > 0) {
+        const bindings = Uint32Array.from(this.pendingSurfacePipelines);
+        this.pendingSurfacePipelines.length = 0;
+        this.raw.prewarm_surface_pipelines?.(bindings);
+      }
+      return executed;
     });
     if (!submitRes.ok) {
+      this.pendingSurfacePipelines.length = 0;
       this.frameReadbackPool.onFrameSubmitFailed();
       return submitRes;
     }
@@ -2603,6 +2622,7 @@ export class WasmWgpuRenderKernel
     this.sceneRowToObjectIdScratch = new Uint32Array(0);
     this.staleTimingTickets.length = 0;
     this.staleReadBufferTickets.length = 0;
+    this.pendingSurfacePipelines.length = 0;
     this.releaseSurfaceListeners?.();
     this.releaseOwnedDevice?.();
     this.releaseWorkDoneWaiters();

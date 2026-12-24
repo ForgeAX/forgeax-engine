@@ -18,13 +18,47 @@ fn fullscreen_overlay(words: &[u32]) -> Option<u32> {
         .then_some(*output)
 }
 
-// Bound GL work between drains without synchronizing after every steady render pass.
-// Keep first use, pipeline compilation, post-trim recovery and multi-view batches isolated.
-fn android_gl_render_limit(submitted: u64, compiled: u32, post_trim: u8, in_batch: bool) -> u32 {
-    if submitted == 0 || compiled != 0 || post_trim != 0 || in_batch {
-        1
-    } else {
-        4
+// A prefix submission on Android GL waits for the GPU. Keep that pressure
+// bound on long streams, but let the mandatory final submit own the last pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderChunks {
+    Bounded(u32),
+    QueuedGlDisplay,
+}
+
+impl RenderChunks {
+    fn android_gl(
+        submitted: u64,
+        compiled: u32,
+        post_trim: u8,
+        in_batch: bool,
+        display: bool,
+    ) -> Self {
+        if submitted == 0 || compiled != 0 || post_trim != 0 || in_batch {
+            Self::Bounded(1)
+        } else if display {
+            Self::QueuedGlDisplay
+        } else {
+            Self::Bounded(4)
+        }
+    }
+
+    fn split_after(self, ops: u32, last: bool) -> bool {
+        match self {
+            Self::Bounded(limit) => ops >= limit,
+            Self::QueuedGlDisplay => ops >= 8 && !last,
+        }
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    fn reserve_ui(self, pending: bool) -> bool {
+        pending
+            || (self != Self::QueuedGlDisplay
+                && cfg!(any(
+                    target_os = "android",
+                    target_os = "ios",
+                    target_arch = "wasm32"
+                )))
     }
 }
 
@@ -33,7 +67,7 @@ fn android_gl_render_limit(submitted: u64, compiled: u32, post_trim: u8, in_batc
 // mid-frame synchronous `poll_device_on` drain, while staying well below Metal's 4096 uncommitted
 // MTLCommandBuffer cap (wgpu-hal allocates 1-2 per pass). Frame-0 mipgen bursts remain separately
 // bounded by `max_mipgen_passes_per_submit` (32, or 4 on Android GL).
-fn encoder_op_limit(android_gl_chunked: bool, is_metal_backend: bool) -> u32 {
+pub(super) fn encoder_op_limit(android_gl_chunked: bool, is_metal_backend: bool) -> u32 {
     if android_gl_chunked {
         1
     } else if is_metal_backend {
@@ -74,14 +108,9 @@ fn display_acknowledgement_respects_drain_and_observation_boundaries() {
     }
 }
 
-#[test]
-fn android_gl_only_groups_warm_render_passes() {
-    assert_eq!(android_gl_render_limit(0, 0, 0, false), 1);
-    assert_eq!(android_gl_render_limit(6, 1, 0, false), 1);
-    assert_eq!(android_gl_render_limit(6, 0, 1, false), 1);
-    assert_eq!(android_gl_render_limit(6, 0, 0, true), 1);
-    assert_eq!(android_gl_render_limit(6, 0, 0, false), 4);
-}
+#[cfg(test)]
+#[path = "__tests__/render_chunks.rs"]
+mod render_chunk_tests;
 
 #[test]
 fn encoder_op_limit_keeps_steady_desktop_frames_unblocked() {
@@ -784,15 +813,21 @@ impl WgpuKernelExecutor {
         let is_metal_backend = self.backend_name.eq_ignore_ascii_case("metal");
         let android_gl_chunked = is_gl_backend && cfg!(target_os = "android");
         let max_ops_per_encoder: u32 = encoder_op_limit(android_gl_chunked, is_metal_backend);
-        let render_limit = if android_gl_chunked {
-            android_gl_render_limit(
+        let render_chunks = if android_gl_chunked {
+            let display = on_display_submitted.is_some()
+                && !swapchain_unavailable
+                && self.can_acknowledge_display(false);
+            #[cfg(not(target_arch = "wasm32"))]
+            let display = display && self.surface_cache.feedback_compacted_buffer().is_none();
+            RenderChunks::android_gl(
                 self.executed_frame_count,
                 self.compiled_psos_this_frame,
                 self.mobile_post_trim_sync_frames,
                 in_batch,
+                display,
             )
         } else {
-            max_ops_per_encoder
+            RenderChunks::Bounded(max_ops_per_encoder)
         };
         let max_mipgen_passes_per_submit: u32 = if android_gl_chunked { 4 } else { 32 };
         let mut batch_overflow_command_buffers: Vec<wgpu::CommandBuffer> = Vec::new();
@@ -884,12 +919,9 @@ impl WgpuKernelExecutor {
         let scene_accel_needed =
             self.scene_accel_requested_this_frame || stream_requests_scene_accel(phys_cmds);
         let mut scene_accel_flushed = !scene_accel_needed;
-        // An absent Vello scene records nothing. Keep the existing reservation for queued
-        // scenes (including deferred work), mobile drains and WebAssembly.
+        // Compositing retained UI later does not imply a Vello raster at frame start.
         #[cfg(feature = "vello-gpu")]
-        if self.pending_vello_ui.is_some()
-            || cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32"))
-        {
+        if render_chunks.reserve_ui(self.pending_vello_ui.is_some()) {
             self.encode_pending_vello_ui(&mut encoder)?;
             ops_in_encoder = ops_in_encoder.saturating_add(32);
         }
@@ -2360,7 +2392,10 @@ impl WgpuKernelExecutor {
                         .hzb_occlusion
                         .as_ref()
                         .is_some_and(|h| h.is_active_in_frame());
-                    if ops_in_encoder >= render_limit && !hzb_active {
+                    let last = cursor == phys_cmds.len()
+                        && scene_accel_flushed
+                        && swapchain_frame.is_some();
+                    if !hzb_active && render_chunks.split_after(ops_in_encoder, last) {
                         flush_encoder(
                             &self.device,
                             &self.queue,

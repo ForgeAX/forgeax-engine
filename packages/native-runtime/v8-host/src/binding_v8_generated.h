@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0xdf21935e1a283569
+// ABI_HASH: 0x31bb05006a874002
 
 #ifndef FORGEAX_BINDING_V8_GENERATED_H
 #define FORGEAX_BINDING_V8_GENERATED_H

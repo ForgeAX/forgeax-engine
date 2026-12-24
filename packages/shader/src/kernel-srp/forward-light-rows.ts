@@ -1,6 +1,13 @@
 import { isDirectionalShadowCaster } from './math.js';
 import type { KernelStandardLightInput } from './types.js';
 
+/** A culled count alone cannot prove which scene row contains the primary light. */
+export function hasOnlyPrimaryDirectional(
+  lights: readonly KernelStandardLightInput[] | undefined,
+): boolean {
+  return lights?.length === 1 && lights[0]?.kind === 'directional';
+}
+
 /**
  * Only the selected sun's private direct-light row is writable here. Negative
  * red requests evaluation at the shaded position. Zero is valid extinction.

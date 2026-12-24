@@ -36,6 +36,12 @@ setActiveCamera(world, cam);
 | `MeshFilter` / `MeshRenderer` | per renderable entity | Binds geometry `assetHandle` and `materials: [matHandle]` |
 | `Instances` | optional component | GPU-instanced transforms (`16 * N`) plus optional linear RGB `colors` (`3 * N`), `numCustomDataFloats` / `customData` (`K * N`), and `randomSeed` |
 
+## Preparing hidden meshes
+
+During loading, use `MeshRenderer.preparePipelines: true` on a hidden mesh whose first appearance is sensitive to pipeline creation latency. Keep the mesh hidden while the scene is rendering and clear the flag when loading ends. Ordinary hidden meshes do no preparation. Disabled entities and resource-only level preparation keep their existing behavior.
+
+On the WebAssembly storage-buffer path the renderer resolves each submesh and its extra forward passes, then requests matching pipelines after frame submission. The kernel uses observed forward attachments, actual vertex streams and live asset handles. It skips stale bindings and requires an observed pass. No object row, offscreen draw or depth write is needed. This is a hint, with no GPU completion guarantee. A different target, shader variant, mesh layout or view can still require work on first use. Uniform fallback does not compile storage pipelines.
+
 ## Limits & Diagnostics
 
 - **Static geometry batching for large scenes**: Spawning 1,000+ individual static primitive entities multiplies per-entity CPU/GPU submission across main, planar-reflection, and shadow passes. Merge static meshes that share a material with `mergeGeometries` (from `@forgeax/engine/geometry`) or use `Instances` for repeated props, and enable `staticShadowCache: true` on non-moving shadow-casting lights.

@@ -501,6 +501,8 @@ export interface KernelFrameReadbackPoolStats {
 }
 
 export interface KernelAssetApi extends KernelOwnedAssetApi {
+  /** Request preparation of a hidden forward surface without submitting an object or a draw. */
+  prewarmSurfacePipeline?(meshId: MeshId, materialId: MaterialId, queue: number): void;
   readonly sceneLighting?: KernelSceneLighting;
   readonly sceneCulling?: KernelSceneCulling;
   getShaderProgramCode?(id: ShaderProgramId): string | undefined;

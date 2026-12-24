@@ -9,6 +9,7 @@ import {
   aliasLegacyFiveSlotMaterialInput,
   shouldSynthesizeWaveETier1,
 } from '../kernel-srp/material-input-primitives.js';
+import { resolveUniformPbrFeatureFlags } from '../kernel-srp/standard-fallback-uniforms.js';
 import { StandardMaterialTextureSlot as Slot } from '../kernel-srp/standard-material-contract.js';
 import { standardForwardTextureMask } from '../kernel-srp/standard-material-features.js';
 import { buildStandardMaterial4BglWgsl } from '../kernel-srp/standard-material-shader.js';
@@ -18,6 +19,7 @@ import {
   resolveMaterialGroup1Plan,
 } from '../kernel-srp/standard-material-shader-layout.js';
 import { buildUniformPbrBindGroupLayouts } from '../kernel-srp/standard-renderer-resources.js';
+import type { KernelStandardPipelineFrame } from '../kernel-srp/types.js';
 
 const names = ['t_albedo', 't_normal', 't_metallic_roughness', 't_emissive', 't_occlusion'];
 const programs = [
@@ -199,4 +201,50 @@ it('selects the split vertex color entry independently of lighting', () => {
   expect(shouldSynthesizeWaveETier1(true, true, { ...material, customShaderKey: 'authored' })).toBe(
     false,
   );
+});
+
+it('selects Uniform Forward light families from the current view and restores the general program', () => {
+  const sun = { kind: 'directional' };
+  const point = { kind: 'point' };
+  function flags(lights?: readonly { kind: string }[], transparent = false) {
+    return resolveUniformPbrFeatureFlags({ lights } as KernelStandardPipelineFrame, transparent);
+  }
+  function fragment(featureFlags: number) {
+    const code = buildKernelUniformPbrWgsl({ featureFlags });
+    return code.slice(code.indexOf('fn fs_opaque('));
+  }
+  const view = [sun];
+  const primary = flags(view);
+  const extra = 'li < fb_dir_count';
+  expect(fragment(primary)).toContain('if (fb_dir_count > 0u)');
+  expect(fragment(primary)).not.toContain(extra);
+  expect(fragment(primary)).not.toContain('evalDistanceAttenuation(');
+  view.push(sun);
+  expect(fragment(flags(view))).toContain(extra);
+  expect(flags([sun, sun, sun])).toBe(flags(view));
+  view.pop();
+  expect(flags(view)).toBe(primary);
+  expect(fragment(flags([sun, point]))).toContain('evalDistanceAttenuation(');
+  expect(flags([sun, point])).toBe(flags([sun, point, point]));
+  expect(fragment(flags())).toContain(extra);
+  expect(flags([sun], true)).toBe(flags([sun, sun], true));
+});
+
+it('omits view clipping only for an explicitly unclipped opaque Uniform Forward view', () => {
+  const plane = [1, 0, 0, 0] as const;
+  const flags = (camera?: Partial<KernelStandardPipelineFrame['camera']>, transparent = false) =>
+    resolveUniformPbrFeatureFlags({ camera } as KernelStandardPipelineFrame, transparent);
+  const usesClip = (featureFlags: number) => {
+    const shader = buildKernelUniformPbrWgsl({ featureFlags });
+    return shader.slice(shader.indexOf('fn fs_opaque(')).includes('u_scene.clip_plane');
+  };
+  const bare = flags({});
+  expect(usesClip(bare)).toBe(false);
+  expect(flags({ clippingPlanes: [] })).toBe(bare);
+  expect(usesClip(flags())).toBe(true);
+  expect(usesClip(flags({ clippingPlane: plane }))).toBe(true);
+  expect(usesClip(flags({ clippingPlane1: plane }))).toBe(true);
+  expect(usesClip(flags({ clippingPlanes: [plane] }))).toBe(true);
+  expect(flags({ clippingPlanes: [plane, plane] })).toBe(flags({ clippingPlane: plane }));
+  expect(usesClip(flags({}, true))).toBe(true);
 });

@@ -4,7 +4,4 @@
     let li = 0u;
 __FX_TPL_1__
   }
-  for (var li = 1u; li < fb_dir_count; li++) {
-__FX_TPL_1__
-  }
-__FX_TPL_2__
+__FX_EXTRA_DIRECTIONALS____FX_TPL_2__

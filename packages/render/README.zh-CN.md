@@ -22,6 +22,10 @@ ForgeAX 线性 HDR WebGPU/WebGL2 渲染管线的 ECS 渲染组件、`Materials` 
 
 包级契约与外部锚点索引见英文 [README.md](README.md)；工作流与排查指南见 [Render Pipeline Skill](features/standard-pipeline.md) 与 [Material Skill](features/pbr-materials.md)。
 
+## 预热隐藏网格的绘制管线
+
+加载时可为隐藏的网格开启 `MeshRenderer.preparePipelines`，请求[预热前向表面管线](features/standard-pipeline.md#preparing-hidden-meshes)。支持该能力的内核会按实际网格和材质的各个绘制通道准备管线，无需为网格创建可见行。预热后请关闭该标志。
+
 ## 实例预深度
 
 单相机 Deferred 可在 `KernelRenderHost.renderWorld` 启用 `cullInstanceDepth: true`，按当前视锥压紧深度和速度矩阵。实验选项 `occludeStaticInstanceDepth: true` 默认关闭，还需当前视图正在运行 `clusterLod.twoPassOcclusion`。静态不透明流按历史深度分组，延后成员在速度通道前用本帧早深度复测。运动、历史不可用、材质不支持、单流视锥内超过 4096 行或超出 4 MiB 临时预算时保留普通路径。测量应包括两阶段深度和簇恢复开销。

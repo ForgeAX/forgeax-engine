@@ -18,6 +18,7 @@ import {
   type KernelStandardFrameInput,
   type KernelStandardLightInput,
   type KernelStandardMaterialInput,
+  type KernelStandardRenderObjectInput,
   type KernelStandardSceneStats,
   type LumenCustomHitMaterialEntry,
   stripUnsupportedForwardExtrasWgsl,
@@ -138,6 +139,82 @@ export function uploadStandardDebugLines(
   const hadLines = state.vertexCount > 0;
   state.vertexCount = Math.floor(vertices.length / 7);
   return ok({ invalidated: !hadLines && state.vertexCount > 0 });
+}
+
+/** Flat camera, lighting and draw inputs accepted by the renderer shorthand. */
+export interface StandardFrameShorthand {
+  readonly width: number;
+  readonly height: number;
+  readonly viewMatrix?: Float32Array | undefined;
+  readonly projMatrix?: Float32Array | undefined;
+  readonly viewProjMatrix: Float32Array;
+  readonly cameraPos: readonly [number, number, number];
+  readonly clearColor?: readonly [number, number, number, number] | undefined;
+  readonly sunDirection?: readonly [number, number, number] | undefined;
+  readonly sunColor?: readonly [number, number, number] | undefined;
+  readonly sunIntensity?: number | undefined;
+  readonly lights?: readonly KernelStandardLightInput[] | undefined;
+  readonly draws?:
+    | readonly {
+        readonly id: number;
+        readonly meshKey: KernelResourceKey;
+        readonly materialKey: KernelResourceKey;
+        readonly transform: Float32Array;
+      }[]
+    | undefined;
+  readonly objects?: readonly KernelStandardRenderObjectInput[] | undefined;
+  readonly readbackTicketId?: number | undefined;
+  readonly clippingPlanes?: readonly ArrayLike<number>[] | undefined;
+  readonly deferredPath?: boolean | undefined;
+  readonly compactGbuffer?: boolean | undefined;
+  readonly visibilityBuffer?: boolean | undefined;
+}
+
+export function expandStandardFrame(input: StandardFrameShorthand): KernelStandardFrameInput {
+  const planes = input.clippingPlanes?.map(
+    (cp) => [cp[0] ?? 0, cp[1] ?? 0, cp[2] ?? 0, cp[3] ?? 0] as const,
+  );
+  const lights: KernelStandardLightInput[] = input.lights
+    ? [...input.lights]
+    : input.sunDirection !== undefined
+      ? [
+          {
+            id: 0,
+            kind: 'directional',
+            direction: input.sunDirection,
+            color: input.sunColor ?? [1, 1, 1],
+            intensity: input.sunIntensity ?? 1,
+          },
+        ]
+      : [];
+  const objects: KernelStandardRenderObjectInput[] = input.objects
+    ? [...input.objects]
+    : (input.draws ?? []).map((d) => ({
+        entityId: d.id,
+        meshKey: d.meshKey,
+        materialKey: d.materialKey,
+        worldMatrix: d.transform,
+      }));
+  return {
+    width: input.width,
+    height: input.height,
+    camera: {
+      viewProj: input.viewProjMatrix,
+      ...(input.viewMatrix !== undefined ? { view: input.viewMatrix } : {}),
+      ...(input.projMatrix !== undefined ? { proj: input.projMatrix } : {}),
+      position: input.cameraPos,
+      ...(input.clearColor !== undefined ? { clearColor: input.clearColor } : {}),
+      ...(planes?.[0] !== undefined ? { clippingPlane: planes[0] } : {}),
+      ...(planes?.[1] !== undefined ? { clippingPlane1: planes[1] } : {}),
+      ...(planes !== undefined && planes.length > 0 ? { clippingPlanes: planes } : {}),
+    },
+    lights,
+    objects,
+    ...(input.readbackTicketId !== undefined ? { readbackTicketId: input.readbackTicketId } : {}),
+    ...(input.deferredPath !== undefined ? { deferredPath: input.deferredPath } : {}),
+    ...(input.compactGbuffer !== undefined ? { compactGbuffer: input.compactGbuffer } : {}),
+    ...(input.visibilityBuffer !== undefined ? { visibilityBuffer: input.visibilityBuffer } : {}),
+  };
 }
 
 export function requiresSynchronousReadback(input: KernelStandardCompositeFrameInput): boolean {
@@ -357,16 +434,19 @@ export function supportsRecording<T extends DeferredMethod>(
   );
 }
 
-export interface DisplaySubmission {
+export interface DisplaySubmission extends StagedScene {
   readonly kind: 'display';
   readonly culls: KernelCullParams[];
   readonly target: RecordingTarget<'enqueueFrame'>;
 }
 
-export interface ScenePacket {
+export interface ScenePacket extends StagedScene {
   readonly kind: 'packet';
   readonly culls: KernelCullParams[];
   readonly target: RecordingTarget<'submitPipelinedFrameAsync'>;
+}
+
+export interface StagedScene {
   readonly delta: SceneDeltaWriter | undefined;
   readonly shadowChanged: boolean;
 }

@@ -405,12 +405,12 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     this.assetBridge?.getMeshSubmeshMeta(k);
   extractView = (world: World, options: ExtractWorldToKernelOptions): ExtractedKernelWorldView =>
     extractWorldViewToKernel(world, options);
-  prepareEntityResources(world: World, entity: EntityHandle): boolean {
+  prepareEntityResources(world: World, entity: EntityHandle, prewarm = false): boolean {
     if (this.kernelOptions?.autoSyncAssets === false || !this.assetBridge) return false;
     const [fr, rr] = [world.get(entity, MeshFilter), world.get(entity, MeshRenderer)];
     if (!fr.ok || !rr.ok || !(Number(fr.value.assetHandle) > 0)) return false;
     const meshKey = Number(fr.value.assetHandle);
-    this.resolveSubmeshMaterials(
+    const { matKeys, rawMatKeys } = this.resolveSubmeshMaterials(
       world,
       entity,
       fr.value.assetHandle,
@@ -420,6 +420,17 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       false,
     );
     this.assetBridge.ensureMeshLodChain(world, meshKey);
+    if (prewarm && this.kernelSource) {
+      // Match the visible row's UV stream and all forward passes, including additive overlays.
+      for (let slot = 0; slot < matKeys.length; slot++) {
+        const primary = matKeys[slot];
+        if (!primary) continue;
+        const raw = rawMatKeys[slot] ?? 0;
+        const mesh = this.assetBridge.resolveSubmeshMeshKey(world, meshKey, meshKey, raw);
+        const extra = this.assetBridge.getExtraPassMaterialKeys(raw);
+        this.kernelSource.prepareSurfacePipelines(mesh, primary, extra);
+      }
+    }
     return true;
   }
   scopeMeshKey = (meshKey: number): K.KernelResourceKey =>
@@ -973,10 +984,10 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       return false;
     }
     if (vis.effective(entity) !== 'hidden') return true;
-    // A loading-only mesh requests material selection without a scene row.
+    // A loading-only mesh requests the actual surface pipeline without a scene row.
     // Read the flag directly so ordinary hidden entities allocate no material array.
     if (world[worldRead].getFieldValue(entity, MeshRenderer, 'preparePipelines') === 1) {
-      this.prepareEntityResources(world, entity);
+      this.prepareEntityResources(world, entity, true);
     }
     return false;
   }

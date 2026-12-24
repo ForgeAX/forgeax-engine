@@ -40,7 +40,15 @@ import {
   TEXTURE_FORMAT_R64_UINT,
 } from '../contract.js';
 import { isByteDynamicSource } from '../dynamic-texture.js';
-import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
+import {
+  err,
+  type KernelError,
+  kernelErr,
+  ok,
+  parseKernelErrorCode,
+  RejectedSceneDelta,
+  type Result,
+} from '../errors.js';
 import type {
   BufferId,
   DynamicTextureId,
@@ -565,6 +573,7 @@ export interface NativeAddonHandle {
     inputCmds: Uint32Array,
     uniformBytes: Uint8Array,
   ): Omit<NativeFrameReceipt, 'status'>;
+  readonly supportsQueuedSceneDelta?: boolean;
   enqueueFrame?(
     frameId: number,
     width: number,
@@ -572,8 +581,11 @@ export interface NativeAddonHandle {
     cullsBytes: Uint8Array,
     inputCmds: Uint32Array,
     uniformBytes: Uint8Array,
+    deltaBytes?: Uint8Array,
   ): void;
-  finishFrame?(wait: boolean): Omit<NativeFrameReceipt, 'status'> | undefined;
+  finishFrame?(
+    wait: boolean,
+  ): Omit<NativeFrameReceipt, 'status'> | { readonly rejectedSceneDelta: string } | undefined;
   submitPipelinedFrameAsync(
     frameId: number,
     width: number,
@@ -1299,9 +1311,11 @@ export class NativeRenderKernel {
   private readonly camScratch = new Float32Array(3);
   private readonly trimListeners = new Set<() => void>();
   private trimmingPool = false;
+  readonly supportsQueuedSceneDelta: boolean;
   readonly enqueueFrame?: (
     recorder: FrameRecorder,
     culls: readonly KernelCullParams[],
+    delta?: SceneDeltaWriter,
   ) => Result<PendingFrameSubmission, KernelError>;
   private pendingFrameId = 0;
   private pendingWidth = 1;
@@ -1323,7 +1337,15 @@ export class NativeRenderKernel {
     enqueue: NonNullable<NativeAddonHandle['enqueueFrame']>,
     finish: NonNullable<NativeAddonHandle['finishFrame']>,
   ): NonNullable<NativeRenderKernel['enqueueFrame']> {
-    return (recorder, culls) => {
+    return (recorder, culls, delta) => {
+      if (delta && !this.supportsQueuedSceneDelta)
+        return kernelErr(
+          'kernel-capability-unsupported',
+          'NativeRenderKernel.enqueueFrame',
+          'queued scene support',
+          'Commit the scene synchronously first.',
+        );
+      const bytes = delta?.finish();
       this.appendRtCullConfigCarrier(recorder);
       const queued = this.wrap('enqueueFrame', () =>
         enqueue(
@@ -1333,6 +1355,7 @@ export class NativeRenderKernel {
           packPipelinedCullsBinary(culls, this.cullBinaryScratch),
           recorder.commandSlice,
           recorder.uniformDataSlice,
+          bytes,
         ),
       );
       if (!queued.ok) return queued;
@@ -1345,14 +1368,32 @@ export class NativeRenderKernel {
               if (wait) throw new Error('Native frame join returned no receipt');
               return undefined;
             }
+            if ('rejectedSceneDelta' in value) return value;
             if (value.frameId !== expected) throw new Error('Native frame receipt mismatch');
             return this.frameReceipt(value);
           });
           if (!receipt.ok || receipt.value !== undefined) {
             if (this.pendingRhiCaptures.size > 0) this.pollPendingRhiCaptures();
           }
-          if (!receipt.ok) return receipt;
-          return receipt.value === undefined ? undefined : ok(receipt.value);
+          if (!receipt.ok) {
+            // Planning and execution failures consume a successfully applied delta.
+            if (bytes) this.mirrorAcceptedScene(bytes);
+            return receipt;
+          }
+          const value = receipt.value;
+          if (value === undefined) return undefined;
+          if ('rejectedSceneDelta' in value) {
+            return err(
+              new RejectedSceneDelta({
+                code: parseKernelErrorCode(value.rejectedSceneDelta),
+                owner: 'NativeRenderKernel.commitSceneDelta',
+                expected: 'a valid queued scene revision',
+                hint: 'The scene was rejected before frame planning.',
+              }),
+            );
+          }
+          if (bytes) this.mirrorAcceptedScene(bytes);
+          return ok(value);
         }),
       );
     };
@@ -1374,6 +1415,7 @@ export class NativeRenderKernel {
       );
     const enqueue = this.handle.enqueueFrame?.bind(this.handle);
     const finish = this.handle.finishFrame?.bind(this.handle);
+    this.supportsQueuedSceneDelta = this.handle.supportsQueuedSceneDelta === true;
     if (queueDisplaySubmission && window && enqueue && finish) {
       this.enqueueFrame = this.createQueuedDisplayEnqueue(enqueue, finish);
     }
@@ -1733,10 +1775,12 @@ export class NativeRenderKernel {
   commitSceneDelta(writer: SceneDeltaWriter): Result<number, KernelError> {
     const bytes = writer.finish();
     const res = this.wrap('commitSceneDelta', () => this.handle.commitSceneDelta(bytes));
-    if (res.ok) {
-      mirrorSceneDeltaObjectRows(bytes, this.sceneRowObjectIds, this.sceneObjectToRow);
-    }
+    if (res.ok) this.mirrorAcceptedScene(bytes);
     return res;
+  }
+
+  private mirrorAcceptedScene(bytes: Uint8Array): void {
+    mirrorSceneDeltaObjectRows(bytes, this.sceneRowObjectIds, this.sceneObjectToRow);
   }
 
   beginFrame(

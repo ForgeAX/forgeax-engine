@@ -1633,6 +1633,28 @@ impl WgpuKernelExecutor {
         if self.observed_opaque_pass.is_none() && self.observed_transparent_pass.is_none() {
             return 0;
         }
+        let bindings = (0..obj_count).filter_map(|row| {
+            (scene.obj_flags[row] & forgeax_render_kernel_core::scene::OBJ_FLAG_RT_ONLY == 0)
+                .then(|| (scene.mesh_ids[row], scene.material_ids[row], scene.queues[row]))
+        });
+        let compiled = self.prewarm_surface_bindings(scene, pso_table, bindings, eager_reclaim);
+        self.last_prewarmed_resource_gen = self.pso_prewarm_resource_gen;
+        self.last_prewarmed_object_count = obj_count;
+        compiled
+    }
+
+    /// Warm only the requested forward bindings. Resolving generational handles here
+    /// lets a pending request expire without retaining either asset or a scene row.
+    pub fn prewarm_surface_bindings(
+        &mut self,
+        scene: &RetainedRenderScene,
+        pso_table: &mut PsoTable,
+        bindings: impl Iterator<Item = (u32, u32, u16)>,
+        eager_reclaim: bool,
+    ) -> u32 {
+        if self.observed_opaque_pass.is_none() && self.observed_transparent_pass.is_none() {
+            return 0;
+        }
         let opaque_sig = self.observed_opaque_pass.clone();
         let transp_sig = self.observed_transparent_pass.clone();
         let mut seen: std::collections::HashSet<([u32; 4], Option<String>)> =
@@ -1642,12 +1664,7 @@ impl WgpuKernelExecutor {
         // `wgpu::ShaderModule` (Naga IR + Metal MTLLibrary) immediately after its group finishes.
         let mut pending: Vec<(u32, [u32; 4], u32, bool, Option<u32>)> = Vec::new();
 
-        for row in 0..obj_count {
-            if (scene.obj_flags[row] & forgeax_render_kernel_core::scene::OBJ_FLAG_RT_ONLY) != 0 {
-                continue;
-            }
-            let mesh_id = scene.mesh_ids[row];
-            let mat_id = scene.material_ids[row];
+        for (mesh_id, mat_id, queue) in bindings {
             let (Ok(mesh), Ok(mat)) = (scene.meshes.get(mesh_id), scene.materials.get(mat_id))
             else {
                 continue;
@@ -1665,7 +1682,7 @@ impl WgpuKernelExecutor {
             if !is_4bgl {
                 continue;
             }
-            let is_transparent = scene.queues[row] > 2500 && scene.queues[row] <= 5000;
+            let is_transparent = queue > 2500 && queue <= 5000;
             // This speculative scan has no view. The recorded command batch already
             // prewarms the actual key, including the pass constant when requested.
             if !is_transparent && mat.render_state_bits & RENDER_STATE_PASS_VARIANT != 0 {
@@ -1812,8 +1829,6 @@ impl WgpuKernelExecutor {
             }
         }
         compiled = compiled.saturating_add(self.prewarm_render_batch(jobs));
-        self.last_prewarmed_resource_gen = self.pso_prewarm_resource_gen;
-        self.last_prewarmed_object_count = obj_count;
         #[cfg(not(target_arch = "wasm32"))]
         if compiled > 0 {
             if let Some(ref mut pc) = self.pipeline_cache {

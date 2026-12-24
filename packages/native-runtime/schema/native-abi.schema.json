@@ -1000,6 +1000,10 @@
         {
           "name": "uniform_bytes",
           "type": "bytes"
+        },
+        {
+          "name": "delta_bytes",
+          "type": "bytes"
         }
       ],
       "returns": "void"

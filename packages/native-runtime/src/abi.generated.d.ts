@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0xdf21935e1a283569
+// ABI_HASH: 0x31bb05006a874002
 
 export interface ForgeaxNativeCAbiHost {
   readonly abiVersion: number;
@@ -135,6 +135,7 @@ export interface ForgeaxNativeCAbiHost {
     cullsBytes: Uint8Array,
     cmdBytes: Uint8Array,
     uniformBytes: Uint8Array,
+    deltaBytes: Uint8Array,
   ) => void;
   readonly kernelFinishFrameJson?: (kernel: bigint, wait: boolean) => string;
   readonly kernelSubmitPipelinedFrameAsync?: (

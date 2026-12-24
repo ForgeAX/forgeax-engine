@@ -984,6 +984,7 @@ pub fn kernel_enqueue_frame(
     culls_bytes: &[u8],
     cmd_bytes: &[u8],
     uniform_bytes: &[u8],
+    delta_bytes: &[u8],
 ) -> Result<(), String> {
     let culls = decode_culls_binary(culls_bytes)?;
     let cmds = prepare_frame_commands(cmd_bytes)?;
@@ -992,7 +993,15 @@ pub fn kernel_enqueue_frame(
         .get(kernel)?
         .lock()
         .rt()?
-        .enqueue_frame(frame_id, width, height, culls, cmds, uniform_bytes.to_vec())
+        .enqueue_frame(
+            frame_id,
+            width,
+            height,
+            (!delta_bytes.is_empty()).then(|| delta_bytes.to_vec()),
+            culls,
+            cmds,
+            uniform_bytes.to_vec(),
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -1002,6 +1011,7 @@ pub fn kernel_enqueue_frame(
     _: u64,
     _: u32,
     _: u32,
+    _: &[u8],
     _: &[u8],
     _: &[u8],
     _: &[u8],
@@ -1016,11 +1026,15 @@ pub fn kernel_finish_frame_json(kernel: u64, wait: bool) -> Result<String, Strin
         .get(kernel)?
         .lock()
         .rt()?
-        .finish_frame(wait)
-        .map_err(|e| e.to_string())?;
+        .finish_frame(wait);
     match receipt {
-        Some(r) => frame_receipt_json(r),
-        None => Ok(String::new()),
+        Ok(Some(r)) => frame_receipt_json(r),
+        Ok(None) => Ok(String::new()),
+        // The scene is applied before planning. Only a rejected delta is retryable.
+        Err(forgeax_render_kernel_wgpu::NativeKernelError::SceneDeltaRejected(code)) => {
+            Ok(serde_json::json!({ "rejectedSceneDelta": code }).to_string())
+        }
+        Err(e) => Err(e.to_string()),
     }
 }
 

@@ -534,6 +534,20 @@ fn fs_main() -> @location(0) vec4<f32> {
             param_dirty: false,
         })
         .expect("insert mat_off");
+    // Loading can request a surface before an object exists. A missing pass
+    // or stale handle compiles nothing. Repeated live bindings share one PSO.
+    let mut pso_table = PsoTable::default();
+    let loading = [(mesh_id, mat_vis, 3000); 2];
+    let stale = [(mesh_id, u32::MAX, 3000), (u32::MAX, mat_vis, 3000)];
+    let mut prepare = |executor: &mut WgpuKernelExecutor, pairs: [(u32, u32, u16); 2]| {
+        executor.prewarm_surface_bindings(&scene, &mut pso_table, pairs.into_iter(), false)
+    };
+    assert_eq!(prepare(&mut exec, loading), 0);
+    exec.observed_transparent_pass = Some((3, 1, vec![wgpu::TextureFormat::Rgba8Unorm], None));
+    assert_eq!(prepare(&mut exec, stale), 0);
+    assert_eq!(prepare(&mut exec, loading), 1);
+    assert_eq!(prepare(&mut exec, loading), 0);
+    assert_eq!(scene.object_count(), 0);
     for (oid, mid) in [(1u32, mat_vis), (2u32, mat_off)] {
         scene.object_ids.push(oid);
         scene.mesh_ids.push(mesh_id);
@@ -555,7 +569,6 @@ fn fs_main() -> @location(0) vec4<f32> {
         scene.draw_params.push([0.0; 8]);
     }
 
-    let mut pso_table = PsoTable::default();
     // Simulate frame 0 observing forward opaque pass and only compiling the in-frustum shader (10).
     let fmts = vec![wgpu::TextureFormat::Rgba8Unorm];
     exec.observed_opaque_pass = Some((2, 1, fmts.clone(), None));

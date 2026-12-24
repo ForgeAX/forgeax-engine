@@ -78,8 +78,10 @@ import W_core_passes_temporal_group3_structs from './pipeline-assets/core/passes
 import W_core_passes_ui_layer_overlay from './pipeline-assets/core/passes/ui-layer-overlay.wgsl?raw';
 import W_core_passes_ui_overlay from './pipeline-assets/core/passes/ui-overlay.wgsl?raw';
 import W_core_passes_ui_overlay_straight from './pipeline-assets/core/passes/ui-overlay-straight.wgsl?raw';
+import W_core_passes_uniform_clip_planes from './pipeline-assets/core/passes/uniform-clip-planes.wgsl?raw';
 import W_core_passes_uniform_direct from './pipeline-assets/core/passes/uniform-direct.wgsl?raw';
 import W_core_passes_uniform_directional from './pipeline-assets/core/passes/uniform-directional.wgsl?raw';
+import W_core_passes_uniform_extra_directionals from './pipeline-assets/core/passes/uniform-extra-directionals.wgsl?raw';
 import W_core_passes_uniform_local from './pipeline-assets/core/passes/uniform-local.wgsl?raw';
 import W_core_passes_uniform_physical_indirect from './pipeline-assets/core/passes/uniform-physical-indirect.wgsl?raw';
 import W_core_passes_uniform_physical_iridescence from './pipeline-assets/core/passes/uniform-physical-iridescence.wgsl?raw';
@@ -561,8 +563,10 @@ export const PIPELINE_WGSL_ASSETS = {
   'core/passes/uniform-physical-parameters': W_core_passes_uniform_physical_parameters,
   'core/passes/uniform-physical-normal': W_core_passes_uniform_physical_normal,
   'core/passes/uniform-physical-indirect': W_core_passes_uniform_physical_indirect,
+  'core/passes/uniform-clip-planes': W_core_passes_uniform_clip_planes,
   'core/passes/uniform-direct': W_core_passes_uniform_direct,
   'core/passes/uniform-directional': W_core_passes_uniform_directional,
+  'core/passes/uniform-extra-directionals': W_core_passes_uniform_extra_directionals,
   'core/passes/uniform-local': W_core_passes_uniform_local,
   'core/passes/ext-opaque-fog-expr': W_core_passes_ext_opaque_fog_expr,
   'core/passes/forward-extras-bindings': W_core_passes_forward_extras_bindings,

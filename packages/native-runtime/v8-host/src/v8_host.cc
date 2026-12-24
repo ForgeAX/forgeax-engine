@@ -31,7 +31,9 @@
 #include <unistd.h>
 #include <malloc.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
+#include <system_error>
 #elif defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -51,6 +53,30 @@
 
 namespace forgeax::v8host {
 namespace {
+
+std::unique_ptr<v8::Platform> CreateV8Platform() {
+#if defined(__ANDROID__)
+  // V8 starts its pool on construction. Workers would otherwise inherit the
+  // game thread's urgent display priority. Lower only a short-lived creator:
+  // restoring a negative nice value on the game thread can require privileges.
+  if (getpriority(PRIO_PROCESS, 0) < 0) {
+    std::unique_ptr<v8::Platform> platform;
+    std::thread creator;
+    try {
+      creator = std::thread([&platform] {
+        if (setpriority(PRIO_PROCESS, 0, 0) == 0) {
+          platform = v8::platform::NewDefaultPlatform();
+        }
+      });
+    } catch (const std::system_error&) {
+      return v8::platform::NewDefaultPlatform();
+    }
+    creator.join();
+    if (platform) return platform;
+  }
+#endif
+  return v8::platform::NewDefaultPlatform();
+}
 
 std::once_flag g_v8_init_once;
 std::unique_ptr<v8::Platform> g_v8_platform;
@@ -2421,7 +2447,7 @@ bool InitializeV8Process(bool jitless) {
     if (jitless) {
       v8::V8::SetFlagsFromString("--jitless");
     }
-    g_v8_platform = v8::platform::NewDefaultPlatform();
+    g_v8_platform = CreateV8Platform();
     v8::V8::InitializePlatform(g_v8_platform.get());
     ok = v8::V8::Initialize();
     if (ok) {

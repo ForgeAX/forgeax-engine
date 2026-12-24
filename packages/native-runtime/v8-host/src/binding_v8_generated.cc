@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0xdf21935e1a283569
+// ABI_HASH: 0x31bb05006a874002
 
 #include "binding_v8_generated.h"
 #include "forgeax_native.h"
@@ -796,7 +796,9 @@ void V8_kernel_enqueue_frame(const v8::FunctionCallbackInfo<v8::Value>& args) {
   if (!b_cmd_bytes.Extract(isolate, args[5])) return;
   ByteSliceArg b_uniform_bytes;
   if (!b_uniform_bytes.Extract(isolate, args[6])) return;
-  int32_t rc = forgeax_kernel_enqueue_frame(a_kernel, a_frame_id, a_width, a_height, b_culls_bytes.slice, b_cmd_bytes.slice, b_uniform_bytes.slice);
+  ByteSliceArg b_delta_bytes;
+  if (!b_delta_bytes.Extract(isolate, args[7])) return;
+  int32_t rc = forgeax_kernel_enqueue_frame(a_kernel, a_frame_id, a_width, a_height, b_culls_bytes.slice, b_cmd_bytes.slice, b_uniform_bytes.slice, b_delta_bytes.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_enqueue_frame"); return; }
 }
 

@@ -1,4 +1,4 @@
-import type { BakeSlot } from '@forgeax/engine/modeling';
+import type { BakeSlot } from '@forgeax/engine/modeling/bake';
 
 export const CONVOY_SURFACE_IDS = { painted: [1, 0, 0], metal: [0, 1, 0], glass: [0, 0, 1], rubber: [1, 1, 0], other: [0, 0, 0] } as const;
 const surface = <const T extends BakeSlot>(family: keyof typeof CONVOY_SURFACE_IDS, values: T) => ({ ...values, materialId: CONVOY_SURFACE_IDS[family] });

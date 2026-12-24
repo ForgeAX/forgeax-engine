@@ -56,7 +56,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let triangular_runes = pow(max(cos(angle * 3.0 + radius * 15.0), 0.0), 10.0)
     * smoothstep(0.82, 0.5, radius) * smoothstep(0.2, 0.42, radius);
   let core = smoothstep(0.22, 0.03, radius);
-  let mask = clamp(outer_hex + inner_hex + six_spokes * 0.65 + triangular_runes * 0.75 + core, 0.0, 1.0);
+  let mask = saturate(outer_hex + inner_hex + six_spokes * 0.65 + triangular_runes * 0.75 + core);
   if (mask < 0.025 || hex > 1.03) {
     discard;
   }

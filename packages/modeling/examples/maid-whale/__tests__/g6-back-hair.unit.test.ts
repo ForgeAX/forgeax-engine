@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { facetRegions } from '../facet-metrics.ts';
 import { buildFaceted, facetedContacts } from '../faceting.ts';
 import { backLobeLabels } from '../hair.ts';
+import { PLAN_TILING_LIMITS } from '../plan-units.ts';
 import PLAN from '../facet-plan.json' with { type: 'json' };
 
 /**
@@ -18,7 +19,7 @@ describe('C-200 G6 remodel: back hair', () => {
   const lobes = backLobeLabels();
 
   it('meets the mesh-quality tiling gate on the curtain and its lobes (less their spikes)', () => {
-    const q = m.meshQuality(facetRegions(m)['back-hair'].minus(spikes));
+    const q = m.meshQuality(facetRegions(m)['back-hair'].minus(spikes), PLAN_TILING_LIMITS);
     if (!q.ok) throw q.error;
     expect(q.value.failed).toEqual([]);
   });

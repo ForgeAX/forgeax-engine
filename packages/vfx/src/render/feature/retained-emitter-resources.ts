@@ -1,8 +1,8 @@
-import type { RenderFeatureResourceDeclaration } from '../../../../render/src/features/plan';
 import type {
   RenderFeatureNativeResourceAdmission,
   RenderFeatureNativeResourceDomain,
-} from '../../../../render/src/features/prepared-gpu-work';
+} from '@forgeax/engine-render/internal';
+import type { RenderFeatureResourceDeclaration } from '../../../../render/src/features/plan';
 import type { VfxGpuTickIntent } from '../../index.js';
 import { VFX_PARTICLE_CORE_STRIDE } from '../../index.js';
 import type { VfxComputeBatchProgram } from './batched-compute-program';

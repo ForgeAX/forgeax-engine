@@ -72,4 +72,39 @@ describe('clearcoat physical shader layer', () => {
     );
     expect(physicalInputs).toContain('var anisotropyDirection = vec2<f32>(1.0, 0.0);');
   });
+
+  it('evaluates per-lobe area-light specular normalization for clearcoat across all direct lighting paths', () => {
+    const stdClearcoatLobe = readFileSync(
+      new URL('../kernel/pipeline-assets/material/standard/lobes/clearcoat.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(stdClearcoatLobe).toContain(
+      'punctual_specular_source(l, to_l, light.source_ext, clearcoat_n, v, _cc_a)',
+    );
+    expect(stdClearcoatLobe).toContain('sunDiscSpecularTerms(');
+    expect(stdClearcoatLobe).not.toContain(
+      'evaluateClearcoatDirect(ClearcoatLayer(clearcoat_factor, clearcoat_rough, clearcoat_rough * clearcoat_rough, clearcoat_n), v, spec_l, _d_energy)',
+    );
+
+    const sharedPbr = readFileSync(
+      new URL('../kernel/pipeline-assets/pbr/shared/hdr-guard-d-ggx.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(sharedPbr).toContain(
+      'punctual_specular_source(l, cc_to_light, cc_source_ext, n, v, cc_a)',
+    );
+    expect(sharedPbr).toContain('let alpha = max(alpha_r, 0.001);');
+
+    const perLight = readFileSync(
+      new URL('../kernel/pipeline-assets/material/standard/per-light.wgsl', import.meta.url),
+      'utf8',
+    );
+    expect(perLight).toContain('var to_l = vec3<f32>(0.0);');
+    expect(perLight).not.toContain('let to_l =');
+
+    const punctual = readFileSync(new URL('../lighting-punctual.wgsl', import.meta.url), 'utf8');
+    expect(punctual).toContain(
+      'l, toLight, lightSource, surface.ms.clearcoat.normal, surface.viewDir, surface.ms.clearcoat.alpha',
+    );
+  });
 });

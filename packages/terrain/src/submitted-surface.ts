@@ -1,5 +1,38 @@
+import { err, ok, type Result, type TerrainSource } from '@forgeax/engine-types';
 import { decodeTerrainHeight, terrainHeightMipOffset } from './height-atlas.js';
 import { terrainVertexCoordinates } from './lod.js';
+import { terrainHeight } from './query.js';
+
+/** Submission identity binding a visible terrain surface to one source generation, view and branch. */
+export interface TerrainSurfaceIdentity {
+  readonly sourceGeneration: number;
+  readonly viewIdentity: string;
+  readonly branch: string;
+  readonly sourceTimeSeconds?: number;
+  readonly simulationStep?: number;
+}
+
+export type TerrainSubmittedSampleError = Readonly<{
+  code:
+    | 'terrain-surface-unsubmitted'
+    | 'terrain-surface-stale-generation'
+    | 'terrain-surface-view-mismatch'
+    | 'terrain-surface-branch-mismatch'
+    | 'terrain-surface-stale-time'
+    | 'terrain-surface-stale-step'
+    | 'terrain-surface-out-of-bounds';
+  expected: string;
+  hint: string;
+}>;
+
+export interface TerrainSurfaceComparison {
+  readonly unit: 'm';
+  readonly authoredHeightM: number;
+  readonly submittedHeightM: number;
+  readonly signedErrorM: number;
+  readonly absErrorM: number;
+  readonly lod: number;
+}
 
 /** Frozen geometry facts of one drawn subsection; packed bytes use the cooked mip order. */
 export interface TerrainSurface {
@@ -11,6 +44,7 @@ export interface TerrainSurface {
   readonly textureHeight: number;
   readonly sectionIndex: number;
   readonly heights: Uint8Array;
+  readonly identity?: TerrainSurfaceIdentity;
 }
 
 function height(surface: TerrainSurface, x: number, z: number, mip: number): number {
@@ -118,4 +152,92 @@ export function terrainSurfaceHeight(
       if (h !== undefined) return h;
     }
   return undefined;
+}
+
+/** Sample a submitted terrain subsection only when its generation, view, branch and step match. */
+export function terrainSubmittedSurfaceHeight(
+  surface: TerrainSurface,
+  x: number,
+  z: number,
+  expected: TerrainSurfaceIdentity,
+  sectionOrigin: readonly [number, number] = [0, 0],
+  translation: readonly [number, number, number] = [0, 0, 0],
+): Result<number, TerrainSubmittedSampleError> {
+  const actual = surface.identity;
+  if (actual === undefined)
+    return err({
+      code: 'terrain-surface-unsubmitted',
+      expected: 'a submitted TerrainSurface carrying explicit generation, view and branch identity',
+      hint: 'wait for terrain surface submission before querying visible contact height',
+    });
+  if (actual.sourceGeneration !== expected.sourceGeneration)
+    return err({
+      code: 'terrain-surface-stale-generation',
+      expected: `source generation ${expected.sourceGeneration}`,
+      hint: 'discard obsolete submitted terrain surfaces after source replacement',
+    });
+  if (actual.viewIdentity !== expected.viewIdentity)
+    return err({
+      code: 'terrain-surface-view-mismatch',
+      expected: `view ${expected.viewIdentity}`,
+      hint: 'query the submitted terrain surface owned by the active view',
+    });
+  if (actual.branch !== expected.branch)
+    return err({
+      code: 'terrain-surface-branch-mismatch',
+      expected: `branch ${expected.branch}`,
+      hint: 'match the render branch that produced the submitted terrain LOD',
+    });
+  if (
+    expected.sourceTimeSeconds !== undefined &&
+    actual.sourceTimeSeconds !== undefined &&
+    actual.sourceTimeSeconds < expected.sourceTimeSeconds
+  )
+    return err({
+      code: 'terrain-surface-stale-time',
+      expected: `source time >= ${expected.sourceTimeSeconds}`,
+      hint: 'reject terrain samples older than the requested source time',
+    });
+  if (
+    expected.simulationStep !== undefined &&
+    actual.simulationStep !== undefined &&
+    actual.simulationStep < expected.simulationStep
+  )
+    return err({
+      code: 'terrain-surface-stale-step',
+      expected: `simulation step >= ${expected.simulationStep}`,
+      hint: 'reject terrain samples from an earlier simulation step',
+    });
+  const sampled = terrainSurfaceHeight(surface, x, z, sectionOrigin, translation);
+  if (sampled === undefined)
+    return err({
+      code: 'terrain-surface-out-of-bounds',
+      expected: 'world XZ inside the submitted subsection footprint',
+      hint: 'select the subsection covering the queried XZ coordinates',
+    });
+  return ok(sampled);
+}
+
+/** Compare authored CPU height against the submitted LOD surface in explicit world metres. */
+export function terrainSurfaceComparison(
+  authored: TerrainSource,
+  surface: TerrainSurface,
+  x: number,
+  z: number,
+  sectionOrigin: readonly [number, number] = [0, 0],
+  translation: readonly [number, number, number] = [0, 0, 0],
+): TerrainSurfaceComparison | undefined {
+  const localAuthored = terrainHeight(authored, x - translation[0], z - translation[2]);
+  const submittedHeightM = terrainSurfaceHeight(surface, x, z, sectionOrigin, translation);
+  if (localAuthored === undefined || submittedHeightM === undefined) return undefined;
+  const authoredHeightM = Math.fround(localAuthored + translation[1]);
+  const signedErrorM = submittedHeightM - authoredHeightM;
+  return Object.freeze({
+    unit: 'm',
+    authoredHeightM,
+    submittedHeightM,
+    signedErrorM,
+    absErrorM: Math.abs(signedErrorM),
+    lod: surface.lod,
+  });
 }

@@ -1,3 +1,4 @@
+import { createRenderGpuUiRaster as createGpuUiRaster } from '@forgeax/engine-render-kernel';
 import { expect } from 'vitest';
 import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import {
@@ -13,7 +14,6 @@ import {
   gpuShaders,
   type UiWasmHost,
 } from '../../../ui-blitz/src/index.js';
-import { createGpuUiRaster } from '../assembly/gpu-ui-raster.js';
 
 /** Real RHI execution and readback, shared by Dawn and Chromium. No fabricated
  * pass list or Renderer mock substitutes for the actual Blitz GPU preparation. */

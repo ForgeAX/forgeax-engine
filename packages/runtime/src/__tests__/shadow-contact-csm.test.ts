@@ -1,9 +1,121 @@
-import { mat4, vec3 } from '@forgeax/engine-math';
-import { assert, describe, expect, it } from 'vitest';
+import { mat4, type Vec3, vec3 } from '@forgeax/engine-math';
 import {
-  type CsmCameraData,
-  computeDirectionalCsm,
-} from '../../../render/src/render-system-extract';
+  computeTexelSnappedCascades,
+  createCsmRetainedState,
+  createTexelSnappedCsmScratch,
+  type KernelStandardCameraInput,
+  type KernelStandardLightInput,
+  kernelMat4Invert,
+  kernelMat4Multiply,
+  kernelMat4OrthoReverseZ,
+  kernelMat4Perspective,
+} from '@forgeax/engine-render-kernel';
+import { assert, describe, expect, it } from 'vitest';
+
+interface CsmCameraData {
+  readonly world: Float32Array;
+  readonly fov: number;
+  readonly aspect: number;
+  readonly near: number;
+  readonly far: number;
+  readonly projection: 'perspective' | 'orthographic';
+  readonly orthoLeft: number;
+  readonly orthoRight: number;
+  readonly orthoBottom: number;
+  readonly orthoTop: number;
+}
+
+function computeDirectionalCsm(
+  direction: Vec3,
+  cfg: {
+    readonly cascadeCount: number;
+    readonly splitLambda: number;
+    readonly cascadeBlend: number;
+    readonly mapSize: number;
+    readonly shadowDistance: number;
+  },
+  cam: CsmCameraData,
+) {
+  const view = kernelMat4Invert(cam.world, new Float32Array(16));
+  const proj =
+    cam.projection === 'orthographic'
+      ? kernelMat4OrthoReverseZ(
+          cam.orthoLeft,
+          cam.orthoRight,
+          cam.orthoBottom,
+          cam.orthoTop,
+          cam.near,
+          cam.far,
+          new Float32Array(16),
+        )
+      : kernelMat4Perspective(cam.fov, cam.aspect, cam.near, cam.far, new Float32Array(16));
+  const viewProj = kernelMat4Multiply(proj, view, new Float32Array(16));
+  const cameraInput: KernelStandardCameraInput = {
+    view,
+    proj,
+    viewProj,
+    near: cam.near,
+    far: cam.far,
+    fov: cam.fov,
+    aspect: cam.aspect,
+    projection: cam.projection,
+    position: [cam.world[12] ?? 0, cam.world[13] ?? 0, cam.world[14] ?? 0],
+    clearColor: [0, 0, 0, 1],
+    exposure: 1,
+    tonemap: 'aces',
+  };
+  const dl = Math.hypot(direction[0] ?? 0, direction[1] ?? 0, direction[2] ?? 0) || 1;
+  const [dx, dy, dz] = [
+    (direction[0] ?? 0) / dl,
+    (direction[1] ?? -1) / dl,
+    (direction[2] ?? 0) / dl,
+  ];
+  const lightInput: KernelStandardLightInput = {
+    id: 1,
+    kind: 'directional',
+    direction: [dx, dy, dz],
+    color: [1, 1, 1],
+    intensity: 1,
+    castShadow: true,
+    cascadeCount: cfg.cascadeCount,
+    splitLambda: cfg.splitLambda,
+    cascadeBlend: cfg.cascadeBlend,
+    shadowDistance: cfg.shadowDistance,
+    shadowMapSize: cfg.mapSize,
+  };
+  const count = cfg.cascadeCount;
+  const lightViewProj = Array.from({ length: count }, () => new Float32Array(16));
+  const cullVps = Array.from({ length: count }, () => new Float32Array(16));
+  const camPos = Array.from({ length: count }, (): [number, number, number] => [0, 0, 0]);
+  const masks = new Uint32Array(count);
+  const ubos = Array.from({ length: count }, () => new Float32Array(40));
+  const retained = createCsmRetainedState();
+  const scratch = createTexelSnappedCsmScratch();
+  const ok = computeTexelSnappedCascades(
+    cameraInput,
+    lightInput,
+    dx,
+    dy,
+    dz,
+    cfg.mapSize,
+    count,
+    lightViewProj,
+    cullVps,
+    camPos,
+    masks,
+    ubos,
+    retained,
+    scratch,
+  );
+  if (!ok) return undefined;
+  const splitPlanes = new Float32Array(count * 4);
+  for (let i = 0; i < count; i++) {
+    splitPlanes[i * 4] = scratch.splits[i] ?? 0;
+    splitPlanes[i * 4 + 1] = retained.worldUnitsPerTexel[i] ?? 0;
+    splitPlanes[i * 4 + 2] = retained.lightDepthSpan[i] ?? 0;
+  }
+  return { lightViewProj, splitPlanes };
+}
 
 const camera: CsmCameraData = {
   world: mat4.create(),

@@ -48,8 +48,10 @@ const snapshotTranspiles = new WeakMap<
 type ScriptablePackLoadResult = Result<Readonly<AnyScriptablePackDefinition>, PackAuthoringError>;
 
 export {
+  createPersistentScriptablePackMetadataCache,
   createScriptablePackMetadataCache,
   createScriptablePackSourceSnapshot,
+  type PersistentScriptablePackMetadataCache,
   type ScriptablePackMetadataCache,
   type ScriptablePackSourceSnapshot,
 } from './scriptable-pack-source-snapshot.js';

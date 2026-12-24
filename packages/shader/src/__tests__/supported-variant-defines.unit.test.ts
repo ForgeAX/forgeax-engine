@@ -31,20 +31,22 @@ it('preserves the complete descending row order and owning refusals for every ax
   expect([...supportedVariantDefines(repeated)]).toEqual(originalRows(repeated));
 });
 
-it('retains the exact Standard matrix and all four maintained lean Water lanes', () => {
+it('retains the exact Water-free Standard matrix and maintained lean input lane', () => {
   const source = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
   const axes = [...source.matchAll(/^#pragma variant_axis (\w+)$/gm)].flatMap((match) =>
     match[1] === undefined ? [] : [match[1]],
   );
+  expect(axes).not.toContain('WATER_WAVES_AVAILABLE');
+  expect(axes).not.toContain('WATER_INFO_RGBA16');
   const rows = [...supportedVariantDefines(axes)];
   const constrained = [...supportedVariantDefines(axes, { STORAGE_BUFFER_AVAILABLE: false })];
   expect(constrained).toEqual(rows.filter((row) => row.STORAGE_BUFFER_AVAILABLE === false));
-  expect(rows).toHaveLength(7048);
+  expect(rows).toHaveLength(2352);
   expect(rows.every(isSupportedVariantDefines)).toBe(true);
   const withoutSsr = rows.filter((row) => !row.FORWARD_INLINE_SSR);
   const withSsr = rows.filter((row) => row.FORWARD_INLINE_SSR);
-  expect(withoutSsr).toHaveLength(6040);
-  expect(withSsr).toHaveLength(1008);
+  expect(withoutSsr).toHaveLength(1992);
+  expect(withSsr).toHaveLength(360);
   const withoutSsrKeys = new Set(withoutSsr.map((row) => JSON.stringify(row)));
   for (const row of withSsr) {
     expect(row.EXTENDED_LIGHTING_AVAILABLE || !row.STORAGE_BUFFER_AVAILABLE).toBe(true);
@@ -53,8 +55,8 @@ it('retains the exact Standard matrix and all four maintained lean Water lanes',
     expect(withoutSsrKeys.has(JSON.stringify({ ...row, FORWARD_INLINE_SSR: false }))).toBe(true);
   }
   const added = rows.filter((row) => !row.DIRECTIONAL_SHADOW_SIMPLE && row.LEAN_LIGHTING);
-  expect(added.filter((row) => !row.FORWARD_INLINE_SSR)).toHaveLength(320);
-  expect(added.filter((row) => row.FORWARD_INLINE_SSR)).toHaveLength(80);
+  expect(added.filter((row) => !row.FORWARD_INLINE_SSR)).toHaveLength(96);
+  expect(added.filter((row) => row.FORWARD_INLINE_SSR)).toHaveLength(24);
   const simpleShadowKeys = new Set(
     rows.filter((row) => row.DIRECTIONAL_SHADOW_SIMPLE).map((row) => JSON.stringify(row)),
   );
@@ -63,15 +65,8 @@ it('retains the exact Standard matrix and all four maintained lean Water lanes',
       true,
     );
   const lean = rows.filter((row) => row.STANDARD_LEAN_INPUTS === true);
-  for (const waves of [true, false]) {
-    for (const rgba16 of [true, false]) {
-      const lane = lean.filter(
-        (row) => row.WATER_WAVES_AVAILABLE === waves && row.WATER_INFO_RGBA16 === rgba16,
-      );
-      expect(lane.filter((row) => !row.FORWARD_INLINE_SSR)).toHaveLength(352);
-      expect(lane.filter((row) => row.FORWARD_INLINE_SSR)).toHaveLength(56);
-    }
-  }
+  expect(lean.filter((row) => !row.FORWARD_INLINE_SSR)).toHaveLength(352);
+  expect(lean.filter((row) => row.FORWARD_INLINE_SSR)).toHaveLength(56);
 });
 
 it('selects the same legal row as exhaustive scoring for every partial assignment', () => {

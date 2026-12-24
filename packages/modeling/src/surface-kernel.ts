@@ -1,5 +1,8 @@
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
 import {
+  type BakedMeshMapSet,
+  type BakeMeshMapsOptions,
+  bakeMeshMaps,
   createRustImageBufferFromFloat32,
   createRustPbrSurface,
   generateBrick,
@@ -19,14 +22,6 @@ import {
   type WorleyModeName,
 } from '@forgeax/modeling-kernel/poly';
 import { invalidArgument, ModelingError, modelingError } from './errors';
-import {
-  type BakedMeshMapSet,
-  type BakeMeshMapsOptions,
-  kernelBakeMeshMaps,
-  kernelFbmAtImage,
-  kernelProjectImage,
-  kernelResizeImage,
-} from './kernel-capabilities';
 import type { EditMesh } from './mesh';
 import { kernelErrorToModelingError, RustEditMeshStore, syncTsToRust } from './mesh-store-rust';
 import type { Model } from './model';
@@ -140,7 +135,8 @@ export function bakeModelMaps(
     if (store instanceof RustEditMeshStore) {
       const scoped = scopedOptions(options, store.materialNames);
       if (!scoped.ok) return scoped;
-      return kernelBakeMeshMaps(store.rustMesh, scoped.value);
+      const baked = bakeMeshMaps(store.rustMesh, scoped.value);
+      return baked.ok ? ok(baked.value) : err(kernelErrorToModelingError(baked.error));
     }
     return bakeEditMeshMaps(source.editMesh, options);
   }
@@ -157,7 +153,8 @@ function bakeEditMeshMaps(
   if (!synced.ok) return synced;
   const rustStore = synced.value;
   try {
-    return kernelBakeMeshMaps(rustStore.rustMesh, scoped.value);
+    const baked = bakeMeshMaps(rustStore.rustMesh, scoped.value);
+    return baked.ok ? ok(baked.value) : err(kernelErrorToModelingError(baked.error));
   } finally {
     rustStore.dispose();
   }
@@ -694,16 +691,11 @@ export class SurfaceImage implements Shape {
   }
   /** Bilinear resample to `size` texels square. */
   resize(size: number): SurfaceImage {
-    return this.derive(
-      'resize',
-      [],
-      ([image]) => kernelResizeImage(image as RustImageBuffer, size, size),
-      {
-        width: size,
-        height: size,
-        channels: this.channels,
-      },
-    );
+    return this.derive('resize', [], ([image]) => (image as RustImageBuffer).resize(size, size), {
+      width: size,
+      height: size,
+      channels: this.channels,
+    });
   }
   /** Tileable Gaussian blur, radius in texels. */
   blur(radius: number): SurfaceImage {
@@ -752,16 +744,11 @@ export class SurfaceImage implements Shape {
     readonly seed?: number;
   }): SurfaceImage {
     this.requireChannels('fbm', 3);
-    return this.derive(
-      'fbm',
-      [],
-      ([image]) => kernelFbmAtImage(image as RustImageBuffer, options),
-      {
-        width: this.width,
-        height: this.height,
-        channels: 1,
-      },
-    );
+    return this.derive('fbm', [], ([image]) => (image as RustImageBuffer).fbmAt(options), {
+      width: this.width,
+      height: this.height,
+      channels: 1,
+    });
   }
   /**
    * This 3-channel map along `axis`, plus `bias`: how far a normal map faces a direction, or
@@ -769,16 +756,11 @@ export class SurfaceImage implements Shape {
    */
   along(axis: readonly [number, number, number], bias = 0): SurfaceImage {
     this.requireChannels('along', 3);
-    return this.derive(
-      'along',
-      [],
-      ([image]) => kernelProjectImage(image as RustImageBuffer, axis, bias),
-      {
-        width: this.width,
-        height: this.height,
-        channels: 1,
-      },
-    );
+    return this.derive('along', [], ([image]) => (image as RustImageBuffer).project(axis, bias), {
+      width: this.width,
+      height: this.height,
+      channels: 1,
+    });
   }
   /** A copy of the float values, row-major, `channels` per texel. */
   values(): Float32Array {

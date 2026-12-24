@@ -19,20 +19,22 @@ use forgeax_render_kernel_core::planner::{
     PHYS_DEF_BINDING_SET, PHYS_DISPATCH, PHYS_DISPATCH_INDIRECT, PHYS_DRAW, PHYS_DRAW_FULLSCREEN,
     PHYS_DRAW_INDEXED, PHYS_DRAW_INDIRECT, PHYS_DRAW_OCCLUDED, PHYS_END_COMPUTE_PASS,
     PHYS_END_RENDER_PASS, PHYS_SET_ROWS_SOURCE,
-    PHYS_ENSURE_POOL_TEX, PHYS_GENERATE_MIPS, PHYS_REQUEST_READBACK, PHYS_RETIRE_POOL_TEX,
+    PHYS_ENSURE_POOL_TEX, PHYS_GENERATE_MIPS, PHYS_PREPARE_SURFACE_CACHE, PHYS_REQUEST_READBACK,
+    PHYS_RETIRE_POOL_TEX,
     PHYS_SET_BIND_GROUP, PHYS_SET_IB, PHYS_SET_PSO, PHYS_SET_SCISSOR,
     PHYS_SET_STENCIL_REF, PHYS_SET_VB, PHYS_SET_VIEWPORT, TEMP_TEXTURE_TAG_BIT,
 };
 #[cfg(feature = "vello-gpu")]
 use forgeax_render_kernel_core::planner::PHYS_RASTER_NATIVE_UI;
 use forgeax_render_kernel_core::pso::{
-    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, PsoKey,
+    BGL_SLOT_INSTANCES, BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, PsoKey,
     SURFACE_DEPTH_SWAPCHAIN_HANDLE, SURFACE_SWAPCHAIN_HANDLE,
 };
 use forgeax_render_kernel_core::scene::{RetainedRenderScene, BATCH_INSTANCE_BIT};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::num::NonZeroU64;
 
+#[path = "executor_bindings.rs"]
+mod executor_bindings;
 #[path = "executor_dispatch.rs"]
 mod executor_dispatch;
 #[path = "executor_memory.rs"]
@@ -47,6 +49,9 @@ mod executor_rhi_capture;
 pub(crate) use executor_rhi_capture::{create_traceable_buffer, create_traceable_texture};
 #[path = "executor_rt.rs"]
 mod executor_rt;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "surface_cache_capture.rs"]
+mod surface_cache_capture;
 #[path = "executor_surface.rs"]
 mod executor_surface;
 #[path = "executor_textures.rs"]
@@ -179,6 +184,8 @@ pub struct WgpuKernelExecutor {
     pub queue: wgpu::Queue,
     pub adapter_name: String,
     pub backend_name: String,
+    pub adapter_driver: String,
+    pub adapter_driver_info: String,
     pass_timing: Option<crate::pass_timing::PassTiming>,
     /// Pass names indexed by the label id a pass begins with; shown by GPU debuggers.
     pass_labels: std::sync::Arc<Vec<String>>,
@@ -188,6 +195,8 @@ pub struct WgpuKernelExecutor {
     scene_accel: SceneAccelerationState,
     scene_accel_requested_this_frame: bool,
     scene_accel_ever_used: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) surface_cache: crate::surface_cache::SurfaceCacheState,
     executed_frame_count: u64,
     surface: Option<NativeSurfaceState>,
     xr_presentation: Option<crate::xr_presentation::OpenXrPresentationState>,
@@ -245,6 +254,7 @@ pub struct WgpuKernelExecutor {
     pending_staging_bytes: u64,
     pending_destroy_bytes: u64,
     pending_purge_bytes: u64,
+    pub(super) peak_mesh_retiring_bytes: u64,
     #[cfg(not(target_arch = "wasm32"))]
     in_flight_submissions: VecDeque<wgpu::SubmissionIndex>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -292,11 +302,11 @@ pub struct WgpuKernelExecutor {
 /// Accumulates sub-frame command buffers across nested `begin_frame_batch` / `end_frame_batch`
 /// scopes so multi-camera, CubeCamera, and stereo frames submit in one `queue.submit(...)`.
 #[derive(Default)]
-pub(super) struct FrameBatchState {
-    pub(super) depth: u32,
-    pub(super) command_buffers: Vec<wgpu::CommandBuffer>,
-    pub(super) deferred_destroy_textures: Vec<wgpu::Texture>,
-    pub(super) deferred_destroy_buffers: Vec<wgpu::Buffer>,
+pub(crate) struct FrameBatchState {
+    pub(crate) depth: u32,
+    pub(crate) command_buffers: Vec<wgpu::CommandBuffer>,
+    pub(crate) deferred_destroy_textures: Vec<wgpu::Texture>,
+    pub(crate) deferred_destroy_buffers: Vec<wgpu::Buffer>,
     pub(super) upload_ring_slots: Vec<usize>,
     pub(super) swapchain_frames: Vec<wgpu::SurfaceTexture>,
     pub(super) timing_active: bool,
@@ -306,18 +316,24 @@ pub(super) struct FrameBatchState {
 }
 
 impl FrameBatchState {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
-    pub(super) fn deferred_buffers_mut(&mut self) -> Option<&mut Vec<wgpu::Buffer>> {
+    pub(crate) fn is_active(&self) -> bool {
+        self.depth > 0
+    }
+
+    #[inline]
+    pub(crate) fn deferred_buffers_mut(&mut self) -> Option<&mut Vec<wgpu::Buffer>> {
         (self.depth > 0).then_some(&mut self.deferred_destroy_buffers)
     }
 
     #[inline]
-    pub(super) fn deferred_textures_mut(&mut self) -> Option<&mut Vec<wgpu::Texture>> {
+    pub(crate) fn deferred_textures_mut(&mut self) -> Option<&mut Vec<wgpu::Texture>> {
         (self.depth > 0).then_some(&mut self.deferred_destroy_textures)
     }
 
     #[inline]
-    pub(super) fn defer_or_destroy_buffer(&mut self, buf: wgpu::Buffer) {
+    pub(crate) fn defer_or_destroy_buffer(&mut self, buf: wgpu::Buffer) {
         if self.depth > 0 {
             self.deferred_destroy_buffers.push(buf);
         } else {
@@ -326,11 +342,34 @@ impl FrameBatchState {
     }
 
     #[inline]
-    pub(super) fn defer_or_destroy_texture(&mut self, tex: wgpu::Texture) {
+    pub(crate) fn defer_or_destroy_texture(&mut self, tex: wgpu::Texture) {
         if self.depth > 0 {
             self.deferred_destroy_textures.push(tex);
         } else {
             tex.destroy();
+        }
+    }
+
+    /// Submits `cmd` immediately when outside a batch, or appends it to the batch's ordered
+    /// submission queue when inside a batch. Any `retired_buffers` referenced by `cmd` (or by
+    /// earlier sub-frames in the batch) are strictly retired AFTER submission: deferred until
+    /// `end_frame_batch` when inside a batch, or destroyed strictly after `queue.submit` when
+    /// outside a batch.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn submit_or_enqueue(
+        &mut self,
+        queue: &wgpu::Queue,
+        cmd: wgpu::CommandBuffer,
+        retired_buffers: impl IntoIterator<Item = wgpu::Buffer>,
+    ) {
+        if self.depth > 0 {
+            self.command_buffers.push(cmd);
+            self.deferred_destroy_buffers.extend(retired_buffers);
+        } else {
+            queue.submit(std::iter::once(cmd));
+            for buf in retired_buffers {
+                buf.destroy();
+            }
         }
     }
 }
@@ -343,6 +382,7 @@ impl FrameBatchState {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct SharedShaderCompiler {
     device: std::sync::Mutex<wgpu::Device>,
+    backend: std::sync::Mutex<Option<wgpu::Backend>>,
     spirv_cache: std::sync::Mutex<Option<crate::spirv_cache::PersistentSpirvCache>>,
     error_scope_lock: std::sync::Mutex<()>,
 }
@@ -351,10 +391,12 @@ pub(crate) struct SharedShaderCompiler {
 impl SharedShaderCompiler {
     pub(crate) fn new(
         device: wgpu::Device,
+        backend: Option<wgpu::Backend>,
         spirv_cache: Option<crate::spirv_cache::PersistentSpirvCache>,
     ) -> Self {
         Self {
             device: std::sync::Mutex::new(device),
+            backend: std::sync::Mutex::new(backend),
             spirv_cache: std::sync::Mutex::new(spirv_cache),
             error_scope_lock: std::sync::Mutex::new(()),
         }
@@ -363,10 +405,14 @@ impl SharedShaderCompiler {
     pub(crate) fn replace_device(
         &self,
         device: wgpu::Device,
+        backend: Option<wgpu::Backend>,
         spirv_cache: Option<crate::spirv_cache::PersistentSpirvCache>,
     ) {
         if let Ok(mut guard) = self.device.lock() {
             *guard = device;
+        }
+        if let Ok(mut guard) = self.backend.lock() {
+            *guard = backend;
         }
         if let Ok(mut guard) = self.spirv_cache.lock() {
             *guard = spirv_cache;
@@ -505,7 +551,24 @@ impl SharedShaderCompiler {
                 })
             })
         };
-        Ok((module, None))
+        let backend = *self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_fs_strip = matches!(backend, Some(wgpu::Backend::Vulkan | wgpu::Backend::Gl))
+            && desc.compute_entry_point.is_none()
+            && (desc.fragment_entry_point.is_some() || desc.code.contains("@fragment"));
+        let fs_module = if needs_fs_strip {
+            crate::spirv_cache::strip_wgsl_invariant_attribute(&desc.code).map(|fs_wgsl| {
+                let fs_label = format!("{module_label}.fs");
+                apple_autoreleasepool(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(fs_label.as_str()),
+                        source: wgpu::ShaderSource::Wgsl(fs_wgsl.into()),
+                    })
+                })
+            })
+        } else {
+            None
+        };
+        Ok((module, fs_module))
     }
 }
 
@@ -555,16 +618,8 @@ impl WgpuKernelExecutor {
         downlevel_ok && limits.max_texture_array_layers >= 6
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn init_scene_4bgl(
-        adapter: Option<&wgpu::Adapter>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Option<Scene4BglState> {
-        Self::init_scene_4bgl_with_stage_limits(adapter, device, queue, None, None)
-    }
-
-    fn init_scene_4bgl_with_stage_limits(
+        backend: &str,
         adapter: Option<&wgpu::Adapter>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -598,6 +653,7 @@ impl WgpuKernelExecutor {
                 forward_extras,
                 point_shadow,
                 filterable_f16,
+                backend == "Vulkan",
             ))
         } else {
             None
@@ -689,7 +745,8 @@ impl WgpuKernelExecutor {
         #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
         rhi_tape_recorder: Option<forgeax_rhi_tape_recorder::RhiTapeRecorderController>,
     ) -> Self {
-        let scene_4bgl = Self::init_scene_4bgl_with_stage_limits(
+        let scene_4bgl = Self::init_scene_4bgl(
+            &backend_name,
             adapter.as_ref(),
             &device,
             &queue,
@@ -705,14 +762,26 @@ impl WgpuKernelExecutor {
             .as_ref()
             .and_then(|a| crate::spirv_cache::PersistentSpirvCache::new_for_adapter(a, &device));
         #[cfg(not(target_arch = "wasm32"))]
-        let shader_compiler =
-            std::sync::Arc::new(SharedShaderCompiler::new(device.clone(), spirv_cache));
+        let shader_compiler = std::sync::Arc::new(SharedShaderCompiler::new(
+            device.clone(),
+            adapter.as_ref().map(|a| a.get_info().backend),
+            spirv_cache,
+        ));
+        let (adapter_driver, adapter_driver_info) = match adapter.as_ref() {
+            Some(a) => {
+                let info = a.get_info();
+                (info.driver, info.driver_info)
+            }
+            None => (String::new(), String::new()),
+        };
         Self {
             adapter,
             device,
             queue,
             adapter_name,
             backend_name,
+            adapter_driver,
+            adapter_driver_info,
             pass_timing: None,
             pass_labels: std::sync::Arc::default(),
             scene_4bgl,
@@ -721,6 +790,8 @@ impl WgpuKernelExecutor {
             scene_accel: SceneAccelerationState::new(),
             scene_accel_requested_this_frame: false,
             scene_accel_ever_used: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_cache: crate::surface_cache::SurfaceCacheState::new(),
             executed_frame_count: 0,
             surface: None,
             xr_presentation: None,
@@ -765,6 +836,7 @@ impl WgpuKernelExecutor {
             pending_staging_bytes: 0,
             pending_destroy_bytes: 0,
             pending_purge_bytes: 0,
+            peak_mesh_retiring_bytes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             in_flight_submissions: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -903,14 +975,17 @@ impl WgpuKernelExecutor {
                 format,
             }
         });
-        let scene_4bgl = Self::init_scene_4bgl(Some(&adapter), &device, &queue);
+        let scene_4bgl = Self::init_scene_4bgl(&format!("{:?}", info.backend), Some(&adapter), &device, &queue, None, None);
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_cache = crate::pipeline_cache::PersistentPipelineCache::load(&adapter, &device);
         #[cfg(not(target_arch = "wasm32"))]
         let spirv_cache = crate::spirv_cache::PersistentSpirvCache::new_for_adapter(&adapter, &device);
         #[cfg(not(target_arch = "wasm32"))]
-        let shader_compiler =
-            std::sync::Arc::new(SharedShaderCompiler::new(device.clone(), spirv_cache));
+        let shader_compiler = std::sync::Arc::new(SharedShaderCompiler::new(
+            device.clone(),
+            Some(info.backend),
+            spirv_cache,
+        ));
 
         Ok(Self {
             adapter: Some(adapter),
@@ -918,6 +993,8 @@ impl WgpuKernelExecutor {
             queue,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
+            adapter_driver: info.driver,
+            adapter_driver_info: info.driver_info,
             pass_timing: None,
             pass_labels: std::sync::Arc::default(),
             scene_4bgl,
@@ -926,6 +1003,8 @@ impl WgpuKernelExecutor {
             scene_accel: SceneAccelerationState::new(),
             scene_accel_requested_this_frame: false,
             scene_accel_ever_used: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_cache: crate::surface_cache::SurfaceCacheState::new(),
             executed_frame_count: 0,
             surface,
             xr_presentation: None,
@@ -970,6 +1049,7 @@ impl WgpuKernelExecutor {
             pending_staging_bytes: 0,
             pending_destroy_bytes: 0,
             pending_purge_bytes: 0,
+            peak_mesh_retiring_bytes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             in_flight_submissions: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1101,6 +1181,34 @@ impl WgpuKernelExecutor {
             .as_ref()
             .map(|a| a.get_downlevel_capabilities().flags);
         Self::supports_compute_for_caps(downlevel_flags, &self.device.limits())
+    }
+
+    /// Whether the active device negotiated `primitive-index` (`@builtin(primitive_index)`).
+    pub fn supports_primitive_index(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::PRIMITIVE_INDEX)
+    }
+
+    /// Device limits ordered identically to `KERNEL_DEVICE_LIMIT_NAMES`.
+    pub fn device_limits_vec(&self) -> Vec<u32> {
+        let limits = self.device.limits();
+        vec![
+            limits.max_texture_dimension_2d,
+            limits.max_texture_array_layers,
+            limits.max_sampled_textures_per_shader_stage,
+            limits.max_samplers_per_shader_stage,
+            limits.max_uniform_buffers_per_shader_stage,
+            limits.max_storage_buffers_per_shader_stage,
+            limits.max_bind_groups,
+            limits.max_vertex_attributes,
+            limits.max_color_attachments,
+            limits.max_color_attachment_bytes_per_sample,
+            limits.max_storage_textures_per_shader_stage,
+            limits.max_compute_workgroups_per_dimension,
+            limits.max_storage_buffer_binding_size.min(u64::from(u32::MAX)) as u32,
+            limits.max_buffer_size.min(u64::from(u32::MAX)) as u32,
+        ]
     }
 
     /// Whether the adapter supports `texture_depth_cube_array` (`DownlevelFlags::CUBE_ARRAY_TEXTURES`
@@ -1395,7 +1503,7 @@ impl WgpuKernelExecutor {
         prev_objects_bytes: &[u8],
         temporal_view_bytes: &[u8],
     ) {
-        if let Some(scene) = self.scene_4bgl.as_mut() {
+        let reallocated = if let Some(scene) = self.scene_4bgl.as_mut() {
             scene.upload_visible_surface_data(
                 &self.device,
                 &self.queue,
@@ -1403,7 +1511,12 @@ impl WgpuKernelExecutor {
                 visible_surface_rows,
                 prev_objects_bytes,
                 temporal_view_bytes,
-            );
+            )
+        } else {
+            false
+        };
+        if reallocated {
+            self.invalidate_frame_bg_cache();
         }
     }
 
@@ -1647,33 +1760,43 @@ impl WgpuKernelExecutor {
                     mesh.version = mesh.version.wrapping_add(1);
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        mesh.rt_face_normals = None;
+                        mesh.rt_triangles = None;
+                        mesh.submesh_local_bounds = None;
+                        mesh.submesh_card_templates = None;
+                    }
+                    layout_changed = true;
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        mesh.rt_triangles = None;
+                        mesh.submesh_local_bounds = None;
+                        mesh.submesh_card_templates = None;
                     }
                     layout_changed = true;
                 }
             }
             if layout_changed {
-                self.scene_accel.remove_mesh(mesh_id);
+                self.scene_accel
+                    .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
             }
         } else if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
             let pos_layout = Self::resolve_split_stream_position_layout(&streams);
-            let mut layout_changed = false;
             if let Some((pos_offset, stride)) = pos_layout {
                 if mesh.vertex_stride != stride || mesh.vertex_pos_offset != pos_offset {
                     mesh.vertex_pos_offset = pos_offset;
                     mesh.vertex_stride = stride;
                     mesh.version = mesh.version.wrapping_add(1);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        mesh.rt_face_normals = None;
-                    }
-                    layout_changed = true;
                 }
             }
-            self.meshes.vertex_streams.insert(mesh_id, streams);
-            if layout_changed {
-                self.scene_accel.remove_mesh(mesh_id);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                mesh.rt_triangles = None;
+                mesh.submesh_local_bounds = None;
+                mesh.submesh_card_templates = None;
             }
+            self.meshes.vertex_streams.insert(mesh_id, streams);
+            self.scene_accel
+                .remove_mesh(mesh_id, self.frame_batch.deferred_buffers_mut());
         }
     }
 
@@ -1750,6 +1873,11 @@ impl WgpuKernelExecutor {
         &self.device
     }
 
+    /// Returns the `wgpu::Buffer` owned by kernel handle `id`, if live.
+    pub fn buffer(&self, id: u32) -> Option<&wgpu::Buffer> {
+        self.buffers.get(&id)
+    }
+
     pub fn device_generation(&self) -> u64 {
         self.device_generation
     }
@@ -1811,9 +1939,11 @@ impl WgpuKernelExecutor {
         }));
 
         self.meshes.clear();
-        self.scene_accel.clear();
+        self.scene_accel.clear(None);
         self.scene_accel_requested_this_frame = false;
         self.scene_accel_ever_used = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.surface_cache.dispose();
         self.textures.clear();
         self.borrowed_textures.clear();
         self.dynamic_textures.clear();
@@ -1846,6 +1976,7 @@ impl WgpuKernelExecutor {
         self.pending_readbacks.clear();
         self.pending_staging_bytes = 0;
         self.pending_destroy_bytes = 0;
+        self.peak_mesh_retiring_bytes = 0;
         #[cfg(not(target_arch = "wasm32"))]
         self.in_flight_submissions.clear();
         #[cfg(feature = "vello-gpu")]
@@ -1874,7 +2005,7 @@ impl WgpuKernelExecutor {
                 rec.reinstall_after_recovery(&device, default_fmt);
             }
         }
-        self.scene_4bgl = Self::init_scene_4bgl(self.adapter.as_ref(), &device, &queue);
+        self.scene_4bgl = Self::init_scene_4bgl(&self.backend_name, self.adapter.as_ref(), &device, &queue, None, None);
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(mut old_pc) = self.pipeline_cache.take() {
@@ -1888,7 +2019,11 @@ impl WgpuKernelExecutor {
                 .adapter
                 .as_ref()
                 .and_then(|adp| crate::spirv_cache::PersistentSpirvCache::new_for_adapter(adp, &device));
-            self.shader_compiler.replace_device(device.clone(), spirv_cache);
+            self.shader_compiler.replace_device(
+                device.clone(),
+                self.adapter.as_ref().map(|adp| adp.get_info().backend),
+                spirv_cache,
+            );
         }
         if let Some(ref mut s) = self.surface {
             if s.config.width > 0 && s.config.height > 0 {
@@ -1971,21 +2106,30 @@ impl WgpuKernelExecutor {
         scene: &mut RetainedRenderScene,
         instance_rows: &[u32],
     ) -> SceneSyncStats {
+        let mut objects_buf_replaced = false;
         let mut stats = match self.scene_4bgl.as_mut() {
-            Some(s4) => s4.sync_scene_and_instances(
-                &self.device,
-                &mut self.frame_uploads,
-                self.frame_batch.deferred_buffers_mut(),
-                scene,
-                instance_rows,
-            ),
+            Some(s4) => {
+                let prev_ver = s4.scene_objects_buffer().1;
+                let st = s4.sync_scene_and_instances(
+                    &self.device,
+                    &self.queue,
+                    &mut self.frame_uploads,
+                    self.frame_batch.deferred_buffers_mut(),
+                    scene,
+                    instance_rows,
+                );
+                objects_buf_replaced = s4.scene_objects_buffer().1 != prev_ver;
+                st
+            }
             None => SceneSyncStats {
                 dirty_rows_uploaded: 0,
                 dirty_range_writes: 0,
                 material_uploads: 0,
             },
         };
-        if self.scene_4bgl.as_mut().is_some_and(|scene| scene.take_scene_buffers_replaced()) {
+        if objects_buf_replaced
+            || self.scene_4bgl.as_mut().is_some_and(|scene| scene.take_scene_buffers_replaced())
+        {
             self.invalidate_frame_bg_cache();
         }
         let device = &self.device;
@@ -1999,6 +2143,7 @@ impl WgpuKernelExecutor {
         let shaders = &self.shaders;
         let materials = &mut self.materials;
         let frame_batch = &mut self.frame_batch;
+        let mut mat_ubo_resized = false;
         scene.materials.for_each_live_mut(|mat_id, mat| {
             if !mat.param_dirty {
                 return;
@@ -2094,6 +2239,7 @@ impl WgpuKernelExecutor {
                         old_buf.destroy();
                     }
                     native_mat.uniform_size = needed;
+                    mat_ubo_resized = true;
                 }
                 if !mat.param_bytes.is_empty() {
                     frame_uploads.push(&native_mat.uniform_buffer, 0, &mat.param_bytes);
@@ -2102,6 +2248,12 @@ impl WgpuKernelExecutor {
             }
             mat.param_dirty = false;
         });
+        if stats.material_uploads > 0 {
+            self.scene_accel.mark_textures_dirty();
+        }
+        if mat_ubo_resized {
+            self.invalidate_frame_bg_cache();
+        }
         stats
     }
 
@@ -2112,6 +2264,10 @@ impl WgpuKernelExecutor {
             f.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
             f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
         )
+    }
+
+    pub fn supports_shader_f16(&self) -> bool {
+        self.device.features().contains(wgpu::Features::SHADER_F16)
     }
 
     pub fn max_texture_array_layers(&self) -> u32 {
@@ -2554,6 +2710,12 @@ impl WgpuKernelExecutor {
             }
             _ => None,
         };
+        if let Some(prev_mat) = self.materials.remove(&mat_id) {
+            let prev_bytes = prev_mat.uniform_size;
+            self.defer_or_destroy_buffer(prev_mat.uniform_buffer);
+            self.invalidate_frame_bg_cache();
+            self.note_destroyed_gpu_bytes(prev_bytes);
+        }
         self.materials.insert(
             mat_id,
             NativeMaterial {
@@ -2573,6 +2735,7 @@ impl WgpuKernelExecutor {
                 override_custom_bind_groups: HashMap::new(),
             },
         );
+        self.scene_accel.mark_textures_dirty();
         self.pso_prewarm_resource_gen = self.pso_prewarm_resource_gen.wrapping_add(1);
     }
 
@@ -2594,7 +2757,35 @@ impl WgpuKernelExecutor {
                 uses.then_some(mat_id)
             })
             .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        for &mat_id in &affected {
+            self.surface_cache.mark_material_dirty(mat_id);
+        }
         self.rebuild_material_bind_groups(affected);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn invalidate_surface_cache_for_texture(&mut self, tex_id: u32) {
+        let affected: Vec<u32> = self
+            .materials
+            .iter()
+            .filter_map(|(&mat_id, mat)| {
+                let uses = mat.base_color_texture_id == Some(tex_id)
+                    || mat.normal_texture_id == Some(tex_id)
+                    || mat.metallic_roughness_texture_id == Some(tex_id)
+                    || mat.emissive_texture_id == Some(tex_id)
+                    || mat.occlusion_texture_id == Some(tex_id)
+                    || mat.dynamic_texture_ids.contains(&tex_id)
+                    || mat
+                        .custom_bindings
+                        .iter()
+                        .any(|b| b.kind == "texture" && b.texture_id == Some(tex_id));
+                uses.then_some(mat_id)
+            })
+            .collect();
+        for mat_id in affected {
+            self.surface_cache.mark_material_dirty(mat_id);
+        }
     }
 
     /// Sets or clears the external texture bound under `id` and rebuilds the bind groups of the
@@ -2706,6 +2897,7 @@ impl WgpuKernelExecutor {
                 mat_mut.override_custom_bind_groups.clear();
             }
         }
+        self.invalidate_frame_bg_cache();
     }
 
     pub fn update_material_params(
@@ -2725,6 +2917,7 @@ impl WgpuKernelExecutor {
                     .write_buffer(&mat.uniform_buffer, 0, &aligned[..write_len]);
             }
         }
+        self.scene_accel.mark_textures_dirty();
         Ok(())
     }
 
@@ -2752,206 +2945,9 @@ impl WgpuKernelExecutor {
         if let Some(mat) = self.materials.remove(&mat_id) {
             let bytes = mat.uniform_size;
             self.defer_or_destroy_buffer(mat.uniform_buffer);
+            self.invalidate_frame_bg_cache();
             self.note_destroyed_gpu_bytes(bytes);
         }
-    }
-
-    fn create_frame_bind_group(
-        &self,
-        layout: &wgpu::BindGroupLayout,
-        group_slot: u32,
-        set_id: u32,
-        buffer_size_caps: Option<&HashMap<(u32, u32), u64>>,
-    ) -> Option<wgpu::BindGroup> {
-        if set_id == 0 {
-            return None;
-        }
-        let entries_spec = self.frame_binding_sets.get(&set_id)?;
-        if entries_spec.is_empty() {
-            return None;
-        }
-        // Build owned subresource views first so they outlive the `BindGroupEntry` borrows.
-        let supports_cube_array = self.supports_cube_array_depth();
-        let mut owned_views: Vec<(usize, wgpu::TextureView)> = Vec::new();
-        for (idx, e) in entries_spec.iter().enumerate() {
-            if matches!(e.kind, BINDING_KIND_TEXTURE | BINDING_KIND_TEMP_TEXTURE) {
-                if let Some(tex) = self.resolve_tex(e.handle) {
-                    if let Some(view) =
-                        decode_binding_subresource_view(tex, e.offset, supports_cube_array)
-                    {
-                        owned_views.push((idx, view));
-                    }
-                }
-            }
-        }
-        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(entries_spec.len());
-        for (idx, e) in entries_spec.iter().enumerate() {
-            match e.kind {
-                BINDING_KIND_DYNAMIC_TEXTURE => {
-                    if let Some(tex) = self.dynamic_textures.get(&e.handle) {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::TextureView(&tex.view),
-                        });
-                    }
-                }
-                BINDING_KIND_TEXTURE | BINDING_KIND_TEMP_TEXTURE => {
-                    if let Some((_, sub_view)) = owned_views.iter().find(|(i, _)| *i == idx) {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::TextureView(sub_view),
-                        });
-                    } else if let Some(tex) = self.resolve_tex(e.handle) {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::TextureView(&tex.view),
-                        });
-                    }
-                }
-                BINDING_KIND_BUFFER => {
-                    if let Some(buf) = self.buffers.get(&e.handle) {
-                        let offset = e.offset as u64;
-                        let size = buffer_size_caps
-                            .and_then(|caps| caps.get(&(group_slot, e.slot)).copied())
-                            .and_then(|cap| {
-                                NonZeroU64::new(cap.min(buf.size().saturating_sub(offset)))
-                            });
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: buf,
-                                offset,
-                                size,
-                            }),
-                        });
-                    }
-                }
-                BINDING_KIND_SAMPLER => {
-                    if let Some(sampler) = self.samplers.get(&e.handle) {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::Sampler(sampler),
-                        });
-                    }
-                }
-                BINDING_KIND_UNIFORM_SLICE => {
-                    if let Some(ref buf) = self.frame_uniform_buffer {
-                        let size = NonZeroU64::new(e.offset as u64);
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: buf,
-                                offset: e.handle as u64,
-                                size,
-                            }),
-                        });
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                BINDING_KIND_SCENE_TLAS => {
-                    if let Some(tlas) = self.scene_accel.tlas() {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::AccelerationStructure(tlas),
-                        });
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                BINDING_KIND_SCENE_RT_INSTANCES => {
-                    if let Some(buf) = self.scene_accel.instance_buffer() {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: buf,
-                                offset: 0,
-                                size: None,
-                            }),
-                        });
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                BINDING_KIND_SCENE_RT_TRIANGLES => {
-                    if let Some(buf) = self.scene_accel.triangle_buffer() {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: buf,
-                                offset: 0,
-                                size: None,
-                            }),
-                        });
-                    }
-                }
-                BINDING_KIND_SCENE_BOUNDS
-                | BINDING_KIND_SCENE_INSTANCE_ROWS
-                | BINDING_KIND_SCENE_OCCLUSION_ARGS
-                | BINDING_KIND_SCENE_SLOT_DRAW
-                | BINDING_KIND_SCENE_VISIBLE_ROWS
-                | BINDING_KIND_SCENE_RETEST_ARGS
-                | BINDING_KIND_SCENE_RETEST_ROWS => {
-                    let buffer = self.scene_4bgl.as_ref().and_then(|scene| match e.kind {
-                        BINDING_KIND_SCENE_BOUNDS => scene.bounds_buffer(),
-                        BINDING_KIND_SCENE_OCCLUSION_ARGS => scene.occlusion_args_buffer(),
-                        BINDING_KIND_SCENE_SLOT_DRAW => scene.occlusion_slot_draw_buffer(),
-                        BINDING_KIND_SCENE_VISIBLE_ROWS => scene.visible_rows_buffer(),
-                        BINDING_KIND_SCENE_RETEST_ARGS => scene.occlusion_phase_args_buffer(1),
-                        BINDING_KIND_SCENE_RETEST_ROWS => scene.retest_rows_buffer(),
-                        _ => Some(scene.instance_rows_buffer().0),
-                    });
-                    if let Some(buffer) = buffer {
-                        entries.push(wgpu::BindGroupEntry {
-                            binding: e.slot,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer,
-                                offset: 0,
-                                size: None,
-                            }),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        if entries.is_empty() {
-            return None;
-        }
-        Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kernel.frame-bg"),
-            layout,
-            entries: &entries,
-        }))
-    }
-
-    /// Returns the persistent cache slot for `(owner_tag, group_slot, set_id)`, creating
-    /// a `wgpu::BindGroup` only on miss so steady-state frames do zero GPU bind-group creation.
-    fn get_or_create_frame_bg_slot(
-        &mut self,
-        owner_tag: u64,
-        group_slot: u32,
-        layout: &wgpu::BindGroupLayout,
-        set_id: u32,
-        buffer_size_caps: Option<&HashMap<(u32, u32), u64>>,
-    ) -> Option<usize> {
-        if set_id == 0 {
-            return None;
-        }
-        let entries_spec = self.frame_binding_sets.get(&set_id)?;
-        if entries_spec.is_empty() {
-            return None;
-        }
-        let key = FrameBgKey {
-            owner_tag,
-            group_slot,
-            entries: entries_spec.clone(),
-        };
-        if let Some(&idx) = self.frame_bg_index.get(&key) {
-            return Some(idx);
-        }
-        let bg = self.create_frame_bind_group(layout, group_slot, set_id, buffer_size_caps)?;
-        let idx = self.frame_bg_cache.len();
-        self.frame_bg_cache.push(bg);
-        self.frame_bg_index.insert(key, idx);
-        Some(idx)
     }
 
     fn ensure_fss_view_bg_for_set(&mut self, set_id: u32) -> Option<usize> {
@@ -3476,6 +3472,30 @@ impl WgpuKernelExecutor {
                                 }
                             }
                         }
+                    } else if slot == BGL_SLOT_INSTANCES
+                        && scan_layout_kind.uses_4bgl_pass_groups()
+                        && set_id != 0
+                    {
+                        if scan_layout_kind == PsoLayoutKind::DeferredVisibleSurface {
+                            if let Some(idx) =
+                                self.get_or_create_visible_surface_custom_g3_slot(set_id)
+                            {
+                                self.pass_custom_bgs.push((scan, slot, idx));
+                            }
+                        } else if let Some(layout) =
+                            self.scene_4bgl.as_ref().map(|s4| s4.bgl_instances.clone())
+                        {
+                            let owner_tag = 0x4B_4733_0000_0000u64;
+                            if let Some(idx) = self.get_or_create_frame_bg_slot(
+                                owner_tag,
+                                slot,
+                                &layout,
+                                set_id,
+                                None,
+                            ) {
+                                self.pass_custom_bgs.push((scan, slot, idx));
+                            }
+                        }
                     } else if slot == BGL_SLOT_VIEW {
                         scan_last_view_set_id = set_id;
                         if scan_layout_kind == PsoLayoutKind::ForwardScreenShadow {
@@ -3926,6 +3946,9 @@ mod vello_ui_pass_tests;
 #[cfg(test)]
 #[path = "executor_memory_tests.rs"]
 mod memory_reclamation_tests;
+#[cfg(test)]
+#[path = "executor_vb_tests.rs"]
+mod executor_vb_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 static WGSL_HARVEST_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);

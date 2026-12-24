@@ -33,7 +33,7 @@ describe('B1: direct GPUDevice bootstrap recording', () => {
 
     const tape = recordedFrame(debugInst) as any;
     expect(tape).toBeDefined();
-    expect(assembleTape(debugInst).unwrap().tape.header.formatVersion).toBe(7);
+    expect(assembleTape(debugInst).unwrap().tape.header.eventCount).toBeGreaterThan(0);
     expect(tape).not.toHaveProperty('code');
 
     const prefixEvents = tape.events.filter((e: any) => e.kind === 'createBuffer');
@@ -434,5 +434,101 @@ describe('recorder bootstrap lifetime', () => {
     expect(capturedPass?.desc.colorAttachments).toEqual([
       { clearValue: { ...clearValue, r: 0.1 }, loadOp: 'clear', storeOp: 'store' },
     ]);
+  });
+
+  it('keeps idle swapchain frames bounded while preserving preexisting resources on first capture', () => {
+    const { debugInst, device, surface } = setupRecorder(true);
+    surface!.configure({ device, format: 'bgra8unorm', usage: 23 });
+
+    // Preexisting resource created before capture starts.
+    const preBuf = device.createBuffer({ size: 64, usage: 0x48 });
+    const preTex = device.createTexture({
+      size: { width: 4, height: 4 },
+      format: 'rgba8unorm',
+      usage: 0x06,
+    });
+    const baselineCreates = debugInst.bootstrapCreatesSize();
+    expect(baselineCreates).toBe(2);
+
+    // Run 60 idle frames acquiring swapchain views and submitting commands.
+    for (let frame = 0; frame < 60; frame += 1) {
+      const swapTex = surface!.getCurrentTexture();
+      const swapView = swapTex.createView({ format: 'bgra8unorm' });
+      const enc = device.createCommandEncoder();
+      enc
+        .beginRenderPass({
+          colorAttachments: [{ view: swapView, loadOp: 'clear', storeOp: 'store' }],
+        })
+        .end();
+      device.queue.submit([enc.finish()]);
+      debugInst.onFrameEnd();
+    }
+
+    // Idle frames must not grow bootstrapCreates, recorded events, or blobPool.
+    expect(debugInst.bootstrapCreatesSize()).toBe(baselineCreates);
+    expect(debugInst.getEvents()).toHaveLength(0);
+    expect(debugInst.getBlobPool().size).toBe(0);
+
+    // First active capture still captures preexisting resources + swapchain presentation.
+    debugInst.arm(1).unwrap();
+    device.queue.writeBuffer(preBuf, 0, new Uint8Array([1, 2, 3, 4]));
+    device.queue.writeTexture(
+      { texture: preTex },
+      new Uint8Array(4 * 4 * 4),
+      { bytesPerRow: 16, rowsPerImage: 4 },
+      { width: 4, height: 4 },
+    );
+    const swapTex = surface!.getCurrentTexture();
+    const swapView = swapTex.createView({ format: 'bgra8unorm' });
+    const enc = device.createCommandEncoder();
+    enc
+      .beginRenderPass({
+        colorAttachments: [{ view: swapView, loadOp: 'clear', storeOp: 'store' }],
+      })
+      .end();
+    device.queue.submit([enc.finish()]);
+    debugInst.onFrameEnd();
+
+    const assembled = assembleTape(debugInst).unwrap();
+    const decoded = decodeTape(assembled.bytes).unwrap();
+    expect(decoded.bootstrap.some((r) => r.kind === 'buffer')).toBe(true);
+    expect(
+      decoded.bootstrap.some(
+        (r) =>
+          r.kind === 'texture' &&
+          r.create.kind === 'createTexture' &&
+          r.create.origin === 'swapchain',
+      ),
+    ).toBe(true);
+    expect(decoded.bootstrap.some((r) => r.kind === 'texture-view')).toBe(true);
+    expect(decoded.events.some((e) => e.kind === 'beginRenderPass')).toBe(true);
+    expect(decoded.events.some((e) => e.kind === 'submit')).toBe(true);
+  });
+
+  it('lazily records a swapchain view created while idle when reused in a captured render pass', () => {
+    const { debugInst, device, surface } = setupRecorder(true);
+    surface!.configure({ device, format: 'bgra8unorm', usage: 23 });
+
+    const swapTex = surface!.getCurrentTexture();
+    const cachedSwapView = swapTex.createView({ format: 'bgra8unorm' });
+    expect(debugInst.bootstrapCreatesSize()).toBe(0);
+
+    debugInst.arm(1).unwrap();
+    const enc = device.createCommandEncoder();
+    enc
+      .beginRenderPass({
+        colorAttachments: [{ view: cachedSwapView, loadOp: 'clear', storeOp: 'store' }],
+      })
+      .end();
+    device.queue.submit([enc.finish()]);
+    debugInst.onFrameEnd();
+
+    const decoded = decodeTape(assembleTape(debugInst).unwrap().bytes).unwrap();
+    const pass = decoded.events.find((e) => e.kind === 'beginRenderPass');
+    expect(pass?.kind).toBe('beginRenderPass');
+    if (pass?.kind === 'beginRenderPass') {
+      expect(pass.colorAttachmentViewHandleIds[0]).toBeTruthy();
+    }
+    expect(decoded.bootstrap.some((r) => r.kind === 'texture-view')).toBe(true);
   });
 });

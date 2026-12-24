@@ -13,5 +13,5 @@ export default defineConfig({
     shared: 'src/shared.ts',
     'world-read': 'src/world-read.ts',
   },
-  external: ['@forgeax/engine-math', '@forgeax/engine-types'],
+  external: ['@forgeax/engine-math', '@forgeax/engine-plugin/core', '@forgeax/engine-types'],
 });

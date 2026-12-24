@@ -309,4 +309,37 @@ describeDualBackend('deformable', () => {
       }
     });
   });
+
+  it('keeps material cache coherent across imperative setDeformableMaterial and ECS updates', async () => {
+    const { world, assets, pw, step, dispose } = await createWorld();
+    try {
+      const clothHandle = assets.create(makeClothFixture()).unwrap();
+      const entity = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 1, 0] } },
+          { component: Cloth, data: { asset: clothHandle } },
+          { component: Deformable, data: { enabled: true, useAssetPins: true, stiffnessScale: 1 } },
+        )
+        .unwrap();
+      step(1);
+      expect(pw.hasDeformable(entity)).toBe(true);
+
+      const override = pw.setDeformableMaterial?.(entity, {
+        edgeSoftness: { naturalFrequency: 24, dampingRatio: 0.35 },
+        bendSoftness: { naturalFrequency: 4, dampingRatio: 0.35 },
+      });
+      expect(override?.ok).toBe(true);
+      step(2);
+
+      // Mutating Deformable scalars after an imperative override must still reconcile cleanly.
+      world
+        .set(entity, Deformable, { enabled: true, useAssetPins: true, stiffnessScale: 2 })
+        .unwrap();
+      step(2);
+      const particles = pw.getDeformableParticles(entity);
+      expect(particles.ok).toBe(true);
+    } finally {
+      dispose();
+    }
+  });
 });

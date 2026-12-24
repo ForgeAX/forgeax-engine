@@ -84,19 +84,60 @@ describe('surface field', () => {
     expect(checked).toBeGreaterThan(20);
   });
 
-  it('reads the patch domain from the named attribute (BK56 carrier)', () => {
-    const uv1 = mesh.attributes.uv1 as Float32Array;
+  it('reads tracked domain without uv1 attribute pollution and supports explicit attribute override', () => {
+    expect(mesh.attributes.uv1).toBeUndefined();
+    const exact = surfaceField(mesh, [surface]);
+    if (!exact.ok) throw new Error('surfaceField failed');
+    expect(exact.value.exactVertices).toBeGreaterThan(0);
+    const count = (mesh.attributes.position as Float32Array).length / 3;
+    const uv2 = new Float32Array(count * 2);
+    const m = model();
+    m.surface({ patches: [{ surface, name: 'dome' }], chord: 0.005 });
+    const exported = m.toMesh();
+    if (!exported.ok) throw exported.error;
+    const dom = exported.value.sidecar.vertexDomain as Float32Array;
+    for (let i = 0; i < count; i++) {
+      uv2[i * 2] = dom[i * 3 + 1] as number;
+      uv2[i * 2 + 1] = dom[i * 3 + 2] as number;
+    }
     const moved = {
       ...mesh,
-      attributes: { ...mesh.attributes, uv2: uv1, uv1: new Float32Array(uv1.length) },
+      attributes: { ...mesh.attributes, uv2, uv1: new Float32Array(count * 2) },
     };
-    const exact = surfaceField(mesh, [surface]);
     const viaUv2 = surfaceField(moved, [surface], { domain: 'uv2' });
-    const viaUv1 = surfaceField(moved, [surface]);
-    if (!exact.ok || !viaUv2.ok || !viaUv1.ok) throw new Error('surfaceField failed');
-    expect(exact.value.exactVertices).toBeGreaterThan(0);
+    const untrack = surfaceField(moved, [surface]);
+    if (!viaUv2.ok || !untrack.ok) throw new Error('surfaceField failed');
     expect(viaUv2.value.exactVertices).toBe(exact.value.exactVertices);
-    expect(viaUv1.value.exactVertices).toBeLessThan(exact.value.exactVertices);
+    expect(untrack.value.exactVertices).toBeLessThan(exact.value.exactVertices);
+  });
+
+  it('uses the transported vertex domain after clone, independent of lightmap data', () => {
+    const m = model();
+    try {
+      m.surface({ patches: [{ surface }], chord: 0.005 });
+      const exported = m.toMesh();
+      if (!exported.ok) throw exported.error;
+      const { mesh, sidecar } = structuredClone(exported.value);
+      const domain = sidecar.vertexDomain;
+      if (!domain) throw new Error('missing patch domain');
+      const count = domain.length / 3;
+      const uv1 = new Float32Array(count * 2);
+      for (let i = 0; i < count; i++) {
+        uv1.set(domain.subarray(3 * i + 1, 3 * i + 3), 2 * i);
+      }
+      const lightmapped = { ...mesh, attributes: { ...mesh.attributes, uv1 } };
+      const inferred = surfaceField(lightmapped, [surface]);
+      const explicit = surfaceField(lightmapped, [surface], { domain: 'uv1' });
+      expect(inferred.ok && inferred.value.exactVertices).toBe(0);
+      expect(explicit.ok && explicit.value.exactVertices).toBe(count);
+      uv1.fill(0);
+      const result = surfaceField(lightmapped, [surface], { domain });
+      expect(result.ok && result.value.exactVertices).toBe(count);
+      const short = surfaceField(lightmapped, [surface], { domain: domain.subarray(3) });
+      expect(!short.ok && short.error.code).toBe('model-invalid-argument');
+    } finally {
+      m.dispose();
+    }
   });
 
   it('rejects a mesh without triangles and a bad tolerance', () => {

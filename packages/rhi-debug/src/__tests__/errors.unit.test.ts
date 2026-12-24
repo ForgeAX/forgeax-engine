@@ -8,7 +8,6 @@ function describeError(error: RhiDebugError): string {
     case 'capture-snapshot-failed':
     case 'capture-timeout':
     case 'tape-invalid':
-    case 'tape-version-unsupported':
     case 'replay-capability-mismatch':
     case 'replay-event-failed':
     case 'replay-position-invalid':

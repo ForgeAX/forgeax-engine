@@ -11,7 +11,7 @@ function build() {
   m.checkpoint('box');
   m.inset(sel.facing('+y'), { thickness: 0.1, region: 'merged', label: 'panel' });
   m.checkpoint('panel');
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 1 });
   return m;
 }
@@ -55,7 +55,7 @@ describe('diagnostic companion', () => {
   it('a capture sees sessions made by a second kernel instance in the same realm', async () => {
     // Bundlers can load the kernel twice (a program-scoped copy and a shared one): the
     // built package is a second instance beside these source modules.
-    const built = (await import('@forgeax/engine-modeling')) as {
+    const built = (await import('@forgeax/engine-modeling/recipes')) as {
       captureModels: typeof captureModels;
     };
     expect(built.captureModels).not.toBe(captureModels);

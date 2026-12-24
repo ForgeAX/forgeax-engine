@@ -21,6 +21,7 @@ import type { PackError } from '@forgeax/engine-pack/errors';
 import { declaredPackAssets, type ScanInventory } from '@forgeax/engine-pack/scanner';
 import { projectScriptablePackSceneComponents } from '@forgeax/engine-pack/source';
 import {
+  createPersistentScriptablePackMetadataCache,
   createScriptablePackSourceSnapshot,
   type ScriptablePackMetadataCache,
 } from '@forgeax/engine-pack/source-node';
@@ -75,6 +76,7 @@ import {
 import { loadProjectCookers } from './build/cookers.js';
 import { prepareDesktopBuild } from './build/desktop.js';
 import { executionBootstrapEntry, executionWorkerEntries } from './build/execution-workers.js';
+import { createLiveProjectRefresher } from './build/live-project-refresh.js';
 import { preparePlayerBuild } from './build/player.js';
 import {
   assertPluginSourceInputs,
@@ -89,7 +91,6 @@ import {
   pluginRuntimeProjection,
 } from './build/plugin-programs.js';
 import { runtimePacksModuleSource } from './build/runtime-packs-source.js';
-import { writeTauriProject } from './build/tauri.js';
 import {
   prepareWechatBuild,
   verifyWechatPackageBudget,
@@ -116,6 +117,7 @@ import {
 import { environmentExecutionWorkers } from './execution-workers.js';
 import { filesystemPathRelative, isFilesystemPathWithin } from './filesystem-path.js';
 import { gameVfxSource } from './game-vfx-source.js';
+import { buildTargetForPlatform } from './host/browser-target.js';
 import {
   engineConfigurationForAppOptions,
   materialBuildCapabilityGuard,
@@ -145,6 +147,7 @@ import {
   hostBindingError,
   hostFrontendModuleAlias,
   isWorkspacePreview,
+  type LiveProjectRefreshResult,
   notifyAuthoringSourceChange,
   preparedProjectSession,
   servedHostAssembly,
@@ -403,31 +406,16 @@ function pluginProgramModule(root: 'engine' | 'frontend', namespace?: string): s
   return `virtual:forgeax/plugin-programs/${namespace ? `${namespace}/` : ''}${root}`;
 }
 
-function hostStorageSource(target: BuildOptions['target'], projectId: string, channel?: string) {
+function hostStorageSource(_target: BuildOptions['target'], projectId: string) {
   const id = JSON.stringify(projectId);
-  if (target !== 'tauri')
-    return {
-      appImport: 'createBrowserGameSaves',
-      platformImports: 'createBrowserFileStore',
-      gameHost: `saves: createBrowserGameSaves(() => globalThis.indexedDB, ${id}),
-          files: createBrowserFileStore(${id}, 'game-files'),`,
-      service: '',
-      options: (request: string) => request,
-      bootstrapData: (data: string) => data,
-    };
   return {
-    appImport: 'createRecordGameSaves',
-    platformImports:
-      'createBrowserSaveRecords, createTauriRecordStore, createTauriFileStore, createTauriRuntimePackCache' +
-      (channel === undefined ? ', serveTauriStorage' : ''),
-    gameHost: `saves: createRecordGameSaves(createTauriRecordStore('saves', ${channel ?? 'undefined'}, createBrowserSaveRecords(() => globalThis.indexedDB, ${id}))),
-          files: createTauriFileStore(${channel ?? ''}),`,
-    service: `const storageChannel = workerExecution ? crypto.randomUUID() : undefined;
-    if (storageChannel !== undefined)
-      ctx.effect(() => serveTauriStorage(storageChannel), 'devkit/tauri-storage');`,
-    options: (request: string) =>
-      `{ ...(${request}), cache: createTauriRuntimePackCache(${channel ?? ''}) }`,
-    bootstrapData: (data: string) => `{ ...${data}, storageChannel }`,
+    appImport: 'createBrowserGameSaves',
+    platformImports: 'createBrowserFileStore',
+    gameHost: `saves: createBrowserGameSaves(() => globalThis.indexedDB, ${id}),
+          files: createBrowserFileStore(${id}, 'game-files'),`,
+    service: '',
+    options: (request: string) => request,
+    bootstrapData: (data: string) => data,
   };
 }
 
@@ -447,10 +435,10 @@ function executionBootstrapSource(
   projectId: string,
   target?: BuildOptions['target'],
   appOptions: DevKitAppOptions = {},
-  staticPrograms = target === 'tauri',
+  staticPrograms = false,
   programNamespace?: string,
 ): string {
-  const storage = hostStorageSource(target, projectId, 'data?.storageChannel');
+  const storage = hostStorageSource(target, projectId);
   const isProject = bootstrapRoot === 'project-bootstrap';
   return `import { audioPlugin } from '@forgeax/engine/audio';
 ${appWaterImport(appOptions)}import { ${storage.appImport}, type GameHost } from '@forgeax/engine/app';
@@ -711,8 +699,9 @@ function hostSource(input: HostSourceInput): string {
   const plugins = isResourceRoot ? [] : [`audioPlugin()`, `skinningPlugin()`];
   const pluginsPrefix = plugins.length > 0 ? `${plugins.join(', ')}, ` : '';
   const startupTimeout = JSON.stringify(facts.startupTimeoutMs ?? null);
-  const frameTimeout =
-    facts.frameTimeoutMs === undefined ? 'undefined' : JSON.stringify(facts.frameTimeoutMs);
+  const frameTimeout = JSON.stringify(
+    facts.frameTimeoutMs === undefined ? 15_000 : facts.frameTimeoutMs,
+  );
   const bound = boundRootActivationSource(binding, startupTimeout);
   const pv = buildHostPreviewFragments(
     includePreviewRuntime,
@@ -723,7 +712,6 @@ function hostSource(input: HostSourceInput): string {
     plugins.join(', '),
     appWaterOption(appOptions),
   );
-  const isTauri = JSON.stringify(target === 'tauri');
   const executionWorkersJson = JSON.stringify(
     isResourceRoot || binding !== undefined
       ? null
@@ -785,6 +773,31 @@ if (runtimeScopeBinding === undefined) throw new Error('forgeax: Vite Pack runti
 const assetCatalog = createCatalogSource({ url: import.meta.env.DEV ? runtimeScopeBinding.catalogUrl : new URL('pack-index.json', document.baseURI).href, ...(import.meta.env.DEV ? { expectedScope: runtimeScopeBinding, subscribe: createCatalogHotSubscription(import.meta.hot) } : {}) });
 const bundlerAdapter = forgeaxBundlerAdapter(), bundler = { ...bundlerAdapter, shaderManifestUrl: new URL(bundlerAdapter.shaderManifestUrl, location.href).href, ...(import.meta.env.DEV ? { importTransport: createRuntimeAssetImportTransport(runtimeScopeBinding) } : {}) };
 const assetPreparation = new WeakMap();
+{
+  const rawEnumerate = assetCatalog.enumerate.bind(assetCatalog);
+  const rawSubscribe = assetCatalog.subscribe.bind(assetCatalog);
+  let cachedCatalogPromise: ReturnType<typeof assetCatalog.enumerate> | undefined;
+  assetCatalog.enumerate = () => {
+    if (cachedCatalogPromise !== undefined) return cachedCatalogPromise;
+    const p = rawEnumerate().then(
+      (res) => {
+        if (!res.ok && cachedCatalogPromise === p) cachedCatalogPromise = undefined;
+        return res;
+      },
+      (err) => {
+        if (cachedCatalogPromise === p) cachedCatalogPromise = undefined;
+        throw err;
+      },
+    );
+    cachedCatalogPromise = p;
+    return p;
+  };
+  assetCatalog.subscribe = (listener) =>
+    rawSubscribe((delta) => {
+      cachedCatalogPromise = undefined;
+      listener(delta);
+    });
+}
 function prepareAssetRegistry(assets) {
   let pending = assetPreparation.get(assets);
   if (pending === undefined) assetPreparation.set(assets, (pending = (async () => { const catalog = await assets.enumerateCatalog(); if (!catalog.ok) throw catalog.error; })()));
@@ -916,7 +929,7 @@ const appBootstrapPlugin = {
           ...(gameChannel === undefined ? {} : { bootstrapPort: gameChannel.port2 }),
           frameTimeoutMs: ${frameTimeout},
           startupTimeoutMs: ${startupTimeout}, bootstrap: ${deliverySource.bootstrapUrl},
-          assetCatalog: { url: import.meta.env.DEV ? runtimeScopeBinding.catalogUrl : new URL('pack-index.json', document.baseURI).href, ...(import.meta.env.DEV ? { expectedScope: runtimeScopeBinding, runtimeBinding: runtimeScopeBinding } : {}) },
+          assetCatalog: { url: import.meta.env.DEV ? runtimeScopeBinding.catalogUrl : new URL('pack-index.json', document.baseURI).href, ...(!import.meta.env.DEV && typeof assetCatalog !== 'undefined' && typeof assetCatalog?.enumerate === 'function' && typeof hostRoot !== 'undefined' && hostRoot !== null ? await (async () => { const c = await assetCatalog.enumerate(); return c.ok ? { entries: c.value } : {}; })() : {}), ...(import.meta.env.DEV ? { expectedScope: runtimeScopeBinding, runtimeBinding: runtimeScopeBinding } : {}) },
           diagnostics: {
             profiler: import.meta.env.DEV || cpuProfileRequested, rhiCapture: rhiCaptureRequested,
             ...(gpuPassTiming === undefined ? {} : { gpuPassTiming }), ...(shadowWorkload === undefined ? {} : { shadowWorkload }),
@@ -976,13 +989,12 @@ const appBootstrapPlugin = {
         ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}),
         ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: (options: Parameters<NonNullable<typeof app.execution.inspectRenderer>>[0]) => app.execution.inspectRenderer!(options) } : {}),
         setPointerLockAllowed: (allowed: boolean) => app.input?.setPointerLockAllowed?.(allowed),
-        ...(app.input?.virtualControls === undefined ? {} : { virtualControls: app.input.virtualControls }),
         gameProjection,
       } satisfies import('@forgeax/engine/app').GameHost;
       ctx.provide('gameHost', host);
       ctx.effect(() => () => assembly.value.dispose(), 'devkit/host-assets');
       const localInspection = globalThis.__forgeaxGameInspection;
-      const diagnostics = import.meta.env.DEV || cpuProfileRequested || ${isTauri};
+      const diagnostics = import.meta.env.DEV || cpuProfileRequested;
       const sourceRead = (method: 'list' | 'read', id?: string) => app.remoteEval === undefined ? localInspection?.[method](id) : app.remoteEval('globalThis.__forgeaxGameInspection.' + method + '(' + (id === undefined ? '' : JSON.stringify(id)) + ')');
       const diagnosticReads = diagnostics ? { inspectUi: await loadUiInspection(), rendererErrors: trackRendererErrors(app, import.meta.env.DEV) } : undefined;
       const inspection = createGameInspection(app, {
@@ -1001,7 +1013,9 @@ const appBootstrapPlugin = {
 ${pv.workspaceActivationBlock}
     if (bootstrapRoot === 'project-bootstrap' && recipeValue === null && (!workspaceTarget || workspaceGame)) {
       const startup = globalThis.__forgeaxStartup;
-      startup?.bindSession?.(app.execution.report().world.identity);
+      const execReport = app.execution.report();
+      const localAdapter = 'renderer' in app ? app.renderer?.inspect?.({ fields: ['deviceInfo'] })?.deviceInfo?.adapterInfo : undefined;
+      startup?.bindSession?.(execReport.world.identity, execReport.render?.capabilities?.backendKind ?? execReport.render?.backend?.selected, localAdapter);
       removeStartupErrorListener = app.onError((error) => {
         if (error.code === 'app-pointer-lock-failed' || rendererErrorSource(error)?.code === 'render-feature-capability-missing') { console.warn(error); return; }
         startup?.fail?.(error, app.execution.report());
@@ -1011,7 +1025,7 @@ ${pv.workspaceActivationBlock}
       });
     }
     if (workspaceMode) await activateWorkspace?.();
-    if ((import.meta.env.DEV || cpuProfileRequested || ${isTauri}) && !workerExecution) exposeGameInspection(app as App, await loadUiInspection(), () => !pageHidden);
+    if ((import.meta.env.DEV || cpuProfileRequested) && !workerExecution) exposeGameInspection(app as App, await loadUiInspection(), () => !pageHidden);
     let gameHostFiber, engineRootFiber;
     ctx.effect(() => async () => { resizeObserver.disconnect(); gameProjectionDefinitions.clear(); await engineRootFiber?.dispose(); await gameHostFiber?.dispose(); removeStartupErrorListener?.(); removeStartupErrorListener = undefined; removeStartupInputBinding?.(); removeStartupInputBinding = undefined; }, 'devkit/generated-app');
     if (bootstrapRoot !== 'resource-bootstrap' && !workerExecution && !workspaceMode) {
@@ -1027,7 +1041,7 @@ ${pv.workspaceActivationBlock}
           ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}),
           ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: (options) => app.execution.inspectRenderer!(options) } : {}),
           uiRoot: uiRoot instanceof HTMLElement ? uiRoot : document.body, controlMode,
-          setPointerLockAllowed: (allowed) => app.input?.setPointerLockAllowed?.(allowed), ...(app.input?.virtualControls === undefined ? {} : { virtualControls: app.input.virtualControls }), startupTimeoutMs: ${startupTimeout}, gameProjection,
+          setPointerLockAllowed: (allowed) => app.input?.setPointerLockAllowed?.(allowed), startupTimeoutMs: ${startupTimeout}, gameProjection,
         }));
         if (engineRoot !== null) { const mounted = await activateExecutionRoot(ctx, { guid: engineRoot }, { timeoutMs: ${startupTimeout} }); engineRootFiber = mounted.fiber; }
       };
@@ -1041,7 +1055,6 @@ const hostLifecyclePlugin = {
     ctx.effect(() => async () => {
       removeWorkspaceAssemblySubscription?.();
       await hostTransport?.close('generated frontend host disposed');
-      if (${isTauri} && globalThis.__forgeaxTauriDispose === disposeFrontendHost) delete globalThis.__forgeaxTauriDispose;
       ${disposePreparedFrontend}
     }, 'devkit/generated-host-lifecycle');
   },
@@ -1076,7 +1089,6 @@ const frontendHost = await createFrontendHost({
   ...(hostTransport === undefined ? {} : { transport: hostTransport }), autoActivate: false,
 });
 disposeFrontendHost = () => frontendHost.dispose();
-if (${isTauri}) globalThis.__forgeaxTauriDispose = disposeFrontendHost;
 ${pv.workspaceModeBoot}const app = appState.current;
 let appStarted = false;
 if (app !== undefined) {
@@ -1105,7 +1117,7 @@ async function readBuildHtmlHead(
     throw {
       code: 'build-html-unsupported',
       expected: 'an HTML presentation target',
-      hint: 'Use browser or tauri for an HTML head fragment.',
+      hint: 'Use the browser target for an HTML head fragment.',
       detail: { target },
     };
   return readFile(resolve(facts.root, htmlHead), 'utf8');
@@ -1118,7 +1130,6 @@ async function prepareProjectBuildOutput(
   outDir: string,
 ): Promise<CommandResult<unknown>> {
   if (options.target === 'wechat') await writeWechatProject(facts, options, outDir);
-  if (options.target === 'tauri') await writeTauriProject(facts, outDir);
   const target = options.target ?? 'browser';
   if (target === 'browser' || target === 'native') {
     const manifest = await collectDistManifest(
@@ -1173,8 +1184,7 @@ export async function buildProject(
     if (!facts.ok) return facts;
     if (options.target === 'native' && options.base !== undefined && options.base !== './')
       throw new Error('The native target uses the relative base "./".');
-    const base =
-      options.base ?? (options.target === 'tauri' || options.target === 'native' ? './' : '/');
+    const base = options.base ?? (options.target === 'native' ? './' : '/');
     const outDir = resolve(facts.value.root, options.outDir ?? 'dist');
     process.chdir(facts.value.root);
     await viteBuild(
@@ -1292,8 +1302,13 @@ export async function probePackCatalog(
 export async function startDevProjectWithHost(
   options: ProjectCommandOptions & {
     readonly reuse?: { readonly generatedRoot: string; readonly viteCacheDir: string };
+    readonly liveManaged?: boolean;
   } = {},
   observeInputs?: (paths: readonly string[]) => void,
+  observeSession?: (session: {
+    inputPaths(): readonly string[];
+    refreshInPlace?(): Promise<LiveProjectRefreshResult>;
+  }) => void,
 ): Promise<CommandResult<unknown>> {
   return startHostedService(options.root, 'dev', async (ctx) => {
     const facts = await readProjectFacts(options.root);
@@ -1323,6 +1338,7 @@ export async function startDevProjectWithHost(
               viteCacheDir: options.reuse.viteCacheDir,
             }),
         ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
+        ...(options.liveManaged === true ? { liveManaged: true } : {}),
         beforeListen: (server) =>
           traceDevStartup('live-pack-ready', async () => {
             await servingPackPlugin(server)?.ready?.();
@@ -1330,9 +1346,10 @@ export async function startDevProjectWithHost(
       });
       ctx.effect(() => closeServer, 'devkit/dev-server');
       const { server } = hosted;
-      if (observeInputs) {
-        const session = preparedProjectSession(server.config);
-        if (session) observeInputs(session.inputPaths());
+      const session = preparedProjectSession(server.config);
+      if (session) {
+        observeInputs?.(session.inputPaths());
+        observeSession?.(session);
       }
       if (options.json !== true) server.printUrls();
       return completeCommand({
@@ -1401,7 +1418,7 @@ export async function startPreviewProjectWithHost(
         'a browser distribution for the HTTP preview server',
         verified.value.target === 'wechat'
           ? 'Open the built WeChat project in WeChat Developer Tools.'
-          : 'Run the Tauri project in the output directory.',
+          : 'Run the native build in the output directory.',
         { target: verified.value.target },
       );
     try {
@@ -1527,8 +1544,31 @@ function createHostCookers(
       }),
       createParticleCodeNativeCookerFromRoots(roots),
     ],
-    defaultCookers: createDefaultCloudCookers(sourceSnapshot === undefined ? undefined : readText),
+    defaultCookers: createDefaultCloudCookers(
+      sourceSnapshot === undefined ? undefined : readText,
+      roots,
+    ),
   };
+}
+
+async function metadataCacheNamespace(projectRoot: string): Promise<string> {
+  const hash = createHash('sha256').update('pack-metadata-cache:v1\0');
+  const devkitId = await enginePackageRuntimeIdentity(
+    dirname(hostRequire.resolve('@forgeax/engine-devkit/package.json')),
+  ).catch(() => 'unknown-devkit');
+  hash.update(devkitId).update('\0').update(projectRoot).update('\0');
+  for (const name of ['package.json', 'pnpm-lock.yaml', 'package-lock.json', 'bun.lock']) {
+    try {
+      hash
+        .update(name)
+        .update('\0')
+        .update(await readFile(resolve(projectRoot, name)))
+        .update('\0');
+    } catch {
+      // Optional lockfiles may be absent.
+    }
+  }
+  return hash.digest('hex');
 }
 
 async function admitInitialSourceSnapshot(
@@ -1662,10 +1702,15 @@ function viteServerOptions(
   servedRoots: readonly string[],
   engineWorkspaceRoot: string | undefined,
   frontendAlias: { readonly find: string; readonly replacement: string } | undefined,
+  liveManaged = false,
 ): NonNullable<InlineConfig['server']> {
   return {
     ...port,
-    ...(process.platform === 'darwin' ? { watch: { useFsEvents: false } } : {}),
+    ...(liveManaged
+      ? { watch: null }
+      : process.platform === 'darwin'
+        ? { watch: { useFsEvents: false } }
+        : {}),
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
@@ -2037,6 +2082,54 @@ function createPrepareGameAction(input: {
   };
 }
 
+function createManagedLiveRefresher(
+  serving: boolean,
+  liveManaged: boolean | undefined,
+  context: Parameters<typeof createLiveProjectRefresher>[0],
+) {
+  return serving && liveManaged === true ? createLiveProjectRefresher(context) : undefined;
+}
+
+function liveRefresherExtension(
+  liveRefresher: ReturnType<typeof createLiveProjectRefresher> | undefined,
+) {
+  return liveRefresher ? { refreshInPlace: liveRefresher.refreshInPlace } : {};
+}
+
+function projectWatchPlugins(
+  serving: boolean,
+  liveRefresher: ReturnType<typeof createLiveProjectRefresher> | undefined,
+  projectWatchPaths: readonly string[],
+): Plugin[] {
+  return serving && !liveRefresher ? [projectSourceWatchPlugin(projectWatchPaths)] : [];
+}
+
+function sessionInputPaths(
+  liveRefresher: ReturnType<typeof createLiveProjectRefresher> | undefined,
+  sourceInventory: PluginSourceInventory,
+  realProjectRoot: string,
+  cookerWatchFiles: ReadonlySet<string>,
+  projectInputPaths: ReadonlySet<string>,
+  generated: string,
+  realGeneratedRoot: string,
+): readonly string[] {
+  if (liveRefresher) return liveRefresher.inputPaths();
+  return [
+    ...new Set([
+      ...sourceInventory.sourceSnapshot.paths,
+      ...(sourceInventory.filesystemInputs === undefined ? [] : [realProjectRoot]),
+      ...cookerWatchFiles,
+      ...projectInputPaths,
+    ]),
+  ]
+    .filter(
+      (path) =>
+        !isFilesystemPathWithin(generated, path) &&
+        !isFilesystemPathWithin(realGeneratedRoot, path),
+    )
+    .sort();
+}
+
 export async function createViteConfig(
   facts: ProjectFacts,
   command: 'serve' | 'build',
@@ -2064,6 +2157,7 @@ export async function createViteConfig(
     readonly target?: BuildOptions['target'];
     readonly generatedRoot?: string;
     readonly scriptablePackMetadata?: ScriptablePackMetadataCache;
+    readonly liveManaged?: boolean;
   } = {},
 ): Promise<InlineConfig> {
   const preparation = (
@@ -2101,11 +2195,19 @@ export async function createViteConfig(
       path.endsWith('.wgsl.meta.json') ||
       path.endsWith('target-profile.json.meta.json') ||
       failedSources.has(path);
+    const ddc = devKitDdcRoots(facts.root);
+    const persistentMetadata =
+      options.scriptablePackMetadata === undefined && options.initialSources === undefined
+        ? createPersistentScriptablePackMetadataCache({
+            filePath: resolve(ddc.buildCacheRoot, 'pack-metadata-v1.json'),
+            namespace: await metadataCacheNamespace(realProjectRoot),
+          })
+        : undefined;
     preparation('source-inventory');
     const sourceSnapshot = await admitInitialSourceSnapshot(
       facts,
       options.initialSources,
-      options.scriptablePackMetadata,
+      options.scriptablePackMetadata ?? persistentMetadata,
     );
     timing('project-inventory-start');
     const [scanned, workspace] = await Promise.all([
@@ -2115,6 +2217,7 @@ export async function createViteConfig(
       }),
       projectEngineWorkspace(facts.root),
     ]);
+    persistentMetadata?.flush();
     timing('project-inventory-and-engine-resolver');
     if (!scanned.ok) throw scanned.error;
     const inventory = {
@@ -2146,7 +2249,6 @@ export async function createViteConfig(
           : [],
       ),
     ).versions();
-    const ddc = devKitDdcRoots(facts.root);
     const buildCacheSeedRoot = await readEngineBuildCache(facts.root);
     const productCache = await createProjectPackProductCache(buildCacheSeedRoot, {
       root: ddc.buildCacheRoot,
@@ -2431,11 +2533,38 @@ export async function createViteConfig(
           ...(root ? { root: pluginRootDescriptor(root.definition) } : {}),
         });
       });
+    const runtimeProjection = pluginRuntimeProjection(facts.root, sourceInventory.sourceInputs);
+    const mainPrograms = pluginProgramsBuild({
+      ...programInputs,
+      ...(platformBuild.kind === 'native' ? { desktopAdapter: platformBuild.adapter } : {}),
+      roots: activatesProjectRoots ? facts.roots : {},
+    });
+    const liveRefresher = createManagedLiveRefresher(serving, options.liveManaged, {
+      facts,
+      realProjectRoot,
+      generated,
+      realGeneratedRoot,
+      projectRoots,
+      projectInputPaths,
+      cookerWatchFiles: cookerSession.watchFiles,
+      renderFeaturePaths: renderFeatureSourceInputs(
+        facts.root,
+        cookerSession.appOptions.renderFeatures,
+      ).map(([path]) => path),
+      authoredPacks,
+      projectTools,
+      materialPackages,
+      initialDeclarations: inventory.declarations,
+      initialSourceInventory: sourceInventory,
+      pack,
+      runtimeProjection,
+      mainPrograms,
+    });
     const plugins: Plugin[] = [
       startupCacheHttp(),
       ...servesPlugin(serving, () => previewInputsPlugin(pack)),
       ...(platformBuild.kind === 'browser' ? [] : [platformBuild.plugin]),
-      ...servesPlugin(serving, () => projectSourceWatchPlugin(projectWatchPaths)),
+      ...projectWatchPlugins(serving, liveRefresher, projectWatchPaths),
       executionWorkerEntries(
         runtimeImports,
         delivery,
@@ -2458,12 +2587,8 @@ export async function createViteConfig(
       pack,
       ...servesPlugin(serving, () => workspacePackCookPlugin(cookerSession.cookers)),
       ...servesPlugin(serving, createBridgePlugin),
-      pluginRuntimeProjection(facts.root, sourceInventory.sourceInputs),
-      pluginProgramsBuild({
-        ...programInputs,
-        ...(platformBuild.kind === 'native' ? { desktopAdapter: platformBuild.adapter } : {}),
-        roots: activatesProjectRoots ? facts.roots : {},
-      }),
+      runtimeProjection,
+      mainPrograms,
       ...(gamePrograms ? [gamePrograms] : []),
       {
         name: 'forgeax:project-session',
@@ -2479,20 +2604,16 @@ export async function createViteConfig(
             }
           },
           inputPaths: () =>
-            [
-              ...new Set([
-                ...sourceInventory.sourceSnapshot.paths,
-                ...(sourceInventory.filesystemInputs === undefined ? [] : [realProjectRoot]),
-                ...cookerSession.watchFiles,
-                ...projectInputPaths,
-              ]),
-            ]
-              .filter(
-                (path) =>
-                  !isFilesystemPathWithin(generated, path) &&
-                  !isFilesystemPathWithin(realGeneratedRoot, path),
-              )
-              .sort(),
+            sessionInputPaths(
+              liveRefresher,
+              sourceInventory,
+              realProjectRoot,
+              cookerSession.watchFiles,
+              projectInputPaths,
+              generated,
+              realGeneratedRoot,
+            ),
+          ...liveRefresherExtension(liveRefresher),
         },
         generateBundle() {
           if (
@@ -2515,6 +2636,7 @@ export async function createViteConfig(
           await disposeSession();
         },
         async hotUpdate(context) {
+          if (options.liveManaged === true) return [];
           const environment = this.environment;
           if (environment.name !== 'client') return [];
           const decision = await classifyProjectHotUpdate({
@@ -2612,6 +2734,7 @@ export async function createViteConfig(
         [facts.root, realProjectRoot, generated, realGeneratedRoot, ...roots],
         engineWorkspaceRoot,
         frontendAlias,
+        options.liveManaged,
       ),
       build: viteBuildOptions(
         platformBuild,
@@ -2657,11 +2780,7 @@ function nativeProgramDelivery(options: {
   readonly programDelivery?: 'native';
   readonly target?: BuildOptions['target'];
 }): boolean {
-  return (
-    options.programDelivery === 'native' ||
-    options.target === 'tauri' ||
-    options.target === 'native'
-  );
+  return options.programDelivery === 'native' || options.target === 'native';
 }
 
 type PlatformBuild =
@@ -2711,7 +2830,7 @@ function viteBuildOptions(
   const wechat = platform.kind === 'wechat';
   const desktop = platform.kind === 'native' || platform.kind === 'player';
   return {
-    target: wechat ? 'chrome70' : 'esnext',
+    target: buildTargetForPlatform(platform.kind),
     sourcemap: output.sourcemap ?? false,
     outDir: output.outDir ?? resolve(projectRoot, 'dist'),
     emptyOutDir: true,

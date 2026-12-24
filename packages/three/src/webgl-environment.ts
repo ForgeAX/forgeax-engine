@@ -4,10 +4,24 @@ import {
   type RenderTarget,
   type Scene,
   CubeCamera as SourceCubeCamera,
-  type Texture,
+  Texture,
   type Vector3,
 } from 'three/src/Three.Core.js';
 import { invalid, unsupported } from './errors';
+
+const filteredSources = new WeakMap<Texture, Texture>();
+
+export function filteredEnvironmentTexture(source: Texture): Texture {
+  const texture = new Texture();
+  texture.name = 'PMREM.cubeUv';
+  texture.isRenderTargetTexture = true;
+  filteredSources.set(texture, source);
+  return texture;
+}
+
+export function filteredEnvironmentSource(texture: Texture): Texture | undefined {
+  return filteredSources.get(texture);
+}
 
 export const captureThreeCubeCamera = Symbol('captureThreeCubeCamera');
 export const filterThreeEnvironment = Symbol('filterThreeEnvironment');
@@ -24,33 +38,25 @@ function environmentRenderer(renderer: object): EnvironmentRenderer | undefined 
 export class CubeCamera extends SourceCubeCamera {
   override update(renderer: object, scene: Scene): void {
     const owner = environmentRenderer(renderer);
-    if (owner === undefined)
+    if (owner === undefined) {
       super.update(renderer as Parameters<SourceCubeCamera['update']>[0], scene);
-    else owner[captureThreeCubeCamera](this, scene);
+    } else {
+      owner[captureThreeCubeCamera](this, scene);
+    }
   }
 }
 
-/**
- * The r187 `PMREMGenerator` for ForgeaX `WebGLRenderer` and `WebGPURenderer`.
- * Filtering is native: `fromCubemap` returns the filtered environment of a cube
- * render target, ready for `scene.environment` once the renderer has completed
- * it, and `fromScene` captures a scene into such a target first (with optional
- * base-level `sigma` cone filtering on mip 0).
- */
 export class PMREMGenerator {
   private readonly renderer: EnvironmentRenderer;
-
   constructor(renderer: object) {
     this.renderer =
       environmentRenderer(renderer) ??
       unsupported('PMREMGenerator requires a ForgeaX WebGLRenderer or WebGPURenderer').unwrap();
   }
-
   fromCubemap(cubemap: Texture): { readonly texture: Texture; dispose(): void } {
     const texture = this.renderer[filterThreeEnvironment](cubemap);
     return { texture, dispose: () => texture.dispose() };
   }
-
   fromScene(
     scene: Scene,
     sigma = 0,
@@ -66,8 +72,9 @@ export class PMREMGenerator {
     readonly _cubeTarget: WebGLCubeRenderTarget;
     dispose(): void;
   } {
-    if (!Number.isFinite(sigma) || sigma < 0)
+    if (!Number.isFinite(sigma) || sigma < 0) {
       invalid('PMREMGenerator.fromScene sigma must be a finite non-negative number').unwrap();
+    }
     const reused =
       options.renderTarget instanceof WebGLCubeRenderTarget
         ? options.renderTarget
@@ -90,13 +97,11 @@ export class PMREMGenerator {
       },
     };
   }
-
   fromEquirectangular(): never {
     return unsupported(
       'PMREMGenerator.fromEquirectangular; assign the equirect texture to scene.environment',
     ).unwrap();
   }
-
   compileCubemapShader(): void {}
   compileEquirectangularShader(): void {}
   dispose(): void {}

@@ -9,14 +9,12 @@ import { fileURLToPath } from 'node:url';
 // A set is { tests: string[], mutations: { id, file, old, new }[] }. Each mutation replaces the one
 // occurrence of `old` in `file` (repo-relative), runs `tests` with vitest, and restores the file.
 // A mutation is KILLED when a test fails, SURVIVED when all pass, SKIPPED when `old` is not found
-// exactly once (the source moved on: re-derive the mutation). Exit 1 if any mutation is SKIPPED or
-// SURVIVED without a `survives` reason in the set.
+// exactly once. The command succeeds only if the selected mutations all fail their tests.
 interface Mutation {
   readonly id: string;
   readonly file: string;
   readonly old: string;
   readonly new: string;
-  readonly survives?: string;
 }
 interface MutationSet {
   readonly tests: readonly string[];
@@ -54,6 +52,12 @@ function findBin(name: string): string {
   throw new Error(`node_modules/.bin/${name} not found above ${root}`);
 }
 const vitest = findBin('vitest');
+for (const id of only) {
+  if (!set.mutations.some((mutation) => mutation.id === id)) {
+    console.error(`unknown mutation: ${id}`);
+    process.exit(2);
+  }
+}
 const heavy = join(homedir(), '.local/bin/forgeax-heavy');
 const prefix = existsSync(heavy) ? [heavy, '--low'] : [];
 
@@ -119,11 +123,11 @@ for (const m of set.mutations) {
 const count = (v: Verdict) => Object.values(results).filter((r) => r.verdict === v).length;
 const unexplained = set.mutations.filter((m) => {
   const r = results[m.id];
-  return r !== undefined && (r.verdict !== 'KILLED' && !(r.verdict === 'SURVIVED' && m.survives));
+  return r !== undefined && r.verdict !== 'KILLED';
 });
 console.log(
   `killed ${count('KILLED')}, survived ${count('SURVIVED')}, skipped ${count('SKIPPED')}, error ${count('ERROR')}`,
 );
 if (out !== undefined) writeFileSync(out, `${JSON.stringify(results, null, 1)}\n`);
 for (const m of unexplained) console.error(`unexplained: ${m.id} ${results[m.id]?.verdict}`);
-process.exit(unexplained.length > 0 ? 1 : 0);
+process.exit(unexplained.length > 0 || Object.keys(results).length === 0 ? 1 : 0);

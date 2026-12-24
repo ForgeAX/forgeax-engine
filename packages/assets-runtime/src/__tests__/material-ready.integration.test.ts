@@ -545,32 +545,19 @@ describe('static publication selection', () => {
       resolved: { ...base.resolved, staticSwitches: { textures: false } },
     };
     await withPack(record, 'inline', async (registry) => {
-      const parentHandle = (await registry.load(record.guid, 'material')).unwrap();
-      const parent = runtimeAssets(registry).borrow<MaterialAsset>(parentHandle).unwrap();
-      expect(parent?.kind).toBe('material');
-      const child = registry
-        .create({
-          kind: 'material',
-          parent: parseGuid(record.guid),
-          values: {},
-        })
-        .unwrap();
-      expect(registry.read(child).unwrap().parent).toBeUndefined();
-      expect(
-        registry.create({
-          kind: 'material',
-          parent: parseGuid(record.guid),
-          staticSwitches: { textures: false },
-        }).ok,
-      ).toBe(true);
-      const unpublished = registry.create({
+      const handle = (await registry.load(record.guid, 'material')).unwrap();
+      const loaded = runtimeAssets(registry).borrow<MaterialAsset>(handle).unwrap();
+      expect(loaded?.kind).toBe('material');
+      expect(loaded.staticSwitches).toEqual({ textures: false });
+      const legacyChild = registry.create({
         kind: 'material',
-        parent: parseGuid(record.guid),
-        staticSwitches: { textures: true },
+        parent: parseGuid(record.guid) as never,
+        values: {},
       });
-      expect(unpublished.ok).toBe(false);
-      if (!unpublished.ok)
-        expect(unpublished.error.code).toBe('material-specialization-not-cooked');
+      expect(legacyChild).toMatchObject({
+        ok: false,
+        error: { code: 'material-parent-unsupported' },
+      });
     });
   });
 });

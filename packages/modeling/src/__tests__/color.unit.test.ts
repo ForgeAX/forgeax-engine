@@ -17,7 +17,7 @@ describe('Model.color', () => {
   it('paints the selected faces and leaves every other corner white', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    const report = m.color(sel.facing('+y', 5), [1, 0, 0]);
+    const report = m.attributes(sel.facing('+y', 5), { color: [1, 0, 0] });
     expect(report.error).toBeUndefined();
     const painted = corners(m);
     expect(painted.filter((c) => c === '1,0,0,1')).toHaveLength(4);
@@ -28,8 +28,8 @@ describe('Model.color', () => {
   it('keeps earlier paint when another face is painted, and takes alpha', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.color(sel.facing('+y', 5), [1, 0, 0]);
-    m.color(sel.facing('-y', 5), [0, 0, 1, 0.5]);
+    m.attributes(sel.facing('+y', 5), { color: [1, 0, 0] });
+    m.attributes(sel.facing('-y', 5), { color: [0, 0, 1, 0.5] });
     const painted = corners(m);
     expect(painted.filter((c) => c === '1,0,0,1')).toHaveLength(4);
     expect(painted.filter((c) => c === '0,0,1,0.5')).toHaveLength(4);
@@ -40,7 +40,7 @@ describe('Model.color', () => {
   it('exports one material slot carrying the color attribute', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.color(sel.facing('+y', 5), [1, 0, 0]);
+    m.attributes(sel.facing('+y', 5), { color: [1, 0, 0] });
     m.uv.project({ mode: 'box', scale: 1 });
     const mesh = m.toMesh();
     if (!mesh.ok) throw mesh.error;
@@ -57,7 +57,7 @@ describe('Model.color', () => {
     ]) {
       const m = model();
       m.box({ size: [1, 1, 1] });
-      const report = m.color(sel.all(), bad);
+      const report = m.attributes(sel.all(), { color: bad });
       expect(report.error?.code).toBe('model-invalid-argument');
       m.dispose();
     }

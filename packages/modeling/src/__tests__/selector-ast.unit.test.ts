@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
-import { encodeSelectorAst, evaluateSelectorAst, Selector, sel } from '../selectors';
-import { decodeSelectorAst } from './helpers/selector-ast-decoder';
+import { encodeSelectorAst, Selector, sel } from '../selectors';
 
 describe('SelectorAst pure-data representation and FXSL binary codec', () => {
-  it('marks all built-in sel.* expressions as pure AST without JS closures', () => {
+  it('matches encoded FXSL in Rust to the expression evaluated on a snapshot', ({
+    onTestFinished,
+  }) => {
+    const m = model();
+    onTestFinished(() => m.dispose());
+    m.box({ size: [1, 2, 3], tag: 'shell', label: 'visor', material: 'steel' });
+    const snapshot = m.readSnapshot();
+    const mesh = m._liveRustMesh();
+    if (!mesh) throw new Error('missing Rust mesh');
     const expressions = [
       sel.all(),
       sel.tag('shell'),
@@ -34,26 +41,29 @@ describe('SelectorAst pure-data representation and FXSL binary codec', () => {
 
     for (const expr of expressions) {
       expect(expr.isPureAst()).toBe(true);
-      const encoded = expr.encode();
-      expect(encoded.ok).toBe(true);
-      if (!encoded.ok) continue;
-      const decoded = decodeSelectorAst(encoded.value);
-      expect(decoded.ok).toBe(true);
-      if (!decoded.ok) continue;
-      expect(decoded.value.ast).toEqual(expr.ast);
-      expect(decoded.value.cardinality).toEqual(expr.cardinality);
+      const ids = mesh.evalFxsl(expr.encode().unwrap(), false).unwrap();
+      expect(Array.from(ids), expr.description).toEqual(expr.evaluate(snapshot));
+    }
+
+    // The same byte stream also carries cardinality when the caller requests it.
+    for (const expr of [sel.all().exactly(6), sel.all().atLeast(6)]) {
+      expect(mesh.evalFxsl(expr.encode().unwrap()).unwrap()).toHaveLength(6);
+    }
+    for (const expr of [sel.all().exactly(5), sel.all().atLeast(7), sel.tag('missing')]) {
+      expect(mesh.evalFxsl(expr.encode().unwrap()).ok).toBe(false);
     }
   });
 
-  it('evaluates decoded AST identically to the original Selector on a real mesh', () => {
+  it('resolves tagged boundaries and sharp edges after an inset', ({ onTestFinished }) => {
     const m = model();
+    onTestFinished(() => m.dispose());
     m.box({ size: [1, 2, 3], tag: 'shell' });
     m.inset(sel.tag('shell').and(sel.facing('+z', 10)).largest().one(), {
       thickness: 0.1,
       region: 'merged',
       label: 'visor',
     });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
 
     const composite = sel
       .tag('shell')
@@ -63,21 +73,32 @@ describe('SelectorAst pure-data representation and FXSL binary codec', () => {
 
     const bytes = composite.encode().unwrap();
     expect(bytes.byteLength).toBeLessThan(128);
-    const decoded = decodeSelectorAst(bytes).unwrap();
-    expect(evaluateSelectorAst(m.editMesh, decoded.ast)).toEqual(composite.evaluate(m.editMesh));
+    const ids = m._liveRustMesh()?.evalFxsl(bytes).unwrap();
+    if (!ids) throw new Error('missing Rust mesh');
+    expect(ids.length).toBeGreaterThan(0);
+    expect(Array.from(ids)).toEqual(composite.evaluate(m.readSnapshot()));
   });
 
-  it('rejects custom JS closure selectors during binary encoding and rejects malformed bytes', () => {
+  it('rejects closures at encode time and corrupt FXSL at the kernel boundary', ({
+    onTestFinished,
+  }) => {
     const custom = new Selector('face', 'custom', () => [0]);
     expect(custom.isPureAst()).toBe(false);
     const encoded = custom.encode();
     expect(encoded.ok).toBe(false);
     if (!encoded.ok) expect(encoded.error.code).toBe('model-invalid-argument');
 
-    const badMagic = decodeSelectorAst(new Uint8Array([1, 2, 3, 4, 1, 0]));
-    expect(badMagic.ok).toBe(false);
-
-    const truncated = encodeSelectorAst({ op: 'tag', name: 'abc' }).unwrap().subarray(0, 8);
-    expect(decodeSelectorAst(truncated).ok).toBe(false);
+    const m = model();
+    onTestFinished(() => m.dispose());
+    m.box({ size: [1, 1, 1], tag: 'abc' });
+    const mesh = m._liveRustMesh();
+    if (!mesh) throw new Error('missing Rust mesh');
+    const valid = encodeSelectorAst({ op: 'tag', name: 'abc' }).unwrap();
+    const badMagic = valid.slice();
+    badMagic[0] = 0;
+    for (const bytes of [badMagic, valid.subarray(0, 8)]) {
+      expect(mesh.evalFxsl(bytes, false).ok).toBe(false);
+    }
+    expect(mesh.evalFxsl(valid).unwrap()).toHaveLength(6);
   });
 });

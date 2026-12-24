@@ -74,7 +74,7 @@ export interface LoadProgressSnapshot {
 }
 
 /** Engine startup phases in work order, weighted by their usual share of a cold start. */
-export const ENGINE_STARTUP_PHASES: readonly LoadPhaseDefinition[] = Object.freeze([
+export const ENGINE_STARTUP_PHASES: readonly LoadPhaseDefinition[] = /* @__PURE__ */ Object.freeze([
   { id: 'engine-code', weight: 10, bounded: true },
   { id: 'workers', weight: 10 },
   { id: 'downloads', weight: 25 },
@@ -553,9 +553,9 @@ export type LoadProgressLabelInput = Partial<Omit<LoadProgressLabels, 'phases'>>
 
 export const DEFAULT_LOAD_PROGRESS_LABELS: LoadProgressLabels & {
   readonly host: HostPageLabels;
-} = Object.freeze({
+} = /* @__PURE__ */ Object.freeze({
   lang: 'en',
-  phases: Object.freeze({
+  phases: /* @__PURE__ */ Object.freeze({
     'engine-code': 'Downloading engine code',
     workers: 'Starting workers',
     downloads: 'Downloading assets',
@@ -568,7 +568,7 @@ export const DEFAULT_LOAD_PROGRESS_LABELS: LoadProgressLabels & {
   elapsed: '{seconds} s',
   slow: 'Still loading. You can keep waiting or reload.',
   reload: 'Reload',
-  host: Object.freeze({
+  host: /* @__PURE__ */ Object.freeze({
     game: 'Game',
     engine: 'Engine',
     completedFramesPerSecond: 'Completed game frames per second',

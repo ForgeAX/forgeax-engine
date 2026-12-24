@@ -1,8 +1,14 @@
+import {
+  forwardLightVariant,
+  forwardShadowFilter,
+  type KernelStandardMaterialInput,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createNativeRenderKernel,
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
+  NativeRenderKernel,
 } from '../desktop/index.js';
 import type { BindingSetId } from '../handles.js';
 import {
@@ -21,13 +27,127 @@ import {
   ok,
   packKernelMeshVertices,
 } from '../index.js';
+import { buildKernel4BglCustomSurfaceProgram } from '../pipeline/shaders.js';
 import {
   computeShadowAtlasLayout,
   resolveEffectiveShadowTileDim,
 } from '../pipeline/standard-renderer-resources.js';
-import type { KernelStandardMaterialInput } from '../pipeline/types.js';
 import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
+
+it('keys the directional-only path on the complete view light list and preserves filter bits', () => {
+  const sun = { id: 7, kind: 'directional', intensity: 1, color: [1, 1, 1] } as const;
+  const spot = { ...sun, id: 8, kind: 'spot' } as const;
+  const lights = [sun, spot];
+  expect(forwardLightVariant(undefined, 6)).toBe(6);
+  expect(forwardLightVariant([], 6)).toBe(6);
+  expect(forwardLightVariant([spot], 6)).toBe(6);
+  expect(forwardLightVariant([sun, { ...sun, id: 12 }], 6)).toBe(6);
+  expect(forwardLightVariant(lights, 6)).toBe(6);
+  lights.pop();
+  expect(forwardLightVariant(lights, 6)).toBe(14);
+  expect(forwardLightVariant([{ ...sun, intensity: 0, lightingChannels: 2 }], 4)).toBe(12);
+  expect(forwardLightVariant(lights, 0)).toBe(8);
+  lights.push(spot);
+  expect(forwardLightVariant(lights, 6)).toBe(6);
+});
+
+it('selects light paths from the admitted spans without specializing on exact counts', () => {
+  const sun = { id: 1, kind: 'directional', intensity: 1, color: [1, 1, 1] } as const;
+  const point = { ...sun, id: 2, kind: 'point' } as const;
+  const view = [point, sun];
+  const mixed = { directionalCount: 1, admittedLocalLights: 1 };
+  const directions = { directionalCount: 2, admittedLocalLights: 0 };
+  expect(forwardLightVariant(view, 6, mixed)).toBe(22);
+  expect(forwardLightVariant([sun, point, point], 6, { ...mixed, admittedLocalLights: 2 })).toBe(
+    22,
+  );
+  expect(forwardLightVariant([point], 6, { ...mixed, directionalCount: 0 })).toBe(22);
+  expect(forwardLightVariant([sun, sun], 6, directions)).toBe(38);
+  expect(forwardLightVariant([sun, sun, point], 6, { ...mixed, directionalCount: 2 })).toBe(6);
+  // A local budget of zero leaves the sun at index 1. Row-zero access would read the point.
+  expect(forwardLightVariant(view, 6, { ...mixed, admittedLocalLights: 0 })).toBe(38);
+  expect(forwardLightVariant([sun], 6, { ...mixed, admittedLocalLights: 0 })).toBe(14);
+  expect(forwardLightVariant(undefined, 6, directions)).toBe(6);
+  // Eight receivers plus the dynamic fallback in each light family, within the six-bit PSO key.
+  const keys = new Set<number>();
+  for (let filter = 0; filter <= 8; filter++) {
+    keys.add(forwardLightVariant([sun, sun, point], filter, { ...mixed, directionalCount: 2 }));
+    keys.add(forwardLightVariant([sun], filter));
+    keys.add(forwardLightVariant(view, filter, mixed));
+    keys.add(forwardLightVariant([sun, sun], filter, directions));
+  }
+  expect(keys.size).toBe(36);
+  const absent = { ssrHistoryReadId: 0 } as const;
+  const deferred = { ...absent, deferredSsrConfig: { enabled: true } };
+  const history = { ssrHistoryReadId: 1 as KernelStandardPipelineFrame['ssrHistoryReadId'] };
+  expect(forwardLightVariant([sun], 8, mixed)).toBe(49);
+  expect(forwardLightVariant([sun], 8, mixed, absent)).toBe(57);
+  expect(forwardLightVariant([sun], 8, mixed, history)).toBe(49);
+  expect(forwardLightVariant([sun], 8, mixed, deferred)).toBe(49);
+  expect(forwardLightVariant([sun], 6, mixed, absent)).toBe(14);
+  keys.add(forwardLightVariant([sun, sun, point], 8, { ...mixed, directionalCount: 2 }, absent));
+  keys.add(forwardLightVariant([sun], 8, mixed, absent));
+  keys.add(forwardLightVariant(view, 8, mixed, absent));
+  keys.add(forwardLightVariant([sun, sun], 8, directions, absent));
+  expect(keys.size).toBe(40);
+  const empty = {
+    ...absent,
+    hasSceneReflectionBindings: false,
+    planarReflectionTextureId: 0,
+    planarReflectionUniformBufferId: 0,
+  } as const;
+  const primary = forwardLightVariant([sun], 8, mixed, empty);
+  expect(primary).not.toBe(57);
+  for (const frame of [
+    { ...empty, hasSceneReflectionBindings: true },
+    { ...empty, hasSceneReflectionBindings: undefined },
+    {
+      ...empty,
+      planarReflectionTextureId: 1 as KernelStandardPipelineFrame['planarReflectionTextureId'],
+    },
+    {
+      ...empty,
+      planarReflectionUniformBufferId:
+        1 as KernelStandardPipelineFrame['planarReflectionUniformBufferId'],
+    },
+    { ...empty, planarReflectionTextureId: undefined },
+  ]) {
+    expect(forwardLightVariant([sun], 8, mixed, frame)).toBe(57);
+  }
+  expect(forwardLightVariant([sun], 8, mixed, { ...empty, ...history })).toBe(49);
+  expect(forwardLightVariant([sun], 8, mixed, { ...empty, ...deferred })).toBe(49);
+  expect(forwardLightVariant([sun], 8, mixed, empty)).toBe(primary);
+  expect(forwardLightVariant([sun], 6, mixed, empty)).toBe(14);
+  keys.add(forwardLightVariant([sun, sun, point], 8, { ...mixed, directionalCount: 2 }, empty));
+  keys.add(primary);
+  keys.add(forwardLightVariant(view, 8, mixed, empty));
+  keys.add(forwardLightVariant([sun, sun], 8, directions, empty));
+  expect(keys.size).toBe(44);
+  expect(Math.max(...keys)).toBeLessThan(64);
+  const simple = { ...empty, simpleMobileView: true };
+  expect(forwardLightVariant([sun], 8, mixed, simple)).toBe(primary | 64);
+  expect(forwardLightVariant([sun], 8, mixed, empty)).toBe(primary);
+  expect(forwardLightVariant([sun], 6, mixed, simple)).toBe(14);
+  expect(forwardLightVariant([sun, point], 8, mixed, simple)).toBe(
+    forwardLightVariant([sun, point], 8, mixed, empty),
+  );
+});
+
+it('selects only distinct forward shadow receiver programs for each backend', () => {
+  const select = (code: number, scene: boolean) =>
+    forwardShadowFilter(
+      { id: 1, kind: 'directional', color: [1, 1, 1], intensity: 1, shadowFilter: code },
+      scene,
+    );
+  expect(select(8, true)).toBe(8);
+  expect(select(8, false)).toBe(8);
+  const codes = [0, 1, 2, 3, 4, 5, 6, 7, 15];
+  expect(forwardShadowFilter(undefined, true)).toBe(6);
+  expect(forwardShadowFilter(undefined, false)).toBe(6);
+  expect(codes.map((code) => select(code, true))).toEqual([6, 1, 2, 3, 4, 5, 6, 7, 0]);
+  expect(codes.map((code) => select(code, false))).toEqual([6, 1, 6, 6, 4, 5, 6, 6, 6]);
+});
 
 function makeBoxGeometry(
   halfX: number,
@@ -134,7 +254,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 }
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let c = textureSample(t_in, s_in, in.uv);
-  return vec4<f32>(clamp(c.rgb * u_tint.factor.rgb + vec3<f32>(u_tint.factor.a), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+  return vec4<f32>(saturate(c.rgb * u_tint.factor.rgb + vec3<f32>(u_tint.factor.a)), 1.0);
 }
 `;
 
@@ -568,9 +688,18 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
           'user-warm-grade',
           'user-lift',
         ]);
-        expect(info?.passes.some((p) => p.name === 'standard-shadow-depth')).toBe(true);
-        expect(info?.passes.some((p) => p.name === 'standard-bloom-composite')).toBe(true);
-        expect(info?.passes.some((p) => p.name === 'standard-fxaa')).toBe(true);
+        expect(
+          info?.passes.some(
+            (p) => p.name === 'standard-shadow-depth' || p.name.startsWith('standard-shadow-csm-'),
+          ),
+        ).toBe(true);
+        expect(
+          info?.passes.some((p) => p.name === 'bloom-prefilter' || p.name === 'bloom-down-0'),
+        ).toBe(true);
+        expect(info?.passes.some((p) => p.name === 'standard-grade')).toBe(true);
+        expect(
+          info?.passes.some((p) => p.name === 'standard-final' || p.name === 'standard-fxaa'),
+        ).toBe(true);
 
         // Steady-state frame reuses compiled graph (0 recompilations) & AgX changes output visibly
         nativeRenderer.renderFrame(buildSceneFrame('agx', 102, 0.04)).unwrap();
@@ -802,6 +931,9 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     ];
     expect(resolveEffectiveShadowTileDim(dir2048, 1024, false)).toBe(2048);
     expect(resolveEffectiveShadowTileDim(dir2048, 1024, true)).toBe(1024);
+    const dir4096 = [{ ...dir2048[0], shadowMapSize: 4096 }];
+    expect(resolveEffectiveShadowTileDim(dir4096, 2048, false, 4096)).toBe(4096);
+    expect(resolveEffectiveShadowTileDim(dir4096, 2048, false, 2048)).toBe(2048);
 
     const layout2 = computeShadowAtlasLayout(2, false, 2048);
     expect(layout2).toEqual({
@@ -864,11 +996,45 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     }
   });
 
-  it('registers optional standard shaders lazily and releases only materialized shaders on dispose', () => {
+  it('rechecks the active backend on recovery without polling stats for each material', () => {
+    let backendName = 'Vulkan';
+    const stats = vi.fn(() => ({ backendName, rayQuery: backendName === 'Vulkan' }));
+    const kernel = new NativeRenderKernel(
+      { nativeKernelVersion: () => 'test' } as ConstructorParameters<typeof NativeRenderKernel>[0],
+      2,
+      undefined,
+      { stats, recoverDevice: () => 1 } as unknown as ConstructorParameters<
+        typeof NativeRenderKernel
+      >[3],
+    );
+    expect(kernel.prefersSpecializedOpaquePbr).toBe(true);
+    expect(kernel.hasSceneReflectionBindings).toBe(false);
+    expect(kernel.supportsSceneAccel).toBe(true);
+    expect(stats).toHaveBeenCalledTimes(1);
+    backendName = 'Gl';
+    kernel.recoverDevice().unwrap();
+    expect(kernel.prefersSpecializedOpaquePbr).toBe(false);
+    expect(kernel.supportsSceneAccel).toBe(false);
+    expect(stats).toHaveBeenCalledTimes(2);
+    stats.mockImplementationOnce(() => {
+      throw new Error('adapter unavailable');
+    });
+    kernel.recoverDevice().unwrap();
+    expect(kernel.prefersSpecializedOpaquePbr).toBe(false);
+    expect(kernel.supportsSceneAccel).toBe(false);
+  });
+
+  it.each([
+    false,
+    true,
+  ])('registers and releases lazy programs with opaque specialization %s', (specialize) => {
     const registered: { readonly id: number; readonly label: string }[] = [];
     const destroyed: number[] = [];
     let nextShaderId = 1;
     let rejectTonemap = false;
+    const materialPrograms: number[] = [];
+    const passConstants: boolean[] = [];
+    const programSource = new Map<number, string>();
     const assets = {
       createSampler: () => ok(1),
       destroySampler: () => {},
@@ -878,7 +1044,16 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       destroyDynamicTexture: () => {},
       createBuffer: () => ok(1),
       destroyBuffer: () => {},
-      registerShaderProgram: (desc: { readonly label?: string }) => {
+      createMaterial: (desc: {
+        readonly shaderProgramId: number;
+        readonly renderStateBits: number;
+      }) => {
+        passConstants.push((desc.renderStateBits & (1 << 14)) !== 0);
+        materialPrograms.push(desc.shaderProgramId);
+        return ok(materialPrograms.length);
+      },
+      destroyMaterial: () => {},
+      registerShaderProgram: (desc: { readonly label?: string; readonly code: string }) => {
         if (rejectTonemap && desc.label === 'standard.tonemap-output') {
           return kernelErr(
             'kernel-budget-exceeded',
@@ -889,6 +1064,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
         }
         const id = nextShaderId++;
         registered.push({ id, label: desc.label ?? '' });
+        programSource.set(id, desc.code);
         return ok(id);
       },
       destroyShaderProgram: (id: number) => {
@@ -896,7 +1072,8 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       },
     };
     const kernel = {
-      backendKind: 'webgpu',
+      backendKind: specialize ? 'rust-wgpu-native' : 'rust-wgpu-wasm',
+      ...(specialize ? { prefersSpecializedOpaquePbr: true } : {}),
       supportsScene4Bgl: () => true,
       supportsDepth32FloatStencil8: () => true,
       supportsRg11b10ufloatRenderable: () => true,
@@ -948,12 +1125,262 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     expect(registered.some((r) => r.label.includes('deferred'))).toBe(false);
     expect(registered.some((r) => r.label.includes('uniform-pbr'))).toBe(false);
 
+    // A layer toggle on the same material must change programs, then reuse the first one.
+    const material = { key: 'changing-layers', baseColor: [1, 1, 1, 1] as const, roughness: 0.82 };
+    renderer.ensureMaterial(material).unwrap();
+    renderer.ensureMaterial({ ...material, clearcoat: 0.6 }).unwrap();
+    renderer.ensureMaterial(material).unwrap();
+    const [plain, full] = materialPrograms;
+    expect(plain).toBeGreaterThan(0);
+    expect(plain === full).toBe(!specialize);
+    expect(materialPrograms).toEqual([plain, full, plain]);
+    expect(passConstants).toEqual([specialize, specialize, specialize]);
+    for (const id of materialPrograms) {
+      const source = programSource.get(id) ?? '';
+      expect(source.includes('override fx_pass_variant: u32 = 0u;')).toBe(specialize);
+      expect(source.includes('fx_pass_variant & 7u')).toBe(specialize);
+      expect(source.includes('(fx_pass_variant & 48u) == 48u')).toBe(specialize);
+      expect(source.includes('_light_variant & 8u')).toBe(specialize);
+      expect(source.includes('_light_variant & 16u')).toBe(specialize);
+      expect(source.includes('_light_variant & 32u')).toBe(specialize);
+      expect(source).toContain(
+        'let i = select(s_cluster_data[_dir_offset + d], 0u, _primary_only);',
+      );
+      expect(source).toContain('if (!_no_locals && s_cluster_data[3u] != 0u)');
+      expect(source).toContain('let i = s_cluster_data[local_start + j];');
+      expect(source).not.toContain('s_light_tree[i_at]');
+      expect(source).not.toContain('_cl_total');
+    }
+    expect(registered.filter((r) => r.label.startsWith('standard.4bgl-material:'))).toHaveLength(
+      specialize ? 2 : 1,
+    );
+    expect(registered.some((r) => r.label === 'standard.4bgl-pbr-opaque')).toBe(false);
+
+    // The pass does not change. Only the declared layer changes the opaque
+    // program. Animating coverage within the same layer must reuse it.
+    const forced = { ...material, key: 'forced', forwardOnlyInDeferred: true };
+    const coated = { ...forced, clearcoatEnabled: true, clearcoat: 0 };
+    renderer.ensureMaterial(forced).unwrap();
+    const coatedId = renderer.ensureMaterial(coated).unwrap();
+    expect(renderer.ensureMaterial({ ...coated, clearcoat: 0.8 }).unwrap()).toBe(coatedId);
+    renderer.ensureMaterial(forced).unwrap();
+    expect(materialPrograms.slice(3)).toEqual(specialize ? [plain, full, plain] : [plain]);
+
+    // Raster state must preserve the selected shader, even for two materials
+    // with identical bias values. Check the registered WGSL, not just its name.
+    const biased = { ...forced, depthBias: 2 };
+    renderer.ensureMaterial(biased).unwrap();
+    renderer.ensureMaterial({ ...coated, key: 'coat-bias', depthBias: 2 }).unwrap();
+    renderer.ensureMaterial({ ...biased, key: 'same-bias' }).unwrap();
+    const [first, second, reused] = materialPrograms.slice(-3);
+    expect(first).toBe(reused);
+    expect(first === second).toBe(!specialize);
+    const source = (id: number | undefined) => {
+      const code = id === undefined ? undefined : programSource.get(id);
+      if (!code) throw new Error('Expected a registered shader program');
+      return code;
+    };
+    expect(source(first)).toBe(source(plain));
+    expect(source(second)).toBe(source(full));
+    expect(source(plain).includes('fn eval_physical_brdf(')).toBe(!specialize);
+    expect(source(full)).toContain('fn eval_physical_brdf(');
+
+    // Program identity follows slot use, including when resources stream
+    // in late. Changing the texture key alone must not compile a new program.
+    const mapped = { ...material, baseColorTextureKey: 'paving-a' };
+    const count = materialPrograms.length;
+    renderer.ensureMaterial(mapped).unwrap();
+    const albedoProgram = materialPrograms[count];
+    expect(source(albedoProgram)).toContain('sample_material_tex_biased(t_albedo');
+    expect(source(albedoProgram)).not.toContain('sample_material_tex_biased(t_normal');
+    expect(source(plain)).not.toContain('sample_material_tex_biased(t_albedo');
+    const other = { ...mapped, key: 'other', baseColorTextureKey: 'paving-b', roughness: 0.17 };
+    renderer.ensureMaterial(other).unwrap();
+    const a = renderer.getMaterialRecord(mapped.key);
+    const b = renderer.getMaterialRecord(other.key);
+    const parent = a?.standardParent;
+    expect(parent).toBeDefined();
+    expect(b?.standardParent).toBe(parent);
+    expect(a?.materialId).not.toBe(b?.materialId);
+    expect(a?.params).not.toBe(b?.params);
+    expect(materialPrograms.at(-1)).toBe(albedoProgram);
+    const previousId = a?.materialId;
+    renderer.ensureMaterial({ ...mapped, baseColorTextureKey: 'pending' }).unwrap();
+    expect(a?.input.baseColorTextureKey).toBe('pending');
+    expect(b?.input.baseColorTextureKey).toBe('paving-b');
+    expect(a?.materialId).toBe(previousId);
+    expect(a?.standardParent).toBe(parent);
+    renderer.ensureMaterial({ ...mapped, roughness: 0.57 }).unwrap();
+    expect(a?.standardParent).toBe(parent);
+    expect(a?.roughness).toBe(0.57);
+    expect(b?.roughness).toBe(0.17);
+    renderer.ensureMaterial({ ...mapped, normalTextureKey: 'detail' }).unwrap();
+    expect(a?.standardParent).toBeDefined();
+    expect(a?.standardParent).not.toBe(parent);
+    expect(b?.standardParent).toBe(parent);
+    expect(source(materialPrograms.at(-1))).toContain('sample_material_tex_biased(t_normal');
+    renderer.ensureMaterial(mapped).unwrap();
+    expect(a?.standardParent).toBe(parent);
+    expect(materialPrograms.at(-1)).toBe(albedoProgram);
+    // A flag edit reselects the normal source, including on the original key.
+    // Neither a new instance nor a round trip should create a third variant.
+    const expectSmooth = (id: number | undefined) => {
+      const code = source(id);
+      expect(code).not.toMatch(/use_flat|flat_cross|mat_flags & 128u/);
+      expect(code).toContain('unitNormalSpread(geom_n)');
+      expect(code).toContain('dot(in.world_n, in.world_n)');
+    };
+    const expectFlat = (id: number | undefined) => {
+      const code = source(id);
+      expect(code).not.toMatch(
+        /use_flat|mat_flags & 128u|dot\(in.world_n, in.world_n\)|geometricNormalSpread\(geom_n\)/,
+      );
+      expect(code).toContain('cross(dpos_dy, dpos_dx)');
+    };
+    expectSmooth(albedoProgram);
+    renderer.ensureMaterial({ ...mapped, flatShading: true }).unwrap();
+    const flatProgram = materialPrograms.at(-1);
+    expect(a?.standardParent).toBe(parent);
+    expect(flatProgram).not.toBe(albedoProgram);
+    expectFlat(flatProgram);
+    renderer.ensureMaterial({ ...other, flatShading: true }).unwrap();
+    expect(materialPrograms.at(-1)).toBe(flatProgram);
+    renderer.ensureMaterial({ ...mapped, flatShading: false }).unwrap();
+    expect(materialPrograms.at(-1)).toBe(albedoProgram);
+    renderer.ensureMaterial(other).unwrap();
+    expect(materialPrograms.at(-1)).toBe(albedoProgram);
+    if (specialize) {
+      expect(source(albedoProgram)).not.toContain('mat_flags');
+      let general: number | undefined;
+      for (const change of [
+        { vertexColors: true },
+        { flipYBaseColor: true },
+        { fog: false },
+        { toneMapped: false },
+        { premultipliedAlpha: true },
+        { noBlending: true },
+        { mirroredFrontFace: true },
+      ]) {
+        renderer.ensureMaterial({ ...mapped, ...change }).unwrap();
+        general ??= materialPrograms.at(-1);
+        expect(materialPrograms.at(-1)).toBe(general);
+        expect(source(general)).toContain('mat_flags');
+        renderer.ensureMaterial(mapped).unwrap();
+        expect(materialPrograms.at(-1)).toBe(albedoProgram);
+      }
+    }
+    // Raster state and vertex layout select variants under the same parent.
+    renderer.ensureMaterial({ ...mapped, key: 'rigged', skinned: true }).unwrap();
+    expect(renderer.getMaterialRecord('rigged')?.standardParent).toBe(parent);
+    expect(materialPrograms.at(-1)).not.toBe(albedoProgram);
+    renderer.ensureMaterial({ ...mapped, depthBias: 1 }).unwrap();
+    expect(a?.standardParent).toBe(parent);
+    expect(materialPrograms.at(-1)).not.toBe(albedoProgram);
+    renderer.ensureMaterial(material).unwrap();
+    expect(materialPrograms.at(-1)).toBe(plain);
+    expect(renderer.removeMaterial(mapped.key)).toBe(true);
+    expect(renderer.getMaterialRecord(other.key)?.standardParent).toBe(parent);
+    expect(destroyed).not.toContain(albedoProgram);
+
+    const another = KernelStandardSceneRenderer.create(kernel, {
+      outputFormat: 'bgra8unorm',
+    }).unwrap();
+    another.ensureMaterial(other).unwrap();
+    expect(another.getMaterialRecord(other.key)?.standardParent).toBeDefined();
+    expect(another.getMaterialRecord(other.key)?.standardParent).not.toBe(parent);
+    expect(materialPrograms.at(-1)).not.toBe(albedoProgram);
+    another.dispose();
+    expect(destroyed).not.toContain(albedoProgram);
+
+    // A material definition owns only the variants it actually encounters.
+    if (!parent) throw new Error('missing Standard parent');
+    const vogel = parent.uniformProgram('opaque', 0, undefined, 6, true);
+    const hard = parent.uniformProgram('opaque', 0, undefined, 1, true);
+    expect(hard).not.toBe(vogel);
+    expect(parent.uniformProgram('opaque', 0, undefined, 6, true)).toBe(vogel);
+    expect(source(vogel)).toContain('let filter_profile = 6u;');
+    expect(source(hard)).toContain('let filter_profile = 1u;');
+    const mobile = parent.uniformProgram('opaque', 0, undefined, 8, true);
+    expectSmooth(mobile);
+    const flatUniform = parent.uniformProgram('opaque', 0, undefined, 8, true, true);
+    expectFlat(flatUniform);
+    expect(parent.uniformProgram('opaque', 0, undefined, 8, true, true)).toBe(flatUniform);
+    expect(parent.uniformProgram('opaque', 0, undefined, 8, true, false)).toBe(mobile);
+    expect(source(mobile)).toContain('let filter_profile = 8u;');
+    expect(source(mobile)).toContain('mobile_csm_pcf3(suv * dims_px');
+    expect(source(mobile)).not.toContain('textureGather(');
+    expect(source(vogel)).not.toContain('mobile_csm_pcf3(');
+    expect(source(vogel)).toContain('eval_pbr_brdf_standard(n, v, l_dir');
+    expect(source(vogel)).not.toMatch(/fb_(clearcoat|irid|sheen|aniso)|eval_physical_brdf/);
+    const physical = parent.uniformProgram('opaque', 0, undefined, 6, false);
+    expect(physical).not.toBe(vogel);
+    expect(source(physical)).toContain('if (fb_clearcoat > 0.0)');
+    expect(source(physical)).toContain('eval_physical_brdf(n, v, l_dir');
+    for (const filter of [4, 5] as const) {
+      const pcss = source(parent.uniformProgram('instanced', 0, undefined, filter, true));
+      expect(pcss).toContain(`let filter_profile = ${filter}u;`);
+      expect(pcss).toContain('let lit_pcss = fb_shadow_dir_pcss(');
+    }
+
     // Accessing a shared lazy shader via both materialPrograms and shaders registers it once.
     const pbrOpaqueA = internal.resources.materialPrograms.pbrOpaque;
     const pbrOpaqueB = internal.resources.shaders.pbrForwardOpaque;
     expect(pbrOpaqueA).toBeGreaterThan(0);
     expect(pbrOpaqueB).toBe(pbrOpaqueA);
     expect(registered.filter((r) => r.label === 'standard.4bgl-pbr-opaque')).toHaveLength(1);
+
+    // The shader interface determines participation. A registry key, material
+    // instance, or the route used to generate the surface cannot opt a draw in.
+    const coat = {
+      ...material,
+      key: 'convoy',
+      shadingModel: 'clear-coat' as const,
+      clearcoat: 0.85,
+      clearcoatTextureKey: 'coat-map',
+      skinned: true,
+    };
+    renderer.ensureMaterial(coat).unwrap();
+    const coatProgram = materialPrograms.at(-1);
+    expect(source(coatProgram)).toContain('evaluateClearcoatEnvironment(');
+    expect(passConstants.at(-1)).toBe(specialize);
+    renderer.ensureMaterial({ ...coat, key: 'other-convoy', clearcoat: 0.42 }).unwrap();
+    expect(materialPrograms.at(-1)).toBe(coatProgram);
+    const inputs = {
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: '  base = vec3<f32>(0.4);',
+    };
+    const unlit = buildKernel4BglCustomSurfaceProgram({ ...inputs, unlit: true });
+    expect(typeof unlit).toBe('string');
+    expect(unlit).not.toContain('fx_pass_variant');
+    const surface = buildKernel4BglCustomSurfaceProgram(inputs);
+    renderer.registerCustomShader('surface', surface, { lazy: true }).unwrap();
+    const beforeReuse = registered.length;
+    renderer.registerCustomShader('surface', buildKernel4BglCustomSurfaceProgram(inputs)).unwrap();
+    expect(registered.length).toBe(beforeReuse);
+    const rust = { ...material, key: 'iron', customShaderKey: 'surface' };
+    renderer.ensureMaterial(rust).unwrap();
+    expect(passConstants.at(-1)).toBe(specialize);
+    for (const id of [coatProgram, materialPrograms.at(-1)]) {
+      const wgsl = source(id);
+      expect(wgsl.includes('override fx_pass_variant: u32 = 0u;')).toBe(specialize);
+      if (!specialize) continue;
+      expect(wgsl).toContain('_light_variant & 8u');
+      expect(wgsl).toContain('_light_variant & 16u');
+      expect(wgsl).toContain('_light_variant & 32u');
+      expect(wgsl).toContain('fx_pass_variant & 7u');
+      expect(wgsl).toContain('((fx_pass_variant & 56u) != 56u) && u_view.ssr_params.x');
+      expect(wgsl.match(/if \(skip_scene_captures\(\)\)/g)).toHaveLength(2);
+      expect(wgsl).toMatch(/fn skip_scene_captures\(\) -> bool \{ return .*fx_pass_variant/);
+    }
+    renderer.ensureMaterial({ ...rust, key: 'glass', transparent: true }).unwrap();
+    expect(passConstants.at(-1)).toBe(false);
+    const raw =
+      '// override fx_pass_variant: u32 = 0u;\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }';
+    renderer.reloadCustomShader('surface', raw).unwrap();
+    expect(passConstants.at(-1)).toBe(false);
+    renderer.reloadCustomShader('surface', surface).unwrap();
+    expect(passConstants.slice(-2)).toEqual([specialize, false]);
 
     // Wave A optional shaders (colorless/paired MSAA depth resolve, MSAA HZB seed, compact Deferred
     // GBuffer) remain lazy at startup and materialize cleanly on demand before disposal.

@@ -5,6 +5,7 @@ import type { InputSnapshot } from '@forgeax/engine-input';
 import type { HudHandle } from '../hud';
 import { ChargeShot } from '../components/gameplay';
 import { isPlaying } from '../gameplay-state';
+import { isGameActionJustPressed, isGameActionJustReleased, isGameActionPressed } from '../resources/input';
 
 const MAX_CHARGE_SECONDS = 0.9;
 const MAX_POWER = 2.5;
@@ -30,21 +31,21 @@ export function installChargeShotSystem(ctx: ChargeShotSystemContext): void {
     fn: () => {
       const state = ctx.world.get(ctx.root, ChargeShot);
       if (!state.ok) return;
-      const action = ctx.readInput().action('charge');
+      const snap = ctx.readInput();
       const dt = ctx.world.getResource(FixedTime).delta;
 
-      if (action.justPressed()) {
+      if (isGameActionJustPressed(snap, 'charge')) {
         ctx.world.set(ctx.root, ChargeShot, { active: 1, release: 0, elapsed: 0, power: 1 });
         ctx.hud.setChargeStatus('Charging · 0% · release to fire', 'charging', 0);
         return;
       }
 
       if (state.value.active !== 0) {
-        const held = action.isPressed();
+        const held = isGameActionPressed(snap, 'charge');
         const elapsed = Math.min(MAX_CHARGE_SECONDS, state.value.elapsed + (held ? dt : 0));
         const power = powerFor(elapsed);
         const progress = elapsed / MAX_CHARGE_SECONDS;
-        if (held && !action.justReleased()) {
+        if (held && !isGameActionJustReleased(snap, 'charge')) {
           ctx.world.set(ctx.root, ChargeShot, { elapsed, power });
           ctx.hud.setChargeStatus(`Charging · ${Math.round(progress * 100)}% · release to fire`, 'charging', progress);
           return;

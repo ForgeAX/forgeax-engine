@@ -1,0 +1,60 @@
+{
+  "name": "@forgeax/app-showcase-cluster-lod-sanctum",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Ancient Canyon Sanctum showcase demonstrating GPU-Driven Cluster LOD v2 DAG cut selection, Visibility Buffer deferred shading, procedural PBR stonework and bronze materials, and 9 real-time viewport inspection modes.",
+  "forgeax": {
+    "startupTimeoutMs": 300000,
+    "frameTimeoutMs": 120000,
+    "buildMemoryClass": "heavy",
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Monumental geometry showcase with offline-baked ClusterLodBin hierarchies and procedural 512x512 PBR textures without a fixed release size budget."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Cluster LOD and Visibility Buffer GPU performance is benchmarked separately on a recorded GPU."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "No standalone numerical benchmark."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-showcase-cluster-lod-sanctum smoke:browser"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Maintained GPU-Driven Cluster LOD and Visibility Buffer visual showcase."
+      }
+    }
+  },
+  "scripts": {
+    "bake:sanctum": "node scripts/bake-cluster-lod.mjs",
+    "bake:sanctum:100m": "node scripts/bake-cluster-lod-100m.mjs --if-missing",
+    "capture:sanctum": "node scripts/capture-showcase.mjs",
+    "capture:sanctum:100m": "node scripts/capture-showcase.mjs --tier=100m",
+    "predev": "node scripts/bake-cluster-lod.mjs --if-missing",
+    "prebuild": "node scripts/bake-cluster-lod.mjs --if-missing",
+    "dev": "forgeax dev start",
+    "build": "forgeax project build",
+    "preview": "forgeax project preview",
+    "check": "forgeax project engine use-local ../../.. && forgeax project check",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "smoke:browser": "forgeax project play scripts/smoke.mjs --release --dist dist --viewports 384x216 --timeout-ms 600000 --json"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.40",
+    "playwright": "1.63.0",
+    "typescript": "6.0.3",
+    "upstream-webgpu": "npm:webgpu@0.6.2",
+    "vitest": "4.1.12"
+  }
+}

@@ -1,5 +1,5 @@
 import { type Quat, type Vec3, type Vec3Like, vec3 } from '@forgeax/engine-math';
-import { createPathSample, type PreparedPath } from '@forgeax/engine-navigation/path';
+import { createPathSample, type PreparedPath } from '@forgeax/engine-scene/path';
 import { SplineIKError } from './errors';
 
 /** Distance-space queries use the existing prepared curve; scratch belongs to one chain. */

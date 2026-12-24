@@ -21,7 +21,7 @@ describe('shared Spot volume optics', () => {
     expect(attenuation).toContain(
       'evalDistanceAttenuation(dSquared, invRangeSquared, decay, 1e-4)',
     );
-    expect(attenuation).toContain('clamp');
+    expect(attenuation).toContain('let window = saturate(');
     expect(attenuation).toContain('cosInner');
     expect(attenuation).toContain('cosOuter');
   });

@@ -1,18 +1,52 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
-import type { AssetHandle, TextureAsset } from '@forgeax/engine-types';
+import type { AssetHandle, SampledTextureAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { DirectionalLight } from '../components/directional-light';
-import { VolumetricCloudLayer } from '../components/volumetric-cloud-layer';
+import { DirectionalLight } from '../components/index';
+import { VolumetricCloudLayer } from './component';
 import {
   type CloudLayerError,
   CloudLayerInvalidParameterError,
   CloudLayerOwnerConflictError,
-} from '../errors/cloud';
-import { createEnvironmentQuery } from '../extract/environment-gate';
-import { definedProps, tryResult } from '../gpu-resource';
-import { worldRenderResources } from '../publication/resource-scope';
+} from './errors';
+
+function definedProps<T extends object>(source: T): T {
+  const out: Record<string, unknown> = {};
+  for (const key in source) if (source[key] !== undefined) out[key] = source[key];
+  return out as T;
+}
+function tryResult<T, E>(run: (u: <V>(result: Result<V, E>) => V) => T): Result<T, E> {
+  const sentinel = {};
+  let failed: E | undefined;
+  try {
+    return ok(
+      run((r) => {
+        if (!r.ok) {
+          failed = r.error;
+          throw sentinel;
+        }
+        return r.value;
+      }),
+    );
+  } catch (thrown) {
+    if (thrown === sentinel) return err(failed as E);
+    throw thrown;
+  }
+}
+function createEnvironmentQuery<D extends Parameters<World['query']>[0]>(desc: D) {
+  const cache = new WeakMap<World, ReturnType<World['query']>>();
+  return (world: World) => {
+    let q = cache.get(world);
+    if (!q) {
+      q = world.query(desc);
+      cache.set(world, q);
+    }
+    return q;
+  };
+}
+
+import { worldRenderResources } from '../resource-scope';
 import { cloudIdentity } from './authoring/identity';
 import { resolveCloudMaterial, verifyCloudTexture } from './authoring/material';
 import {
@@ -34,7 +68,6 @@ import type { CloudShadowSettings, CookedCloudShadow } from './lighting/shadow';
 
 const extractVolumetricCloudLayerQuery = createEnvironmentQuery({ read: [VolumetricCloudLayer] });
 const cloudDirectionalLightQuery = createEnvironmentQuery({ read: [DirectionalLight] });
-
 export interface CloudAdoptionSource {
   readonly requestRevision: number;
   readonly worldIdentity: string;
@@ -45,7 +78,6 @@ export interface CloudAdoptionSource {
   readonly uniformExtinctionPerMeter?: number;
   readonly programValues?: Readonly<Record<string, CloudParameterValue>>;
 }
-
 interface ExtractedCookedCloudGeometry {
   readonly adoption?: CloudAdoptionSource;
   readonly lightEnvironment?: CloudLightingEnvironment;
@@ -64,21 +96,23 @@ interface ExtractedCookedCloudGeometry {
   readonly entryLimitMeters: number;
   readonly traceLimitMeters: number;
 }
-
-/** Detached uniform sample carried across the same frame publication as the camera. */
 export interface ExtractedAnalyticCloudLayer extends ExtractedCookedCloudGeometry {
   readonly status: 'analytic';
   readonly sample: MediumSample;
 }
-
+type CloudTextureHandle = AssetHandle<'texture' | 'gpu-texture'>;
+function isSampledTextureAsset(
+  asset: { readonly kind: string } | undefined,
+): asset is SampledTextureAsset {
+  return asset !== undefined && (asset.kind === 'texture' || asset.kind === 'gpu-texture');
+}
 export interface CloudTextureFact {
   readonly role: 'layoutPattern' | 'layoutMask' | 'heightProfile' | 'bodyNoise';
   readonly guid: string;
-  readonly handle: AssetHandle<'texture'>;
+  readonly handle: CloudTextureHandle;
   readonly revision: number;
   readonly dimension: '2d' | '3d';
 }
-
 export interface ExtractedSampledCloudLayer extends ExtractedCookedCloudGeometry {
   readonly status: 'sampled';
   readonly materialGuid: string;
@@ -99,13 +133,11 @@ export interface ExtractedSampledCloudLayer extends ExtractedCookedCloudGeometry
   readonly stopTransmittance: number;
   readonly diagnostic: readonly [number, number, number];
 }
-
 export interface CloudProgramTextureFact {
   readonly name: string;
   readonly dimension: '2d' | '3d';
-  readonly handle: AssetHandle<'texture'>;
+  readonly handle: CloudTextureHandle;
 }
-
 export interface ExtractedProgramCloudLayer extends ExtractedCookedCloudGeometry {
   readonly diagnostic: readonly [number, number, number];
   readonly status: 'program';
@@ -123,23 +155,19 @@ export interface ExtractedProgramCloudLayer extends ExtractedCookedCloudGeometry
   readonly viewBlueNoise?: boolean;
   readonly stopTransmittance: number;
 }
-
 export type ExtractedCookedCloudLayer =
   | ExtractedAnalyticCloudLayer
   | ExtractedSampledCloudLayer
   | ExtractedProgramCloudLayer;
 export type ExtractedCloudLayer = ExtractedCookedCloudLayer;
-
 type ReadCloudField = (name: string) => number | undefined;
 type CloudBounds = Pick<
   ExtractedCookedCloudGeometry,
   'bottomMeters' | 'thicknessMeters' | 'entryLimitMeters' | 'traceLimitMeters'
 >;
-
 function invalidCloudInput(name: string, value: unknown, expectation: string) {
   return err(new CloudLayerInvalidParameterError(name, value, expectation));
 }
-
 function extractCloudBounds(field: ReadCloudField): Result<CloudBounds, CloudLayerError> {
   const bounds: CloudBounds = {
     bottomMeters: field('bottomMeters') as number,
@@ -153,55 +181,78 @@ function extractCloudBounds(field: ReadCloudField): Result<CloudBounds, CloudLay
   }
   return ok(bounds);
 }
-
+function validateCloudShadowInputs(
+  selfShadow: number,
+  shadowSamples: number,
+  shadowDistanceMeters: number,
+  atmosphereTransmittanceMode: number,
+): Result<void, CloudLayerError> {
+  if (!Number.isFinite(selfShadow)) return invalidCloudInput('selfShadow', selfShadow, 'finite');
+  if (!Number.isFinite(shadowSamples) || shadowSamples < 1 || shadowSamples > 64)
+    return invalidCloudInput('shadowSamples', shadowSamples, 'finite and within [1, 64]');
+  if (!Number.isFinite(shadowDistanceMeters) || shadowDistanceMeters < 0)
+    return invalidCloudInput(
+      'shadowDistanceMeters',
+      shadowDistanceMeters,
+      'finite and greater than or equal to zero',
+    );
+  if (![0, 1].includes(atmosphereTransmittanceMode))
+    return invalidCloudInput('atmosphereTransmittanceMode', atmosphereTransmittanceMode, '0 or 1');
+  return ok(undefined);
+}
 function extractCloudLighting(
   field: ReadCloudField,
 ): Result<NonNullable<ExtractedCookedCloudGeometry['lighting']>, CloudLayerError> {
-  const phase = [field('phaseG'), field('phaseG2'), field('phaseBlend')] as [
-    number,
-    number,
-    number,
-  ];
-  const multipleScattering = [
-    field('msContribution'),
-    field('msOcclusion'),
-    field('msEccentricity'),
-    field('multiScatteringOctaves'),
-  ] as [number, number, number, number];
-  const shadow = [field('selfShadow'), field('shadowSamples'), field('shadowDistanceMeters')] as [
-    number,
-    number,
-    number,
-  ];
+  const phaseG = field('phaseG') as number;
+  const phaseG2 = field('phaseG2') as number;
+  const phaseBlend = field('phaseBlend') as number;
+  const msContribution = field('msContribution') as number;
+  const msOcclusion = field('msOcclusion') as number;
+  const msEccentricity = field('msEccentricity') as number;
+  const multiScatteringOctaves = field('multiScatteringOctaves') as number;
+  const selfShadow = field('selfShadow') as number;
+  const shadowSamples = field('shadowSamples') as number;
+  const shadowDistanceMeters = field('shadowDistanceMeters') as number;
   const atmosphereTransmittanceMode = field('atmosphereTransmittanceMode') as number;
+  if (!Number.isFinite(phaseG) || Math.abs(phaseG) >= 1)
+    return invalidCloudInput('phaseG', phaseG, 'finite and strictly within (-1, 1)');
+  if (!Number.isFinite(phaseG2) || Math.abs(phaseG2) >= 1)
+    return invalidCloudInput('phaseG2', phaseG2, 'finite and strictly within (-1, 1)');
+  if (!Number.isFinite(phaseBlend) || phaseBlend < 0 || phaseBlend > 1)
+    return invalidCloudInput('phaseBlend', phaseBlend, 'finite and within [0, 1]');
+  for (const [name, value] of [
+    ['msContribution', msContribution],
+    ['msOcclusion', msOcclusion],
+    ['msEccentricity', msEccentricity],
+  ] as const) {
+    if (!Number.isFinite(value) || value < 0 || value > 1)
+      return invalidCloudInput(name, value, 'finite and within [0, 1]');
+  }
   if (
-    !phase.every(Number.isFinite) ||
-    Math.abs(phase[0]) >= 1 ||
-    Math.abs(phase[1]) >= 1 ||
-    phase[2] < 0 ||
-    phase[2] > 1 ||
-    !multipleScattering.every(Number.isFinite) ||
-    multipleScattering.some((value, index) => value < 0 || value > (index === 3 ? 2 : 1)) ||
-    !shadow.every(Number.isFinite) ||
-    shadow[1] < 1 ||
-    shadow[1] > 64 ||
-    shadow[2] < 0 ||
-    ![0, 1].includes(atmosphereTransmittanceMode)
+    !Number.isFinite(multiScatteringOctaves) ||
+    multiScatteringOctaves < 0 ||
+    multiScatteringOctaves > 2
   )
     return invalidCloudInput(
-      'lighting',
-      { phase, multipleScattering, shadow },
-      'bounded finite phase, multiple-scattering and secondary-shadow settings',
+      'multiScatteringOctaves',
+      multiScatteringOctaves,
+      'finite and within [0, 2]',
     );
+  const shadowCheck = validateCloudShadowInputs(
+    selfShadow,
+    shadowSamples,
+    shadowDistanceMeters,
+    atmosphereTransmittanceMode,
+  );
+  if (!shadowCheck.ok) return shadowCheck;
   return ok({
-    phase,
-    multipleScattering,
-    shadow,
+    phase: [phaseG, phaseG2, phaseBlend],
+    multipleScattering: [msContribution, msOcclusion, msEccentricity, multiScatteringOctaves],
+    shadow: [selfShadow, shadowSamples, shadowDistanceMeters],
     atmosphereTransmittanceMode,
     enableDistantSkyLightSampling: field('enableDistantSkyLightSampling') !== 0,
   });
 }
-
 function validShadowProjection(mapSettings: CloudShadowSettings): boolean {
   const { directionToLight } = mapSettings;
   return (
@@ -226,13 +277,11 @@ function validShadowProjection(mapSettings: CloudShadowSettings): boolean {
     )
   );
 }
-
 function readCloudSun(world: World): EntityHandle | undefined {
   const query = cloudDirectionalLightQuery(world);
   if (query.ok) for (const row of query.value) return row.entity;
   return undefined;
 }
-
 function extractCloudShadow(
   world: World,
   field: ReadCloudField,
@@ -264,7 +313,6 @@ function extractCloudShadow(
     ? ok(mapSettings)
     : invalidCloudInput('shadowMap', mapSettings, 'bounded finite BSM projection settings');
 }
-
 function readCloudWind(world: World, owner: EntityHandle) {
   const wind = readRenderArrayView(
     world,
@@ -274,7 +322,6 @@ function readCloudWind(world: World, owner: EntityHandle) {
   ) as Float32Array;
   return [wind[0] ?? NaN, wind[1] ?? NaN, wind[2] ?? NaN] as const;
 }
-
 function readCloudTraceScalars(field: ReadCloudField) {
   const viewSampleCountScale = field('viewSampleCountScale') ?? NaN;
   const stopTransmittance = field('stopTransmittance') ?? NaN;
@@ -290,7 +337,6 @@ function readCloudTraceScalars(field: ReadCloudField) {
     viewBlueNoise: field('viewBlueNoise') !== 0,
   };
 }
-
 function extractProgramTrace(
   world: World,
   owner: EntityHandle,
@@ -303,7 +349,6 @@ function extractProgramTrace(
     return invalidCloudInput('trace', materialGuid, 'finite trace and wind settings');
   return ok({ windOffsetMeters, ...scalars });
 }
-
 function readCloudMaterialInstance(world: World, field: ReadCloudField) {
   const handle = field('materialInstance') as
     | AssetHandle<'cloud-material-instance', CloudMaterialInstanceAsset>
@@ -317,7 +362,6 @@ function readCloudMaterialInstance(world: World, field: ReadCloudField) {
     );
   return ok({ handle, value: loaded?.ok ? loaded.value : undefined });
 }
-
 interface CloudExtractBase {
   readonly world: World;
   readonly owner: EntityHandle;
@@ -329,7 +373,6 @@ interface CloudExtractBase {
   readonly extinction: number;
   readonly recordTexture?: ((dependency: CloudTextureDependency) => void) | undefined;
 }
-
 function resolveProgramCloudTextures(
   world: World,
   scope: ReturnType<typeof worldRenderResources>,
@@ -339,13 +382,13 @@ function resolveProgramCloudTextures(
 ): Result<
   {
     readonly programTextures: readonly CloudProgramTextureFact[];
-    readonly textureAssets: ReadonlyMap<string, TextureAsset>;
+    readonly textureAssets: ReadonlyMap<string, SampledTextureAsset>;
     readonly allHaveFullMeta: boolean;
   },
   CloudLayerError
 > {
   const programTextures: CloudProgramTextureFact[] = [];
-  const textureAssets = new Map<string, TextureAsset>();
+  const textureAssets = new Map<string, SampledTextureAsset>();
   let allHaveFullMeta = true;
   for (const [name, parameter] of Object.entries(cooked.parameters)) {
     if (parameter.kind !== 'texture') continue;
@@ -353,22 +396,18 @@ function resolveProgramCloudTextures(
       instance?.overrides !== undefined && Object.hasOwn(instance.overrides, name)
         ? instance.overrides[name]
         : parameter.default;
-    let texHandle: AssetHandle<'texture'> | undefined;
+    let texHandle: CloudTextureHandle | undefined;
     if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
-      texHandle = raw as unknown as AssetHandle<'texture'>;
+      texHandle = raw as unknown as CloudTextureHandle;
     } else if (typeof raw === 'string') {
-      texHandle = scope.handleForGuid(raw) as AssetHandle<'texture'> | undefined;
+      texHandle = scope.handleForGuid(raw) as CloudTextureHandle | undefined;
     }
     if (texHandle === undefined) {
       return invalidCloudInput(name, raw, 'a live texture for the program cloud material');
     }
     const read = world.assets?.read(texHandle);
-    const texture = read?.ok ? (read.value as TextureAsset) : undefined;
-    if (
-      texture === undefined ||
-      texture.kind !== 'texture' ||
-      texture.shape.viewDimension !== parameter.dimension
-    ) {
+    const texture = read?.ok ? (read.value as SampledTextureAsset) : undefined;
+    if (!isSampledTextureAsset(texture) || texture.shape.viewDimension !== parameter.dimension) {
       return invalidCloudInput(name, raw, `a loaded ${parameter.dimension} texture asset`);
     }
     const hasMeta = parameter.colorSpace !== undefined && parameter.mipLevels !== undefined;
@@ -386,7 +425,6 @@ function resolveProgramCloudTextures(
   }
   return ok({ programTextures, textureAssets, allHaveFullMeta });
 }
-
 function extractProgramCloud(
   base: CloudExtractBase,
   rendererPrograms: Readonly<Record<string, string>>,
@@ -490,13 +528,17 @@ function extractProgramCloud(
       rendererSource: adapted.wgsl,
       ...(programTextures.length > 0 ? { programTextures } : {}),
       ...(adapted.samplerName === undefined ? {} : { programSamplerName: adapted.samplerName }),
-      ...cloudAdoptionField(base, materialGuid, instanceGuid, extraAdoption),
+      ...cloudAdoptionField(
+        base,
+        materialGuid,
+        instanceGuid,
+        extraAdoption as Partial<CloudAdoptionSource>,
+      ),
       materialParameters: encodeCloudRendererParameters(cooked.parameters, values),
       ...trace,
-    });
+    } as unknown as ExtractedProgramCloudLayer);
   });
 }
-
 function resolveSampledCloudInstance(
   world: World,
   material: CloudMaterialAsset,
@@ -531,7 +573,6 @@ function resolveSampledCloudInstance(
     return { effectiveInstance, instanceHandle, overrides };
   });
 }
-
 function resolveSampledCloudTextures(
   scope: ReturnType<typeof worldRenderResources>,
   material: CloudMaterialAsset,
@@ -539,22 +580,20 @@ function resolveSampledCloudTextures(
   overrides: Readonly<Record<string, CloudParameterValue>>,
   record?: (dependency: CloudTextureDependency) => void,
 ) {
-  const textureValues = new Map<string, TextureAsset>();
+  const textureValues = new Map<string, SampledTextureAsset>();
   const textureFacts = new Map<string, CloudTextureFact>();
   for (const [name, parameter] of Object.entries(material.parameters)) {
     if (parameter.kind !== 'texture') continue;
     const guid = overrides[name] ?? parameter.default;
     if (typeof guid !== 'string') return invalidCloudInput(name, guid, 'a cooked texture GUID');
-    const textureHandle = scope.handleForGuid(guid) as AssetHandle<'texture'> | undefined;
+    const textureHandle = scope.handleForGuid(guid) as CloudTextureHandle | undefined;
     const revision = textureHandle === undefined ? undefined : scope.assetRevision(textureHandle);
     if (textureHandle === undefined || revision === undefined)
       return invalidCloudInput(name, guid, 'a live texture in the cooked dependency closure');
-    // The source World has not pinned the publication version yet. Capture
-    // its current payload and revision together inside this synchronous read.
-    const resolved = scope.resolveAsset<TextureAsset>(textureHandle);
+    const resolved = scope.resolveAsset<SampledTextureAsset>(textureHandle);
     if (
       !resolved.ok ||
-      resolved.value.kind !== 'texture' ||
+      !isSampledTextureAsset(resolved.value) ||
       !verifyCloudTexture(parameter, resolved.value)
     )
       return invalidCloudInput(
@@ -584,15 +623,12 @@ function resolveSampledCloudTextures(
       return invalidCloudInput(role, materialGuid, 'a cooked reference texture parameter');
     textures.push(texture);
   }
-
   return ok({ textures, textureValues });
 }
-
 type SampledDensity = Pick<
   ExtractedSampledCloudLayer,
   'layoutScaleMeters' | 'coverageBias' | 'extinctionPerMeter' | 'albedo' | 'weights' | 'useDetail'
 >;
-
 function extractSampledDensity(
   material: CloudMaterialAsset,
   values: Readonly<Record<string, CloudParameterValue>>,
@@ -644,10 +680,8 @@ function extractSampledDensity(
       materialGuid,
       'finite bounded cooked density parameters and overrides',
     );
-
   return ok({ layoutScaleMeters, coverageBias, extinctionPerMeter, albedo, weights, useDetail });
 }
-
 function extractSampledTrace(world: World, owner: EntityHandle, field: ReadCloudField) {
   const windOffsetMeters = readCloudWind(world, owner);
   const diagnostic = [
@@ -677,7 +711,6 @@ function extractSampledTrace(world: World, owner: EntityHandle, field: ReadCloud
     );
   return ok({ windOffsetMeters, diagnostic, ...scalars });
 }
-
 function extractUniformCloud(
   base: CloudExtractBase,
 ): Result<ExtractedAnalyticCloudLayer, CloudLayerError> {
@@ -692,13 +725,11 @@ function extractUniformCloud(
     sample: extinction < 0 ? sample : { ...sample, extinctionPerMeter: extinction },
   });
 }
-
 interface CloudTextureDependency {
   readonly guid: string | undefined;
-  readonly handle: AssetHandle<'texture'>;
+  readonly handle: CloudTextureHandle;
   readonly revision: number | undefined;
 }
-
 interface CloudExtractionEntry {
   readonly world: World;
   readonly entity: EntityHandle;
@@ -710,12 +741,9 @@ interface CloudExtractionEntry {
   readonly textures: readonly CloudTextureDependency[];
   layer: ExtractedCookedCloudLayer;
 }
-
-/** One accepted layer per consumer. Recheck exactly the reads that validated it before reuse. */
 export interface CloudLayerExtractionCache {
   entry?: CloudExtractionEntry | undefined;
 }
-
 function cachedCloudTexturesValid(
   resources: ReturnType<typeof worldRenderResources>,
   textures: readonly CloudTextureDependency[],
@@ -730,7 +758,6 @@ function cachedCloudTexturesValid(
   }
   return true;
 }
-
 function cachedCloudSunMatches(
   world: World,
   direction: readonly [number, number, number] | undefined,
@@ -746,7 +773,6 @@ function cachedCloudSunMatches(
       return false;
   return true;
 }
-
 function reuseCookedCloud(
   world: World,
   owner: EntityHandle,
@@ -773,7 +799,6 @@ function reuseCookedCloud(
   }
   return entry.layer;
 }
-
 function extractCookedCloud(
   world: World,
   cache?: CloudLayerExtractionCache,
@@ -856,7 +881,6 @@ function extractCookedCloud(
   }
   return result;
 }
-
 function cloudAdoptionField(
   base: CloudExtractBase,
   materialGuid?: string,
@@ -874,10 +898,9 @@ function cloudAdoptionField(
           materialGuid,
           instanceGuid,
           ...extra,
-        }),
+        }) as unknown as CloudAdoptionSource,
       };
 }
-
 function extractSampledCloud(
   base: CloudExtractBase,
 ): Result<ExtractedSampledCloudLayer, CloudLayerError> {
@@ -902,7 +925,6 @@ function extractSampledCloud(
     const { textures, textureValues } = u(
       resolveSampledCloudTextures(scope, material, materialGuid, overrides, base.recordTexture),
     );
-    // Component static selection participates before the resolver selects a variant.
     const resolved = resolveCloudMaterial(
       material,
       effectiveInstance,
@@ -937,7 +959,6 @@ function extractSampledCloud(
     };
   });
 }
-
 export function extractStandardCloudLayer(
   world: World,
   cache?: CloudLayerExtractionCache,

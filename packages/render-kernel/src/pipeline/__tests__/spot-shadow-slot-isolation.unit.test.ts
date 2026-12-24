@@ -1,3 +1,17 @@
+import type {
+  KernelStandardCameraInput,
+  KernelStandardLightInput,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packSpotShadowUniforms,
+  packStandardViewTailUniforms,
+  SPOT_SHADOW_ATLAS_RECT_FLOAT_OFFSET,
+  SPOT_SHADOW_LIGHTS_FLOAT_OFFSET,
+  SPOT_SHADOW_VP_FLOAT_OFFSET,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../../command-stream.js';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../contract.js';
@@ -14,23 +28,14 @@ import type {
 } from '../../handles.js';
 import { VIEW_UNIFORM_BYTES, VIEW_UNIFORM_SLOT_STRIDE } from '../../pso-key.js';
 import { SceneDeltaWriter } from '../../scene-delta.js';
-import { kernelMat4LookAt, kernelMat4Multiply, kernelMat4Perspective } from '../math.js';
 import { WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_4BGL_PBR_SKINNED } from '../shaders.js';
 import { KERNEL_STANDARD_VIEW_UNIFORM, KernelViewUniform } from '../shared-shaders.js';
 import { KernelStandardSceneRenderer } from '../standard-renderer.js';
-import {
-  packSpotShadowUniforms,
-  packStandardViewTailUniforms,
-  SPOT_SHADOW_ATLAS_RECT_FLOAT_OFFSET,
-  SPOT_SHADOW_LIGHTS_FLOAT_OFFSET,
-  SPOT_SHADOW_VP_FLOAT_OFFSET,
-} from '../standard-renderer-helpers.js';
 import {
   computeShadowAtlasLayout,
   MAX_SHADOW_SLOTS,
   MAX_SPOT_SHADOW_SLOTS,
 } from '../standard-renderer-resources.js';
-import type { KernelStandardCameraInput, KernelStandardLightInput } from '../types.js';
 
 function createCamera(): KernelStandardCameraInput {
   const view = new Float32Array(16);
@@ -330,6 +335,18 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
       const diff0Csm = vp0.some((v, idx) => Math.abs(v - (csm0[idx] ?? 0)) > 1e-4);
       expect(diff01).toBe(true);
       expect(diff0Csm).toBe(true);
+
+      // Pre-capture preparation must drop the last frame's CSM even when
+      // virtual shadows are the only shadow source, and preserve local arrays.
+      const onlySun = lights.slice(0, 1);
+      expect(renderer.prepareShadowAtlas(camera, onlySun, true)).toBeUndefined();
+      expect(renderer.getPrimaryDirShadowTexture()).toBeUndefined();
+      const locals = renderer.prepareShadowAtlas(camera, lights, { enabled: true });
+      expect(locals?.csmTextureId).toBeUndefined();
+      expect(locals?.spotTextureId).toBeDefined();
+      expect(locals?.pointTextureId).toBeDefined();
+      expect(locals?.spotShadows?.map((s) => s.atlasSlot)).toEqual([0, 1, 2, 3, 4]);
+      expect(renderer.prepareShadowAtlas(camera, lights, false)?.csmTextureId).toBeDefined();
     } finally {
       renderer.dispose();
     }
@@ -472,7 +489,7 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
         'let ue_slope = clamp(sqrt(max(1.0 - nol * nol, 0.0)) / max(nol, 1e-4), 0.0, 2.0);',
       );
       expect(shader).toContain(
-        'let tap_d = clamp(base_depth + max(0.0, dot(grad, tap_uv - layer_uv)), 0.0, 1.0);',
+        'let tap_d = saturate(base_depth + max(0.0, dot(grad, tap_uv - layer_uv)));',
       );
       expect(shader).toContain('else if (kind == 2u)');
       expect(shader).toContain('let spot_slot = spot_shadow_for(i);');

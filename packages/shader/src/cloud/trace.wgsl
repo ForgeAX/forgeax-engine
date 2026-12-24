@@ -207,7 +207,7 @@ fn trace_sampled_cloud_lit(
   var evaluated = 0u;
   if settings.minSamples > 0u && settings.maxSamples >= settings.minSamples &&
     settings.distanceToMaxSamplesMeters > 0.0 {
-    let distanceFactor = clamp(lengthMeters / settings.distanceToMaxSamplesMeters, 0.0, 1.0);
+    let distanceFactor = saturate(lengthMeters / settings.distanceToMaxSamplesMeters);
     evaluated = u32(max(f32(settings.minSamples), f32(settings.maxSamples) * distanceFactor));
   }
   let count = min(evaluated, min(settings.loopCap, CLOUD_SAMPLED_MAX_STEPS));
@@ -241,7 +241,7 @@ fn trace_sampled_cloud_lit(
   let octaveScale = cloud_optical_octaves(1.0, vec3f(1.0),
     basePhase, lighting.multipleScattering.x, lighting.multipleScattering.y,
     lighting.multipleScattering.z, u32(lighting.multipleScattering.w), false, true);
-  let occlusion = clamp(lighting.multipleScattering.y, 0.0, 1.0);
+  let occlusion = saturate(lighting.multipleScattering.y);
   let shadowScale = vec3f(1.0, occlusion,
     select(occlusion * occlusion * occlusion, occlusion * occlusion, useBeerMap));
 

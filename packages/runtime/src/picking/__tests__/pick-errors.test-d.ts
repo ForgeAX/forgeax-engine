@@ -5,15 +5,14 @@
 // exhaustively switchable without a `default` arm. Adding a member later without
 // extending the switch breaks the declaration typecheck.
 //
-// Both closed unions the picking barrel exports are covered:
+// The closed union the picking barrel exports is covered:
 //   - PickErrorCode  — single member ('camera-component-missing'), thrown by pick().
-//   - PickTileError  — two-member discriminated union (code), returned by pickTile().
 //
 // Charter P3 (tension): closed unions must retain zero-loss exhaustive-switch
 // capability across the package boundary — this file is the compile-time proof.
 
 // (b) external-consumer import path: the type resolves from the package barrel.
-import type { PickError, PickErrorCode, PickTileError } from '@forgeax/engine-runtime/picking';
+import type { PickError, PickErrorCode } from '@forgeax/engine-runtime/picking';
 import { expectTypeOf, test } from 'vitest';
 
 function assertNever(_x: never): never {
@@ -31,18 +30,7 @@ function describePickErrorCode(code: PickErrorCode): string {
   }
 }
 
-// (c) PickTileError exhaustive switch over the discriminant, no default.
-function describePickTileError(err: PickTileError): string {
-  switch (err.code) {
-    case 'tilemap-not-found':
-      return 'tilemap not found';
-    case 'tilemap-component-missing':
-      return 'tilemap component missing';
-    default:
-      return assertNever(err);
-  }
-}
-
+// Compile-time exhaustiveness (run-time noop).
 test('PickErrorCode derives the exact closed surface from PickError', () => {
   expectTypeOf<PickErrorCode>().toEqualTypeOf<PickError['code']>();
   expectTypeOf<PickErrorCode>().toEqualTypeOf<'camera-component-missing'>();
@@ -56,11 +44,4 @@ test('PickErrorCode derives the exact closed surface from PickError', () => {
 
   // Compile-time exhaustiveness (run-time noop).
   void describePickErrorCode;
-});
-
-test('PickTileError is the closed two-member discriminated union', () => {
-  expectTypeOf<PickTileError['code']>().toEqualTypeOf<
-    'tilemap-not-found' | 'tilemap-component-missing'
-  >();
-  void describePickTileError;
 });

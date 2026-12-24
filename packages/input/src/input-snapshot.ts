@@ -1,6 +1,6 @@
 // input-snapshot.ts -- frozen frame-start input snapshot Resource for
 // forgeax-engine. Multi-device surface (keyboard + mouse + gamepad + pointer +
-// virtualAxis) — each cluster is a frozen reader on the per-frame Sample.
+// xr) — each cluster is a frozen reader on the per-frame Sample.
 //
 // charter awareness:
 //   F1 single-entry indexability -- barrel exports all types; IDE autocomplete
@@ -19,11 +19,6 @@
 //   P5 producer/consumer split -- the InputBackend protocol decouples
 //     the producer from the snapshot; `frame-start-scan-system.ts` is the
 //     bridge that calls `backend.sample()` and writes the Resource
-
-import type { ActionState, GetVectorOptions } from './action-state';
-import { getAxis, getVector } from './action-state';
-import type { GestureEvent, GestureState } from './gesture-recognizer';
-import { IDENTITY_GESTURE } from './gesture-recognizer';
 
 // D-5 / AC-19: pointerType is narrowed from string to a 3-literal union.
 // The W3C Pointer Events spec allows '' when the device type cannot be
@@ -115,30 +110,6 @@ export interface PointerPhaseEvent {
   readonly pointerType: PointerType;
 }
 
-/** Per-frame virtual axis output (named joystick derived from pointer input). */
-export interface VirtualAxisSample {
-  readonly name: string;
-  readonly x: number;
-  readonly y: number;
-}
-
-/**
- * Writer for on-screen controls. The presentation realm (DOM or native UI) calls
- * it; the values reach every realm inside the ordinary input sample, where
- * `virtualAxis` / `virtualButton` action bindings and `snap.virtualAxis` read them.
- * Empty names and non-finite values are ignored.
- */
-export interface VirtualControls {
-  /** Hold a stick at `(x, y)`; each component is clamped to [-1, 1]. `(0, 0)` releases it. */
-  setAxis(name: string, x: number, y: number): void;
-  /** Add a drag delta; the sum is delivered by the next sample and then cleared. */
-  addAxis(name: string, dx: number, dy: number): void;
-  /** Hold or release a button. A press is kept until the next sample, so a tap shorter than a frame still fires once. */
-  setButton(name: string, held: boolean): void;
-  /** Release every virtual control, for example when the UI loses its contacts. */
-  reset(): void;
-}
-
 export type XrInputHand = 'left' | 'right';
 
 export interface XrPoseSnapshot {
@@ -176,31 +147,6 @@ export interface XrInputReader {
   readonly head: XrPoseSnapshot;
   controller(hand: XrInputHand): XrControllerInputSample;
   hand(hand: XrInputHand): XrHandInputSample;
-}
-
-/**
- * Configuration for an on-screen virtual joystick (M3). Consumed by
- * attachBrowserInputBackend and passed through to deriveVirtualAxes.
- *
- * Fixed mode: origin is config.anchor (or region center if anchor omitted).
- * Floating mode: origin is the first pointerdown position within the region.
- */
-export interface VirtualJoystickConfig {
-  readonly name: string;
-  readonly mode: 'fixed' | 'floating';
-  /** Canvas-pixel region where touches are eligible to bind this joystick. */
-  readonly region: {
-    readonly x: number;
-    readonly y: number;
-    readonly width: number;
-    readonly height: number;
-  };
-  /** Fixed-mode origin anchor. Defaults to region center when omitted. */
-  readonly anchor?: { readonly x: number; readonly y: number } | undefined;
-  /** Max drag radius in canvas pixels. Vector is clamped then normalized to radius. */
-  readonly radius: number;
-  /** Normalized deadzone (0..1). |vec| < deadzone → zero vector output. */
-  readonly deadzone: number;
 }
 
 /** Capability snapshot (frozen at backend attach time). */
@@ -340,84 +286,17 @@ export interface InputSnapshot {
     id: number,
   ): PointerSample & { readonly delta: { readonly x: number; readonly y: number } };
   /**
-   * Named virtual axis reader (joystick-derived). Returns `{ x, y }` for
-   * the given joystick config name. Unknown names return the zero-vector
-   * `{ x: 0, y: 0 }` without throwing.
-   */
-  virtualAxis(name: string): { readonly x: number; readonly y: number };
-  /**
    * Per-frame phase event queue (down/move/up/cancel). One-frame
    * lifecycle; drained by `sample()` at frame end. Empty array when no
    * pointer events occurred this frame.
    */
   readonly pointerEvents: readonly PointerPhaseEvent[];
   /**
-   * Continuous gesture values (pinch scale + rotation angle) for the
-   * active dual-finger gesture. Returns the identity empty signal
-   * (`pinchScale=1`, `rotationAngle=0`) when no gesture is active (AC-12);
-   * an active gesture retains its value on idle frames (fingers held still
-   * are not a gesture end). AC-11: reading the same frame's snapshot twice
-   * returns the identical object.
-   */
-  readonly gesture: GestureState;
-  /**
-   * Per-frame gesture lifecycle + instantaneous event queue (begin / end /
-   * cancel / swipe / long-press / double-tap). One-frame lifecycle, same
-   * pattern as `pointerEvents` (charter P4). Empty array when no gesture
-   * activity occurred this frame. Closed discriminant union (AC-13): a
-   * consumer exhaustively switches on `kind` without a default branch.
-   */
-  readonly gestureEvents: readonly GestureEvent[];
-  /**
    * Read-only XR 6DoF head, controller, and hand tracking device cluster.
    * Returns frozen neutral defaults (`connected=false`, identity pose, `0` axes)
    * when no OpenXR session is attached (charter P3: empty signal is the signal).
    */
   readonly xr: XrInputReader;
-  /**
-   * Action mapping readpoint. Returns a frozen reader for the named action.
-   * When `name` is registered in the InputMap, `isPressed()` / `justPressed()`
-   * / `justReleased()` / `strength` reflect the derived state. Unregistered
-   * action names return empty signal (false / 0 / false / false / 0) without
-   * throwing (charter P3: empty signal is the signal). AC-11: calling
-   * action() multiple times in the same frame returns identical values.
-   */
-  action(name: string): {
-    readonly isPressed: () => boolean;
-    readonly justPressed: () => boolean;
-    readonly justReleased: () => boolean;
-    readonly strength: number;
-  };
-  /**
-   * Compose a 1D axis value from two opposing actions.
-   *
-   * Returns `strength(pos) - strength(neg)`, range [-1, 1].
-   * Both registered: combines normally. One unregistered: contributes 0
-   * (E-3). Same action for both ends: always 0 (E-12).
-   *
-   * @param neg - Action name for the negative direction (e.g. 'moveLeft').
-   * @param pos - Action name for the positive direction (e.g. 'moveRight').
-   */
-  getAxis(neg: string, pos: string): number;
-  /**
-   * Compose a 2D vector from four directional actions with a single radial
-   * deadzone (Godot input.cpp three-branch formula). Uses `raw` (not
-   * `strength`) to avoid per-axis deadzone stacking into a square deadzone
-   * (AC-06).
-   *
-   * @param negX - Action name for negative X (e.g. 'moveLeft').
-   * @param posX - Action name for positive X (e.g. 'moveRight').
-   * @param negY - Action name for negative Y (e.g. 'moveUp').
-   * @param posY - Action name for positive Y (e.g. 'moveDown').
-   * @param opts - Optional override (deadzone).
-   */
-  getVector(
-    negX: string,
-    posX: string,
-    negY: string,
-    posY: string,
-    opts?: GetVectorOptions,
-  ): { readonly x: number; readonly y: number };
 }
 
 /**
@@ -427,8 +306,6 @@ export interface InputSnapshot {
  */
 export interface InputBackend {
   readonly feedback?: GamepadFeedback;
-  /** On-screen control writer; present on hosts that merge virtual controls into the sample. */
-  readonly virtualControls?: VirtualControls;
   dispatchFeedback?(intents: readonly GamepadFeedbackIntent[]): void;
   /**
    * Produce one frame's worth of input data and reset the per-frame
@@ -519,14 +396,6 @@ export interface InputBackendSample {
   readonly pointers?: readonly PointerSample[];
   /** M2+ per-frame phase event queue (optional — absent when no pointer events occurred). */
   readonly pointerEvents?: readonly PointerPhaseEvent[];
-  /** M3+ virtual joystick axis outputs (optional — absent when no virtual joysticks configured). */
-  readonly virtualAxes?: readonly VirtualAxisSample[];
-  /** Held or tapped on-screen buttons (absent when none is active). */
-  readonly virtualButtons?: ReadonlySet<string>;
-  /** M5+ continuous gesture values (optional — absent when no gesture is active). */
-  readonly gestures?: GestureState;
-  /** M5+ per-frame gesture event queue (optional — absent when no gesture activity occurred). */
-  readonly gestureEvents?: readonly GestureEvent[];
   /**
    * Merged pointer-lock state: true when either W3C pointer-lock is active
    * (pointerLockElement === this backend's canvas) OR the lockProvider path
@@ -580,12 +449,6 @@ function buildGamepadReader(
 }
 
 const DISCONNECTED_GAMEPAD = buildGamepadReader(undefined);
-const EMPTY_ACTION: ReturnType<InputSnapshot['action']> = Object.freeze({
-  isPressed: () => false,
-  justPressed: () => false,
-  justReleased: () => false,
-  strength: 0,
-});
 const EMPTY_AXIS = Object.freeze({ x: 0, y: 0 });
 const EMPTY_POINTER: PointerSample = Object.freeze({
   active: false,
@@ -697,11 +560,8 @@ function indexBy<T, K, V>(
  * Build an `InputSnapshot` from a backend sample.
  *
  * @param sample - One frame's raw input backend sample (POD).
- * @param actionStates - Optional per-frame derived action states from
- *   deriveActionStates(). When provided, snap.action(name) returns mapped
- *   values; when absent or empty, all action readpoints return empty signal
- *   (charter P3: false/0, never throws). AC-11: actionStates is frozen into
- *   the snapshot so same-frame re-reads return identical values.
+ * @param previousSnapshot - Previous frame snapshot used to derive press/release edges
+ *   when the backend did not supply explicit edge sets.
  */
 function derivePressedSet(
   held: ReadonlySet<string>,
@@ -742,7 +602,6 @@ function deriveButtonEdges(
 
 export function snapshotFromSample(
   sample: InputBackendSample,
-  actionStates?: readonly ActionState[],
   previousSnapshot?: InputSnapshot,
 ): InputSnapshot {
   const heldKeys = new Set<string>(sample.downKeys);
@@ -767,39 +626,12 @@ export function snapshotFromSample(
   const pointerEvts = Object.freeze(
     (sample.pointerEvents ?? []).map((event) => Object.freeze({ ...event })),
   );
-  const gesture = Object.freeze({ ...(sample.gestures ?? IDENTITY_GESTURE) });
-  const gestureEvts = Object.freeze(
-    (sample.gestureEvents ?? []).map((event) =>
-      Object.freeze(
-        'pointerIds' in event
-          ? { ...event, pointerIds: Object.freeze([...event.pointerIds] as const) }
-          : { ...event },
-      ),
-    ),
-  );
-  const virtualAxesMap = indexBy(
-    sample.virtualAxes,
-    (s) => s.name,
-    (s) => Object.freeze({ x: s.x, y: s.y }),
-  );
   const gamepadSlotMap = indexBy(sample.gamepads, (s) => s.index, buildGamepadReader);
   const pointers = indexBy(
     sample.pointers,
     (s) => s.pointerId,
     (s) => Object.freeze({ ...s, delta: Object.freeze({ ...s.delta }) }),
     true,
-  );
-  const frozenActions = actionStates?.map((state) => Object.freeze({ ...state }));
-  const actionMap = indexBy(
-    frozenActions,
-    (s) => s.action,
-    (s) =>
-      Object.freeze({
-        isPressed: () => s.pressed,
-        justPressed: () => s.justPressed,
-        justReleased: () => s.justReleased,
-        strength: s.strength,
-      }),
   );
 
   const snapshot: InputSnapshot = {
@@ -825,14 +657,7 @@ export function snapshotFromSample(
     gamepad: (i) => gamepadSlotMap?.get(i) ?? DISCONNECTED_GAMEPAD,
     capabilities: caps,
     pointer: (id) => pointers?.get(id) ?? EMPTY_POINTER,
-    virtualAxis: (name) => virtualAxesMap?.get(name) ?? EMPTY_AXIS,
-    action: (name) => actionMap?.get(name) ?? EMPTY_ACTION,
-    getAxis: (neg, pos) => (frozenActions ? getAxis(frozenActions, neg, pos) : 0),
-    getVector: (negX, posX, negY, posY, opts) =>
-      frozenActions ? getVector(frozenActions, negX, posX, negY, posY, opts) : { x: 0, y: 0 },
     pointerEvents: pointerEvts,
-    gesture,
-    gestureEvents: gestureEvts,
     xr: buildXrReader(sample.xr),
   };
   return Object.freeze(snapshot);

@@ -13,25 +13,29 @@ import {
   type RendererOptions,
   type RenderFeature,
   type RenderFeatureCompletion,
-  type RenderPublication,
   RenderPublicationError,
   type RenderPublicationIdentity,
   type RenderResult,
-  renderPublicationBytes,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import { createFullscreenRenderFeature } from '@forgeax/engine-render/authoring';
 import {
-  adoptWorkerPublicationMaterials,
   fullscreenRenderFeatureDeclaration,
   renderGraphCompileCount,
-  StagedMeshSourceError,
 } from '@forgeax/engine-render/internal';
 import type {
   BundlerOptions,
   RendererHostAssembly,
 } from '@forgeax/engine-render/internal/host-contract';
 import { createRhiDebugError, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import {
+  type RenderPublication,
+  renderPublicationBytes,
+  renderPublicationTransfers,
+} from '@forgeax/engine-runtime';
+import {
+  adoptWorkerPublicationMaterials,
+  StagedMeshSourceError,
+} from '@forgeax/engine-runtime/internal/publication';
 import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader-publication';
 import { bindLoadProgressScope } from '@forgeax/engine-types';
 import {
@@ -77,6 +81,7 @@ import type {
   SubmittedFeatureReceipt,
 } from './render-worker-protocol';
 import { createRenderWorkerTaskTurns, yieldRenderWorkerTaskTurn } from './render-worker-task-turn';
+import type { ExecutionRenderBackendSelection, ExecutionRenderQualityLoss } from './types';
 import {
   createKernelPublishedRendererAdapter,
   type PublishedLevelHost,
@@ -392,6 +397,7 @@ let framesInFlight = 0;
 let unretiredReceipts = 0;
 let renderTaskYield: ExecutionDiagnosticsOptions['renderTaskYield'] = 'none';
 let renderPipelineCapacity: 2 | 3 | 4 = DEFAULT_RENDER_PIPELINE_CAPACITY;
+let initialDiagnosticsPipelineCapacity: ExecutionDiagnosticsOptions['renderPipelineCapacity'];
 const featureTaskTurns = createRenderWorkerTaskTurns();
 let activePreparationAbort: AbortController | undefined;
 let failed = false;
@@ -415,6 +421,7 @@ let crediting: Promise<void> = Promise.resolve();
 let attachment: RecorderAttachment | undefined;
 /** Set when the recorder attaches to the kernel's own WebGPU device and wraps no RHI. */
 let recorderDeviceObserver: ConstructWorkerRendererHostParams['gpuDeviceObserver'];
+let rendererBackendSelection: ExecutionRenderBackendSelection | undefined;
 let capture: RhiCapture | undefined;
 let captureBoundary: ReturnType<RecorderAttachment['frameBoundary']> | undefined;
 interface CaptureDrawTransaction {
@@ -574,6 +581,29 @@ function trackRecordingBoundary(captureGeneration: number): void {
   }
 }
 
+function buildExecutionRenderBackendSelection(
+  selection:
+    | Awaited<ReturnType<typeof constructWorkerRendererHost>>['backendSelection']
+    | undefined,
+  capabilities: import('@forgeax/engine-types/internal/rhi').RhiCaps,
+): ExecutionRenderBackendSelection | undefined {
+  if (selection === undefined) return undefined;
+  const selected =
+    selection.selected === 'native-kernel' ? capabilities.backendKind : selection.selected;
+  const qualityLoss: ExecutionRenderQualityLoss[] = [];
+  if (!capabilities.compute) qualityLoss.push('compute');
+  if (!capabilities.storageBuffer) qualityLoss.push('storage-buffer');
+  if (capabilities.rgba16floatRenderable !== true) qualityLoss.push('rgba16float-renderable');
+  return {
+    requested: selection.requested,
+    attempted: [...selection.attempted],
+    selected,
+    reason: selection.reason,
+    ...(selection.fallbackReason === undefined ? {} : { fallbackReason: selection.fallbackReason }),
+    ...(qualityLoss.length === 0 ? {} : { qualityLoss }),
+  };
+}
+
 function inspectRendererDiagnostics():
   | Extract<RenderWorkerOutput, { kind: 'failed' }>['renderer']
   | undefined {
@@ -590,6 +620,7 @@ function inspectRendererDiagnostics():
         storageBuffer: inspection.capabilities.storageBuffer,
       },
       ...(inspection.limits === undefined ? {} : { limits: inspection.limits }),
+      ...(rendererBackendSelection === undefined ? {} : { backend: rendererBackendSelection }),
     };
   } catch (cause) {
     return {
@@ -1163,7 +1194,14 @@ function receiveConfiguration(message: ConfigurationApplyRequest): void {
           error: staleConfiguration('the Render realm or configuration revision changed'),
         }
       : applyRenderConfiguration(renderer, message.plan);
-  if (result.ok) currentConfiguration = message.plan;
+  if (result.ok) {
+    currentConfiguration = message.plan;
+    renderPipelineCapacity = renderPipelineCapacityOf(
+      initialDiagnosticsPipelineCapacity,
+      message.plan,
+      'apply',
+    );
+  }
   const gi = result.ok ? readLocalGiDiagnostics(renderer) : undefined;
   scope.postMessage(configurationApplyResponse(message, result, gi));
 }
@@ -1280,7 +1318,11 @@ function adoptInitPolicies(message: InitMessage): void {
   taskClient = message.taskPort === undefined ? undefined : createTaskClient(message.taskPort);
   geometryLane = message.geometryLane;
   renderTaskYield = message.renderTaskYield ?? 'none';
-  renderPipelineCapacity = renderPipelineCapacityOf(message.renderPipelineCapacity);
+  initialDiagnosticsPipelineCapacity = message.renderPipelineCapacity;
+  renderPipelineCapacity = renderPipelineCapacityOf(
+    message.renderPipelineCapacity,
+    message.startup,
+  );
   gpuPassTimingEnabled = message.gpuPassTiming !== undefined;
   gpuPassTimingSkippedFrames = 0;
 }
@@ -1490,6 +1532,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
   );
   if (!prepared.ok) throw prepared.error;
   recorderDeviceObserver = undefined;
+  rendererBackendSelection = undefined;
   if (message.rhiCapture === true) {
     const recorder = attachWorkerRendererRecorder(message.canvas, recorderFrameBoundary);
     attachment = recorder.attachment;
@@ -1523,6 +1566,10 @@ async function receiveInit(message: InitMessage): Promise<void> {
     ...(admittedShaderCatalog === undefined ? {} : { admittedShaderCatalog }),
     ...(message.startup?.rendering.profile.renderPath !== 'forward' ? {} : { onDeviceAdmitted }),
   };
+  const explicitDecoderSubset =
+    prepared.value.assetDecoderMode === 'explicit'
+      ? (prepared.value.assetDecoders ?? [])
+      : undefined;
   const constructed = await constructWorkerRendererHost({
     canvas: message.canvas,
     rendererOptions,
@@ -1530,6 +1577,9 @@ async function receiveInit(message: InitMessage): Promise<void> {
     rhiCapture: message.rhiCapture,
     bundler,
     ...(recorderDeviceObserver === undefined ? {} : { gpuDeviceObserver: recorderDeviceObserver }),
+    ...(explicitDecoderSubset === undefined
+      ? {}
+      : { assetDecoderContributions: explicitDecoderSubset }),
     water: prepared.value.water,
   });
   let activeRenderer = constructed.renderer;
@@ -1588,11 +1638,16 @@ async function receiveInit(message: InitMessage): Promise<void> {
   busy = false;
   const inspection = activeRenderer.inspect();
   if (failed || shuttingDown) return;
+  rendererBackendSelection = buildExecutionRenderBackendSelection(
+    constructed.backendSelection,
+    inspection.capabilities,
+  );
   scope.postMessage({
     kind: 'ready',
     deviceGeneration: inspection.frame.deviceGeneration,
     capabilities: inspection.capabilities,
     ...(inspection.limits === undefined ? {} : { limits: inspection.limits }),
+    ...(rendererBackendSelection === undefined ? {} : { backend: rendererBackendSelection }),
     gi: inspection.gi,
   });
   readyAnnounced = true;

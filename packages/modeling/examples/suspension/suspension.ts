@@ -7,6 +7,7 @@ import {
   sel,
   type Tuple3,
 } from '@forgeax/engine-modeling';
+import { arrayGeometry, rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -186,9 +187,9 @@ export function buildSuspension(
   const up = session('upper');
   up.sweep({ profile: circle(p.armRadius, 12), path: path.polyline([UF, upperCorner, UR], { radius: p.bend, segments: 8 }), label: 'upper-arm', tag: 'swept', material: 'steel' });
   up.revolve({ points: sleeve(0.01, 0.022, 0.05), segments: 16, label: 'upper-bush', material: 'rubber' });
-  up.rotate(sel.createdBy('upper-bush'), 'x', 90);
-  up.translate(sel.createdBy('upper-bush'), UF);
-  up.array(sel.createdBy('upper-bush'), { linear: { count: 2, offset: [0, 0, UR[2] - UF[2]] }, label: 'upper-bushes' });
+  up.transform(sel.createdBy('upper-bush'), rotateMatrix('x', 90));
+  up.transform(sel.createdBy('upper-bush'), translateMatrix(UF));
+  arrayGeometry(up, sel.createdBy('upper-bush'), { linear: { count: 2, offset: [0, 0, UR[2] - UF[2]] }, label: 'upper-bushes' });
   up.sphere({ radius: UPPER_BALL, widthSegments: 12, heightSegments: 8, center: UB, label: 'upper-ball', material: 'steel' });
 
   // Lower wishbone: thicker bent tube, a brace for the coil-over eye, larger sleeves.
@@ -196,9 +197,9 @@ export function buildSuspension(
   low.sweep({ profile: circle(lowerRadius, 12), path: path.polyline([LF, lowerCorner, LR], { radius: p.bend * 1.3, segments: 8 }), label: 'lower-arm', tag: 'swept', material: 'steel' });
   low.sweep({ profile: circle(0.009, 10), path: [BF, BR], label: 'lower-brace', tag: 'swept', material: 'steel' });
   low.revolve({ points: sleeve(0.012, 0.028, 0.06), segments: 16, label: 'lower-bush', material: 'rubber' });
-  low.rotate(sel.createdBy('lower-bush'), 'x', 90);
-  low.translate(sel.createdBy('lower-bush'), LF);
-  low.array(sel.createdBy('lower-bush'), { linear: { count: 2, offset: [0, 0, LR[2] - LF[2]] }, label: 'lower-bushes' });
+  low.transform(sel.createdBy('lower-bush'), rotateMatrix('x', 90));
+  low.transform(sel.createdBy('lower-bush'), translateMatrix(LF));
+  arrayGeometry(low, sel.createdBy('lower-bush'), { linear: { count: 2, offset: [0, 0, LR[2] - LF[2]] }, label: 'lower-bushes' });
   low.sphere({ radius: LOWER_BALL, widthSegments: 12, heightSegments: 8, center: LB, label: 'lower-ball', material: 'steel' });
 
   // Upright: lofted from a rectangular foot through an octagonal spindle boss and a
@@ -211,13 +212,13 @@ export function buildSuspension(
   const hub = session('hub');
   hub.revolve({ points: [[0, 0], [0.042, 0], [0.042, 0.02], [0.075, 0.02], [0.075, 0.032], [0.03, 0.032], [0.03, 0.06], [0, 0.06]], segments: 24, label: 'hub', material: 'hub' });
   hub.revolve({ points: sleeve(0.09, 0.15, 0.012), segments: 32, label: 'disc', material: 'disc' });
-  hub.translate(sel.createdBy('disc'), [0, 0.011, 0]);
-  hub.rotate(sel.all(), 'z', -90);
-  hub.translate(sel.all(), HUB);
+  hub.transform(sel.createdBy('disc'), [1, 0, 0, 0, 0, 1, 0, 0.011, 0, 0, 1, 0]);
+  hub.transform(sel.all(), rotateMatrix('z', -90));
+  hub.transform(sel.all(), translateMatrix(HUB));
   hub.cylinder({ radiusTop: 0.006, radiusBottom: 0.006, height: 0.03, radialSegments: 8, label: 'stud', material: 'hub' });
-  hub.rotate(sel.createdBy('stud'), 'z', -90);
-  hub.translate(sel.createdBy('stud'), [HUB[0] + 0.045, HUB[1] + 0.05, 0]);
-  hub.array(sel.createdBy('stud'), { radial: { count: 5, axis: 'x', center: HUB }, label: 'studs' });
+  hub.transform(sel.createdBy('stud'), rotateMatrix('z', -90));
+  hub.transform(sel.createdBy('stud'), [1, 0, 0, HUB[0] + 0.045, 0, 1, 0, HUB[1] + 0.05, 0, 0, 1, 0]);
+  arrayGeometry(hub, sel.createdBy('stud'), { radial: { count: 5, axis: 'x', center: HUB }, label: 'studs' });
 
   // Coil-over, built upright at the origin: damper body and rod, eye sleeve, perches,
   // and the spring swept along a helix between the perches; then leaned and placed.
@@ -225,13 +226,13 @@ export function buildSuspension(
   co.cylinder({ radiusTop: 0.022, radiusBottom: 0.022, height: 0.262, radialSegments: 16, center: [0, 0.149, 0], label: 'damper', material: 'damper' });
   co.cylinder({ radiusTop: 0.008, radiusBottom: 0.008, height: 0.17, radialSegments: 10, center: [0, 0.365, 0], label: 'damper-rod', material: 'steel' });
   co.revolve({ points: sleeve(0.0095, 0.018, 0.03), segments: 12, label: 'eye', material: 'rubber' });
-  co.rotate(sel.createdBy('eye'), 'x', 90);
+  co.transform(sel.createdBy('eye'), rotateMatrix('x', 90));
   co.cylinder({ radiusTop: 0.044, radiusBottom: 0.044, height: 0.008, radialSegments: 20, center: [0, 0.104, 0], label: 'perch', material: 'damper' });
-  co.array(sel.createdBy('perch'), { linear: { count: 2, offset: [0, 0.42 - 0.104 + 0.004, 0] }, label: 'perches' });
+  arrayGeometry(co, sel.createdBy('perch'), { linear: { count: 2, offset: [0, 0.42 - 0.104 + 0.004, 0] }, label: 'perches' });
   co.cylinder({ radiusTop: 0.032, radiusBottom: 0.032, height: 0.02, radialSegments: 16, center: [0, COIL_LENGTH - 0.01, 0], label: 'top-mount', material: 'rubber' });
   co.sweep({ profile: circle(p.wire, 8), path: path.helix({ radius: 0.036, pitch, turns: p.springTurns, segments: 20, center: [0, 0.108 + p.wire, 0] }), label: 'spring', tag: 'swept', material: 'spring' });
-  co.rotate(sel.all(), 'z', LEAN);
-  co.translate(sel.all(), EYE);
+  co.transform(sel.all(), rotateMatrix('z', LEAN));
+  co.transform(sel.all(), translateMatrix(EYE));
 
   // Tie rod: rack boot lofted through alternating rings, the rod, a hexagonal
   // adjuster (sharp corners) and the outer ball joint on the steering arm.
@@ -250,7 +251,7 @@ export function buildSuspension(
   s.append(hub);
   s.append(co);
   s.append(tie);
-  s.markSharp(sel.edges.dihedral('>', 50));
+  s.attributes(sel.edges.dihedral('>', 50), { sharp: true });
   s.uv.project({ mode: 'box', scale: 0.1, faces: sel.all().minus(sel.tag('swept')) });
   return s;
 }

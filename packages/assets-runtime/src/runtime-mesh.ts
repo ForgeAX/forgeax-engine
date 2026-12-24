@@ -58,7 +58,14 @@ export function prepareRuntimeMeshPatch(
   if (!changedGeometry) return ok({ ...derived });
   // Full validation follows through prepareRuntimeAsset, once for the complete candidate.
   // Derived offline attachments belong to the old geometry, even when supplied in a patch.
-  return ok({ ...derived, collision: undefined, cardLayout: undefined, distanceField: undefined });
+  return ok({
+    ...derived,
+    collision: undefined,
+    cardLayout: undefined,
+    distanceField: undefined,
+    ...(Object.hasOwn(patch, 'clusterLod') ? {} : { clusterLod: undefined }),
+    ...(Object.hasOwn(patch, 'clusterLodRootPack') ? {} : { clusterLodRootPack: undefined }),
+  });
 }
 
 export type MeshRange =
@@ -92,9 +99,13 @@ export function prepareRuntimeMeshRange(
   const mesh = current as MeshAsset;
   const layout = deriveVertexLayoutProjection(mesh.attributes);
   const vertexCount = mesh.vertices.byteLength / layout.arrayStride;
-  const remove = ['collision', 'distanceField', 'cardLayout'].filter((field) =>
-    Object.hasOwn(mesh, field),
-  );
+  const remove = [
+    'collision',
+    'distanceField',
+    'cardLayout',
+    'clusterLod',
+    'clusterLodRootPack',
+  ].filter((field) => Object.hasOwn(mesh, field));
   if ('indices' in input) {
     const indices = input.indices;
     if (

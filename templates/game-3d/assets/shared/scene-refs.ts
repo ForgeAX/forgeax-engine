@@ -12,7 +12,6 @@ declare module '@forgeax/engine/plugin' {
 type GameEntityKey =
   | 'camera'
   | 'player'
-  | 'point-light'
   | 'skylight'
   | 'atmosphere'
   | 'sun'

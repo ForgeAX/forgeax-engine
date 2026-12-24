@@ -1048,11 +1048,17 @@ export class Selector<D extends Domain> {
       }
     }
     if (ids.length === 0 && (c.kind === 'nonEmpty' || c.count > 0)) {
+      const target = extractSelectorTargets(this.ast);
       return modelingFailure(
         'model-selection-empty',
         `selector ${this.description} matches at least one ${this.domain}`,
         {
           selector: this.description,
+          domain: this.domain,
+          expectedCardinality: c,
+          matched: 0,
+          ...(target === undefined ? {} : { target }),
+          candidates: [],
           ...emptySelectionHints(mesh, this.description),
         },
       );
@@ -1061,10 +1067,19 @@ export class Selector<D extends Domain> {
       (c.kind === 'exactly' && ids.length !== c.count) ||
       (c.kind === 'atLeast' && ids.length < c.count)
     ) {
+      const target = extractSelectorTargets(this.ast);
       return modelingFailure(
         'model-selection-cardinality',
         `selector ${this.description} matches ${c.kind === 'exactly' ? 'exactly' : 'at least'} ${c.count}`,
-        { selector: this.description, matched: ids.length },
+        {
+          selector: this.description,
+          domain: this.domain,
+          expectedCardinality: c,
+          matched: ids.length,
+          ...(target === undefined ? {} : { target }),
+          provenance: provenanceCounts(mesh, this.domain, ids),
+          candidates: measureEditMeshCandidates(mesh, this.domain, ids),
+        },
       );
     }
     return ok(ids);
@@ -1762,4 +1777,119 @@ function hiddenFaces(mesh: EditMesh): number[] {
     }
     return true;
   });
+}
+
+export interface SelectorTargetSummary {
+  readonly tags?: readonly string[];
+  readonly labels?: readonly string[];
+  readonly roles?: readonly string[];
+  readonly materials?: readonly string[];
+}
+
+export interface SelectionCandidateDiagnostic {
+  readonly id: number;
+  readonly label?: string;
+  readonly role?: string;
+  readonly material?: string;
+  readonly tags?: readonly string[];
+  readonly bounds: readonly [number, number, number, number, number, number];
+  readonly center: Tuple3;
+}
+
+const MAX_DIAGNOSTIC_CANDIDATES = 16;
+
+export function extractSelectorTargets(
+  ast: SelectorAst | undefined,
+): SelectorTargetSummary | undefined {
+  if (ast === undefined) return undefined;
+  const tags = new Set<string>();
+  const labels = new Set<string>();
+  const roles = new Set<string>();
+  const materials = new Set<string>();
+  const visit = (node: SelectorAst | undefined): void => {
+    if (node === undefined || typeof node !== 'object') return;
+    const rec = node as unknown as Record<string, unknown>;
+    const op = rec.op;
+    if (op === 'tag' && typeof rec.name === 'string') tags.add(rec.name);
+    else if (op === 'label' && typeof rec.name === 'string') labels.add(rec.name);
+    else if (op === 'role' && typeof rec.name === 'string') roles.add(rec.name);
+    else if (op === 'material' && typeof rec.name === 'string') materials.add(rec.name);
+    if (typeof rec.a === 'object' && rec.a !== null) visit(rec.a as SelectorAst);
+    if (typeof rec.b === 'object' && rec.b !== null) visit(rec.b as SelectorAst);
+    if (typeof rec.src === 'object' && rec.src !== null) visit(rec.src as SelectorAst);
+  };
+  visit(ast);
+  if (tags.size === 0 && labels.size === 0 && roles.size === 0 && materials.size === 0) {
+    return undefined;
+  }
+  return {
+    ...(tags.size > 0 ? { tags: [...tags] } : {}),
+    ...(labels.size > 0 ? { labels: [...labels] } : {}),
+    ...(roles.size > 0 ? { roles: [...roles] } : {}),
+    ...(materials.size > 0 ? { materials: [...materials] } : {}),
+  };
+}
+
+function measureEditMeshCandidates(
+  mesh: EditMesh,
+  domain: Domain,
+  ids: readonly number[],
+): SelectionCandidateDiagnostic[] {
+  const out: SelectionCandidateDiagnostic[] = [];
+  const cap = Math.min(ids.length, MAX_DIAGNOSTIC_CANDIDATES);
+  for (let idx = 0; idx < cap; idx++) {
+    const id = ids[idx] as number;
+    let pts: Tuple3[];
+    let faceRef: number | undefined;
+    if (domain === 'face') {
+      pts = facePoints(mesh, id);
+      faceRef = id;
+    } else if (domain === 'edge') {
+      const a = mesh.position(mesh.hVert[id * 2] as number);
+      const b = mesh.position(mesh.hVert[id * 2 + 1] as number);
+      pts = [a, b];
+      const f0 = mesh.hFace[id * 2] as number;
+      faceRef = f0 !== NONE ? f0 : undefined;
+    } else {
+      pts = [mesh.position(id)];
+    }
+    let minX = Infinity,
+      minY = Infinity,
+      minZ = Infinity;
+    let maxX = -Infinity,
+      maxY = -Infinity,
+      maxZ = -Infinity;
+    for (const p of pts) {
+      minX = Math.min(minX, p[0]);
+      minY = Math.min(minY, p[1]);
+      minZ = Math.min(minZ, p[2]);
+      maxX = Math.max(maxX, p[0]);
+      maxY = Math.max(maxY, p[1]);
+      maxZ = Math.max(maxZ, p[2]);
+    }
+    const bounds: readonly [number, number, number, number, number, number] =
+      pts.length > 0 ? [minX, minY, minZ, maxX, maxY, maxZ] : [0, 0, 0, 0, 0, 0];
+    const center: Tuple3 = [0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.5 * (minZ + maxZ)];
+    if (faceRef !== undefined) {
+      const label = mesh.labelNames[mesh.fLabel[faceRef] as number] ?? '';
+      const role = mesh.roleNames[mesh.fRole[faceRef] as number] ?? '';
+      const material = mesh.materialNames[mesh.fMaterial[faceRef] as number] ?? '';
+      const faceTags: string[] = [];
+      for (let t = 0; t < mesh.tagNames.length; t++) {
+        if (mesh.hasTag(faceRef, t)) faceTags.push(mesh.tagNames[t] as string);
+      }
+      out.push({
+        id,
+        ...(label.length > 0 ? { label } : {}),
+        ...(role.length > 0 ? { role } : {}),
+        ...(material.length > 0 ? { material } : {}),
+        ...(faceTags.length > 0 ? { tags: faceTags } : {}),
+        bounds,
+        center,
+      });
+    } else {
+      out.push({ id, bounds, center });
+    }
+  }
+  return out;
 }

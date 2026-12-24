@@ -102,6 +102,7 @@ import { isCanonicalStore } from './model-rust-jobs';
 import { canExportInRust, encodeRustStoreFxem } from './model-rust-queries';
 import type { ValidationCode, ValidationReport } from './model-validation';
 import type { OpDiagnostic } from './ops';
+import { buildLowpoly } from './recipes';
 import type { Issue } from './report';
 import { sel } from './selectors';
 import { mipChain, packFloat32Texture, r16Texture } from './texture';
@@ -424,9 +425,7 @@ export interface BakeResult {
   readonly colored?: Uint8Array;
   readonly report: ComputeJobReport;
   readonly provenance: BakeProvenance;
-  /** No `error` or `warn` issue: every bake check held. */
-  readonly pass: boolean;
-  /** Bake checks that did not hold (reference/uv-bake.md "Bake checks" gives each code's remedy). */
+  /** Located bake observations and diagnostics (hits, clipping, steep walls, bleed, stacking). */
   readonly issues: readonly Issue<BakeTimeCheck>[];
   readonly diagnostics: readonly OpDiagnostic[];
 }
@@ -443,15 +442,6 @@ export const DEFAULT_DETAIL_NORMALS: NormalMode = { mode: 'autoSmooth', angle: 3
 /** The checks a bake reports itself; `validate({ bake })` runs the rest of the catalogue. */
 type BakeTimeCheck = Exclude<BakeCheck, (typeof BAKE_CHECKS)[number]>;
 
-/** Steep (unseen) fraction of a group's detail area above which the bake warns (V3). */
-const STEEP_WARN = 0.03;
-/** Fraction of a group's samples below which its ray correspondence is reported (V2). */
-const RAY_HIT_WARN = 0.99;
-/**
- * Flat-fallback share of a group's samples above which the bake warns: a flat sample has no facing
- * detail surface within reach, so its texel carries the base normal, not the detail's.
- */
-export const FLAT_SHARE_WARN = 0.05;
 /** Fraction of stacked samples that may conflict before V5 reports (outliers at chart rims). */
 const STACK_RATIO = 0.01;
 /**
@@ -565,7 +555,8 @@ function analyticOf(
     }));
   }
   if (patches.length === 0) return { skipped: 'the detail records no patches' };
-  const domain = options.domain ?? (base instanceof Model ? base.analyticSource().domain : 'uv1');
+  const domain =
+    options.domain ?? (base instanceof Model ? base.analyticSource().domain : 'domain');
   const detailDomain = detail instanceof Model ? detail.analyticSource().domain : domain;
   return { params: { verify: options.verify ?? 'all', domain, detailDomain, patches } };
 }
@@ -1275,7 +1266,7 @@ function bakeResult(
   }
   const issues: Issue<BakeTimeCheck>[] = [];
   for (const g of provenance.groups) {
-    if (g.samples > 0 && (g.rayHits / g.samples < RAY_HIT_WARN || g.missClusters.length > 0)) {
+    if (g.samples > 0 && g.missClusters.length > 0) {
       issues.push({
         code: 'ray-miss',
         severity: 'warn',
@@ -1285,23 +1276,6 @@ function bakeResult(
           rayHits: g.rayHits,
           nearest: g.nearest,
           clusters: g.missClusters,
-        },
-      });
-    }
-  }
-  for (const g of provenance.groups) {
-    const flat = g.branches.flat;
-    if (g.samples > 0 && flat / g.samples > FLAT_SHARE_WARN) {
-      issues.push({
-        code: 'ray-miss',
-        severity: 'warn',
-        detail: {
-          subject: g.id,
-          check: 'flat-fallback',
-          samples: g.samples,
-          flat,
-          share: flat / g.samples,
-          threshold: FLAT_SHARE_WARN,
         },
       });
     }
@@ -1336,15 +1310,6 @@ function bakeResult(
           clusters: g.stray.clusters.map((c) => ({ ...c, hint: strayHint(c) })),
           hint: STRAY_GROUP_HINT,
         },
-      });
-    }
-  }
-  for (const g of provenance.groups) {
-    if (g.steepArea > STEEP_WARN) {
-      issues.push({
-        code: 'steep-wall',
-        severity: 'warn',
-        detail: { subject: g.id, steepArea: g.steepArea },
       });
     }
   }
@@ -1439,7 +1404,6 @@ function bakeResult(
     ...(colored === undefined ? {} : { colored }),
     report,
     provenance,
-    pass: issues.every((i) => i.severity === 'info'),
     issues,
     diagnostics,
   });
@@ -1671,7 +1635,6 @@ export interface BakeCagePlan {
   readonly strayParts: number;
   readonly maxSteepArea: number;
   readonly issues: readonly Issue<BakeTimeCheck>[];
-  readonly pass: boolean;
 }
 
 const CAGE_PLAN_SHAPE: OptionShape = {
@@ -1814,13 +1777,6 @@ export function resolveBakeCages(options: BakeCageOptions): Result<BakeCagePlan,
   }));
   const issues: Issue<BakeTimeCheck>[] = [];
   for (const g of groups) {
-    if (g.steepArea > STEEP_WARN) {
-      issues.push({
-        code: 'steep-wall',
-        severity: 'warn',
-        detail: { subject: g.id, steepArea: g.steepArea },
-      });
-    }
     if (g.strayParts > 0) {
       issues.push({
         code: 'stray-detail',
@@ -1845,7 +1801,6 @@ export function resolveBakeCages(options: BakeCageOptions): Result<BakeCagePlan,
     strayParts: groups.reduce((n, g) => n + g.strayParts, 0),
     maxSteepArea: groups.reduce((m, g) => Math.max(m, g.steepArea), 0),
     issues,
-    pass: issues.every((i) => i.severity === 'info'),
   });
 }
 
@@ -1909,7 +1864,6 @@ export interface BakeCorrespondence {
   readonly handedness: BakeHandedness;
   readonly groups: readonly BakeGroupReport[];
   readonly issues: readonly Issue<BakeTimeCheck>[];
-  readonly pass: boolean;
   readonly cacheKey: string;
   /** @internal */
   readonly _state: {
@@ -2052,7 +2006,6 @@ function buildCorrespondenceHandle(
     handedness: provenance.handedness,
     groups: provenance.groups,
     issues: dummyEval.value.issues,
-    pass: dummyEval.value.pass,
     cacheKey: seedJob.report.cacheKey,
     _state: {
       sourceOptions,
@@ -2490,7 +2443,6 @@ export interface BakeLowpolyResult {
   readonly correspondence: BakeCorrespondence;
   readonly validation: ValidationReport;
   readonly bake: BakeResult;
-  readonly pass: boolean;
   readonly issues: readonly (Issue<ValidationCode> | Issue<BakeTimeCheck>)[];
   readonly diagnostics: readonly OpDiagnostic[];
 }
@@ -2541,7 +2493,7 @@ function prepareLowpolyStage(options: BakeLowpolyOptions): Result<
 
   let base: Model;
   if (options.base !== undefined) {
-    base = model(options.backend === undefined ? undefined : { backend: options.backend });
+    base = model();
     const copy = base.append(options.base);
     if (copy.status !== 'ok' || base.poisoned !== undefined) {
       return err(
@@ -2550,7 +2502,7 @@ function prepareLowpolyStage(options: BakeLowpolyOptions): Result<
       );
     }
   } else {
-    base = model(options.backend === undefined ? undefined : { backend: options.backend });
+    base = model();
     const copy = base.append(options.detail);
     if (copy.status !== 'ok' || base.poisoned !== undefined) {
       return err(
@@ -2566,7 +2518,7 @@ function prepareLowpolyStage(options: BakeLowpolyOptions): Result<
     const detailInspect = base.inspect();
     const defaultTarget = Math.max(24, Math.min(2000, Math.round(detailInspect.faces * 0.25)));
     const groupPrefix = options.lowpoly?.tags?.groupPrefix ?? options.tags?.groupPrefix;
-    const lowReport = base.lowpoly(sel.all(), {
+    const lowReport = buildLowpoly(base, sel.all(), {
       ...options.lowpoly,
       targetFaces: options.lowpoly?.targetFaces ?? defaultTarget,
       hardAngle,
@@ -2696,7 +2648,6 @@ function finalizeLowpolyStage(
     correspondence,
     validation,
     bake,
-    pass: validation.pass && bake.pass,
     issues,
     diagnostics: [...diagnostics, ...bake.diagnostics],
   });

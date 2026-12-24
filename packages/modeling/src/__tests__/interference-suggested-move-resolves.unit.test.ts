@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { rig } from '../rig';
 import { sel } from '../selectors';
 
@@ -37,16 +38,16 @@ const cases: Record<string, (m: Model, s: Shift) => void> = {
   },
   rotatedBoth: (m, s) => {
     m.box({ size: [0.4, 0.05, 0.1], center: [0, 0, 0], label: 'a' });
-    m.rotate(sel.createdBy('a'), 'z', 45);
+    m.transform(sel.createdBy('a'), rotateMatrix('z', 45));
     const c = plus([0.02, -0.02, 0], s);
     m.box({ size: [0.4, 0.05, 0.1], center: c, label: 'b' });
-    m.rotate(sel.createdBy('b'), 'z', 45, c);
+    m.transform(sel.createdBy('b'), rotateMatrix('z', 45, c), { pivot: c });
   },
   rotatedB: (m, s) => {
     m.box({ size: [0.4, 0.4, 0.05], center: [0, 0, 0], label: 'a' });
     const c = plus([0, 0, 0.1], s);
     m.box({ size: [0.3, 0.02, 0.3], center: c, label: 'b' });
-    m.rotate(sel.createdBy('b'), 'y', 30, c);
+    m.transform(sel.createdBy('b'), rotateMatrix('y', 30, c), { pivot: c });
   },
   deepPlunge: (m, s) => {
     m.box({ size: [0.4, 0.2, 0.4], center: [0, 0, 0], label: 'a' });

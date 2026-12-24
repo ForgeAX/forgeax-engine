@@ -300,7 +300,7 @@ fn tsr_moire(
   let tileOrigin = vec2<i32>(group.xy * 16u) - vec2<i32>(8);
   let minL = max(vec2<i32>(0), -tileOrigin);
   let maxL = min(vec2<i32>(31), vec2<i32>(params.inputSize) - 1 - tileOrigin);
-  let exposure = tsrExposure(params.flicker.z);
+  let exposure = tsrSceneToExposed(params.flicker.z, params.preExposure.x);
 
   let p0 = tileOrigin + vec2<i32>(i32(lane & 31u), i32(lane >> 5u));
   let a0 = tsrLoadIn(moireOpaqueTex, p0).x;
@@ -357,6 +357,17 @@ fn tsr_moire(
   if (n3_2 < 676u) {
     let c3_2 = tsrMoireDivMod(n3_2, 26u, 2521u) + vec2<i32>(3);
     moireB[u32(c3_2.y * 32 + c3_2.x)] = tsrMoireStep3Pixel(c3_2.x, c3_2.y, minL, maxL);
+  }
+  var thinWeight = 0.0;
+  var thinHole = 0.0;
+  var thinCurrCov = 0.0;
+  if (tsrDecodeFeatureFlags(params.resurrection.z).thinGeometry && all(id.xy < vec2<u32>(params.inputSize))) {
+    let tp = vec2<i32>(id.xy);
+    let edgeSample = tsrLoadIn(moireEdgeTex, tp);
+    let decThin = tsrDecodeThinGeometryNorm(edgeSample.r);
+    thinWeight = decThin.weight;
+    thinHole = select(0.0, 1.0, decThin.isClusterHole);
+    thinCurrCov = edgeSample.g;
   }
   workgroupBarrier();
 
@@ -475,5 +486,9 @@ fn tsr_moire(
   let error = (abs(variation * inverseCount) + count * TSR_MOIRE_ENCODING_ERROR) * fadeIn;
   textureStore(moireHistoryOutput, pixel,
     vec4<f32>(ownVal.y, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT));
-  textureStore(moireErrorOutput, pixel, vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0));
+  var moireOut = vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0);
+  if (tsrDecodeFeatureFlags(params.resurrection.z).thinGeometry) {
+    moireOut = vec4<f32>(moireOut.x, thinWeight, thinHole, thinCurrCov);
+  }
+  textureStore(moireErrorOutput, pixel, moireOut);
 }

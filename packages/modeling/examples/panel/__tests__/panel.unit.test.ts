@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { type Model, sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
-import { attachSourceLines, recordingSessions } from '../../case/record';
+import { booleanKind, attachSourceLines, recordingSessions } from '../../case/record';
 import { buildPanel, PANEL_DEFAULTS, type PanelParameters } from '../panel';
 import pack from '../panel.pack';
 
@@ -28,8 +28,8 @@ describe('C-011 boolean equipment panel', () => {
     const steps = attachSourceLines(recording.steps, SOURCE);
     expect(steps.length).toBeGreaterThanOrEqual(30);
     expect(steps.every((s) => s.entry.status === 'ok')).toBe(true);
-    const booleans = steps.filter((s) => ['union', 'difference', 'intersection', 'splitBy'].includes(s.entry.op));
-    expect(booleans.map((s) => s.entry.op)).toEqual(['difference', 'union', 'difference', 'difference', 'union', 'difference', 'union', 'union', 'intersection', 'union', 'splitBy']);
+    const booleans = steps.filter((s) => s.entry.op === 'boolean');
+    expect(booleans.map((s) => booleanKind(s.entry))).toEqual(['difference', 'union', 'difference', 'difference', 'union', 'difference', 'union', 'union', 'intersection', 'union', 'split']);
     for (const step of booleans) {
       const info = step.entry.diagnostics?.find((d) => d.severity === 'info');
       expect(info?.detail).toMatchObject({ backend: 'ts', quality: 'baseline', status: 'ok' });

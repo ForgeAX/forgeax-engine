@@ -44,14 +44,14 @@ describe('selectors', () => {
   it('connected across smooth edges stops at sharp edges', () => {
     const m = box();
     expect(m.count(sel.facing('+y').connected('any'))).toBe(6);
-    m.markSharp(sel.facing('+y').boundary());
+    m.attributes(sel.facing('+y').boundary(), { sharp: true });
     expect(m.count(sel.facing('+y').connected('smooth'))).toBe(1);
     expect(m.count(sel.facing('+y').grow(1))).toBe(5);
   });
 
   it('empty selection is an error with the available vocabulary and a Y-up hint', () => {
     const m = box();
-    m.tag(sel.facing('+z'), 'front');
+    m.attributes(sel.facing('+z'), { tag: 'front' });
     const empty = sel.tag('missing').resolve(m.editMesh);
     expect(empty.ok).toBe(false);
     if (!empty.ok) {

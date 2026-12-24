@@ -156,8 +156,6 @@ export async function compileNodePluginPrograms(
                 );
                 await assertPluginSourceInputs(inventory, facts.root);
                 inventory.sourceSnapshot.releaseResolvers();
-                for (const id of this.getModuleIds())
-                  if (id.startsWith('/')) watchFiles.add(id.split('?')[0] ?? id);
               },
             },
           ],
@@ -193,11 +191,20 @@ export async function compileNodePluginPrograms(
         `plugin program resource requires a portable producer: ${chunk.fileName}`,
       );
     if (chunk.facadeModuleId !== null) entryFiles.set(chunk.facadeModuleId, chunk.fileName);
+    for (const [moduleId, rendered] of Object.entries(chunk.modules)) {
+      if (rendered.renderedLength === 0) continue;
+      const cleanId = moduleId.split('?')[0] ?? moduleId;
+      if (cleanId.startsWith('/')) watchFiles.add(cleanId);
+    }
     modules[chunk.fileName] = rewriteModuleSpecifiers(
       chunk.code,
       chunk.fileName,
       (specifier) => bindings.get(specifier)?.key,
     );
+  }
+  for (const [, value] of entries) {
+    const cleanId = value.module.split('?')[0] ?? value.module;
+    if (cleanId.startsWith('/')) watchFiles.add(cleanId);
   }
   const imports = Object.fromEntries(
     [...bindings.values()].map(({ key, binding }) => [key, binding]),

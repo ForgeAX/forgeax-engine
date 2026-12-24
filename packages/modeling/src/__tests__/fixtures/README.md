@@ -2,7 +2,8 @@
 
 ## NotoSansSC-Bold-subset.ttf
 
-A static TrueType subset used by `font-outline.unit.test.ts`.
+The Render kernel embeds this static TrueType subset for the Vello CJK and
+Latin text tests in `executor_vello_tests.rs`. Keep the font with its licence.
 
 | Item | Value |
 | --- | --- |
@@ -32,35 +33,3 @@ copyright line in name ID 0.
 ## NotoSansSC-OFL.txt
 
 Verbatim SIL Open Font License 1.1 from the Noto Sans SC distribution.
-
-## font-reference.json
-
-Reference data produced by `generate-font-reference.py` from the subset file. It
-holds fontTools facts (advance, bounds, signed area, contour count, hole count,
-vertical metrics) for `0 8 A 山 门` and an 80 by 80 nonzero-winding raster over
-x in [0, 1] and y in [-0.2, 1.0], rows listed from top to bottom.
-
-The raster uses the TrueType nonzero winding rule. Noto's `A` has a crossbar contour
-that overlaps the legs and has the same orientation as the outer loop, so an even-odd
-fill would punch a counter that the font does not contain.
-
-## Reproduction
-
-```sh
-# from a directory with fontTools and numpy visible to python3 -I
-python3 -I src/__tests__/fixtures/generate-font-reference.py \
-  src/__tests__/fixtures/NotoSansSC-Bold-subset.ttf \
-  src/__tests__/fixtures/font-reference.json
-```
-
-The subset was produced from the Noto Sans SC variable font with the two scripts below.
-They are working scripts outside the repository and are recorded here for review:
-
-```sh
-python3 -I make.py   # instancer wght=700, then subset to the text above
-python3 -I rename.py # name IDs 1/2/3/4/6 and usWeightClass
-```
-
-where `make.py` calls `instancer.instantiateVariableFont(font, {'wght': 700})`
-and `subset.Subsetter` with `layout_features = []`, `hinting = False`, and the
-dropped tables listed above.

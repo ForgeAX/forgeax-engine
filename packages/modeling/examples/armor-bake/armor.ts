@@ -1,4 +1,6 @@
-import { type BakeResult, type BakeSettings, bakeMaps, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type BakeResult, type BakeSettings, bakeMaps } from '@forgeax/engine-modeling/bake';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { cutPanelLine } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 
 /**
@@ -65,14 +67,14 @@ export function buildArmorParts(p: ArmorParameters = ARMOR_DEFAULTS, session: Se
   d.box({ size: [p.length, THICK, p.width], segments: [24, 1, 16], label: 'plate', tag: 'armor', material: 'paint' });
   d.inset(sel.tag('armor').and(sel.facing('+y')).and(sel.inBox([cellX * 3, -1, -cellZ * 3], [cellX * 9, 1, cellZ * 3])), { thickness: 0.009, region: 'perFace', label: 'vent' });
   d.extrude(sel.createdBy('vent', 'inner'), { distance: -0.012, region: 'perFace', label: 'vent-slot' });
-  d.panelLine({ faces: sel.tag('armor').and(sel.facing('+y')), point: [-cellX * 4.5, 0, 0], normal: [1, 0, 0] }, { width: 0.006, depth: 0.004, label: 'seam-cross', material: 'groove' });
-  d.panelLine({ faces: sel.tag('armor').and(sel.facing('+y')).and(sel.inBox([-cellX * 3.5, -1, -1], [1, 1, 1])), point: [0, 0, -cellZ * 4.5], normal: [0, 0, 1] }, { width: 0.005, depth: 0.003, label: 'seam-front', material: 'groove' });
-  d.panelLine({ faces: sel.tag('armor').and(sel.facing('+y')).and(sel.inBox([-cellX * 3.5, -1, -1], [1, 1, 1])), point: [0, 0, cellZ * 4.5], normal: [0, 0, 1] }, { width: 0.005, depth: 0.003, label: 'seam-back', material: 'groove' });
+  cutPanelLine(d, { faces: sel.tag('armor').and(sel.facing('+y')), point: [-cellX * 4.5, 0, 0], normal: [1, 0, 0] }, { width: 0.006, depth: 0.004, label: 'seam-cross', material: 'groove' });
+  cutPanelLine(d, { faces: sel.tag('armor').and(sel.facing('+y')).and(sel.inBox([-cellX * 3.5, -1, -1], [1, 1, 1])), point: [0, 0, -cellZ * 4.5], normal: [0, 0, 1] }, { width: 0.005, depth: 0.003, label: 'seam-front', material: 'groove' });
+  cutPanelLine(d, { faces: sel.tag('armor').and(sel.facing('+y')).and(sel.inBox([-cellX * 3.5, -1, -1], [1, 1, 1])), point: [0, 0, cellZ * 4.5], normal: [0, 0, 1] }, { width: 0.005, depth: 0.003, label: 'seam-back', material: 'groove' });
   for (const [bx, bz] of BOLTS) {
     d.cylinder({ radiusTop: 0.011, radiusBottom: 0.014, height: 0.009, radialSegments: 16, center: [bx * p.length, top + 0.0045, bz * p.width], tag: 'bolt' });
   }
-  d.assign(sel.createdBy('vent-slot'), 'vent');
-  d.assign(sel.tag('bolt'), 'bolt');
+  d.attributes(sel.createdBy('vent-slot'), { material: 'vent' });
+  d.attributes(sel.tag('bolt'), { material: 'bolt' });
   d.lattice(sel.all(), { resolution: [3, 2, 3], bounds: shape, offsets: [{ index: [1, 0, 1], offset: [0, 0.05, 0] }, { index: [1, 1, 1], offset: [0, 0.05, 0] }] });
   d.taper(sel.all(), { axis: 'x', factor: 0.8, axes: ['z'], range: [-half, half], origin: [0, 0, 0] });
   d.bend(sel.all(), { axis: 'x', toward: '-y', angle: p.curl, range: [-half + 0.1, half], origin: [0, 0, 0] });
@@ -84,8 +86,8 @@ export function buildArmorParts(p: ArmorParameters = ARMOR_DEFAULTS, session: Se
   b.lattice(sel.all(), { resolution: [3, 2, 3], bounds: shape, offsets: [{ index: [1, 0, 1], offset: [0, 0.05, 0] }, { index: [1, 1, 1], offset: [0, 0.05, 0] }] });
   b.taper(sel.all(), { axis: 'x', factor: 0.8, axes: ['z'], range: [-half, half], origin: [0, 0, 0] });
   b.bend(sel.all(), { axis: 'x', toward: '-y', angle: p.curl, range: [-half + 0.1, half], origin: [0, 0, 0] });
-  b.markSharp(sel.edges.dihedral('>', 40));
-  b.assign(sel.all(), 'baked');
+  b.attributes(sel.edges.dihedral('>', 40), { sharp: true });
+  b.attributes(sel.all(), { material: 'baked' });
   b.uv.auto({ resolution: p.resolution, padding: 8 });
   return { base: b, detail: d };
 }

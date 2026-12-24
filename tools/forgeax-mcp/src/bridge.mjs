@@ -228,7 +228,35 @@ export async function dispatch(api, root, tool, input, signal, workerPath = PACK
         const entityId = requiredString(args.entityId, 'entityId', 128);
         return bounded(await runTool(api, 'engine.entity.inspect', { targetId, targetGeneration, entityId }, signal));
       }
-      default: return failure('operation-not-exposed', 'one of the six fixed tools', 'Update the MCP tool package.');
+      case 'engine.history.evidence.resolve': {
+        const payload = { root };
+        if (args.reference !== undefined) {
+          payload.reference = typeof args.reference === 'string'
+            ? requiredString(args.reference, 'reference', 16_384)
+            : object(args.reference);
+        } else if (args.operationId !== undefined) {
+          payload.operationId = requiredString(args.operationId, 'operationId', 128);
+          if (args.artifactIndex !== undefined)
+            payload.artifactIndex = boundedInteger(args.artifactIndex, 'artifactIndex', 0, 63);
+        } else {
+          return failure('invalid-argument', 'either reference or operationId', 'Pass a copied evidence reference token, object, or operationId.');
+        }
+        return bounded(await runTool(api, 'engine.history.evidence.resolve', payload, signal));
+      }
+      case 'engine.history.compare': {
+        if (args.before === undefined || args.after === undefined)
+          return failure('invalid-argument', 'both before and after evidence selectors', 'Pass before and after operation IDs or evidence references.');
+        const normalize = (value, label) =>
+          typeof value === 'string' ? requiredString(value, label, 16_384) : object(value);
+        const payload = {
+          root,
+          before: normalize(args.before, 'before'),
+          after: normalize(args.after, 'after'),
+          ...(args.region === undefined ? {} : { region: object(args.region) }),
+        };
+        return bounded(await runTool(api, 'engine.history.compare', payload, signal));
+      }
+      default: return failure('operation-not-exposed', 'a supported MCP tool', 'Update the MCP tool package.');
     }
   } catch (error) {
     return failure(error.code ?? 'bridge-failed', 'a valid bounded tool request', String(error.message).slice(0, 240));

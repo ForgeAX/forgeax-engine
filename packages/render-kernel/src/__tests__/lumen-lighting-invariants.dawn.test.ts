@@ -382,4 +382,145 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
       kernel.dispose();
     }
   }, 30_000);
+
+  it('adapts UE Eye Adaptation upward in dim interiors below 2^-10 with a bright window sliver while ignoring pure-black void', async () => {
+    const kernel = await createOwnedHeadlessKernel();
+    const assets = kernel.assets as KernelAssetApi & KernelOwnedAssetApi;
+    const size = 64;
+    const deviceErrors: string[] = [];
+    const offError = kernel.onDeviceError((msg) => deviceErrors.push(msg));
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+      hdrFormat: 'rgba16float',
+      defaultClearColor: [0, 0, 0, 1],
+    }).unwrap();
+    const autoExp = createAutoExposureKernelFeature(assets, {
+      hdrFormat: 'rgba16float',
+      mode: 'ue-eye-adaptation',
+      compensationEv: 0,
+      rangeEv: [-20, 11],
+      rates: [3.0, 1.0],
+      fallback: 1.0,
+    }).unwrap();
+    try {
+      renderer.registerFeature(autoExp.feature).unwrap();
+      const bigWall = makeQuadMesh(3.0, 3.0);
+      const sliver = makeQuadMesh(0.45, 0.45);
+      renderer
+        .ensureMesh({ key: 'dim-bg', vertices: bigWall.vertices, indices: bigWall.indices })
+        .unwrap();
+      renderer
+        .ensureMesh({ key: 'sliver', vertices: sliver.vertices, indices: sliver.indices })
+        .unwrap();
+      // 1.5e-4 is well below 2^-10 (~9.76e-4), reproducing dimly-lit 1st-floor indoor corridors.
+      renderer
+        .ensureMaterial({
+          key: 'dimInterior',
+          baseColor: [1, 1, 1, 1],
+          emissive: [0.00015, 0.00015, 0.00015],
+          unlit: true,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'windowSliver',
+          baseColor: [1, 1, 1, 1],
+          emissive: [0.08, 0.08, 0.08],
+          unlit: true,
+        })
+        .unwrap();
+
+      const cam = buildCamera([0, 0, 2.2], [0, 0, 0], 50);
+      const renderSettled = async (
+        objects: readonly {
+          readonly entityId: number;
+          readonly meshKey: string;
+          readonly materialKey: string;
+          readonly worldMatrix: Float32Array;
+        }[],
+        baseTicket: number,
+      ) => {
+        autoExp.resetHistory();
+        let pixels = new Uint8Array(0);
+        for (let f = 0; f < 10; f++) {
+          const ticketId = baseTicket + f;
+          renderer
+            .renderFrame({
+              width: size,
+              height: size,
+              deltaSeconds: 0.1,
+              camera: {
+                ...cam,
+                tonemap: 'ue-filmic' as const,
+                exposure: 1.0,
+                autoExposure: {
+                  mode: 'ue-eye-adaptation',
+                  compensationEv: 0,
+                  rangeEv: [-20, 11],
+                  rates: [3.0, 1.0],
+                  fallback: 1.0,
+                },
+              },
+              objects,
+              lights: [],
+              ambientColor: [0, 0, 0] as const,
+              readbackTicketId: ticketId,
+            })
+            .unwrap();
+          pixels = (await renderer.readbackTicket(ticketId)).unwrap().pixels;
+        }
+        return pixels;
+      };
+
+      // Case 1: Dim interior (< 2^-10) covering most of the frame + small bright window sliver.
+      const interiorPixels = await renderSettled(
+        [
+          {
+            entityId: 1,
+            meshKey: 'dim-bg',
+            materialKey: 'dimInterior',
+            worldMatrix: translationMat(0, 0, 0),
+          },
+          {
+            entityId: 2,
+            meshKey: 'sliver',
+            materialKey: 'windowSliver',
+            worldMatrix: translationMat(0.65, 0.55, 0.05),
+          },
+        ],
+        8300,
+      );
+      const wallPx = samplePixelRgb(interiorPixels, size, 12, 52);
+      const wallLuma = 0.2126 * wallPx.r + 0.7152 * wallPx.g + 0.0722 * wallPx.b;
+
+      // Case 2: Pure-black [0,0,0] void surrounding the same bright quad must NOT inflate exposure.
+      const voidPixels = await renderSettled(
+        [
+          {
+            entityId: 2,
+            meshKey: 'sliver',
+            materialKey: 'windowSliver',
+            worldMatrix: translationMat(0, 0, 0.05),
+          },
+        ],
+        8320,
+      );
+      const quadPx = samplePixelRgb(voidPixels, size, 32, 32);
+      const quadLuma = 0.2126 * quadPx.r + 0.7152 * quadPx.g + 0.0722 * quadPx.b;
+
+      expect(deviceErrors).toEqual([]);
+      // Dim interior must adapt upward into legible middle gray instead of staying crushed near 0.
+      expect(wallLuma).toBeGreaterThan(75);
+      expect(wallLuma).toBeLessThan(185);
+      // Pure-black void pixels stay excluded so the bright quad exposes near middle gray (~115).
+      expect(quadLuma).toBeGreaterThan(80);
+      expect(quadLuma).toBeLessThan(165);
+    } finally {
+      offError();
+      autoExp.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  }, 30_000);
 });

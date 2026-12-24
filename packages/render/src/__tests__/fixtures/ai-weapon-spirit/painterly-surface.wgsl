@@ -50,6 +50,6 @@ fn paintedSpecular(base : vec3<f32>, normal : vec3<f32>, light : vec3<f32>, came
 }
 
 fn paintedRim(normal : vec3<f32>, camera : vec3<f32>, roughness : f32, strength : f32, visibility : f32) -> f32 {
-  let fresnel = pow(1.0 - clamp(dot(normal, camera), 0.0, 1.0), 4.0);
+  let fresnel = pow(1.0 - saturate(dot(normal, camera)), 4.0);
   return fresnel * strength * mix(1.0, .18, roughness) * mix(.35, 1.0, visibility);
 }

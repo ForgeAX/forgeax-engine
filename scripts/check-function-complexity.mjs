@@ -19,6 +19,14 @@ const EXCLUDED_PATH =
 const GIT_LIST_MAX_BUFFER = 64 * 1024 * 1024;
 
 function listSourceFiles(root) {
+  const deleted = new Set(
+    execFileSync('git', ['-C', root, 'ls-files', '--deleted', '-z'], {
+      encoding: 'utf8',
+      maxBuffer: GIT_LIST_MAX_BUFFER,
+    })
+      .split('\0')
+      .filter(Boolean),
+  );
   const output = execFileSync('git', ['-C', root, 'ls-files', '--cached', '--stage', '-z'], {
     encoding: 'utf8',
     maxBuffer: GIT_LIST_MAX_BUFFER,
@@ -30,7 +38,7 @@ function listSourceFiles(root) {
       const tab = entry.indexOf('\t');
       const mode = entry.slice(0, entry.indexOf(' '));
       const path = entry.slice(tab + 1);
-      if (!mode.startsWith('100')) return [];
+      if (!mode.startsWith('100') || deleted.has(path)) return [];
       return SOURCE_EXTENSIONS.test(path) && !EXCLUDED_PATH.test(path) ? [path] : [];
     })
     .sort();

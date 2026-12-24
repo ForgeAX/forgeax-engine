@@ -10,12 +10,20 @@ import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { frustum, mat4, quat, vec3 } from '@forgeax/engine-math';
 import type { Plugin } from '@forgeax/engine-plugin';
 import {
-  cameraLensProjection,
+  Camera,
+  cameraProjectionFromF32,
   DirectionalLight,
-  extractCameraSnapshots,
+  getActiveCamera,
+  PlanarReflection,
+  resolveVisibility,
   SpotLight,
 } from '@forgeax/engine-render';
-import { GlobalTransform } from '@forgeax/engine-scene';
+import {
+  type CameraProjection,
+  cameraLensProjection,
+  composeTrsMat4At,
+} from '@forgeax/engine-render-kernel';
+import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 
 /** One display camera this frame. */
 interface View {
@@ -103,8 +111,75 @@ function referenceReach(rig: Rig): number {
   return reach;
 }
 
+function collectDisplayCameras(world: World) {
+  const q = world.query({
+    read: [Camera],
+    optional: [GlobalTransform, Transform, PlanarReflection],
+  });
+  if (!q.ok) return [];
+  const vis = resolveVisibility(world);
+  const active = getActiveCamera(world);
+  const all: {
+    readonly entity: EntityHandle;
+    readonly projection: CameraProjection;
+    readonly fov: number;
+    readonly aspect: number;
+    readonly near: number;
+    readonly far: number;
+    readonly orthoLeft: number;
+    readonly orthoRight: number;
+    readonly orthoTop: number;
+    readonly orthoBottom: number;
+    readonly projectionOffsetX: number;
+    readonly projectionOffsetY: number;
+    readonly hasTarget: boolean;
+    readonly world: Float32Array;
+  }[] = [];
+  q.value.forEach((row) => {
+    if (vis.effective(row.entity) === 'hidden') return;
+    if (row.has(PlanarReflection)) return;
+    const gt = row.has(GlobalTransform) ? row.get(GlobalTransform) : undefined;
+    const tr = row.has(Transform) ? row.get(Transform) : undefined;
+    if (!gt && !tr) return;
+    const c = row.get(Camera);
+    const w = new Float32Array(16);
+    if (gt) w.set(gt.world);
+    else
+      composeTrsMat4At(
+        tr?.pos ?? [0, 0, 0],
+        tr?.quat ?? [0, 0, 0, 1],
+        tr?.scale ?? [1, 1, 1],
+        w,
+        0,
+      );
+    all.push({
+      entity: row.entity,
+      projection: cameraProjectionFromF32(c.projection),
+      fov: c.fov,
+      aspect: c.aspect,
+      near: c.near,
+      far: c.far,
+      orthoLeft: c.left,
+      orthoRight: c.right,
+      orthoTop: c.top,
+      orthoBottom: c.bottom,
+      projectionOffsetX: c.projectionOffset?.[0] ?? 0,
+      projectionOffsetY: c.projectionOffset?.[1] ?? 0,
+      hasTarget: Number((c as { readonly target?: unknown }).target ?? 0) > 0,
+      world: w,
+    });
+  });
+  const displayCandidates = all.filter((c) => !c.hasTarget);
+  if (displayCandidates.length <= 1) return displayCandidates;
+  if (active !== undefined) {
+    const hit = displayCandidates.find((c) => Number(c.entity) === Number(active.entity));
+    if (hit !== undefined) return [hit];
+  }
+  return [displayCandidates[0] as (typeof displayCandidates)[number]];
+}
+
 function readViews(world: World, scratch: Scratch): void {
-  const cameras = extractCameraSnapshots(world);
+  const cameras = collectDisplayCameras(world);
   scratch.viewCount = 0;
   for (const camera of cameras) {
     if (scratch.viewCount === scratch.views.length)

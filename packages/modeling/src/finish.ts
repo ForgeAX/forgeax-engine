@@ -42,7 +42,7 @@ type NormalShading =
     }
   | { readonly mode: 'autoSmooth'; readonly angle: number }
   /**
-   * Exact patch normals: a corner of an `m.surface` face (its patch-name tag and `uv1`)
+   * Exact patch normals: a corner of an `m.surface` face (its patch-name tag and patch coordinates)
    * within `SURFACE_TOLERANCE` of its patch takes the patch normal; corners sharing a vertex
    * across a smooth edge take their mean when every corner's patch normal agrees within 1
    * degree; any other corner takes the default `weighted` normal.
@@ -67,13 +67,15 @@ export interface ExportOptions {
   readonly checkTopology?: boolean;
   /** Report the P2-S1 surface contract findings in `diagnostics` (the export is unchanged). */
   readonly surface?: SurfaceContract;
+  /** Emit `'interleaved'` to omit duplicate per-channel arrays on the resulting MeshAsset. */
+  readonly attributeStorage?: 'interleaved';
   /**
    * The session's recorded patches, for `{ mode: 'surface' }`.
    * @internal
    */
   readonly surfaces?: readonly { readonly name: string; readonly surface: NurbsSurface }[];
   /**
-   * The channel holding the patch domain (default `uv1`; BK56 moves it with `uv.lightmap`).
+   * The corner channel holding the patch domain (default `domain`).
    * @internal
    */
   readonly domain?: CornerChannelName;
@@ -92,7 +94,7 @@ export interface ExportReport {
   readonly topology?: ExportTopology;
   /** With `{ mode: 'surface' }`: render vertices with an exact patch normal, and all of them. */
   readonly exactNormals?: readonly [number, number];
-  /** With `{ mode: 'surface' }` once `uv.lightmap` moved the patch domain: the MeshAsset attribute that holds it (pass it to `surfaceField` as `domain`). */
+  /** Present only when a render attribute was explicitly used for the patch domain. */
   readonly normalDomain?: CornerChannelName;
   /**
    * With `{ mode: 'surface' }`: an `info` when the session records patches but no render
@@ -145,6 +147,10 @@ export interface ExportSidecar {
   readonly tagNames: readonly string[];
   readonly labelNames: readonly string[];
   readonly roleNames: readonly string[];
+  /** Optional 3-float `[patchId, u, v]` per render vertex when tracked surfaces are present. */
+  readonly vertexDomain?: Float32Array;
+  /** Optional 3-float `[patchId, u, v]` per triangle index corner (`indices.length * 3` floats), preserving distinct seam domain values across welded render vertices. */
+  readonly cornerDomain?: Float32Array;
 }
 
 export interface ExportResult {

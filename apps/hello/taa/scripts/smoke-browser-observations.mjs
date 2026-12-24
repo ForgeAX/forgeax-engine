@@ -1,3 +1,31 @@
+export const frameIdOf = (state) =>
+  typeof state?.frame === 'number' ? state.frame : state?.frame?.frameId;
+
+// The first submitted frame can seed valid history without consuming it.
+// A control change is visible in the UI before its matching render receipt.
+export const hasAcceptedTaaHistory = (state) =>
+  state.temporal?.status === 'stable' &&
+  state.temporal.historyValid === true &&
+  state.temporal.historyAttempt === 'accepted';
+
+export function isTaaControlFrame(state, previousFrame, target) {
+  const frame = frameIdOf(state);
+  if (!Number.isFinite(frame) || !(frame > previousFrame)) return false;
+  const drs = state.dynamicResolution;
+  const surface = drs?.enabled === false && drs.internal === null;
+  if (target === 'off') {
+    return surface && state.antialias === 'none' && state.taa?.enabled === false &&
+      state.temporal?.status === 'off' && state.temporal.historyAttempt === 'idle' &&
+      state.temporal.historyValid === false;
+  }
+  if (state.antialias !== 'taa' || state.taa?.enabled !== true || !hasAcceptedTaaHistory(state)) {
+    return false;
+  }
+  if (target === 'taa') return surface;
+  return target === 'taau' && drs?.enabled === true && drs.coverageProducer === true &&
+    drs.internal?.width > 0 && drs.internal.height > 0;
+}
+
 export const compareDecodedRgb = (left, right) => {
   const leftPixels = left?.pixels ?? left;
   const rightPixels = right?.pixels ?? right;

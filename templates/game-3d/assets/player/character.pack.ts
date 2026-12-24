@@ -1,4 +1,4 @@
-import { assetsJobSources } from '@forgeax/engine/modeling';
+import { assetsJobSources } from '@forgeax/engine/modeling/tools';
 import { definePack } from '@forgeax/engine/pack/source';
 import { PACKAGE_IDS } from '../shared/asset-refs.ts';
 import { CONVOY_JOB, CONVOY_OUTPUT_KEYS } from './convoy-job.ts';

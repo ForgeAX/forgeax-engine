@@ -19,8 +19,9 @@ import {
   type RenderTextureSourceToken,
   type Result,
   resolveMaterialAsset,
+  type SubsurfaceProfileAsset,
   selectMaterialStaticContract,
-  type TilesetAsset,
+  subsurfaceProfileShape,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
 import { copyAssetData } from './internal/asset-data';
@@ -70,15 +71,8 @@ const RUNTIME_PHYSICAL_SWITCH_GROUPS: readonly (readonly [
   ],
 ];
 
-function withRuntimeAuthoredPhysicalSwitches(
-  resolved: MaterialAsset,
-  rawInput: MaterialAsset,
-): MaterialAsset {
-  if (
-    rawInput.parent !== undefined ||
-    resolved.domain !== 'surface' ||
-    resolved.parameters === undefined
-  ) {
+function withRuntimeAuthoredPhysicalSwitches(resolved: MaterialAsset): MaterialAsset {
+  if (resolved.domain !== 'surface' || resolved.parameters === undefined) {
     return resolved;
   }
   const declared = new Set(resolved.parameters.map((p) => p.name));
@@ -120,12 +114,11 @@ export function prepareRuntimeAsset(
   );
   if (!resolved.ok) return resolved;
   const {
-    parent: _parent,
     staticSwitches: _selectedDefaults,
     cooked: _publication,
     ...selectedContent
   } = selectMaterialStaticContract(
-    withRuntimeAuthoredPhysicalSwitches(resolved.value.asset, value),
+    withRuntimeAuthoredPhysicalSwitches(resolved.value.asset),
   ) as MaterialAsset & {
     readonly cooked?: unknown;
   };
@@ -190,14 +183,12 @@ function validFontGlyphs(glyphs: Readonly<Record<string, GlyphMetric>>): boolean
   return true;
 }
 
-type AtlasAsset = FontAsset | TilesetAsset;
 type SourceHandle = (guid: string) => AssetHandle | undefined;
 type AtlasOwner = Pick<AssetReferenceOwner, 'validate'>;
 
-function atlasReference<K extends 'texture' | 'sampler'>(
+function fontAtlasReference<K extends 'texture' | 'sampler'>(
   input: unknown,
   kind: K,
-  assetKind: AtlasAsset['kind'],
   owner: AtlasOwner,
   source: SourceHandle,
 ): AssetHandle<K> | Result<never, AssetError> {
@@ -205,35 +196,19 @@ function atlasReference<K extends 'texture' | 'sampler'>(
   if (typeof input === 'number') handle = input;
   else if (input instanceof Uint8Array && input.length === 16)
     handle = source(materialGuidText(input));
-  else if (assetKind === 'font') return invalidFont(`a loaded ${kind} reference or source GUID`);
-  else if (typeof input === 'string') handle = source(input);
+  else return invalidFont(`a loaded ${kind} reference or source GUID`);
   if (handle === undefined || !Number.isInteger(handle) || handle <= 0 || handle > 0xffff_ffff)
-    return assetKind === 'font'
-      ? invalidFont(`a nonzero ${kind} reference in this asset owner`)
-      : fail(
-          'asset-invalid-value',
-          'a loaded texture handle or source GUID for every Tileset atlas',
-          'load or create the atlas textures in this asset owner before creating the Tileset',
-        );
+    return invalidFont(`a nonzero ${kind} reference in this asset owner`);
   const valid = owner.validate(handle, kind);
   return valid.ok ? (handle as AssetHandle<K>) : valid;
 }
 
-/** Resolve Font and Tileset atlas ownership at admission, independent of drawn labels and tiles. */
+/** Resolve Font atlas and sampler ownership at admission, independent of drawn labels. */
 export function linkRuntimeAtlasContent(
-  asset: AtlasAsset,
+  asset: FontAsset,
   owner: AtlasOwner,
   source: SourceHandle,
-): Result<{ value: AtlasAsset; dependencies: readonly number[] }, AssetError> {
-  if (asset.kind === 'tileset') {
-    const atlases: AssetHandle<'texture'>[] = [];
-    for (const input of asset.atlases) {
-      const atlas = atlasReference(input, 'texture', asset.kind, owner, source);
-      if (typeof atlas !== 'number') return atlas;
-      atlases.push(atlas);
-    }
-    return ok({ value: { ...asset, atlases }, dependencies: [...new Set(atlases)] });
-  }
+): Result<{ value: FontAsset; dependencies: readonly number[] }, AssetError> {
   const c = asset.common;
   if (
     c === null ||
@@ -254,9 +229,9 @@ export function linkRuntimeAtlasContent(
     return invalidFont(
       'Unicode codepoint metrics with finite positions and non-negative dimensions',
     );
-  const atlas = atlasReference(asset.atlas, 'texture', asset.kind, owner, source);
+  const atlas = fontAtlasReference(asset.atlas, 'texture', owner, source);
   if (typeof atlas !== 'number') return atlas;
-  const sampler = atlasReference(asset.sampler, 'sampler', asset.kind, owner, source);
+  const sampler = fontAtlasReference(asset.sampler, 'sampler', owner, source);
   if (typeof sampler !== 'number') return sampler;
   return ok({ value: { ...asset, atlas, sampler }, dependencies: [atlas, sampler] });
 }
@@ -370,7 +345,7 @@ function linkMaterialValue(
 /** Resolve authored texture references once; runtime material values contain owner identities. */
 export function linkRuntimeMaterial(
   material: MaterialAsset,
-  owner: AtlasOwner,
+  owner: AtlasOwner & { readonly borrow?: <T>(handle: number) => Result<T, AssetError> },
   source: SourceHandle,
   textureFields: ReadonlySet<string>,
 ): Result<
@@ -387,6 +362,19 @@ export function linkRuntimeMaterial(
     const linked = linkMaterialValue(name, value, fields, owner, source, dependencies);
     if (!linked.ok) return linked;
     values[name] = linked.value;
+  }
+  if (material.subsurfaceProfile !== undefined && owner.borrow !== undefined) {
+    const profileHandle = source(material.subsurfaceProfile);
+    if (profileHandle !== undefined) {
+      const profile = owner.borrow<SubsurfaceProfileAsset>(profileHandle);
+      if (profile.ok && profile.value.kind === 'subsurface-profile') {
+        const shape = subsurfaceProfileShape(profile.value);
+        if (shape !== undefined) {
+          dependencies.add(Number(profileHandle));
+          values.profileShapeMm = shape;
+        }
+      }
+    }
   }
   return ok({ value: { ...material, values }, dependencies: [...dependencies], textures: fields });
 }

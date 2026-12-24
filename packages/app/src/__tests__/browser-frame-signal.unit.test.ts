@@ -1,5 +1,4 @@
 import type { FrameReceipt } from '@forgeax/engine-render';
-import { createBarrelDistortionMapping } from '@forgeax/engine-render';
 import { snapshotLoadTimeline } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 
@@ -99,9 +98,9 @@ describe('publishBrowserFrameSubmitted', () => {
         return true;
       },
     } as unknown as HTMLCanvasElement;
-    const base = createBarrelDistortionMapping(320, 180, { strength: 0.2 }).unwrap();
     const source = {
-      ...base,
+      width: 320,
+      height: 180,
       camera: {
         projection: 'perspective' as const,
         far: 100,
@@ -115,11 +114,11 @@ describe('publishBrowserFrameSubmitted', () => {
       frameId: 10,
       deviceGeneration: 4,
       graphGeneration: 8,
-      barrelDistortion: source,
+      displayMapping: source,
     });
 
     expect(received).toHaveLength(1);
-    const mapping = received[0]?.barrelDistortion;
+    const mapping = received[0]?.displayMapping;
     expect(mapping).toBeDefined();
     expect(Object.isFrozen(mapping)).toBe(true);
     expect(Object.isFrozen(mapping?.camera)).toBe(true);

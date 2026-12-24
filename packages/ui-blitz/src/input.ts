@@ -227,6 +227,7 @@ export class BlitzInput implements BlitzDesktopInput {
   private mouseHoverTarget: UiElement | null = null;
   private lastClick: ClickRecord | null = null;
   private disposed = false;
+  private disposing = false;
   constructor(private readonly dom: BlitzDocument) {
     dom.focusListeners.add(this.focusChanged);
     dom.formResetListeners.add(this.formReset);
@@ -1247,6 +1248,7 @@ export class BlitzInput implements BlitzDesktopInput {
   cancel(options: { readonly preserveFocus?: boolean; readonly silent?: boolean } = {}): void {
     if (this.disposed) return;
     this.lastClick = null;
+    this.spaceTarget = null;
     this.scrollbarPointer('cancel', 0, 0);
     const contacts = [...this.contacts];
     this.contacts.clear();
@@ -1326,11 +1328,13 @@ export class BlitzInput implements BlitzDesktopInput {
     return !this.disposed && (this.contacts.size > 0 || this.dom.focused() !== null);
   }
   dispose(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.disposing) return;
+    this.disposing = true;
     try {
       this.cancel();
     } finally {
       this.disposed = true;
+      this.disposing = false;
       this.dom.pointerCapture = null;
       this.dom.focusListeners.delete(this.focusChanged);
       this.dom.formResetListeners.delete(this.formReset);

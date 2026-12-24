@@ -107,14 +107,23 @@ export interface SoftBodyClothDesc {
 export interface SoftBodyTrimeshDesc {
   readonly vertices: Float32Array;
   readonly indices: Uint32Array;
+  /** Structural edges. Omit to keep the edges derived from `indices`. */
+  readonly edges?: Uint32Array;
   readonly bendEdges?: Uint32Array;
   /**
    * Every stretch edge as flattened node pairs, replacing the edges derived from the triangles.
    * The last `softEdgeCount` of them use `softEdgeSoftness` instead of the body's spring.
    */
-  readonly edges?: Uint32Array;
   readonly softEdgeCount?: number;
   readonly softEdgeSoftness?: SoftBodySpringCoefficients;
+  /** `false` makes the surface collider double-sided. */
+  readonly oriented?: boolean;
+  /** Per-particle surface ball radius. Default 0.05. */
+  readonly surfaceRadius?: number;
+  /** Contact skin written onto the surface collider. */
+  readonly contactSkin?: number;
+  /** Extra PGS iterations applied at creation. */
+  readonly additionalIterations?: number;
   readonly naturalFrequency?: number;
   readonly dampingRatio?: number;
   readonly particleMass?: number;

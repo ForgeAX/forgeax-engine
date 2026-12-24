@@ -16,7 +16,7 @@ import {
 
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
-import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
+import { createGpuRendererFixture } from './post-process-gpu-fixture';
 import { rewriteShaderTemplateSources, shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -65,7 +65,7 @@ export async function scene(
     rhiInstrumentation?: RendererOptions['rhiInstrumentation'];
   } = {},
 ) {
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width,
     height,
     shaderManifestUrl: options.shaderManifestUrl ?? sourceManifestUrl,

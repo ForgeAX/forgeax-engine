@@ -33,8 +33,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],
@@ -52,8 +51,7 @@
     "@noble/hashes": "^2.2.0",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
-    "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-navigation": "workspace:*"
+    "@forgeax/engine-geometry": "workspace:*"
   },
   "forgeax": {
     "metrics": {

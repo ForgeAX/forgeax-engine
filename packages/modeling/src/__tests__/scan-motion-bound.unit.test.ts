@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { rig } from '../rig';
 import { sel } from '../selectors';
 
@@ -81,12 +82,14 @@ function fourBar(stopAngle: number) {
   const m = model();
   m.box({ size: [BLADE, 0.006, 0.01], center: [d + BLADE / 2, 0, 0], label: 'blade' });
   const rest = (Math.atan2(rockerPin[1], rockerPin[0] - d) * 180) / Math.PI;
-  m.rotate(sel.createdBy('blade'), 'z', rest, [d, 0, 0]);
+  m.transform(sel.createdBy('blade'), rotateMatrix('z', rest, [d, 0, 0]), { pivot: [d, 0, 0] });
   const thick = 0.02;
   const cx = d + 0.75 * BLADE * Math.cos(stopAngle) - (thick / 2) * Math.sin(stopAngle);
   const cy = 0.75 * BLADE * Math.sin(stopAngle) + (thick / 2) * Math.cos(stopAngle);
   m.box({ size: [0.5 * BLADE, thick, 0.03], center: [cx, cy, 0], label: 'stop' });
-  m.rotate(sel.createdBy('stop'), 'z', (stopAngle * 180) / Math.PI, [cx, cy, 0]);
+  m.transform(sel.createdBy('stop'), rotateMatrix('z', (stopAngle * 180) / Math.PI, [cx, cy, 0]), {
+    pivot: [cx, cy, 0],
+  });
   const r = rig(m, {
     joints: [
       { name: 'ground', parent: null, position: [0, 0, 0] },

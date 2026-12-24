@@ -14,12 +14,16 @@
       "types": "./dist/internal.d.ts",
       "import": "./dist/internal.mjs"
     },
+    "./content": {
+      "types": "./dist/content.d.ts",
+      "import": "./dist/content.mjs"
+    },
     "./package.json": "./package.json",
     "./caustics": {
       "types": "./dist/caustics.d.ts",
       "import": "./dist/caustics.mjs"
     },
-    "./caustics/shaders/*": "./src/caustics/shaders/*",
+    "./caustics/shaders/*": "./dist/caustics/shaders/*",
     "./scene": {
       "types": "./dist/scene.d.ts",
       "import": "./dist/scene.mjs"
@@ -37,8 +41,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "examples/lake",
     "README.md",
     "LICENSE"

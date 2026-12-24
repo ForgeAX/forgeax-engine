@@ -232,7 +232,7 @@ fn role_from_element_data(element_data: &ElementData) -> Option<Role> {
         "iframe" => Some(Role::Iframe),
 
         "input" => {
-            let ty = element_data.attr(local_name!("type")).unwrap_or("text");
+            let ty = element_data.normalized_input_type().unwrap_or("text");
             match ty {
                 "button" | "submit" | "reset" => Some(Role::Button),
                 "checkbox" => Some(Role::CheckBox),

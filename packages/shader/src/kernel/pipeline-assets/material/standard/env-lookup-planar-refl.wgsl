@@ -1,0 +1,68 @@
+
+  let _sky_spec = select(sky_col * sky_i, vec3<f32>(0.0), (u_view.view_flags.x & 256u) != 0u);
+  let _probe_eval = eval_view_light_probes(in.world_pos, n);
+  let _probe_blend = _probe_eval.w;
+  let _probe_irr = _probe_eval.rgb;
+  let _rp_base = eval_scene_reflection_probes(in.world_pos, r_dir, roughness);
+  var _rp_cc = vec4<f32>(0.0);
+  if (clearcoat_factor > 0.0) {
+    _rp_cc = eval_scene_reflection_probes(in.world_pos, cc_r_dir, clearcoat_rough);
+  }
+  let planar_refl = samplePlanarReflection(u_planar_reflection, t_planar_reflection, s_env_cube, in.world_pos, n, v, roughness);
+  var planar_refl_cc = planar_refl;
+  if (clearcoat_factor > 0.0) {
+    planar_refl_cc = samplePlanarReflection(u_planar_reflection, t_planar_reflection, s_env_cube, in.world_pos, clearcoat_n, v, clearcoat_rough);
+  }
+  var env_rad = mix(_sky_spec, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
+  var env_irr = mix(hemi_irr, _probe_irr, _probe_blend);
+  var env_cc = mix(_sky_spec, _rp_cc.rgb * u_mat.normal_extra.z, _rp_cc.a);
+  if (u_view.env_meta.x > 0.0) {
+    let ibl_s = u_view.env_meta.x * u_mat.normal_extra.z;
+    let is_pmrem = u_view.env_meta.z > 0.5;
+    let spec_max_mip = select(u_view.env_meta.y, max(u_view.env_meta.y - 1.0, 0.0), is_pmrem);
+    let r_c = saturate(roughness);
+    let spec_mip = clamp(r_c * (1.7 - 0.7 * r_c) * spec_max_mip, 0.0, spec_max_mip);
+    let _er = select(u_view.env_rotation, vec4<f32>(0.0, 0.0, 0.0, 1.0), __FX_SIMPLE_VIEW__);
+    let _eqi = vec3<f32>(-_er.x, -_er.y, -_er.z);
+    let _rt = 2.0 * cross(_eqi, r_dir);
+    let r_rot = r_dir + _er.w * _rt + cross(_eqi, _rt);
+    let _nt = 2.0 * cross(_eqi, n);
+    let n_rot = n + _er.w * _nt + cross(_eqi, _nt);
+    env_rad = textureSampleLevel(t_env_cube, s_env_cube, r_rot, spec_mip).rgb * ibl_s;
+    if (_rp_base.a > 0.0) {
+      env_rad = mix(env_rad, _rp_base.rgb * u_mat.normal_extra.z, _rp_base.a);
+    }
+    // UE 5.8 ReflectionEnvironmentPixelShader.usf GetSkySHDiffuse: replace fallback hemisphere ambient with SH sky irradiance + light probes (never double-count + hemi_irr).
+    var _env_irr_raw: vec3<f32>;
+    if (u_view.env_sky_sh[6].w > 0.5) {
+      _env_irr_raw = forward_sky_irradiance(n_rot, u_view.env_sky_sh) * ibl_s;
+    } else {
+      _env_irr_raw = textureSampleLevel(t_env_cube, s_env_cube, n_rot, u_view.env_meta.y).rgb * ibl_s;
+    }
+    env_irr = mix(_env_irr_raw, _probe_irr, _probe_blend);
+    if (clearcoat_factor > 0.0) {
+      let cc_c = saturate(clearcoat_rough);
+      let cc_mip = clamp(cc_c * (1.7 - 0.7 * cc_c) * spec_max_mip, 0.0, spec_max_mip);
+      let _cct = 2.0 * cross(_eqi, cc_r_dir);
+      let cc_rot = cc_r_dir + _er.w * _cct + cross(_eqi, _cct);
+      env_cc = textureSampleLevel(t_env_cube, s_env_cube, cc_rot, cc_mip).rgb * ibl_s;
+      if (_rp_cc.a > 0.0) {
+        env_cc = mix(env_cc, _rp_cc.rgb * u_mat.normal_extra.z, _rp_cc.a);
+      }
+    }
+  }
+  if (_lumen_tr_gi.a > 0.0) { env_irr = mix(env_irr, _lumen_tr_gi.rgb, _lumen_tr_gi.a); }
+  if (ssr_hit.a > 0.0) {
+    env_rad = mix(env_rad, ssr_hit.rgb, ssr_hit.a);
+    env_cc = mix(env_cc, ssr_hit.rgb, ssr_hit.a);
+  }
+  env_rad = planar_refl.rgb + env_rad * (1.0 - planar_refl.a);
+  env_cc = planar_refl_cc.rgb + env_cc * (1.0 - planar_refl_cc.a);
+  let _is_tr_lumen = (mat_flags & 1u) != 0u;
+  if (!_is_tr_lumen && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 4u) != 0u) {
+    env_irr = vec3<f32>(0.0);
+  }
+  if (!_is_tr_lumen && !__FX_SIMPLE_VIEW__ && (u_view.subsurface_profile_meta.w & 8u) != 0u) {
+    env_rad = planar_refl.rgb;
+    env_cc = planar_refl_cc.rgb;
+  }

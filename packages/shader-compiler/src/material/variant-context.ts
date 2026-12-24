@@ -37,7 +37,6 @@ export function lowerMaterialVariantContext(
       : {}),
     ATMOSPHERE_AVAILABLE: context.capability === 'storage-buffer-atmosphere',
     WEBGL2_COMPAT: context.backend === 'webgl2',
-    PER_INSTANCE_REGION: context.geometry === 'sprite-instances',
     TERRAIN_GEOMETRY_AVAILABLE: context.geometry === 'terrain',
     SKINNING_DISABLED: context.geometry !== 'skinned',
     POINT_SHADOW_AVAILABLE: false,

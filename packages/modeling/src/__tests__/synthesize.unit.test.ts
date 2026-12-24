@@ -1,13 +1,12 @@
+import { type Selector, sel } from '@forgeax/engine-modeling';
 import {
   type EditMesh,
   jaccard,
   liftedFaceTriangles,
   pickFaces,
-  type Selector,
-  sel,
   synthesizeSelector,
   transferSelection,
-} from '@forgeax/engine-modeling';
+} from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { loadFrozenStates, restored } from './fixtures/frozen-builds';
 

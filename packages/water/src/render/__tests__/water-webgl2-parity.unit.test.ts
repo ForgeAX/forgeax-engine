@@ -1,3 +1,4 @@
+import { bindReceivedAsset } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import {
   type BufferId,
@@ -21,8 +22,16 @@ import {
   WATER_UNDERWATER_WGSL,
 } from '@forgeax/engine-shader';
 import { describe, expect, it, vi } from 'vitest';
-import { cookWaterAsset } from '../../index';
-import { createWaterMeshLayoutReceipt } from '../../internal';
+import { buildWaterBodyGeometry } from '../../body-geometry.js';
+import { cookWaterAsset, WATER_WAVE_LWC_TILE_LENGTH_M } from '../../index';
+import { createWaterMeshLayoutReceipt } from '../../water-mesh.js';
+import {
+  EcsWaterSync,
+  packExclusionObbAffineRows,
+  packWaterSlwUniforms,
+  resolveBodyCookedWaves,
+  type WaterRegistryLike,
+} from '../water-surface-sync';
 import {
   buildWaterMeshInstanceUpload,
   buildWaterSlw4BglShader,
@@ -33,9 +42,10 @@ import {
   WATER_MATERIAL_FRAME_LAYOUT_SCHEMA_VERSION,
   WATER_MESH_INSTANCE_STRIDE_BYTES,
   WATER_SINGLE_LAYER_AUTHORITATIVE_WGSL,
+  WATER_SLW_EXTRA_VEC4_COUNT,
   WATER_SLW_SHADER_AUTHORITY,
-} from '../ecs-water-slw';
-import { EcsWaterSync } from '../ecs-water-sync';
+  WaterKernelMaterialFramePool,
+} from '../wave-material';
 import { createWaterAssetRegistry } from './water-registry.fixture';
 
 function createMockKernelAssets() {
@@ -111,8 +121,13 @@ function createWaterTestWorld() {
       [-10, 10],
     ],
   }).unwrap();
+  const cookedGeo = buildWaterBodyGeometry(cookedBody).unwrap();
+  const visibleMeshGuid = '019a0000-0000-7000-8000-0000000000a3';
   const assets = createWaterAssetRegistry();
-  const bodyHandle = assets.create(cookedBody).unwrap();
+  if (!cookedGeo.visibleMesh) throw new Error('expected cooked lake visibleMesh');
+  const meshHandle = assets.create(cookedGeo.visibleMesh).unwrap();
+  bindReceivedAsset(assets, meshHandle, visibleMeshGuid, 'mesh');
+  const bodyHandle = assets.create({ ...cookedBody, visibleMeshGuid }).unwrap();
   const world = new World({ assets });
   world
     .spawn(
@@ -165,10 +180,16 @@ describe('SLW Authoritative WGSL, Structured WATER_MATERIAL_FRAME_BINDINGS & Web
       '@group(1) @binding(10) var surfaceRawDepthTexture: texture_depth_2d;',
     );
     expect(forwardWgsl).toContain('fn waterRefractedSceneSample(');
-    expect(forwardWgsl).toContain('fn waterMeshTransitionContinuity(');
+    expect(forwardWgsl).not.toContain('waterMeshTransitionContinuity');
+    expect(forwardWgsl).toContain('fn evaluateWaterWavesVertex(');
     expect(forwardWgsl).not.toContain('t_metallic_roughness');
     expect(forwardWgsl).not.toContain('t_occlusion');
     expect(forwardWgsl).not.toContain('t_emissive');
+    expect(forwardWgsl).not.toContain('NormalDetailTex');
+    expect(forwardWgsl).toContain('if (!_slw_visible) {');
+    expect(forwardWgsl).toContain('discard;');
+    expect(forwardWgsl).toContain('fn slwExcludedByVolumes(');
+    expect(WATER_MATERIAL_FRAME_LAYOUT.some((entry) => entry.binding === 16)).toBe(false);
 
     const fragTextures = WATER_MATERIAL_FRAME_LAYOUT.filter(
       (e) =>
@@ -281,6 +302,136 @@ describe('SLW Authoritative WGSL, Structured WATER_MATERIAL_FRAME_BINDINGS & Web
     expect(upserts.length).toBeGreaterThan(0);
     expect(materials[0]).toMatchObject({ queue: 2550, alphaMode: 'blend' });
     expect(materials[0]).not.toHaveProperty('customShaderKey');
+  });
+
+  it('caches CookedGerstnerWaveSet by (waveSetGuid, revision), packs 3D OBB exclusion volumes, and skips static wave/baked writeBuffer on animation frames', () => {
+    // 1. Verify (waveSetGuid, revision) caching avoids per-frame re-cooking until revision changes
+    let currentRevision = 1;
+    let snapshotReads = 0;
+    const waveSetGuid = '019a0000-0000-7000-8000-0000000000w1';
+    const cookedWaveSetAsset = cookWaterAsset({
+      kind: 'water-wave-set',
+      waveSource: {
+        kind: 'predefined',
+        waves: [{ directionXZ: [1, 0], wavelengthM: 12, amplitudeM: 0.25, steepness: 0.2 }],
+      },
+      depthMaskM: 4,
+      maxWaveHeightM: 0.3,
+      timeSource: 'scene-clock',
+    }).unwrap();
+    const mockRegistry: WaterRegistryLike = {
+      findByGuid: (guid) => (guid === waveSetGuid ? (7 as never) : undefined),
+      revision: () => ({ ok: true, value: currentRevision }),
+      snapshot: () => ({
+        ok: true,
+        value: {
+          read: <T>() => {
+            snapshotReads++;
+            return { ok: true, value: cookedWaveSetAsset as unknown as T };
+          },
+          dispose: () => {},
+        },
+      }),
+    };
+    const oceanStub = {
+      kind: 'water-body',
+      type: 'ocean',
+      waveSetGuid,
+      maxWaveHeightM: 0.3,
+    } as never;
+    const firstCook = resolveBodyCookedWaves(mockRegistry, oceanStub);
+    const secondCook = resolveBodyCookedWaves(mockRegistry, oceanStub);
+    expect(secondCook).toBe(firstCook);
+    expect(snapshotReads).toBe(1);
+    currentRevision = 2;
+    const thirdCook = resolveBodyCookedWaves(mockRegistry, oceanStub);
+    expect(snapshotReads).toBe(2);
+    expect(thirdCook.rev).toBe(2);
+
+    // 2. Verify 3D OBB exclusion volume inverse affine packing & SLW uniform layout
+    const uniforms = new Float32Array(WATER_SLW_EXTRA_VEC4_COUNT * 4);
+    const identityMatrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 0, -4, 1];
+    expect(
+      packExclusionObbAffineRows(uniforms, 0, {
+        worldMatrixM: identityMatrix,
+        centerM: [0, 0, 0],
+        halfExtentsM: [5, 2, 4],
+      }),
+    ).toBe(true);
+    // Point (12.5, 1, -2) -> q = ((12.5 - 10)/5, 1/2, (-2 + 4)/4) = (0.5, 0.5, 0.5) <= 1
+    const qx = (uniforms[0] ?? 0) * 12.5 + (uniforms[3] ?? 0);
+    const qy = (uniforms[5] ?? 0) * 1.0 + (uniforms[7] ?? 0);
+    const qz = (uniforms[10] ?? 0) * -2.0 + (uniforms[11] ?? 0);
+    expect(qx).toBeCloseTo(0.5, 5);
+    expect(qy).toBeCloseTo(0.5, 5);
+    expect(qz).toBeCloseTo(0.5, 5);
+
+    packWaterSlwUniforms(uniforms, {
+      elapsedSeconds: 1.0,
+      waterLevelY: 0,
+      fixedWaterDepthM: 4,
+      matAsset: undefined,
+      farBounds: [0, 0, 0, 0],
+      exclusionVolumes: [
+        { worldMatrixM: identityMatrix, centerM: [0, 0, 0], halfExtentsM: [5, 2, 4] },
+      ],
+    });
+    expect(uniforms[17 * 4]).toBeCloseTo(0.2, 5);
+
+    // 3. Verify WaterKernelMaterialFramePool skips waveBuf/bakedDescBuf/bakedSamplesBuf writeBuffer on steady animation frames
+    const bufferLabels = new Map<BufferId, string>();
+    const writesByLabel = new Map<string, number>();
+    let nextBufferId = 1;
+    const poolAssets: KernelAssetApi = {
+      ...createMockKernelAssets().assets,
+      createBuffer: (desc) => {
+        const id = nextBufferId++ as BufferId;
+        bufferLabels.set(id, desc.label ?? `buf-${id}`);
+        return ok(id);
+      },
+      writeBuffer: (id) => {
+        const label = bufferLabels.get(id) ?? 'unknown';
+        writesByLabel.set(label, (writesByLabel.get(label) ?? 0) + 1);
+        return ok(undefined);
+      },
+    };
+    const framePool = new WaterKernelMaterialFramePool();
+    const makeFrameBody = (timeSeconds: number) => ({
+      worldId: 1,
+      worldIdentity: 'ecs-water-world',
+      bodyGuid: 'ecs-water-body-1',
+      waveSetGuid,
+      bodyGeneration: 1,
+      zoneGeneration: 1,
+      waveSet: firstCook.waveSet,
+      timeSeconds,
+      previousTimeSeconds: Math.max(0, timeSeconds - 0.016),
+      baseHeightM: 0,
+      tileOriginWorldXZ: [0, 0] as const,
+      tileLengthM: WATER_WAVE_LWC_TILE_LENGTH_M,
+      supportsWaves: true,
+      usesFlatSurfaceHeight: true,
+      meshEdgeOverlayEnabled: false,
+      heightSource: {
+        kind: 'fixed' as const,
+        fixedHeightM: 0,
+        fixedDepthM: 4,
+        fixedVelocityXZ: [0, 0] as const,
+      },
+    });
+    expect(framePool.uploadFrame(poolAssets, [makeFrameBody(0.2)], [undefined])).toBeDefined();
+    expect(writesByLabel.get('water.frame.gerstner-waves')).toBe(1);
+    expect(writesByLabel.get('water.frame.baked-descriptors')).toBe(1);
+    expect(writesByLabel.get('water.frame.baked-samples')).toBe(1);
+
+    // Advance animation clock across 2 frames without mutating waveSet or baked grids
+    expect(framePool.uploadFrame(poolAssets, [makeFrameBody(0.5)], [undefined])).toBeDefined();
+    expect(framePool.uploadFrame(poolAssets, [makeFrameBody(1.0)], [undefined])).toBeDefined();
+    expect(writesByLabel.get('water.frame.gerstner-waves')).toBe(1);
+    expect(writesByLabel.get('water.frame.baked-descriptors')).toBe(1);
+    expect(writesByLabel.get('water.frame.baked-samples')).toBe(1);
+    expect(writesByLabel.get('water.frame.body-data')).toBe(3);
+    framePool.dispose(poolAssets);
   });
 });
 

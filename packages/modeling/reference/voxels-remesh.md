@@ -4,10 +4,9 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 
 ## Voxels, simplification and remeshing (compute jobs)
 
-Two compute jobs (design 4.1, 13) run on the TypeScript baseline; `compute: 'native'`
-(an external voxel or remesh library, deferred) is `model-capability-unavailable`. Both report backend,
-quality, cache key and metrics in the `info` diagnostic and honour `budget.work` and the
-session signal (`model-work-budget`, `model-cancelled`).
+Inspect the operation's `info` diagnostic for the backend, cache key and
+measurements. `budget.work` limits the job and the session signal can cancel it.
+A requested native backend must be installed by the host.
 
 **`voxel`**: narrow-band signed distance grids and Surface Nets.
 
@@ -88,10 +87,10 @@ session signal (`model-work-budget`, `model-cancelled`).
   valence 3 to 6) and `highValence`. Finding no pair is `model-op-no-effect`. Pitfall: QEM
   fans (one vertex joined to a whole edge run) leave collinear corners that no convex quad
   takes, so simplify with `maxAspect: 4` first, or run `cleanup.tiling`.
-- `m.lowpoly(faces?, { targetFaces, union?, hardAngle?, silhouette?, quads?, slivers?, uv?, tags? })`
+- `buildLowpoly(m, facesOrUndefined, { targetFaces, union?, hardAngle?, silhouette?, quads?, slivers?, uv?, tags? })`
   composes the existing ops into one game-ready shell. The parts (vertex-connected
-  components) are unioned: `union.mode` `'auto'` (default) runs the mesh boolean (BSP CSG on the
-  triangle meshes, not the B-rep boolean) part by part; a part that fails against the partial shell (order-fragile: flush or coplanar
+  components) are unioned: `union.mode` `'auto'` (default) unions the triangle meshes
+  one part at a time. A part that fails against the partial shell (order-fragile: flush or coplanar
   contacts) is deferred and retried against the finished shell, which resolves most of
   them. A part that still fails `model-partial` or a precondition (pure edge contact) is
   `voxel.union`ed with `radius: 0` and sharp features together with only the shell
@@ -107,9 +106,8 @@ session signal (`model-work-budget`, `model-cancelled`).
   component `groupPrefix + k` (the groups `bakeMaps` reads). The selected faces are
   replaced. A part that is open or has non-positive volume (inside-out) is
   `model-precondition` (detail `part`, `volume`, `closed`), never a fallback. One info
-  diagnostic `lowpoly: ...` carries the report: `pass`, `issues` (`Issue<LowpolyIssueCode>`,
-  warn: `not-closed`, `deviation` (Hausdorff above 2 % of the diagonal), `silhouette`
-  (IoU below 0.97), `quad-ratio` (below 0.85), `planarity`, `valence`, `over-budget`),
+  diagnostic `lowpoly: ...` carries the factual report: `issues` (`Issue<LowpolyIssueCode>`,
+  warn only for directly verifiable topology/target facts: `not-closed`, `over-budget`),
   `union` (`none`, `exact`, `mixed`, `voxel`), `fallback`, `exactError`, `clusters`,
   `voxelSize` (voxel union only), `slivers` (see below), `lost` (voxel or mixed union,
   net loss, input minus rebuilt output, so an attribute the output still carries is not
@@ -144,8 +142,8 @@ session signal (`model-work-budget`, `model-cancelled`).
   planes; IoU is reported only with `silhouette` views.
 - **Union once, triangulate once (surfaces that overlap).** A game mesh whose parts overlap
   (a plate over a hub, a hose across a bracket) is one surface: combine it with
-  `m.lowpoly(rigid, { targetFaces: <large>, quads: false })` (the mesh boolean union, no
-  simplification) before `markSharp`, `uv.auto` or any bake, then triangulate and unwrap that
+  `buildLowpoly(m, rigid, { targetFaces: <large>, quads: false })` (the mesh boolean union, no
+  simplification) before `m.attributes(edges, { sharp: true })`, `uv.auto` or any bake, then triangulate and unwrap that
   result once. Parts only `append`ed side by side stay separate closed shells that cross each
   other: the buried faces bake as rays that hit the wrong skin, cast shadows and AO inside the
   surface, and cost triangles and texels. The gate is `m.validate({ shells: { expected: n } })`
@@ -217,7 +215,7 @@ session signal (`model-work-budget`, `model-cancelled`).
   of a clearance-locked pair the same analytic guide (their fields then agree); `'principal'`
   differs between layers. Step 1 builds and reports the field (`direction` in the job
   diagnostic: constrained vertices, roughness) without changing the remesh yet.
-- `preserve` (design 5.6 constraint classes): `boundaries`, `sharp` (marked edges),
+- `preserve` (constraint classes): `boundaries`, `sharp` (marked edges),
   `labels` (label, role or tag borders), `uvSeams` (marked seams and corner-value
   breaks), `materials`; each `true` (default: the curve stays, its vertices slide along
   it, its ends stay), `'pin'` (frozen) or `false`.
@@ -235,10 +233,10 @@ session signal (`model-work-budget`, `model-cancelled`).
   low `targetFaces` is met by coarsening what is left, the sharp rims: on a 48 x 16
   cylinder at 12% the seams cost a 2.8% (with a tagged window 8%) Hausdorff deviation
   against none with `uvSeams: false`. Chart the simplified surface instead.
-- Runtime LOD stays with Import's meshoptimizer (design 4.1): `simplify` is an authoring
+- Runtime LOD stays with Import's meshoptimizer: `simplify` is an authoring
   operation on the editable mesh, not the LOD chain.
 
-**Mesh jobs in a Pack** (design 10.4): a session whose voxel, remesh or simplify work
+**Mesh jobs in a Pack**: a session whose voxel, remesh or simplify work
 would crowd the 15 s Pack build moves into a `MeshJob` (`{ name, build(params) -> Model,
 export? }`, ordinary code reused by static import). The Pack returns
 `meshJobSources(job, { key, params })`: `mesh/<key>` as a `modeling-mesh-job` cook source
@@ -286,3 +284,20 @@ external memory), kept as `peak:<job>@<identity>` in the cooker's store, else
 `defaultPeakGb` (3); records only schedule and never reach outputs. `maxHeapMb` caps the
 V8 heap of a Worker only: external memory (the kernel's typed arrays) is uncapped and can
 still exhaust the build process.
+
+## Pair triangles into quads
+
+Use `quadRemesh` from `@forgeax/engine/modeling/quad` on a triangulated
+snapshot. Pass face IDs from that same snapshot. Sharp edges can prevent pairing,
+so inspect the resulting faces and `report.quality` before importing the result.
+
+```ts
+const input = part.readSnapshot();
+const result = quadRemesh(input, input.faces(), { sharpDegrees: 45 });
+if (!result.ok) throw result.error;
+const { mesh, report } = result.value;
+```
+
+The [machined parts test](../src/quad/__tests__/quad-parts.unit.test.ts) exercises
+a flanged tee with eight bolt holes. Fewer faces alone would miss a capped hole.
+The test also checks for open edges and verifies the Euler characteristic after pairing.

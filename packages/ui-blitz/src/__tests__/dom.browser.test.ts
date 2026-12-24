@@ -1933,7 +1933,7 @@ it('keeps the original startup noscript fallback absent after the host script ru
         0,
       );
       await commands.writeFile(
-        `${evidence}/startup-logo.native.png`,
+        `${evidence}/startup-progress.native.png`,
         required(preview.toDataURL().split(',')[1]),
         'base64',
       );

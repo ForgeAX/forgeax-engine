@@ -111,27 +111,20 @@ impl NumericConstraints {
 
 impl ElementData {
     pub fn range_constraints(&self) -> Option<NumericConstraints> {
-        self.attr(local_name!("type"))
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("range"))
+        (self.normalized_input_type() == Some("range"))
             .then(|| self.numeric_constraints())
             .flatten()
     }
 
     pub fn numeric_constraints(&self) -> Option<NumericConstraints> {
-        if self.name.local != local_name!("input")
-            || !self.attr(local_name!("type")).is_some_and(|kind| {
-                kind.eq_ignore_ascii_case("range") || kind.eq_ignore_ascii_case("number")
-            })
-        {
+        if !matches!(self.normalized_input_type(), Some("range" | "number")) {
             return None;
         }
         let min_text = self.attr(local_name!("min")).unwrap_or("");
         let max_text = self.attr(local_name!("max")).unwrap_or("");
         let value_text = self.attr(local_name!("value")).unwrap_or("");
         let step_text = self.attr(local_name!("step")).unwrap_or("");
-        let range = self
-            .attr(local_name!("type"))
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("range"));
+        let range = self.normalized_input_type() == Some("range");
         let min = number(min_text).unwrap_or(if range { 0.0 } else { f64::NEG_INFINITY });
         let max = number(max_text).unwrap_or(if range { 100.0 } else { f64::INFINITY });
         Some(NumericConstraints {
@@ -305,7 +298,7 @@ impl Node {
     /// Disabled/read-only controls have no interactive decoration.
     pub fn number_stepper_rect(&self) -> Option<kurbo::Rect> {
         let element = self.element_data()?;
-        if !element.attr(local_name!("type")).is_some_and(|kind| kind.eq_ignore_ascii_case("number"))
+        if element.normalized_input_type() != Some("number")
             || element.attr(local_name!("readonly")).is_some()
             || element.element_state.contains(style_dom::ElementState::DISABLED)
             || matches!(

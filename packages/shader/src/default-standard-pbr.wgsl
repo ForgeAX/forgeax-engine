@@ -43,14 +43,7 @@ enable primitive_index;
 
 #import forgeax_material::slot::surface::{evaluate_surface, evaluate_standard_surface}
 #import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, SurfaceLighting, SurfaceVertexInput, SurfaceVertex, surfaceGeometryNormal}
-#import forgeax_view::common::{viewAlphaHashSample, viewDirectionToCamera, lightingChannelsMatch, applyLodCoverage, meshMotionValid, meshGBufferObjectFlags, View, Mesh, InstanceData, view, shadowMap, shadowSampler, transformNormal, transformDeterminantSign, sanitizeHdr}
-#if WATER_WAVES_AVAILABLE == true
-#import forgeax_material::water_waves::{waterMaterialDrawData, waterMeshCoverageContains, waterDynamicBoundsContains, waterMeshWireColor, waterMeshTileVertex, waterMeshSourceBodyIndex, waterMeshInstanceTransformIndex}
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-#import forgeax_material::slot::deformation::{deform_water_vertex}
-#import forgeax_material::water_deformation_input::{waterDeformationInput, waterVertexFlowXZ, waterVertexFlowMPerSec, waterMeshFarContinuity}
-#endif
-#endif
+#import forgeax_view::common::{viewAlphaHashSample, viewDirectionToCamera, viewPreviousFrameTime, lightingChannelsMatch, applyLodCoverage, meshMotionValid, meshGBufferObjectFlags, View, Mesh, InstanceData, view, shadowMap, shadowSampler, transformNormal, transformDeterminantSign, sanitizeHdr}
 #pragma material_slot deformation
 #ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
 #import forgeax_view::common::{sceneIndexCurrentWorld, sceneIndexDraw, sceneIndexMorphPosition, sceneIndexMorphNormal, sceneIndexMorphTangent, SCENE_INDEX_LOCAL_IDENTITY}
@@ -119,8 +112,6 @@ enable primitive_index;
 #pragma variant_axis LEAN_LIGHTING
 #pragma variant_axis LOD_DITHER
 #pragma variant_axis CLIPPING_PLANES
-#pragma variant_axis WATER_WAVES_AVAILABLE
-#pragma variant_axis WATER_INFO_RGBA16
 #pragma variant_axis STANDARD_LEAN_INPUTS
 
 
@@ -363,16 +354,8 @@ struct VsOut {
   // fragment stage (UE BasePassVertexCommon.ush:23-31 carries no clip/NDC
   // interpolant; Common.ush:1530-1542 SvPositionToScreenPosition).
 #ifndef STANDARD_OBJECT_POSITION_UNUSED
-#if WATER_WAVES_AVAILABLE == true
-  // Water keeps its mask in normal.w and packs fog into the object-position lane.
-  @location(7) positionOS : vec4<f32>,
-#else
   @location(7) positionOS : vec3<f32>,
-#endif
 #else
-#if WATER_WAVES_AVAILABLE == true
-  @location(7) vertexFog : f32,
-#endif
 #endif
   // Keep mesh and instance storage vertex-only: the flat object basis
   // serves transmission, triplanar object projection and object-space
@@ -392,13 +375,6 @@ struct VsOut {
 #endif
   // Preserve the integer surface row and the encoded temporal reactive lane
   // in one flat slot. Both are constant across each submitted triangle.
-#if WATER_WAVES_AVAILABLE == true
-  @location(9) @interpolate(flat) surfaceData : vec4<u32>,
-#ifndef DIRECTIONAL_SHADOW_SIMPLE
-  @location(10) clipDelta : vec4<f32>,
-#endif
-  @location(11) waterCoverageAndGridXZ : vec4<f32>,
-#else
 #ifdef DIRECTIONAL_SHADOW_SIMPLE
   // The simple receiver is a forward-only row (fs_gbuffer is not compiled
   // into it), so the GBuffer velocity and visible-surface lanes drop and only
@@ -419,7 +395,6 @@ struct VsOut {
 #endif
   @location(10) clipDelta : vec4<f32>,
 #endif
-#endif
 #ifndef STANDARD_UV_INPUT_UNUSED
 #ifndef STANDARD_SINGLE_UV_SET
   @location(12) uvPair3 : vec4<f32>,
@@ -438,15 +413,9 @@ struct VsOut {
   // Only the lanes the variant reads ride the flat slot: the material row
   // always and the LOD fade under LOD_DITHER, as UE interpolates per-primitive
   // facts only when a permutation consumes them (LocalVertexFactoryCommon.ush:42-43).
-#if WATER_WAVES_AVAILABLE == true
-  @location(15) @interpolate(flat) materialAddress : vec2<u32>,
-#else
   @location(15) @interpolate(flat) materialAddress : u32,
-#endif
 #if LOD_DITHER == true
-#if WATER_WAVES_AVAILABLE == false
   @location(11) @interpolate(flat) lodFade : f32,
-#endif
 #endif
 #endif
 };
@@ -494,26 +463,32 @@ fn standardVertexPosition(in : VsIn) -> vec3<f32> {
 #endif
 }
 
+#ifdef SURFACE_VERTEX_AVAILABLE
+fn standardSurfaceVertexInput(authored : VsIn, frameTime : f32) -> SurfaceVertexInput {
+  var input : SurfaceVertexInput;
+  input.positionOS = authored.pos;
+  input.normalOS = authored.normal;
+  input.frameTime = frameTime;
+#ifndef STANDARD_UV_INPUT_UNUSED
+  input.uv0 = authored.uv;
+#ifndef STANDARD_SINGLE_UV_SET
+  input.uv1 = authored.uv1;
+  input.uv2 = authored.uv2;
+  input.uv3 = authored.uv3;
+  input.uv4 = authored.uv4;
+  input.uv5 = authored.uv5;
+  input.uv6 = authored.uv6;
+  input.uv7 = authored.uv7;
+#endif
+#endif
+  return input;
+}
+#endif
+
 fn standardSurfaceVertex(authored : VsIn) -> VsIn {
 #ifdef SURFACE_VERTEX_AVAILABLE
   var in = authored;
-  var input : SurfaceVertexInput;
-  input.positionOS = in.pos;
-  input.normalOS = in.normal;
-  input.frameTime = view.fogHeightOpacity.w;
-#ifndef STANDARD_UV_INPUT_UNUSED
-  input.uv0 = in.uv;
-#ifndef STANDARD_SINGLE_UV_SET
-  input.uv1 = in.uv1;
-  input.uv2 = in.uv2;
-  input.uv3 = in.uv3;
-  input.uv4 = in.uv4;
-  input.uv5 = in.uv5;
-  input.uv6 = in.uv6;
-  input.uv7 = in.uv7;
-#endif
-#endif
-  let moved = deform_vertex(input);
+  let moved = deform_vertex(standardSurfaceVertexInput(authored, view.fogHeightOpacity.w));
   in.pos = moved.positionOS;
   in.normal = moved.normalOS;
 #ifndef STANDARD_UV_INPUT_UNUSED
@@ -534,27 +509,49 @@ fn standardSurfaceVertex(authored : VsIn) -> VsIn {
 #endif
 }
 
-fn standardSetLightingChannels(out : ptr<function, VsOut>, channels : u32) {
-#if WATER_WAVES_AVAILABLE == true
-  (*out).surfaceData.z = channels;
+fn standardSurfaceVertexPreviousPosition(authored : VsIn, currentIn : VsIn, currentLocalPosition : vec3<f32>) -> vec3<f32> {
+#ifdef SURFACE_VERTEX_PREVIOUS_AVAILABLE
+  var prevIn = currentIn;
+  prevIn.pos = deform_vertex_previous(standardSurfaceVertexInput(authored, viewPreviousFrameTime(view)));
+  return standardVertexPosition(prevIn);
 #else
+#ifdef SURFACE_VERTEX_TIME_MOTION_AVAILABLE
+  var prevIn = authored;
+  let prevMoved = deform_vertex(standardSurfaceVertexInput(authored, viewPreviousFrameTime(view)));
+  prevIn.pos = prevMoved.positionOS;
+  prevIn.normal = prevMoved.normalOS;
+#ifndef STANDARD_UV_INPUT_UNUSED
+  prevIn.uv = prevMoved.uv0;
+#ifndef STANDARD_SINGLE_UV_SET
+  prevIn.uv1 = prevMoved.uv1;
+  prevIn.uv2 = prevMoved.uv2;
+  prevIn.uv3 = prevMoved.uv3;
+  prevIn.uv4 = prevMoved.uv4;
+  prevIn.uv5 = prevMoved.uv5;
+  prevIn.uv6 = prevMoved.uv6;
+  prevIn.uv7 = prevMoved.uv7;
+#endif
+#endif
+  return standardVertexPosition(prevIn);
+#else
+  return currentLocalPosition;
+#endif
+#endif
+}
+
+fn standardSetLightingChannels(out : ptr<function, VsOut>, channels : u32) {
 #ifdef DIRECTIONAL_SHADOW_SIMPLE
   (*out).lightingChannels = channels;
 #else
   (*out).surfaceData.y = channels;
 #endif
-#endif
 }
 
 fn standardLightingChannels(in : VsOut) -> u32 {
-#if WATER_WAVES_AVAILABLE == true
-  return in.surfaceData.z;
-#else
 #ifdef DIRECTIONAL_SHADOW_SIMPLE
   return in.lightingChannels;
 #else
   return in.surfaceData.y;
-#endif
 #endif
 }
 
@@ -581,8 +578,9 @@ fn vs_main_impl(authored : VsIn, paletteBase : u32, materialAddress : u32, tempo
   let skinNormal3x3 = mat3x3<f32>(skinMatrix[0].xyz, skinMatrix[1].xyz, skinMatrix[2].xyz);
   var out : VsOut;
   out.clip = view.worldViewProj * skinnedLocal;
+  let previousLocalPosition = standardSurfaceVertexPreviousPosition(authored, in, localPosition);
   let previousSkin = skinTaskBlend(descriptor, in.skinIndex, in.skinWeight, true);
-  let previousWorld = skinTaskPosition(descriptor, previousSkin, localPosition,
+  let previousWorld = skinTaskPosition(descriptor, previousSkin, previousLocalPosition,
     select(translation, previousTranslation, skinTaskHistoryValid(descriptor)));
   let currentClip = view.temporalCurrentViewProj * skinnedLocal;
   let previousClip = view.temporalPreviousViewProj * previousWorld;
@@ -634,44 +632,15 @@ fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorl
   material = selectedMaterial(materialAddress.x);
 #endif
 #endif
-  var localPosition = standardVertexPosition(in);
-  var waterMeshInstanceIndex = 0u;
-#if WATER_WAVES_AVAILABLE == true
-  let waterMeshVertex = waterMeshTileVertex(localPosition, meshInstanceIndex);
-  localPosition = waterMeshVertex.position;
-  var waterCoverageXZ = waterMeshVertex.coverageXZ;
-  waterMeshInstanceIndex = meshInstanceIndex;
-#endif
+  let localPosition = standardVertexPosition(in);
 
   // Combine entity world with the per-instance local transform. Scene-index
   // draws pass the composed GPU Scene world and an identity local.
   var world = standardWorldPosition(localToWorld, localPosition);
   var out : VsOut;
-  var previousWorld = previousLocalToWorld * vec4<f32>(localPosition, 1.0);
-#if WATER_WAVES_AVAILABLE == true
-  var waterWaveNormal = normalize(transformNormal(localToWorld, in.normal));
-  var waterMask = 1.0;
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-  var waterVertexColor = vec4<f32>(1.0);
-#ifdef VERTEX_COLOR_AVAILABLE
-  waterVertexColor = in.color;
-#endif
-  let waterVertexFlow = waterVertexFlowMPerSec(waterVertexFlowXZ(waterVertexColor, localToWorld));
-  let deformationInput = waterDeformationInput(waterMeshVertex.bodyIndex, waterMeshVertex.waveBodyIndex, world.xyz, previousWorld.xyz,
-    normalize(transformNormal(localToWorld, in.normal)), view.cameraPos, waterMeshVertex.waveRelativeXZ, select(0u, 1u, waterMeshVertex.far), waterVertexFlow);
-  let deformation = waterMeshFarContinuity(deformationInput, deform_water_vertex(deformationInput), meshInstanceIndex);
-  world = vec4<f32>(deformation.currentPositionM, 1.0);
-  previousWorld = vec4<f32>(deformation.previousPositionM, 1.0);
-  waterWaveNormal = deformation.currentNormalYUp;
-  waterMask = deformation.waterMask;
-#endif
-#endif
-#if WATER_WAVES_AVAILABLE == true
-#ifdef STANDARD_OBJECT_POSITION_UNUSED
-  out.vertexFog = vertex_height_fog(view, world.xyz);
-#endif
-  out.waterCoverageAndGridXZ = vec4<f32>(waterCoverageXZ, waterMeshVertex.gridXZ);
-  out.surfaceData = vec4<u32>(0u, 0u, 0xffffffffu, waterMeshInstanceIndex);
+#ifndef DIRECTIONAL_SHADOW_SIMPLE
+  let previousLocalPosition = standardSurfaceVertexPreviousPosition(authored, in, localPosition);
+  var previousWorld = previousLocalToWorld * vec4<f32>(previousLocalPosition, 1.0);
 #endif
   let detSign = transformDeterminantSign(localToWorld);
   let mirroredBit = select(0u, 0x80000000u, detSign < 0.0);
@@ -689,9 +658,6 @@ fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorl
   let reactiveLane = packSceneTemporalV1WithValidity(currentClip,
     previousClip, view.temporalProjection, reactive, meshMotionValid(temporal.y)).w;
   let reactiveWord = bitcast<u32>(reactiveLane) | mirroredBit;
-#if WATER_WAVES_AVAILABLE == true
-  out.surfaceData.y = reactiveWord;
-#else
 #ifdef SKINNING_ENABLED
   out.surfaceData = vec2<u32>(reactiveWord, 0xffffffffu);
 #else
@@ -702,28 +668,15 @@ fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorl
 #endif
 #endif
 #endif
-#endif
   out.clip = standardRasterClip(world);
 #ifndef STANDARD_OBJECT_POSITION_UNUSED
-#if WATER_WAVES_AVAILABLE == true
-  out.positionOS = vec4<f32>(localPosition, vertex_height_fog(view, world.xyz));
-#else
   out.positionOS = localPosition;
-#endif
 #endif
   #if TERRAIN_GEOMETRY_AVAILABLE == true
   let terrainN = terrainNormal(in.pos, terrainHeightTexture, material.terrainSection, material.terrainLod, material.terrainNeighbors);
-#if WATER_WAVES_AVAILABLE == true
-  out.worldNormal = vec4<f32>(transformNormal(localToWorld, terrainN), waterMask);
-#else
   out.worldNormal = vec4<f32>(transformNormal(localToWorld, terrainN), vertex_height_fog(view, world.xyz));
-#endif
-#else
-#if WATER_WAVES_AVAILABLE == true
-  out.worldNormal = vec4<f32>(normalize(waterWaveNormal), waterMask);
 #else
   out.worldNormal = vec4<f32>(transformNormal(localToWorld, in.normal), vertex_height_fog(view, world.xyz));
-#endif
 #endif
   // Tangent transformed by the combined entity*instance chain as a direction
   // (w=0); .w handedness multiplied by detSign preserves mirrored bitangents.
@@ -778,15 +731,9 @@ fn vs_main_impl(authored : VsIn, localToWorld : mat4x4<f32>, previousLocalToWorl
   out.objectBasis2 = localToWorld[2].z;
 #endif
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
-#if WATER_WAVES_AVAILABLE == true
-  out.materialAddress = materialAddress;
-#else
   out.materialAddress = materialAddress.x;
-#endif
 #if LOD_DITHER == true
-#if WATER_WAVES_AVAILABLE == false
   out.lodFade = bitcast<f32>(materialAddress.y);
-#endif
 #endif
 #endif
   return out;
@@ -818,9 +765,6 @@ fn standardFragmentNdc(in : VsOut) -> vec3<f32> {
 // the same jittered worldViewProj the vertex stage writes. Each fragment
 // entry sets it once; a clipping cap moves it onto the cut plane.
 var<private> standardPositionWS : vec3<f32>;
-#if WATER_WAVES_AVAILABLE == true
-var<private> standardWaterCovered : bool = true;
-#endif
 
 fn standardFragmentPosition(in : VsOut) -> vec3<f32> {
   let world = view.inverseViewProj * vec4<f32>(standardFragmentNdc(in), 1.0);
@@ -867,11 +811,7 @@ fn sceneIndexVertex(source : VsIn, idx : u32, vertex : u32) -> VsOut {
   );
 #ifndef SKINNING_ENABLED
 #ifdef VISIBLE_SURFACE_AVAILABLE
-#if WATER_WAVES_AVAILABLE == true
-  out.surfaceData.x = visibleSurfaceRows[visible.z];
-#else
   out.surfaceData.z = visibleSurfaceRows[visible.z];
-#endif
 #endif
 #endif
   standardSetLightingChannels(&out, draw.lightingChannels);
@@ -886,11 +826,7 @@ fn sceneIndexVertex(source : VsIn, idx : u32, vertex : u32) -> VsOut {
 // reception away only for a proven shadow-free View.
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 fn standardMaterialRow(in : VsOut) -> u32 {
-#if WATER_WAVES_AVAILABLE == true
-  return in.materialAddress.x;
-#else
   return in.materialAddress;
-#endif
 }
 #endif
 
@@ -934,7 +870,6 @@ fn standardLocalInstanceIndex(idx : u32) -> u32 {
 
 #ifdef STANDARD_POSITION_ONLY_AVAILABLE
 #if TERRAIN_GEOMETRY_AVAILABLE == false
-#if WATER_WAVES_AVAILABLE == false
 struct StandardPositionOnlyOutput {
   @builtin(position) @invariant clip : vec4<f32>,
 };
@@ -962,7 +897,6 @@ fn vs_position_only(
 }
 #endif
 #endif
-#endif
 
 fn vs_main_impl_entry(in : VsIn, idx : u32, vertex : u32) -> VsOut {
 #ifdef GPU_DRIVEN_SCENE_INDEX_AVAILABLE
@@ -984,10 +918,7 @@ fn vs_main_impl_entry(in : VsIn, idx : u32, vertex : u32) -> VsOut {
   return out;
 #else
   // The Mesh window selects the entity. Slot 3 supplies its local instances.
-  var localInstance = standardLocalInstanceIndex(idx);
-#if WATER_WAVES_AVAILABLE == true
-  localInstance = waterMeshInstanceTransformIndex(localInstance);
-#endif
+  let localInstance = standardLocalInstanceIndex(idx);
   let localToWorld = meshes[0u].worldFromLocal * instances[localInstance].localFromInstance;
 #if STORAGE_BUFFER_AVAILABLE == true
   let previousLocalToWorld = meshes[0u].previousWorldFromLocal * instances[localInstance].previousLocalFromInstance;
@@ -1009,11 +940,7 @@ fn vs_main_impl_entry(in : VsIn, idx : u32, vertex : u32) -> VsOut {
 #ifdef VISIBLE_SURFACE_AVAILABLE
 #if STORAGE_BUFFER_AVAILABLE == true
   let address = meshes[0u].surface;
-#if WATER_WAVES_AVAILABLE == true
-  out.surfaceData.x = select(0u, address.x + idx, address.x != 0u);
-#else
   out.surfaceData.z = select(0u, address.x + idx, address.x != 0u);
-#endif
 #endif
 #endif
   return out;
@@ -1172,18 +1099,10 @@ fn standardParallaxInput(in : VsOut) -> VsOut {
 fn standardSurfaceInput(in : VsOut, frontFacing : bool, geometricNormal : vec3<f32>) -> SurfaceInput {
   // Hashed coverage of this display View follows its temporal sample.
   alphaHashTemporalSample = viewAlphaHashSample(in.clip);
-#if WATER_WAVES_AVAILABLE == true
-  standardWaterCovered = !(in.worldNormal.w <= 0.0) && waterMeshCoverageContains(in.surfaceData.w, in.waterCoverageAndGridXZ.xy)
-    && waterDynamicBoundsContains(waterMeshSourceBodyIndex(in.surfaceData.w), standardPositionWS);
-#endif
   let triangleNormal = standardDisplacementTriangleNormal(standardPositionWS, in.worldNormal.xyz);
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #if LOD_DITHER == true
-#if WATER_WAVES_AVAILABLE == true
-    applyLodCoverage(in.clip.xy, bitcast<f32>(in.materialAddress.y));
-#else
     applyLodCoverage(in.clip.xy, in.lodFade);
-#endif
 #endif
 #endif
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
@@ -1221,11 +1140,7 @@ fn standardSurfaceInput(in : VsOut, frontFacing : bool, geometricNormal : vec3<f
 #ifdef STANDARD_OBJECT_POSITION_UNUSED
   let positionOS = vec3<f32>(0.0);
 #else
-#if WATER_WAVES_AVAILABLE == true
-  let positionOS = in.positionOS.xyz;
-#else
   let positionOS = in.positionOS;
-#endif
 #endif
   let vertexNormal = standardDisplacementSurfaceNormal(in.worldNormal.xyz, triangleNormal);
   return SurfaceInput(
@@ -1236,9 +1151,6 @@ fn standardSurfaceInput(in : VsOut, frontFacing : bool, geometricNormal : vec3<f
 }
 
 fn evaluateStandardSurface(in : VsOut, frontFacing : bool, geometricNormal : vec3<f32>) -> SurfaceData {
-#if WATER_WAVES_AVAILABLE == true
-  let waterTileEdge = waterMeshWireColor(in.surfaceData.w, in.waterCoverageAndGridXZ.zw);
-#endif
   let input = standardSurfaceInput(in, frontFacing, geometricNormal);
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #if TRANSMISSION_AVAILABLE == false
@@ -1248,10 +1160,6 @@ fn evaluateStandardSurface(in : VsOut, frontFacing : bool, geometricNormal : vec
 #endif
 #else
   var surface = evaluate_surface(input);
-#endif
-#if WATER_WAVES_AVAILABLE == true
-  surface.baseColor = mix(surface.baseColor, waterTileEdge.rgb, waterTileEdge.a);
-  surface.emissive += waterTileEdge.rgb * waterTileEdge.a * 0.5;
 #endif
   return surface;
 }
@@ -1350,11 +1258,7 @@ fn standardIsMirroredMesh(in : VsOut) -> bool {
   return dot(m[0], cross(m[1], m[2])) < 0.0;
 #else
 #ifndef DIRECTIONAL_SHADOW_SIMPLE
-#if WATER_WAVES_AVAILABLE == true
-  return (in.surfaceData.y & 0x80000000u) != 0u;
-#else
   return (in.surfaceData.x & 0x80000000u) != 0u;
-#endif
 #else
   return false;
 #endif
@@ -1366,15 +1270,7 @@ fn standardEffectiveFrontFacing(in : VsOut, frontFacing : bool) -> bool {
 }
 
 fn standardVertexFog(in : VsOut) -> f32 {
-#if WATER_WAVES_AVAILABLE == true
-#ifdef STANDARD_OBJECT_POSITION_UNUSED
-  return in.vertexFog;
-#else
-  return in.positionOS.w;
-#endif
-#else
   return in.worldNormal.w;
-#endif
 }
 
 fn standardForwardFogged(in : VsOut, lit : StandardForwardLit) -> StandardPbrOutput {
@@ -1397,8 +1293,10 @@ fn standardForwardFogged(in : VsOut, lit : StandardForwardLit) -> StandardPbrOut
 
 // The lighting-owned fallback alpha carries this same material admission to
 // the trace. Unsupported lobes neither receive nor contribute screen radiance.
+var<private> standardPlanarCoverage : f32 = 0.0;
+
 fn standardSsrCoverage() -> f32 {
-  var coverage = 1.0;
+  var coverage = 1.0 - standardPlanarCoverage;
 #ifdef CLEARCOAT_AVAILABLE
   coverage = 0.0;
 #endif
@@ -1596,8 +1494,8 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #ifdef MATERIAL_FRAGMENT_OUTPUT_AVAILABLE
   lit.fragmentOutput = material.fragmentOutput;
 #endif
-  let coating = clamp(material.coatingOpacity, 0.0, 1.0);
-  lit.alpha = clamp(material.surfaceCoverage * surface.thinSheet.a * surface.opacity, 0.0, 1.0);
+  let coating = saturate(material.coatingOpacity);
+  lit.alpha = saturate(material.surfaceCoverage * surface.thinSheet.a * surface.opacity);
   lit.color = thinSheetTransmission(material.transmittanceColor * surface.thinSheet.rgb, coating, dot(n, viewDirectionToCamera(standardPositionWS)), max(finiteScalar(material.ior, 1.5), 1.0));
   return lit;
 #else
@@ -1607,7 +1505,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   let useDirectDfgLut = prepared.useDirectDfgLut;
   let alpha = materialOutputAlpha(surface.opacity, standardAlphaMode());
   let albedo = surface.baseColor;
-  let metallic = clamp(finiteScalar(surface.metallic, 0.0), 0.0, 1.0);
+  let metallic = saturate(finiteScalar(surface.metallic, 0.0));
   let iblRoughness = specularAntiAliasedRoughness(
     clamp(finiteScalar(surface.roughness, 0.5), 0.04, 1.0), normalSpread);
   let a = iblRoughness * iblRoughness;
@@ -1712,29 +1610,36 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #endif
   );
 #endif
+  let iblSpecular = environment.specular;
+  standardPlanarCoverage = 0.0;
 #ifdef PLANAR_REFLECTION_AVAILABLE
   let planar = samplePlanarReflection(standardPlanarReflection, standardPlanarReflectionTexture,
     viewLinearSampler, standardPositionWS, n, v, iblRoughness);
+  standardPlanarCoverage = planar.a;
   environment.specular = planar.rgb * environment.response.rgb + environment.specular * (1.0 - planar.a);
 #endif
   let ao = surface.occlusion;
   let specularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao * screenAo, iblRoughness);
   let materialSpecularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao, iblRoughness);
-  var ambient = environment.diffuse * ao * screenAo + environment.specular * specularAo;
+  let envDiffuse = environment.diffuse * ao * screenAo;
+  let envSpecular = environment.specular * specularAo;
+  var ambient = envDiffuse + envSpecular;
 #ifdef SHEEN_AVAILABLE
   let sheen = evaluateStandardSheen(physicalUvs, finiteScalar(material.sheenRoughness, 0.0));
-  ambient = evaluateSheenLayer(ambient, sheen, dot(n, v), (irradiance.front + viewSkylight.ambientIrradiance.xyz * 0.318309886) * ao * screenAo);
+  ambient = evaluateSheenLayer(envDiffuse, envSpecular, sheen, dot(n, v), (irradiance.front + viewSkylight.ambientIrradiance.xyz * 0.318309886) * ao * screenAo);
 #endif
   var reflectionFallback = environment.specular * specularAo;
 #ifdef REFLECTION_FALLBACK_AVAILABLE
   var reflectionResponse = environment.response.rgb * materialSpecularAo;
 #endif
 #ifdef FORWARD_INLINE_SSR
-  if (standardSsrCoverage() > 0.0 && standardAlphaMode() < 2.0) {
+  // UE 5.9 ForwardLightingCommon.ush: planar reflections win over SSR and IBL.
+  let ssrScale = standardSsrCoverage();
+  if (ssrScale > 0.0 && standardAlphaMode() < 2.0) {
     let reflection = forwardSsrOpaque(forwardHiZ, forwardSsrColor, view, standardPositionWS,
       n, v, iblRoughness);
     let response = environment.response.rgb * materialSpecularAo;
-    ambient += reflection.rgb * response - reflection.a * reflectionFallback;
+    ambient += ssrScale * (reflection.rgb * response - reflection.a * iblSpecular * specularAo);
   }
 #endif
   var color = ambient;
@@ -1852,7 +1757,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   color += directRadiance;
 #endif
 #ifdef THIN_TRANSLUCENT
-  let coating = clamp(material.coatingOpacity, 0.0, 1.0);
+  let coating = saturate(material.coatingOpacity);
   let indirectSheetDiffuse = environment.diffuse * ao * screenAo;
   let sheetDiffuse = directLighting.diffuse + indirectSheetDiffuse;
   color = thinSheetRadiance(directLighting.radiance + ambient - sheetDiffuse, sheetDiffuse + surface.emissive, coating);
@@ -1876,7 +1781,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   lit.fragmentOutput = material.fragmentOutput;
 #endif
 #ifdef THIN_TRANSLUCENT
-  lit.alpha = clamp(material.surfaceCoverage * surface.thinSheet.a * surface.opacity, 0.0, 1.0);
+  lit.alpha = saturate(material.surfaceCoverage * surface.thinSheet.a * surface.opacity);
   lit.color = color;
 #else
   lit.color = materialOutputColor(color, alpha, standardAlphaMode());
@@ -1914,11 +1819,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> StandardPbr
 #endif
 #endif
   let lit = standardForwardRawLitSurface(capped, facing, false, prepared);
-  let waterEntryOutput = standardForwardFogged(in, lit);
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
-  return waterEntryOutput;
+  return standardForwardFogged(in, lit);
 }
 
 // The base View is fog-free on the screen-fog route. An admitted Forward
@@ -1962,11 +1863,7 @@ fn fs_opaque(in : VsOut, @builtin(front_facing) frontFacing : bool) -> StandardP
 #endif
   let lit = standardForwardRawLitSurface(capped, facing, false, prepared);
 #ifdef TRANSMISSION_AVAILABLE
-  let waterEntryOutput = standardForwardFogged(in, lit);
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
-  return waterEntryOutput;
+  return standardForwardFogged(in, lit);
 #else
   return standardForwardOutput(lit, opaque_vertex_fog(view, standardVertexFog(in), lit.color, lit.alpha));
 #endif
@@ -1993,11 +1890,7 @@ fn fs_forward_screen(in : VsOut, @builtin(front_facing) frontFacing : bool) -> S
 #endif
   let lit = standardForwardRawLitSurface(capped, facing, true, prepared);
 #ifdef TRANSMISSION_AVAILABLE
-  let waterEntryOutput = standardForwardFogged(in, lit);
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
-  return waterEntryOutput;
+  return standardForwardFogged(in, lit);
 #else
   return standardForwardOutput(lit, opaque_vertex_fog(view, standardVertexFog(in), lit.color, lit.alpha));
 #endif
@@ -2072,9 +1965,6 @@ fn fs_oit(in : VsOut, @builtin(front_facing) frontFacing : bool) -> OitOutput {
 #endif
   let lit = standardForwardRawLitSurface(capped, facing, false, prepared);
   let color = standardForwardFogged(in, lit).color;
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
   return oitAccumulate(color.rgb * color.a, color.a, in.clip.z, view.temporalProjection);
 }
 
@@ -2099,9 +1989,6 @@ fn fs_oit_premultiplied(in : VsOut, @builtin(front_facing) frontFacing : bool) -
 #endif
   let lit = standardForwardRawLitSurface(capped, facing, false, prepared);
   let color = standardForwardFogged(in, lit).color;
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
   return oitAccumulate(color.rgb, color.a, in.clip.z, view.temporalProjection);
 }
 
@@ -2116,17 +2003,13 @@ fn fs_gbuffer(in : VsOut, @builtin(front_facing) frontFacing : bool
 ) -> GBufferOutput {
   standardPositionWS = standardFragmentPosition(in);
   let capped = standardCappedInput(standardParallaxInput(in), frontFacing);
-  let waterEntryOutput = standardGBuffer(capped, standardCappedFacing(frontFacing), false
+  return standardGBuffer(capped, standardCappedFacing(frontFacing), false
 #ifndef SKINNING_ENABLED
 #ifdef VISIBLE_SURFACE_AVAILABLE
     , primitiveIndex
 #endif
 #endif
-  );
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
-  return waterEntryOutput.full;
+  ).full;
 }
 
 @fragment
@@ -2146,9 +2029,6 @@ fn fs_gbuffer_compact(in : VsOut, @builtin(front_facing) frontFacing : bool
 #endif
 #endif
   );
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
   return output.compact;
 }
 
@@ -2190,21 +2070,13 @@ fn standardGBuffer(in : VsOut, frontFacing : bool, compact : bool
 #endif
 #ifndef SKINNING_ENABLED
 #ifdef VISIBLE_SURFACE_AVAILABLE
-#if WATER_WAVES_AVAILABLE == true
-  let visibleSurface = in.surfaceData.x;
-#else
   let visibleSurface = in.surfaceData.z;
-#endif
   let valid = visibleSurface != 0u && dot(rawGeometry, rawGeometry) > 0.0;
   let identity = vec4<u32>(visibleSurface, primitiveIndex,
     encodeStandardNormalRoughness(geometricNormal, 0.0), select(0u, select(1u, 3u, frontFacing), valid));
 #endif
 #endif
-#if WATER_WAVES_AVAILABLE == true
-  let temporalBits = in.surfaceData.y & 0x7fffffffu;
-#else
   let temporalBits = in.surfaceData.x & 0x7fffffffu;
-#endif
   return encodeStandardDeferredSurface(surface, physicalMaterialUvs(in), receiverNormal, normalSpread,
     standardAlphaMode(), useDirectDfgLut, u32(skylight.diffuseScale.w), standardReceivesShadows(in),
     standardLightingChannels(in), standardGBufferObjectFlags(in), directionalLayerBase, compact,
@@ -2257,9 +2129,6 @@ fn fs_depth_masked(in : VsOut, @builtin(front_facing) frontFacing : bool) {
 #else
   alphaTestSurface(evaluateStandardSurface(in, frontFacing, geometricNormal));
 #endif
-#if WATER_WAVES_AVAILABLE == true
-  if (!standardWaterCovered) { discard; }
-#endif
 }
 
 struct TemporalVsOut {
@@ -2299,13 +2168,7 @@ struct TemporalVsOut {
   @location(9) @interpolate(perspective) previousClip : vec4<f32>,
 #endif
 #ifdef VERTEX_COLOR_AVAILABLE
-#if WATER_WAVES_AVAILABLE == false
   @location(14) color : vec4<f32>,
-#endif
-#endif
-#if WATER_WAVES_AVAILABLE == true
-  @location(14) waterCoverageXZ : vec3<f32>,
-  @location(15) @interpolate(flat) waterMeshInstanceIndex : u32,
 #endif
 };
 
@@ -2342,8 +2205,9 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
   let currentWorld = skinTaskPosition(descriptor, currentSkin, localPosition, translation);
   var out : TemporalVsOut;
 #ifndef STANDARD_BINARY_COVERAGE
+  let previousLocalPosition = standardSurfaceVertexPreviousPosition(authored, in, localPosition);
   let previousSkin = skinTaskBlend(descriptor, in.skinIndex, in.skinWeight, true);
-  let previousWorld = skinTaskPosition(descriptor, previousSkin, localPosition,
+  let previousWorld = skinTaskPosition(descriptor, previousSkin, previousLocalPosition,
     select(translation, previousTranslation, skinTaskHistoryValid(descriptor)));
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
   out.temporal = vec2<f32>(temporalFlags.x, select(0.0, temporalFlags.y, skinTaskHistoryValid(descriptor)));
@@ -2357,20 +2221,6 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #endif
   _ = idx;
 #else
-  var temporalWaterCoverageXZ = vec2<f32>(0.0);
-  var temporalWaterMeshInstanceIndex = 0u;
-  var temporalWaterFar = false;
-  var temporalWaterWaveRelativeXZ = vec2<f32>(0.0);
-  var temporalWaterMask = 1.0;
-#if WATER_WAVES_AVAILABLE == true
-  let waterMeshVertex = waterMeshTileVertex(localPosition, idx);
-  localPosition = waterMeshVertex.position;
-  temporalWaterCoverageXZ = waterMeshVertex.coverageXZ;
-  temporalWaterMeshInstanceIndex = idx;
-  temporalWaterFar = waterMeshVertex.far;
-  temporalWaterWaveRelativeXZ = waterMeshVertex.waveRelativeXZ;
-  let temporalWaterWaveBodyIndex = waterMeshVertex.waveBodyIndex;
-#endif
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #ifdef STANDARD_BINARY_COVERAGE
   let temporalLocalToWorld = sceneIndexCurrentWorld(visible.x) * SCENE_INDEX_LOCAL_IDENTITY;
@@ -2380,8 +2230,9 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #endif
   var currentWorld = temporalLocalToWorld * vec4<f32>(localPosition, 1.0);
 #ifndef STANDARD_BINARY_COVERAGE
+  let previousLocalPosition = standardSurfaceVertexPreviousPosition(authored, in, localPosition);
   var previousWorld =
-    draw.previousWorld * SCENE_INDEX_LOCAL_IDENTITY * vec4<f32>(localPosition, 1.0);
+    draw.previousWorld * SCENE_INDEX_LOCAL_IDENTITY * vec4<f32>(previousLocalPosition, 1.0);
 #endif
   var out : TemporalVsOut;
 #ifdef STANDARD_BINARY_COVERAGE
@@ -2392,17 +2243,14 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
   out.temporal = vec3<f32>(draw.temporal, bitcast<f32>(visible.w));
 #endif
 #else
-  var temporalTransformIndex = idx;
-#if WATER_WAVES_AVAILABLE == true
-  temporalTransformIndex = waterMeshInstanceTransformIndex(idx);
-#endif
-  let temporalLocalToWorld = meshes[0u].worldFromLocal * instances[temporalTransformIndex].localFromInstance;
-  var currentWorld = temporalLocalToWorld * vec4<f32>(localPosition, 1.0);
+  let temporalLocalToWorld = meshes[0u].worldFromLocal * instances[idx].localFromInstance;
+  let currentWorld = temporalLocalToWorld * vec4<f32>(localPosition, 1.0);
 #ifndef STANDARD_BINARY_COVERAGE
-  var previousWorld = currentWorld;
+  let previousLocalPosition = standardSurfaceVertexPreviousPosition(authored, in, localPosition);
+  var previousWorld = temporalLocalToWorld * vec4<f32>(previousLocalPosition, 1.0);
 #if STORAGE_BUFFER_AVAILABLE == true
   previousWorld = meshes[0u].previousWorldFromLocal *
-    instances[temporalTransformIndex].previousLocalFromInstance * vec4<f32>(localPosition, 1.0);
+    instances[idx].previousLocalFromInstance * vec4<f32>(previousLocalPosition, 1.0);
 #endif
 #endif
   var out : TemporalVsOut;
@@ -2420,40 +2268,9 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #endif
 #endif
 #endif
-#if WATER_WAVES_AVAILABLE == true
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-  var waterVertexColor = vec4<f32>(1.0);
-#ifdef VERTEX_COLOR_AVAILABLE
-  waterVertexColor = in.color;
-#endif
-  let waterVertexFlow = waterVertexFlowMPerSec(waterVertexFlowXZ(waterVertexColor, temporalLocalToWorld));
-#ifdef STANDARD_BINARY_COVERAGE
-  // Authored Water deformation may derive coverage from its previous pose.
-#if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
-  let previousWorld = sceneIndexDraw(visible.x).previousWorld *
-    SCENE_INDEX_LOCAL_IDENTITY * vec4<f32>(localPosition, 1.0);
-#else
-  let previousWorld = meshes[0u].previousWorldFromLocal *
-    instances[temporalTransformIndex].previousLocalFromInstance * vec4<f32>(localPosition, 1.0);
-#endif
-#endif
-  let deformationInput = waterDeformationInput(waterMeshVertex.bodyIndex, temporalWaterWaveBodyIndex, currentWorld.xyz, previousWorld.xyz,
-    vec3<f32>(0.0, 1.0, 0.0), view.cameraPos, temporalWaterWaveRelativeXZ, select(0u, 1u, temporalWaterFar), waterVertexFlow);
-  let deformation = waterMeshFarContinuity(deformationInput, deform_water_vertex(deformationInput), temporalWaterMeshInstanceIndex);
-  currentWorld = vec4<f32>(deformation.currentPositionM, 1.0);
-#ifndef STANDARD_BINARY_COVERAGE
-  previousWorld = vec4<f32>(deformation.previousPositionM, 1.0);
-#endif
-  temporalWaterMask = deformation.waterMask;
-#endif
-#endif
 #endif
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
   out.materialIndex = visible.y;
-#endif
-#if WATER_WAVES_AVAILABLE == true
-  out.waterCoverageXZ = vec3<f32>(temporalWaterCoverageXZ, temporalWaterMask);
-  out.waterMeshInstanceIndex = temporalWaterMeshInstanceIndex;
 #endif
 #ifndef ALPHA_HASH_DISABLED
   out.positionOS = localPosition;
@@ -2481,9 +2298,7 @@ fn vs_temporal_impl_entry(source : VsIn, idx : u32, vertex : u32) -> TemporalVsO
 #endif
 #endif
 #ifdef VERTEX_COLOR_AVAILABLE
-#if WATER_WAVES_AVAILABLE == false
   out.color = in.color;
-#endif
 #endif
   return out;
 }
@@ -2512,11 +2327,7 @@ fn vs_temporal_packed(input : Frame32Input, @builtin(instance_index) idx : u32, 
 
 fn temporalVertexAlpha(in : TemporalVsOut) -> f32 {
 #if VERTEX_COLOR_AVAILABLE == true
-#if WATER_WAVES_AVAILABLE == false
   return in.color.a;
-#else
-  return 1.0;
-#endif
 #else
   return 1.0;
 #endif
@@ -2530,13 +2341,6 @@ fn standardAlphaMode() -> f32 {
 #endif
 }
 
-#if WATER_WAVES_AVAILABLE == true
-fn waterTemporalRejected(in : TemporalVsOut) -> bool {
-  return in.waterCoverageXZ.z <= 0.0
-    || !waterMeshCoverageContains(in.waterMeshInstanceIndex, in.waterCoverageXZ.xy)
-    || !waterDynamicBoundsContains(waterMeshSourceBodyIndex(in.waterMeshInstanceIndex), in.clippingPositionWS);
-}
-#endif
 
 #ifdef STANDARD_BINARY_COVERAGE
 fn materialCoverage(in : TemporalVsOut) {
@@ -2645,34 +2449,22 @@ fn materialTemporal(in : TemporalVsOut) -> vec4<f32> {
 #ifdef STANDARD_BINARY_COVERAGE
 @fragment
 fn fs_coverage(in : TemporalVsOut) -> @location(0) vec4<f32> {
-#if WATER_WAVES_AVAILABLE == true
-  if (waterTemporalRejected(in)) { discard; }
-#endif
   materialCoverage(in);
   return vec4<f32>(1.0);
 }
 #else
 @fragment
 fn fs_temporal(in : TemporalVsOut) -> @location(0) vec4<f32> {
-#if WATER_WAVES_AVAILABLE == true
-  if (waterTemporalRejected(in)) { discard; }
-#endif
   return materialTemporal(in);
 }
 
 @fragment
 fn fs_temporal_depth(in : TemporalVsOut) -> @location(0) vec4<f32> {
-#if WATER_WAVES_AVAILABLE == true
-  if (waterTemporalRejected(in)) { discard; }
-#endif
   return materialTemporal(in);
 }
 
 @fragment
 fn fs_scene_velocity(in : TemporalVsOut) -> @location(0) vec2<u32> {
-#if WATER_WAVES_AVAILABLE == true
-  if (waterTemporalRejected(in)) { discard; }
-#endif
   return encodeSceneVelocityRaster(materialTemporal(in), in.previousClip);
 }
 #endif

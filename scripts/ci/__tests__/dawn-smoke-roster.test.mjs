@@ -188,18 +188,45 @@ function shard(index, results) {
 test('roster is the explicit gate membership authority and keeps command ownership in manifests', () => {
   const roster = readRoster();
   assert.equal(roster.schemaVersion, 3);
-  assert.deepEqual(roster.roots, ['apps/hello', 'apps/learn-render']);
+  assert.deepEqual(roster.roots, ['apps/hello']);
   assert.ok(roster.entries.length > 0);
   assert.ok(roster.entries.every((entry) => Array.isArray(entry.gates)));
 });
 
-test('transmission aggregation requires both assertion owners and the full canonical receipt', () => {
-  const declared = readRoster().entries.filter(
-    (entry) => entry.package === '@forgeax/app-learn-render-6-pbr-4-transmission-refraction',
-  );
-  const runnable = resolveRunnableEntries({ roster: readRoster() }).runnable.filter(
-    (entry) => entry.package === declared[0].package,
-  );
+test('multi-gate aggregation requires both assertion owners and the full canonical receipt', () => {
+  const pkg = '@forgeax/multi-gate-fixture';
+  const path = 'apps/hello/multi-gate/package.json';
+  const gates = [
+    {
+      gateId: 'multi-gate/features-a',
+      commandId: 'features-a',
+      executionClass: 'sharded',
+      oracle: 'assertion',
+      script: 'smoke:features-a',
+    },
+    {
+      gateId: 'multi-gate/features-b',
+      commandId: 'features-b',
+      executionClass: 'sharded',
+      oracle: 'assertion',
+      script: 'smoke:features-b',
+    },
+    {
+      gateId: 'multi-gate/frames',
+      commandId: 'frames',
+      executionClass: 'sharded',
+      oracle: 'frameReceipt',
+      script: 'smoke:frames',
+    },
+  ];
+  const declared = [{ package: pkg, path, classification: 'run', gates }];
+  const runnable = gates.map((gate) => ({
+    package: pkg,
+    path,
+    classification: 'run',
+    ...gate,
+    command: `pnpm --filter ${pkg} ${gate.script}`,
+  }));
   assert.equal(runnable.length, 3);
   const resolved = {
     declared,
@@ -358,9 +385,12 @@ test('smoke-fleet shards balance measured gate seconds against their fixed tails
   const largest = Math.max(...entries.map(smokeGateSeconds));
   assert.ok(Math.max(...totals) - Math.min(...totals) <= largest, `imbalanced: ${totals}`);
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
-  const fleet = ci.slice(ci.indexOf('  smoke-fleet:\n'), ci.indexOf('  bevy-smoke-fleet:\n'));
+  const fleet = ci.slice(
+    ci.indexOf('  smoke-fleet:\n'),
+    ci.indexOf('  smoke-fleet-required-context:\n'),
+  );
   assert.match(fleet, /group: \[0, 1, 2, 3\]/);
-  assert.match(fleet, /--shard-index \$\{\{ matrix\.group \}\} --shard-count 4\n/);
+  assert.match(fleet, /--shard-index \$\{\{ matrix\.group \}\}\s+--shard-count 4/);
 });
 
 test('receipt-backed smoke keeps optional unavailable capability text out of the gate verdict', () => {
@@ -539,40 +569,14 @@ test('aggregate fails closed for missing, duplicate, stale, skipped, and short-f
   );
 });
 
-test('complete Bloom and M7 carriers and their failure evidence share Smoke lane 1', () => {
+test('Core supplemental M7 recovery and TAA falsifier smokes run on Smoke lane 0', () => {
   const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
   const steps = parse(ci).jobs['smoke-fleet'].steps;
-  const carrier = steps.find((step) => step.name === 'Hello-bloom headless smoke (dawn-node)');
-  const evidence = steps.find((step) => step.name === 'Upload Hello-bloom smoke evidence');
-  assert.equal(carrier.if, "steps.ci-repair.outputs.reused != 'true' && (matrix.group == 1)");
-  assert.equal(
-    evidence.if,
-    "steps.ci-repair.outputs.reused != 'true' && (failure() && matrix.group == 1)",
+  const supplemental = steps.find(
+    (step) => step.name === 'Core supplemental smokes (m7 recovery, taa browser falsifier)',
   );
-  const deviceLoss = steps.find(
-    (step) => step.name === 'Hello-m7-backend-recovery device-loss smoke',
-  );
-  assert.equal(deviceLoss.if, carrier.if);
-  assert.match(deviceLoss.run, /pnpm --filter @forgeax\/hello-m7-backend-recovery smoke/);
-  assert.equal(
-    steps.find((step) => step.name === 'Upload M7 device-loss evidence').if,
-    evidence.if,
-  );
-  assert.match(ci, /pnpm --filter @forgeax\/hello-bloom smoke:all/);
-  const ssr = steps.find(
-    (step) => step.name === 'Hello-ssr history and device recovery smoke (dawn-node)',
-  );
-  assert.equal(ssr.if, "steps.ci-repair.outputs.reused != 'true' && (matrix.group == 0)");
-  assert.equal(ssr.run, 'pnpm --filter @forgeax/hello-ssr smoke');
-  const entries = selectSmokeEntries(resolveRunnableEntries({ roster: readRoster() }), 'sharded');
-  const assignments = Array.from({ length: 4 }, (_, shardIndex) =>
-    partitionRunnableEntries(entries, { shardIndex, scope: 'sharded' }),
-  );
-  const transmissionLanes = assignments.flatMap((entries, lane) =>
-    entries
-      .filter(({ gateId }) => /transmission-refraction\/features-/.test(gateId))
-      .map(() => lane),
-  );
-  assert.equal(transmissionLanes.length, 2);
-  assert.equal(new Set(transmissionLanes).size, 2);
+  assert.ok(supplemental, 'core supplemental smoke step must remain present');
+  assert.equal(supplemental.if, 'matrix.group == 0');
+  assert.match(supplemental.run, /pnpm --filter @forgeax\/hello-m7-backend-recovery smoke/);
+  assert.match(supplemental.run, /pnpm --filter @forgeax\/hello-taa smoke:falsify/);
 });

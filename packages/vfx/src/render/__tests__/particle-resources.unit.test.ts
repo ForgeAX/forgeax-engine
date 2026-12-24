@@ -64,7 +64,6 @@ describe('particle material pass', () => {
     'mesh',
     'ribbon',
     'trail',
-    'beam',
   ] as const)('selects the published intrinsic color input for %s particles', (kind) => {
     const context = {
       backend: 'webgpu',

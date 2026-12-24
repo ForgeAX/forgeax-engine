@@ -1,19 +1,17 @@
-// The render realm of Water: what a kernel host and a renderer take to draw water. A host
-// without `kernelWater` draws no water surface and runs no water simulation feature. The
-// library entry (`@forgeax/engine-water`) has no render code, so cookers and tools load it
-// without the render packages.
 export {
   inspectWaterRenderCapabilities,
+  KernelWaterSystems,
+  kernelWater,
+  type WaterGpuExecutionMode,
   type WaterRenderCapabilities,
-} from './render/capabilities.js';
-export { KernelWaterSystems, kernelWater } from './render/kernel-water.js';
-export { waterGerstnerSurfaceBindings } from './render/surface-source.js';
+  type WaterRenderCapabilityInput,
+  type WaterRenderCapabilityTier,
+} from './render/kernel-water.js';
 export {
-  createWaterUnderwaterFeature,
-  WATER_UNDERWATER_FEATURE_IDENTITY,
-} from './render/underwater-feature.js';
-export { createWaterInfoSourceFeature } from './render/water-info-feature.js';
+  WATER_OCEAN_FFT_KERNEL_FEATURE,
+  type WaterOceanFftConfig,
+} from './render/ocean-fft-kernel-feature.js';
 export {
-  WATER_INFO_FEATURE_IDENTITY,
-  type WaterInfoPublicationInput,
-} from './render/water-info-publication-work.js';
+  WATER_OCEAN_FFT_RESOURCE,
+  type WaterOceanFftWorldState,
+} from './render/water-ocean-sync.js';

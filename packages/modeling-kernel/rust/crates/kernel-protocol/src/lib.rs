@@ -14,12 +14,6 @@ pub mod wire;
 use forgeax_modeling_kernel::arena::{Arena, Handle};
 #[cfg(feature = "bake")]
 use forgeax_modeling_kernel::bake::full::FullBakeSession;
-#[cfg(feature = "brep")]
-use forgeax_modeling_kernel::brep::ops::OpCounts;
-#[cfg(feature = "brep")]
-use forgeax_modeling_kernel::brep::query::pieces::Piece;
-#[cfg(feature = "brep")]
-use forgeax_modeling_kernel::brep::types::BrepShape;
 use forgeax_modeling_kernel::error::{KernelError, KernelErrorCode};
 use forgeax_modeling_kernel::mesh::EditMesh;
 #[cfg(feature = "rpc-mesh")]
@@ -27,10 +21,10 @@ use forgeax_modeling_kernel::query::interference::PartSet;
 #[cfg(feature = "rpc-mesh")]
 use forgeax_modeling_kernel::query::tri_bvh::TriangleBvh;
 
-use crate::exec::{exec_fxm1, exec_fxm1_parallel, SessionState};
-use crate::rpc::dispatch_rpc;
+use crate::exec::{exec_fxm1, exec_fxm1_parallel};
+use crate::rpc::{compiled_rpc_routes, dispatch_rpc};
 use crate::surface_rpc::exec_surface_generate_pbr;
-use crate::wire::{BinReader, BinWriter, FXM1_VERSION};
+use crate::wire::FXM1_VERSION;
 
 /// Extension identifier registered in ForgeAX `NativeExtensionRegistry`.
 pub const EXTENSION_NAME: &str = "forgeax.modeling";
@@ -50,27 +44,48 @@ pub fn feature_mask() -> u32 {
     mask
 }
 
-/// Extensible arena entry for a retained [`BrepShape`] and optional derived analytic pieces.
-#[cfg(feature = "brep")]
-pub struct BrepEntry {
-    pub shape: BrepShape,
-    pub pieces: Option<Vec<Piece>>,
+/// Active Cargo feature flags compiled into this protocol build, derived directly from `#[cfg]`.
+pub fn compiled_features() -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if cfg!(feature = "runtime-poly") {
+        features.push("runtime-poly");
+    }
+    if cfg!(feature = "rpc-mesh") {
+        features.push("rpc-mesh");
+    }
+    if cfg!(feature = "nurbs") {
+        features.push("nurbs");
+    }
+    if cfg!(feature = "freeform") {
+        features.push("freeform");
+    }
+    if cfg!(feature = "quad") {
+        features.push("quad");
+    }
+    if cfg!(feature = "bake") {
+        features.push("bake");
+    }
+    if cfg!(feature = "drawing") {
+        features.push("drawing");
+    }
+    if cfg!(feature = "runtime-cad") {
+        features.push("runtime-cad");
+    }
+    if cfg!(feature = "full") {
+        features.push("full");
+    }
+    features
 }
 
-/// Retained modeling session & unified generational handle store.
+/// Unified generational handle store owned by the protocol runtime.
 ///
-/// Serves as the single authority for `EditMesh`, `BrepShape`, `TriangleBvh`, `PartSet`,
-/// and `OwnedSurfaceLocator` handles across both the Native Extension SPI (`"forgeax.modeling"`)
-/// and WebAssembly (`modeling-kernel-wasm`).
+/// Serves as the single authority for `EditMesh`, `TriangleBvh`, `PartSet`,
+/// `OwnedSurfaceLocator`, and `FullBakeSession` handles across both the Native Extension SPI
+/// (`"forgeax.modeling"`) and WebAssembly (`modeling-kernel-wasm`).
 pub struct ProtocolRuntime {
-    sessions: Arena<SessionState>,
     pub meshes: Arena<EditMesh>,
     #[cfg(feature = "nurbs")]
     pub(crate) nurbs_locators: Arena<crate::rpc::nurbs::OwnedSurfaceLocator>,
-    #[cfg(feature = "brep")]
-    pub brep_shapes: Arena<BrepEntry>,
-    #[cfg(feature = "brep")]
-    pub brep_ops_accum: OpCounts,
     #[cfg(feature = "rpc-mesh")]
     pub tri_bvhs: Arena<TriangleBvh>,
     #[cfg(feature = "rpc-mesh")]
@@ -82,14 +97,9 @@ pub struct ProtocolRuntime {
 impl ProtocolRuntime {
     pub fn new() -> Self {
         Self {
-            sessions: Arena::new(),
             meshes: Arena::new(),
             #[cfg(feature = "nurbs")]
             nurbs_locators: Arena::new(),
-            #[cfg(feature = "brep")]
-            brep_shapes: Arena::new(),
-            #[cfg(feature = "brep")]
-            brep_ops_accum: OpCounts::default(),
             #[cfg(feature = "rpc-mesh")]
             tri_bvhs: Arena::new(),
             #[cfg(feature = "rpc-mesh")]
@@ -113,45 +123,40 @@ impl ProtocolRuntime {
             .ok_or_else(KernelError::invalid_handle)
     }
 
-    pub fn create_session(&mut self) -> u64 {
-        self.sessions.insert(SessionState::new()).0
-    }
-
-    pub fn destroy_session(&mut self, handle: u64) -> bool {
-        self.sessions.remove(Handle(handle)).is_some()
-    }
-
-    pub fn live_session_count(&self) -> usize {
-        self.sessions.live_count()
-    }
-
-    pub fn reset(&mut self) {
-        self.sessions = Arena::new();
-        self.meshes = Arena::new();
+    /// Total live retained handles across every arena owned by `ProtocolRuntime`.
+    pub fn live_handle_count(&self) -> usize {
+        #[allow(unused_mut)]
+        let mut total = self.meshes.live_count();
         #[cfg(feature = "nurbs")]
         {
-            self.nurbs_locators = Arena::new();
-        }
-        #[cfg(feature = "brep")]
-        {
-            self.brep_shapes = Arena::new();
-            self.brep_ops_accum = OpCounts::default();
+            total += self.nurbs_locators.live_count();
         }
         #[cfg(feature = "rpc-mesh")]
         {
-            self.tri_bvhs = Arena::new();
-            self.part_sets = Arena::new();
+            total += self.tri_bvhs.live_count() + self.part_sets.live_count();
         }
         #[cfg(feature = "bake")]
         {
-            self.bake_sessions = Arena::new();
+            total += self.bake_sessions.live_count();
         }
+        total
     }
 
-    pub fn session_mut(&mut self, handle: u64) -> Result<&mut SessionState, KernelError> {
-        self.sessions
-            .get_mut(Handle(handle))
-            .ok_or_else(KernelError::invalid_handle)
+    pub fn reset(&mut self) {
+        self.meshes.clear();
+        #[cfg(feature = "nurbs")]
+        {
+            self.nurbs_locators.clear();
+        }
+        #[cfg(feature = "rpc-mesh")]
+        {
+            self.tri_bvhs.clear();
+            self.part_sets.clear();
+        }
+        #[cfg(feature = "bake")]
+        {
+            self.bake_sessions.clear();
+        }
     }
 }
 
@@ -164,12 +169,10 @@ impl Default for ProtocolRuntime {
 /// Dispatch one platform-independent protocol method (`method`, `payload`) -> binary response.
 ///
 /// Supported methods:
-/// - `"info"` -> UTF-8 JSON `{ protocol, version, features, liveSessions, parallel }`
-/// - `"session.create"` -> `[handle: u64 LE]`
-/// - `"session.destroy"` -> input `[handle: u64 LE]`, output `[removed: u32 LE]`
-/// - `"fxm1.exec"` -> `FXM1` command batch stream -> `FXR1` receipt
+/// - `"info"` -> UTF-8 JSON `{ protocol, version, features, compiledFeatures, liveHandles, parallel, rpcRoutes }`
+/// - `"fxm1.exec"` -> standalone `FXM1` command batch stream (`session_handle == 0`) -> `FXR1` receipt
 /// - `"fxm1.exec_parallel"` -> `FXP1` multi-batch envelope -> `FXP1` receipt envelope
-/// - `"fxm1.reset"` -> clears all retained sessions
+/// - `"surface.generate_pbr"` -> procedural PBR texture generator
 pub fn dispatch(
     rt: &mut ProtocolRuntime,
     method: &str,
@@ -178,36 +181,30 @@ pub fn dispatch(
     match method {
         "info" => {
             let parallel = !cfg!(target_arch = "wasm32");
+            let routes: String = compiled_rpc_routes()
+                .iter()
+                .map(|r| format!("\"{r}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            let features: String = compiled_features()
+                .iter()
+                .map(|f| format!("\"{f}\""))
+                .collect::<Vec<_>>()
+                .join(",");
             let json = format!(
-                "{{\"protocol\":\"FXM1\",\"version\":{},\"features\":{},\"liveSessions\":{},\"parallel\":{}}}",
+                "{{\"protocol\":\"FXM1\",\"version\":{},\"features\":{},\"compiledFeatures\":[{}],\"liveHandles\":{},\"parallel\":{},\"rpcRoutes\":[{}]}}",
                 FXM1_VERSION,
                 feature_mask(),
-                rt.live_session_count(),
-                parallel
+                features,
+                rt.live_handle_count(),
+                parallel,
+                routes
             );
             Ok(json.into_bytes())
         }
-        "session.create" => {
-            let handle = rt.create_session();
-            let mut w = BinWriter::with_capacity(8);
-            w.push_u64(handle);
-            Ok(w.finish())
-        }
-        "session.destroy" => {
-            let mut r = BinReader::new(payload);
-            let handle = r.read_u64()?;
-            let removed = u32::from(rt.destroy_session(handle));
-            let mut w = BinWriter::with_capacity(4);
-            w.push_u32(removed);
-            Ok(w.finish())
-        }
-        "fxm1.exec" => exec_fxm1(rt, payload),
+        "fxm1.exec" => exec_fxm1(payload),
         "fxm1.exec_parallel" => exec_fxm1_parallel(payload),
         "surface.generate_pbr" => exec_surface_generate_pbr(payload),
-        "fxm1.reset" => {
-            rt.reset();
-            Ok(Vec::new())
-        }
         m if m.starts_with("rpc.") => dispatch_rpc(rt, m, payload),
         _ => Err(KernelError::new(
             KernelErrorCode::CapabilityUnavailable,
@@ -294,7 +291,7 @@ mod tests {
         let mut rt = ProtocolRuntime::new();
         let batch = build_sample_batch(0, [1.0, 0.8, 0.6]);
         let receipt = dispatch(&mut rt, "fxm1.exec", &batch).unwrap();
-        assert_eq!(rt.live_session_count(), 0);
+        assert_eq!(rt.live_handle_count(), 0);
 
         let mut r = BinReader::new(&receipt);
         assert_eq!(r.read_u32().unwrap(), FXR1_MAGIC);
@@ -357,22 +354,60 @@ mod tests {
     }
 
     #[test]
-    fn retained_session_lifecycle_and_reset() {
+    fn rejects_removed_session_and_reset_methods_and_nonzero_session_handles() {
         let mut rt = ProtocolRuntime::new();
-        let h_bytes = dispatch(&mut rt, "session.create", &[]).unwrap();
-        let handle = u64::from_le_bytes(h_bytes.try_into().unwrap());
-        assert_ne!(handle, 0);
-        assert_eq!(rt.live_session_count(), 1);
+        for (method, payload) in [
+            ("session.create", &[][..]),
+            ("session.destroy", &1u64.to_le_bytes()[..]),
+            ("fxm1.reset", &[][..]),
+        ] {
+            let err = dispatch(&mut rt, method, payload).unwrap_err();
+            assert_eq!(err.code, KernelErrorCode::CapabilityUnavailable);
+            assert!(err.reason.contains("unknown modeling protocol method"));
+        }
 
-        let batch = build_sample_batch(handle, [1.0, 1.0, 1.0]);
-        let receipt = dispatch(&mut rt, "fxm1.exec", &batch).unwrap();
-        let mut r = BinReader::new(&receipt);
-        assert_eq!(r.read_u32().unwrap(), FXR1_MAGIC);
-        assert_eq!(r.read_u32().unwrap(), FXM1_VERSION);
-        assert_eq!(r.read_u64().unwrap(), handle);
+        let nonzero_batch = build_sample_batch(1, [1.0, 1.0, 1.0]);
+        let err_exec = dispatch(&mut rt, "fxm1.exec", &nonzero_batch).unwrap_err();
+        assert_eq!(err_exec.code, KernelErrorCode::Precondition);
 
-        let destroyed = dispatch(&mut rt, "session.destroy", &handle.to_le_bytes()).unwrap();
-        assert_eq!(u32::from_le_bytes(destroyed.try_into().unwrap()), 1);
-        assert_eq!(rt.live_session_count(), 0);
+        let mut env = BinWriter::with_capacity(512);
+        env.push_u32(FXP1_MAGIC);
+        env.push_u32(FXM1_VERSION);
+        env.push_u32(1);
+        env.push_u32(nonzero_batch.len() as u32);
+        env.push_bytes(&nonzero_batch);
+        let err_par = dispatch(&mut rt, "fxm1.exec_parallel", &env.finish()).unwrap_err();
+        assert_eq!(err_par.code, KernelErrorCode::Precondition);
+
+        let info = String::from_utf8(dispatch(&mut rt, "info", &[]).unwrap()).unwrap();
+        assert!(!info.contains("liveSessions"));
+        assert!(info.contains("\"liveHandles\":0"));
+    }
+
+    #[test]
+    fn internal_reset_advances_generations_and_raw_fxm1_reset_leaves_live_meshes_intact() {
+        let mut rt = ProtocolRuntime::new();
+        let h1 = rt.meshes.insert(EditMesh::new()).0;
+        assert_eq!(rt.live_handle_count(), 1);
+        let info_before = String::from_utf8(dispatch(&mut rt, "info", &[]).unwrap()).unwrap();
+        assert!(info_before.contains("\"liveHandles\":1"));
+
+        // Raw legacy fxm1.reset is rejected as an unknown method without harming live meshes.
+        let rejected = dispatch(&mut rt, "fxm1.reset", &[]).unwrap_err();
+        assert_eq!(rejected.code, KernelErrorCode::CapabilityUnavailable);
+        assert!(rt.mesh(h1).is_ok());
+
+        // Internal runtime clear (used on native extension unload) advances generations so stale handles never alias.
+        rt.reset();
+        assert_eq!(rt.live_handle_count(), 0);
+        let h2 = rt.meshes.insert(EditMesh::new()).0;
+        assert_ne!(h1, h2);
+        assert_eq!(
+            rt.mesh(h1).err().expect("stale handle must fail").code,
+            KernelErrorCode::InvalidHandle
+        );
+        assert!(rt.meshes.remove(Handle(h1)).is_none());
+        assert!(rt.mesh(h2).is_ok());
+        assert!(rt.meshes.remove(Handle(h2)).is_some());
     }
 }

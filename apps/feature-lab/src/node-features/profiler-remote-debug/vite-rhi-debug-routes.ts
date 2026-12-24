@@ -21,7 +21,7 @@ interface Reply {
 
 function emptyTapeBytes(): Uint8Array | string {
   const encoded = encodeTape({
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
     bootstrap: [],
     events: [],
     blobs: [],
@@ -134,7 +134,7 @@ export default defineFeature({
       );
       await checks.run('written tape decodes', async () => {
         const decoded = decodeTape(new Uint8Array(await readFile(ref.path ?? '')));
-        return decoded.ok ? `formatVersion ${decoded.value.header.formatVersion}` : false;
+        return decoded.ok ? `${decoded.value.header.eventCount} events` : false;
       });
 
       const get = await drive(middleware, 'GET', route, RHITAPE_MIME, tape);

@@ -111,7 +111,6 @@ const renderRoutes = [
   { operation: 'Stock lit skin', route: 'native skin palette', owner: 'src/skinning.ts', condition: 'Supported material, normalized float32 weights and compatible transforms' },
   { operation: 'Other admitted lit skin', route: 'CPU geometry deformation', owner: 'src/skinning.ts', condition: 'Outside native skin eligibility' },
   { operation: 'Material node surface', route: 'cooked surface program', owner: 'src/node-surface.ts', condition: 'Admitted bound graph with its cooked publication' },
-  { operation: 'EffectComposer.render', route: 'native camera effects', owner: 'src/addons/postprocessing/EffectComposer.ts', condition: 'RenderPass, optional GTAOPass then optional UnrealBloomPass, OutputPass' },
   { operation: 'CubeCamera capture', route: 'native asynchronous capture', owner: 'src/render-targets.ts', condition: 'Six admitted faces, mip zero and one environment publication' },
 ];
 const report = {

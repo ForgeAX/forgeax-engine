@@ -10,12 +10,12 @@ fn evaluate_surface(input : SingleLayerMediumSurfaceInput) -> SingleLayerMediumS
     let event = read_waterEvents(input.eventRangeStart + eventOffset);
     let age = input.frameTime - event.time;
     let lifetime = select(0.0, 1.0 - age / 3.2, age >= 0.0 && age <= 3.2);
-    let radial = clamp(1.0 - distance(input.positionWS, event.position) / 1.35, 0.0, 1.0);
+    let radial = saturate(1.0 - distance(input.positionWS, event.position) / 1.35);
     let influence = lifetime * radial;
     eventPhase += influence * (event.time * 1.7 + dot(event.position.xy, vec2<f32>(-0.09, 0.21)));
     eventFoam += influence;
   }
-  eventFoam = clamp(eventFoam, 0.0, 1.0);
+  eventFoam = saturate(eventFoam);
   let phase = input.frameTime * 1.35 + f32(input.instanceIndex) * 0.31 + eventPhase;
   let normal = normalize(
     input.geometricNormalWS + vec3<f32>(

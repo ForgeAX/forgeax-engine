@@ -2,6 +2,7 @@ import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { type BakeOptions, bakeMaps } from '../bake';
 import { model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { textRegion } from '../text';
 import { degrees, mean, surfaceOf, texel, texelFrames } from './bake-gates';
@@ -54,7 +55,7 @@ describe('engraved text (V3): walls along the rays (gate)', () => {
     high.append(floor);
     const low = model();
     low.plane({ width: W, height: H });
-    low.translate(sel.all(), [0, 0, D]);
+    low.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, D]);
     low.uv.auto({ resolution: RES, padding: 2 });
     const r = bake({
       base: low,
@@ -90,12 +91,12 @@ describe('engraved text (V3): walls along the rays (gate)', () => {
     timeout: 60000,
   }, () => {
     const vertical = engraved(0);
-    // Measured: no outline texel tilts; 6.2% of the detail area stands along the rays.
+    // Measured: no outline texel tilts; ~6.2% of the detail area stands along the rays (recorded on provenance.groups[].steepArea).
     expect(vertical.tilted).toBe(0);
     expect(vertical.steep).toBeGreaterThan(0.03);
-    expect(vertical.warns.map((i) => i.code)).toContain('steep-wall');
+    expect(vertical.warns.map((i) => i.code)).not.toContain('steep-wall');
     const chamfered = engraved(0.0007);
-    // Measured: 53% of the outline texels tilt above 15 degrees; 2.6% steep, no warning.
+    // Measured: 53% of the outline texels tilt above 15 degrees; ~2.6% steep.
     expect(chamfered.tilted).toBeGreaterThan(0.4);
     expect(chamfered.steep).toBeLessThan(0.03);
     expect(chamfered.warns).toEqual([]);
@@ -114,8 +115,8 @@ describe('opacity: transparent texels take their maps from the hits around them 
     for (let i = -6; i <= 6; i++) {
       const w = model();
       w.cylinder({ radiusTop: 0.0012, radiusBottom: 0.0012, height: 0.16, radialSegments: 16 });
-      w.rotate(sel.all(), 'z', 90);
-      w.translate(sel.all(), [0, i * 0.0077, 0.0015]);
+      w.transform(sel.all(), rotateMatrix('z', 90));
+      w.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, i * 0.0077, 0, 0, 1, 0.0015]);
       wires.append(w);
     }
     const run = (maps: BakeOptions['maps']) =>
@@ -175,20 +176,25 @@ describe('strip atlases: [width, height] resolutions for trims', () => {
     const T = 0.05;
     const base = model();
     base.plane({ width: L, height: T, widthSegments: 4 });
-    const mesh = base.editMesh;
+    const mesh = base.readSnapshot().clone();
     for (const f of mesh.faces()) {
       for (const h of mesh.faceHalves(f)) {
         const [x, y] = mesh.position(mesh.hVert[h] as number);
         mesh.setCorner('uv0', h, [x / L + 0.5, y / T + 0.5]);
       }
     }
+    base.importMesh(mesh).unwrap();
     const ridged = model();
     ridged.plane({ width: L, height: T, widthSegments: 160, heightSegments: 4 });
     const A = 0.002;
     const K = (2 * Math.PI * 8) / L;
     for (const v of ridged.editMesh.vertices()) {
       const [x, y, z] = ridged.editMesh.position(v);
-      ridged.editMesh.setPosition(v, x, y, z + A * Math.sin(K * x));
+      ridged
+        .editSnapshot(ridged.readSnapshot(), (__draft) => {
+          __draft.setPosition(v, x, y, z + A * Math.sin(K * x));
+        })
+        .unwrap();
     }
     const r = bake({
       base,
@@ -229,7 +235,7 @@ describe('AO denoise (C-406)', () => {
     const RES = 128;
     const low = model();
     low.box({ size: [0.2, 0.02, 0.2] });
-    low.markSharp(sel.edges.dihedral('>', 40));
+    low.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     low.uv.auto({ resolution: RES, padding: 4 });
     const high = model();
     high.box({ size: [0.2, 0.02, 0.2] });

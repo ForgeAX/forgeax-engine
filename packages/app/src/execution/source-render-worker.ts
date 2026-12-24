@@ -3,19 +3,28 @@ import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { FixedTime, type World } from '@forgeax/engine-ecs';
 import { serveTaskClient } from '@forgeax/engine-platform';
 import {
-  createDynamicGeometryLifecycle,
-  createRenderPublisher,
   DynamicGeometryError,
   type FeatureTextureObservation,
   type FeatureTextureReadbackResult,
   type GpuPassTimingObservation,
+  MeshRenderer,
   type RenderFeature,
   type RenderFeatureCompletion,
   type RenderInspection,
-  type RenderPublicationCandidate,
-  type RenderPublicationTargetOwner,
   type RenderSceneBounds,
 } from '@forgeax/engine-render';
+import { sourceMaterialProgramDemand } from '@forgeax/engine-render/internal';
+import {
+  type CaptureFrameOptions,
+  createRhiDebugError,
+  tapeArtifact,
+} from '@forgeax/engine-rhi-debug';
+import {
+  createDynamicGeometryLifecycle,
+  createRenderPublisher,
+  type RenderPublicationCandidate,
+  type RenderPublicationTargetOwner,
+} from '@forgeax/engine-runtime';
 import {
   captureMeshPipelinePreparation,
   createDynamicGeometrySourceHost,
@@ -24,13 +33,7 @@ import {
   prepareSourceMeshPrograms,
   renderMaterialContext,
   StagedMeshSourceError,
-  sourceMaterialProgramDemand,
-} from '@forgeax/engine-render/internal';
-import {
-  type CaptureFrameOptions,
-  createRhiDebugError,
-  tapeArtifact,
-} from '@forgeax/engine-rhi-debug';
+} from '@forgeax/engine-runtime/internal/publication';
 import {
   beginLoadTimeline,
   err,
@@ -284,12 +287,14 @@ export class SourceRenderWorker {
   private initializationSent = false;
   private preloaded: RenderWorkerPreload | undefined;
   private readonly source = crypto.randomUUID();
-  private readonly publicationCapacity: 2 | 3 | 4;
+  private publicationCapacity: 2 | 3 | 4;
+  private pendingShrink: 2 | 3 | undefined;
   private readonly transferBudgetBytes: number;
   private inFlightTransferBytes = 0;
   private disposed = false;
   private inspectionReady = false;
   private preparingMeshBaseline = false;
+  private initialScenePreparationGranted = false;
   private readonly inspectionRequests = new PendingRpcTable<
     ExecutionRendererInspectionResult<Partial<RenderInspection>>
   >();
@@ -330,6 +335,7 @@ export class SourceRenderWorker {
       readonly frameId: number;
       readonly fixedStep: number;
       readonly transferBytes: number;
+      readonly renderPreparation: boolean;
       deviceGeneration?: number;
       graphGeneration?: number;
       featureIdentities?: readonly string[] | undefined;
@@ -404,8 +410,8 @@ export class SourceRenderWorker {
     private readonly tasks?: TaskExecutor,
   ) {
     this.publicationCapacity = renderPipelineCapacityOf(
-      init.startup?.settings.execution?.renderPipelineCapacity ??
-        init.diagnostics?.renderPipelineCapacity,
+      init.diagnostics?.renderPipelineCapacity,
+      init.startup,
     );
     this.transferBudgetBytes =
       init.startup?.settings.execution?.renderPublicationTransferBudgetBytes ?? 256 * 1024 * 1024;
@@ -607,7 +613,9 @@ export class SourceRenderWorker {
           const limit = message.maxSampledTexturesPerShaderStage;
           // Request the same program domain as the first source publication.
           // Scene/frame ownership remains with the ordinary frame admission.
-          const demand = sourceMaterialProgramDemand(this.init.startup.rendering.profile);
+          const demand = sourceMaterialProgramDemand(this.init.startup.rendering.profile, {
+            deferSourceTemplates: true,
+          });
           prepareSourceMeshPrograms(this.world, {
             assets: this.assets,
             ...renderMaterialContext(
@@ -789,13 +797,20 @@ export class SourceRenderWorker {
             if (this.worker !== worker || this.epoch !== epoch || !acceptsSceneMessages()) return;
             clearTimeout(this.deadline);
             const material = renderMaterialContext(message.capabilities, message.limits);
-            this.levelContext = () =>
-              prepareExtractContext(this.world, {
+            this.levelContext = () => {
+              const demand =
+                this.publisher?.materialProgramDemand ??
+                sourceMaterialProgramDemand(this.init.startup?.rendering.profile, {
+                  deferSourceTemplates: true,
+                });
+              return prepareExtractContext(this.world, {
                 assets: this.assets,
                 ...material,
+                ...(demand === undefined ? {} : { materialProgramDemand: demand }),
                 cull: 'none',
                 retainHidden: true,
               });
+            };
             this.captureCandidatePipelines = (input) => {
               const demand = this.publisher?.materialProgramDemand;
               const captured = captureMeshPipelinePreparation({
@@ -825,18 +840,22 @@ export class SourceRenderWorker {
               this.features,
               this.targets,
               message.limits,
-              this.publicationCapacity,
+              // This is a hard ceiling only. The source admits each draw at the
+              // current profile limit, which can grow without replacing the publisher.
+              4,
               (handle, revision) => this.meshResidency.holdsPrepared(handle, revision),
               (handle) => this.dynamicGeometry.pendingMeshPreparation(this.world, handle),
               (entity) => this.closedLevelEntities.has(entity),
-              sourceMaterialProgramDemand(this.init.startup?.rendering.profile),
+              sourceMaterialProgramDemand(this.init.startup?.rendering.profile, {
+                deferSourceTemplates: true,
+              }),
             );
             if (message.gi !== undefined)
               this.latestGiDiagnostics = freezeGiDiagnostics(message.gi);
             ready = true;
             this.inspectionReady = true;
             this.preparingMeshBaseline = false;
-            this.settleReadyWait();
+            this.initialScenePreparationGranted = false;
             this.post({
               kind: 'render-ready',
               epoch,
@@ -846,8 +865,10 @@ export class SourceRenderWorker {
                 storageBuffer: message.capabilities.storageBuffer,
               },
               ...renderReadyLimits(message.limits),
+              ...(message.backend === undefined ? {} : { backend: message.backend }),
               ...(this.latestGiDiagnostics === undefined ? {} : { gi: this.latestGiDiagnostics }),
             });
+            this.settleReadyWait();
             resolve();
           };
           // Reprepare fixed meshes before a replacement receiver can request its baseline.
@@ -1029,9 +1050,13 @@ export class SourceRenderWorker {
       this.armFrameDeadline = () => {
         if (frameDeadlineMs === null) return;
         clearTimeout(this.deadline);
-        const effectiveDeadlineMs = this.captureSlot.busy
-          ? Math.max(frameDeadlineMs, this.activeCaptureDeadlineMs)
-          : frameDeadlineMs;
+        let effectiveDeadlineMs = frameDeadlineMs;
+        if (this.hasPreparationFrameInFlight()) {
+          if (this.init.startupTimeoutMs === null) return;
+          effectiveDeadlineMs = Math.max(effectiveDeadlineMs, this.init.startupTimeoutMs);
+        }
+        if (this.captureSlot.busy)
+          effectiveDeadlineMs = Math.max(effectiveDeadlineMs, this.activeCaptureDeadlineMs);
         this.deadline = setTimeout(
           () => failure('Render Worker frame timed out'),
           effectiveDeadlineMs,
@@ -1097,6 +1122,10 @@ export class SourceRenderWorker {
     this.releaseTaskPort = serveTaskClient(channel.port2, this.tasks);
     return { fields: { taskPort: channel.port1 }, transfer: [channel.port1] };
   }
+  private hasPreparationFrameInFlight(): boolean {
+    for (const entry of this.publishedFrames.values()) if (entry.renderPreparation) return true;
+    return false;
+  }
   private releasePublicationTransfer(revision: number): void {
     const flight = this.publishedFrames.get(revision);
     if (flight === undefined) return;
@@ -1106,7 +1135,7 @@ export class SourceRenderWorker {
   get hasPublicationCapacity(): boolean {
     return (
       this.inspectionReady &&
-      this.publishedFrames.size < this.publicationCapacity &&
+      this.publishedFrames.size < (this.pendingShrink ?? this.publicationCapacity) &&
       this.inFlightTransferBytes < this.transferBudgetBytes
     );
   }
@@ -1153,9 +1182,26 @@ export class SourceRenderWorker {
       worker = this.worker;
     if (publisher === undefined || worker === undefined)
       throw new Error('Render Worker is not ready');
+    if (this.publishedFrames.size >= (this.pendingShrink ?? this.publicationCapacity))
+      throw new Error('Render publication capacity exhausted');
     const geometryFault = this.dynamicGeometry.dynamicGeometryFault(this.world);
     if (geometryFault !== undefined) throw geometryFault;
-    if (publisher.materialProgramExpansionPending)
+    // First renderable scene publication (frame 1, an async scene arriving later,
+    // or a fresh publisher after Render Worker replacement) compiles initial GPU
+    // pipelines and shares the startup budget instead of the steady frame floor.
+    let initialScenePending = false;
+    if (!this.initialScenePreparationGranted && publisher.inspect().members === 0) {
+      const renderables = this.world.query({ with: [MeshRenderer] });
+      if (renderables.ok) {
+        for (const _ of renderables.value) {
+          initialScenePending = true;
+          this.initialScenePreparationGranted = true;
+          break;
+        }
+      }
+    }
+    const renderPreparation = publisher.materialProgramExpansionPending || initialScenePending;
+    if (publisher.materialProgramExpansionPending || (initialScenePending && frame.frameId > 1))
       this.post({
         kind: 'frame-admission',
         worldIdentity: this.world.identity,
@@ -1199,7 +1245,15 @@ export class SourceRenderWorker {
         engineCreditWaitMs,
       } satisfies RenderWorkerInput;
       if (this.inFlightTransferBytes + transferBytes <= this.transferBudgetBytes) {
-        this.sendPublication(worker, postMessage, message, candidate, transfers, transferBytes);
+        this.sendPublication(
+          worker,
+          postMessage,
+          message,
+          candidate,
+          transfers,
+          transferBytes,
+          renderPreparation,
+        );
         return;
       }
       const resume = async () => {
@@ -1215,7 +1269,15 @@ export class SourceRenderWorker {
             throw new Error('Render Worker session ended during publication transfer admission');
         } while (this.inFlightTransferBytes + transferBytes > this.transferBudgetBytes);
         message.engineCreditWaitMs += performance.now() - waitStarted;
-        this.sendPublication(worker, postMessage, message, candidate, transfers, transferBytes);
+        this.sendPublication(
+          worker,
+          postMessage,
+          message,
+          candidate,
+          transfers,
+          transferBytes,
+          renderPreparation,
+        );
       };
       const transfer = resume()
         .catch((cause) => {
@@ -1240,19 +1302,21 @@ export class SourceRenderWorker {
     candidate: RenderPublicationCandidate,
     transfers: ArrayBuffer[],
     transferBytes: number,
+    renderPreparation: boolean,
   ): void {
     const wasIdle = this.publishedFrames.size === 0;
     this.publishedFrames.set(candidate.packet.revision, {
       frameId: message.frameId,
       fixedStep: message.sourceFixedStep,
       transferBytes,
+      renderPreparation,
     });
     this.inFlightTransferBytes += transferBytes;
     candidate.observation?.phase('send');
     post.call(worker, message, transfers);
     candidate.observation?.count('send-returned');
     candidate.accept();
-    if (wasIdle) this.armFrameDeadline();
+    if (wasIdle || renderPreparation) this.armFrameDeadline();
   }
 
   private discardPublication(
@@ -1354,8 +1418,9 @@ export class SourceRenderWorker {
       return err(staleConfiguration('the Render Worker is unavailable'));
     if (
       this.publisher?.requireMaterialPrograms(
-        sourceMaterialProgramDemand(plan.rendering.profile),
-      ) === true
+        sourceMaterialProgramDemand(plan.rendering.profile, { deferSourceTemplates: true }),
+      ) === true ||
+      this.pendingPublicationTransfer !== undefined
     ) {
       try {
         await this.pendingPublicationTransfer;
@@ -1365,15 +1430,31 @@ export class SourceRenderWorker {
       if (this.worker !== worker || this.epoch !== epoch || this.disposed)
         return err(staleConfiguration('the Render Worker was replaced'));
     }
+    const fallback = this.init.diagnostics?.renderPipelineCapacity;
+    const next = renderPipelineCapacityOf(fallback, plan, 'apply');
+    let sent = false;
     const result = await this.configurationRequests.request(
       plan,
       previousRevision,
       this.world.identity,
-      (message) => worker.postMessage(message),
+      (message) => {
+        worker.postMessage(message);
+        sent = true;
+        // Later draws can reach the new limit before the acknowledgement
+        // returns. Shrink at the send boundary and grow only after acceptance.
+        if (next !== 4 && next < this.publicationCapacity) this.pendingShrink = next;
+      },
     );
-    if (this.worker !== worker || this.epoch !== epoch)
-      return err(staleConfiguration('the Render Worker was replaced'));
-    if (result.ok) this.init = { ...this.init, startup: plan };
+    const current = this.worker === worker && this.epoch === epoch;
+    if (current && result.ok) {
+      this.init = { ...this.init, startup: plan };
+      this.publicationCapacity = next;
+    }
+    if (sent) {
+      this.pendingShrink = undefined;
+      this.releaseCapacityWaiters();
+    }
+    if (!current) return err(staleConfiguration('the Render Worker was replaced'));
     return result;
   }
   /** Release reusable publication storage and notify the receiving realm. */
@@ -1635,7 +1716,13 @@ export class SourceRenderWorker {
     return this.disposed ? undefined : this.latestGiDiagnostics;
   }
   setBootstrapStartup(plan: EngineStartupPlan): void {
-    if (!this.disposed) this.init = { ...this.init, startup: plan };
+    if (this.disposed) return;
+    this.init = { ...this.init, startup: plan };
+    this.publicationCapacity = renderPipelineCapacityOf(
+      this.init.diagnostics?.renderPipelineCapacity,
+      plan,
+      'apply',
+    );
   }
   inspectGpuPassTiming():
     | {

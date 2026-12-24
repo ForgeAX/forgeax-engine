@@ -1,3 +1,4 @@
+import type { RenderPublicationTargetOwner } from './publication/record';
 // GPU-backed RenderTarget registry, offscreen Camera target execution, target readbacks,
 // and pre-tonemap linear-HDR framebuffer snapshots for `createKernelCompatRenderer`.
 
@@ -16,7 +17,6 @@ import {
   type FramebufferSnapshotTicket,
   MeshRenderer,
   type RenderError,
-  type RenderPublicationTargetOwner,
   type RenderTarget,
   type RenderTargetDescriptor,
   type RenderTargetReadbackData,
@@ -25,8 +25,6 @@ import {
   type RenderTargetTextureSource,
   type RenderTargetTextureSourceOptions,
   ScreenSpaceReflection,
-  StereoCamera,
-  StereoLayoutValue,
 } from '@forgeax/engine-render';
 import { cameraViewExtent } from '@forgeax/engine-render/internal/host-contract';
 import type { KernelRenderHost, KernelRenderWorldOptions } from '@forgeax/engine-render/kernel';
@@ -180,6 +178,16 @@ export interface PreparedCompatTargetFrame {
   }[];
   commit(frameId: number, deviceGeneration: number): void;
 }
+
+// No offscreen camera can resolve without a backing target. Keep the display-only plan
+// immutable and independent of the World, frame number, and canvas size.
+const EMPTY_TARGET_FRAME: PreparedCompatTargetFrame = Object.freeze({
+  offscreenPasses: Object.freeze([]),
+  cameraViewSnapshotPasses: Object.freeze([]),
+  snapshotCopies: Object.freeze([]),
+  extraReadbacks: Object.freeze([]),
+  commit() {},
+});
 
 export function inspectWorldCameraViews(
   world: World | undefined,
@@ -1016,80 +1024,7 @@ export class KernelCompatTargetRegistry {
       });
     });
     rows.sort((a, b) => a.order - b.order || a.view.entityKey - b.view.entityKey);
-    if (rows.length > 0) return rows.map((r) => r.view);
-    const stereoQ = world.query({ read: [Camera, StereoCamera] });
-    if (!stereoQ.ok) return [];
-    const stereoRows: CameraViewInspection[] = [];
-    stereoQ.value.forEach((row) => {
-      if (stereoRows.length > 0) return;
-      const cam = row.get(Camera);
-      const stereo = row.get(StereoCamera);
-      if (!(stereo.eyeSeparation >= 0) || !(stereo.convergence > cam.near)) return;
-      const entityKey = Number(row.entity);
-      const rec = this.viewRuntimeRecords.get(entityKey);
-      const renderedFrames = rec?.renderedFrames ?? 0;
-      const isTopBottom = stereo.layout === StereoLayoutValue['top-bottom'];
-      const isAnaglyph = stereo.layout === StereoLayoutValue.anaglyph;
-      const eyeW = !isTopBottom && !isAnaglyph ? Math.max(1, canvasWidth >>> 1) : canvasWidth;
-      const eyeH = isTopBottom ? Math.max(1, canvasHeight >>> 1) : canvasHeight;
-      for (const eye of ['left', 'right'] as const) {
-        const slot = (eye === 'left') !== (stereo.swapEyes === true) ? 0 : 1;
-        const viewport: readonly [number, number, number, number] = isAnaglyph
-          ? [0, 0, canvasWidth, canvasHeight]
-          : isTopBottom
-            ? [0, slot * eyeH, canvasWidth, eyeH]
-            : [slot * eyeW, 0, eyeW, canvasHeight];
-        stereoRows.push(
-          Object.freeze({
-            entityKey,
-            eye,
-            viewport,
-            width: eyeW,
-            height: eyeH,
-            renderedFrames,
-            output: { kind: 'surface' as const },
-            passes,
-            bloom: Object.freeze({
-              enabled: cam.bloom === 1,
-              levels: 0,
-              passes: Object.freeze([]),
-            }) as unknown as CameraViewInspection['bloom'],
-            ssr: Object.freeze({
-              enabled: false,
-              active: false,
-            }) as unknown as CameraViewInspection['ssr'],
-            dynamicResolution: undefined,
-            temporal: this.buildViewTemporalInspection(
-              entityKey,
-              cam.antialias,
-              eyeW,
-              eyeH,
-              deviceGeneration,
-              rec,
-            ),
-            frustum: Object.freeze({
-              total: rec?.frustumTotal ?? 0,
-              culled: rec?.frustumCulled ?? 0,
-            }),
-            visibility: Object.freeze({ explicitlyHidden }),
-          }) as unknown as CameraViewInspection,
-        );
-      }
-    });
-    return stereoRows;
-  }
-
-  recordStereoCamerasRendered(world: World, width: number, height: number, frameId: number): void {
-    const stereoQ = world.query({ read: [Camera, StereoCamera] });
-    if (!stereoQ.ok) return;
-    stereoQ.value.forEach((row) => {
-      const stereo = row.get(StereoCamera);
-      const isTopBottom = stereo.layout === StereoLayoutValue['top-bottom'];
-      const isAnaglyph = stereo.layout === StereoLayoutValue.anaglyph;
-      const eyeW = !isTopBottom && !isAnaglyph ? Math.max(1, width >>> 1) : width;
-      const eyeH = isTopBottom ? Math.max(1, height >>> 1) : height;
-      this.recordCameraRendered(world, row.entity, eyeW, eyeH, frameId);
-    });
+    return rows.map((r) => r.view);
   }
 
   prepareDisplayViews(
@@ -1136,15 +1071,8 @@ export class KernelCompatTargetRegistry {
     const activeOffscreen = new Set(
       findWorldOffscreenTargetCameras(world, this.entries).map((c) => Number(c.cameraEntity)),
     );
-    const activeStereo = new Set<number>();
-    const stereoQ = world.query({ read: [Camera, StereoCamera] });
-    if (stereoQ.ok) {
-      stereoQ.value.forEach((row) => {
-        activeStereo.add(Number(row.entity));
-      });
-    }
     for (const [key, rec] of [...this.viewRuntimeRecords.entries()]) {
-      if (live.has(key) || activeOffscreen.has(key) || activeStereo.has(key)) continue;
+      if (live.has(key) || activeOffscreen.has(key)) continue;
       if (rec.temporalStatus !== 'off') {
         this.retiringTemporalBytes += Math.max(1, rec.lastWidth) * Math.max(1, rec.lastHeight) * 8;
       }
@@ -1385,12 +1313,12 @@ export class KernelCompatTargetRegistry {
     allocateTicketId: () => number,
     frameId: number,
   ): OffscreenTargetCameraPass[] {
-    const offscreenCameras =
-      world !== undefined ? findWorldOffscreenTargetCameras(world, this.entries) : [];
+    if (this.entries.size === 0 || world === undefined) return [];
+    const offscreenCameras = findWorldOffscreenTargetCameras(world, this.entries);
     const offscreenPasses: OffscreenTargetCameraPass[] = [];
     const excludedByTarget = new Map<RenderTarget, ReadonlySet<EntityHandle> | undefined>();
     for (const cam of offscreenCameras) {
-      if (world !== undefined && !excludedByTarget.has(cam.target)) {
+      if (!excludedByTarget.has(cam.target)) {
         excludedByTarget.set(
           cam.target,
           collectFeedbackExcludedEntities(world, cam.target, this.sourceKeyToTarget),
@@ -1501,6 +1429,7 @@ export class KernelCompatTargetRegistry {
     readonly snapshotCopies: PreparedCompatTargetFrame['snapshotCopies'];
     readonly cameraViewSnapshotPasses: readonly CameraViewSnapshotPass[];
   } {
+    if (snapshots.length === 0) return EMPTY_TARGET_FRAME;
     const views = inspectWorldCameraViews(world, sourceWidth, sourceHeight);
     const viewByKey = new Map(views.map((v) => [v.entityKey, v] as const));
     const hasCompositeViews = views.length > 0;
@@ -1628,6 +1557,9 @@ export class KernelCompatTargetRegistry {
     allocateTicketId: () => number,
     frameId = 1,
   ): PreparedCompatTargetFrame {
+    if (this.entries.size === 0 && !this.armedReadbacks.length && !this.armedSnapshots.length) {
+      return EMPTY_TARGET_FRAME;
+    }
     const readbacks = this.armedReadbacks.splice(0, this.armedReadbacks.length);
     const snapshots = this.armedSnapshots.splice(0, this.armedSnapshots.length);
     const consumedReadbacks = new Set<ArmedReadbackEntry>();

@@ -1,6 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
+import { resolveCanonicalVertexLayouts } from '@forgeax/engine-render/kernel';
 import type { MeshAsset, ParticleEffectAsset } from '@forgeax/engine-types';
 import {
   ParticleEffectPlayer,
@@ -9,7 +10,6 @@ import {
 } from '@forgeax/engine-vfx';
 import { cookParticleCodeProgram } from '@forgeax/engine-vfx-compiler';
 import { expect, it } from 'vitest';
-import { resolveCanonicalVertexLayouts } from '../../../../render/src/kernel/feature-bridge-resources';
 import { runtimeEffectFixture } from '../../__tests__/runtime-effect-fixture';
 import {
   gpuParticleRenderFeature,

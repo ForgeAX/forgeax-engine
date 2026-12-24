@@ -32,8 +32,8 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
+    "src/shaders/**/*.wgsl",
     "README.md",
     "LICENSE"
   ],
@@ -123,14 +123,6 @@
         "forwardFog": "height-vertex/1"
       },
       "trail-inputs.wgsl": {
-        "bindings": "view-only",
-        "forwardFog": "height-vertex/1"
-      },
-      "beam.wgsl": {
-        "bindings": "view-only",
-        "forwardFog": "height-vertex/1"
-      },
-      "beam-inputs.wgsl": {
         "bindings": "view-only",
         "forwardFog": "height-vertex/1"
       }

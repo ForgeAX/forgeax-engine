@@ -7,7 +7,7 @@
 
 Scriptable Pack 是代码创作资产格式；procedural 指按规则/算法生成内容。构建期 *.pack.ts、直接生成的 runtime asset、可执行 runtime generator 都可审阅。Pack 有效、执行成功、publication 被接受，仍可能包装预制数据或 Base64，格式与程序化来源必须分开判断。
 
-本文包含 [Engine 契约](#engine-contract)和[历史 Palace 证据](#historical-palace-evidence)，可单独分享。所有权在 Engine skills/forgeax-scriptable-pack-review；Harness 分发共享工作流技能。
+本文包含 [Engine 契约](#engine-contract)和[历史 Palace 证据](#historical-palace-evidence)，可单独分享。所有权在 Engine `skills/forgeax-scriptable-pack-review`。
 
 ## 审阅输入
 

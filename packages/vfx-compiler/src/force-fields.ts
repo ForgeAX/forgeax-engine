@@ -71,7 +71,7 @@ fn forgeax_vfx_field_voxel(offset: u32, dims: vec3<u32>, p: vec3<u32>) -> vec3<f
 fn forgeax_vfx_field_vector(metadata: vec4<f32>, local: vec3<f32>, linear: bool) -> vec3<f32> {
   let dims = vec3<u32>(metadata.xyz);
   let offset = u32(metadata.w);
-  let grid = clamp((local + vec3<f32>(1.0)) * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(dims - vec3<u32>(1u));
+  let grid = saturate((local + vec3<f32>(1.0)) * 0.5) * vec3<f32>(dims - vec3<u32>(1u));
   if (!linear) { return forgeax_vfx_field_voxel(offset, dims, vec3<u32>(floor(grid + vec3<f32>(0.5)))); }
   let low = vec3<u32>(floor(grid));
   let high = min(low + vec3<u32>(1u), dims - vec3<u32>(1u));

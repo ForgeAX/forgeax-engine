@@ -1,6 +1,6 @@
 import { HOST_ACTIVATION_REPORT_SERVICE } from '@forgeax/engine-devkit/host/transport';
 import WebSocket, { WebSocketServer } from 'ws';
-import { DEFAULT_REPLICATION_LIMITS, decodeReplicationPacket } from '@forgeax/engine-net';
+import { decodeSnakePacketHeader } from './snake-wire.mjs';
 
 export const M17_CHAOS_CONTROLS = Object.freeze([
   'disconnect',
@@ -31,8 +31,7 @@ function toBytes(data) {
 }
 
 function decodedPacket(bytes) {
-  const decoded = decodeReplicationPacket(bytes, DEFAULT_REPLICATION_LIMITS);
-  return decoded.ok ? decoded.value : undefined;
+  return decodeSnakePacketHeader(bytes);
 }
 
 function isDataPacket(packet) {
@@ -282,26 +281,27 @@ export function startChaosWebSocketProxy({
           record({ kind: 'out-of-order-captured', connectionId: connection.id, packet: packetShape(packet) });
         }
       }
-      if (sabotage === 'm17-out-of-order-baseline' && connection.replacement) {
-        if (packet.kind === 'baseline' && connection.sabotageBaseline === undefined) {
-          connection.sabotageBaseline = { bytes: new Uint8Array(bytes), packet };
+      if (sabotage === 'm17-out-of-order-baseline' && connection.replacement && !connection.sabotageReleased) {
+        if (packet.kind === 'baseline') {
+          connection.sabotageReleased = true;
           controls['out-of-order'].attempted += 1;
           controls['out-of-order'].applied += 1;
-          record({ kind: 'sabotage-held-baseline', connectionId: connection.id, packet: packetShape(packet) });
-          return;
-        }
-        if (packet.kind === 'delta' && connection.sabotageBaseline !== undefined &&
-          !connection.sabotageReleased) {
-          connection.sabotageReleased = true;
           controls['out-of-order'].sabotageReordered += 1;
-          record({ kind: 'sabotage-out-of-order', connectionId: connection.id, packet: packetShape(packet) });
-          sendImmediately(connection, bytes, packet, 'sabotage-delta-before-baseline');
-          sendImmediately(
-            connection,
-            connection.sabotageBaseline.bytes,
-            connection.sabotageBaseline.packet,
-            'sabotage-baseline-after-delta',
-          );
+          const reorderedDeltaBytes = new Uint8Array(20);
+          reorderedDeltaBytes.set(bytes.subarray(0, 19), 0);
+          reorderedDeltaBytes[2] = 4; // delta
+          new DataView(reorderedDeltaBytes.buffer).setUint32(11, 2); // sequence 2 before baseline sequence 1
+          reorderedDeltaBytes[19] = 0; // empty changeMask
+          const reorderedDeltaPacket = {
+            kind: 'delta',
+            sessionId: packet.sessionId,
+            epoch: packet.epoch,
+            sequence: 2,
+            tick: packet.tick,
+          };
+          record({ kind: 'sabotage-out-of-order', connectionId: connection.id, packet: packetShape(reorderedDeltaPacket) });
+          sendImmediately(connection, reorderedDeltaBytes, reorderedDeltaPacket, 'sabotage-delta-before-baseline');
+          sendImmediately(connection, bytes, packet, 'sabotage-baseline-after-delta');
           return;
         }
       }

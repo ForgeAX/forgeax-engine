@@ -1,4 +1,5 @@
-import { decodeSnapshot, type EditMesh, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { decodeSnapshot } from '@forgeax/engine-modeling/recipes';
 import { FROZEN_STATES } from './frozen-states.ts';
 
 /**
@@ -39,7 +40,8 @@ export function installed(bytes: Uint8Array, name: string): Model {
     );
   }
   const m = model();
-  (m as unknown as { mesh: EditMesh }).mesh = decoded.value;
+  const imported = m.importMesh(decoded.value);
+  if (!imported.ok) throw imported.error;
   return m;
 }
 
@@ -63,14 +65,14 @@ export function pauldron(states: FrozenStates): Model {
   });
   m.taper(sel.all(), { axis: 'x', factor: 0.72, axes: ['z'] });
   m.bend(sel.all(), { axis: 'x', toward: '-y', angle: 105, range: [-half + 0.1, half] });
-  m.translate(sel.all(), [sx + 0.06, sy + 0.34, sz]);
+  m.transform(sel.all(), [1, 0, 0, sx + 0.06, 0, 1, 0, sy + 0.34, 0, 0, 1, sz]);
   const mount = restored(states, 'mount');
   mount.subdivide(undefined, { levels: 2 });
   m.append(mount);
-  m.assign(sel.tag('pauldron'), 'paint');
-  m.assign(sel.createdBy('spine'), 'trim');
-  m.assign(sel.createdBy('recess', 'top'), 'panel');
-  m.assign(sel.tag('collar'), 'steel');
+  m.attributes(sel.tag('pauldron'), { material: 'paint' });
+  m.attributes(sel.createdBy('spine'), { material: 'trim' });
+  m.attributes(sel.createdBy('recess', 'top'), { material: 'panel' });
+  m.attributes(sel.tag('collar'), { material: 'steel' });
   m.uv.project({ mode: 'box', scale: 0.25 });
   return m;
 }

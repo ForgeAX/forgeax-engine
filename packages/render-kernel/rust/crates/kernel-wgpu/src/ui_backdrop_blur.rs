@@ -312,12 +312,12 @@ fn fs_quad(in: VsOut) -> @location(0) vec4<f32> {
     let r = select(r_pair.x, r_pair.y, p.y >= 0.0);
     let q = abs(p) - in.half_size + vec2<f32>(r, r);
     let dist = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
-    let cov = clamp(0.5 - dist, 0.0, 1.0);
+    let cov = saturate(0.5 - dist);
     let alpha = cov * in.opacity;
     if (alpha <= 0.001) {
         discard;
     }
-    let uv = clamp(in.px * cparams.inv_and_size.xy, vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv = saturate(in.px * cparams.inv_and_size.xy);
     let rgb = textureSample(blur_tex, blur_sampler, uv).rgb;
     let out_rgb = max(
         vec3<f32>(

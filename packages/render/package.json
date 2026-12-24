@@ -56,8 +56,7 @@
   },
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "examples/volumetric-clouds",
     "README.md",
     "LICENSE",

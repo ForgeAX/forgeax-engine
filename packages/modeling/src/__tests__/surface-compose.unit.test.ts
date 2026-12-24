@@ -13,10 +13,10 @@ import { sel } from '../selectors';
 import { composeSurface } from '../surface-kernel';
 
 function crate() {
-  const m = model({ backend: 'ts' });
+  const m = model({});
   m.box({ size: [2, 1, 2], center: [0, 0.5, 0], material: 'body' });
-  m.assign(sel.facing('+y', 10), 'lid');
-  m.markSeam(sel.edges.dihedral('>', 45));
+  m.attributes(sel.facing('+y', 10), { material: 'lid' });
+  m.attributes(sel.edges.dihedral('>', 45), { seam: true });
   m.uv.unwrap({ seams: 'marked' });
   m.uv.pack({ resolution: 128, padding: 4 });
   return m;

@@ -331,12 +331,16 @@ it('samples, replaces and releases a caller GPUTexture on a kernel-owned WebGPU 
     h.world.despawn(entity).unwrap();
     h.assets.configurePackIndex('/__external-texture-material/pack-index.json');
     const slotMaterial = h.assets.parseGuid(EXTERNAL_SLOT_MATERIAL_GUID);
-    (await h.assets.load(slotMaterial, 'material')).unwrap();
-    const slotEntity = h.spawnQuad({
-      kind: 'material',
-      parent: slotMaterial,
-      values: { videoTexture: { source: handle.source } },
-    });
+    const loadedSlot = (await h.assets.load(slotMaterial, 'material')).unwrap();
+    const slotInstance = h.assets.copy(loadedSlot).unwrap();
+    h.assets.update(slotInstance, { values: { videoTexture: { source: handle.source } } }).unwrap();
+    const slotEntity = h.world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 0], scale: [3, 3, 1] } },
+        { component: MeshFilter, data: { assetHandle: h.mesh } },
+        { component: MeshRenderer, data: { materials: [slotInstance] } },
+      )
+      .unwrap();
     await h.draw(60);
     const slot = await h.pixels();
     expect([sample(slot, 64, 40), sample(slot, 64, 88)].some(isRed)).toBe(true);

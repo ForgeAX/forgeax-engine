@@ -21,6 +21,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { World } from '@forgeax/engine-ecs';
 import {
+  Atmosphere,
   CAMERA_EXPOSURE_MODE_AUTO_UE,
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera as CameraComponent,
@@ -47,9 +48,9 @@ import {
   commandForKey,
   consumeNativePointerEvents,
   consumeNativeWindowEvents,
+  createOrbitDeltaSmoother,
   createRoamCamera,
   exposureForControls,
-  initialHardwareRayTracing,
   initialReflections,
   roamCameraPose,
 } from './native-sponza-controls.mjs';
@@ -77,7 +78,6 @@ const initialMode =
   initialModeArg === 'off' || initialModeArg === 'irradiance-field'
     ? initialModeArg
     : 'screen-probe';
-const hardwareRtInit = initialHardwareRayTracing(option('hardware-ray-tracing', 'on'));
 const reflectionsInit = initialReflections(option('reflections', 'on'));
 const tsrScaleInit = Math.max(0.5, Math.min(1.0, Number(option('tsr-scale', '1.0')) || 1.0));
 const uiEnabled = option('ui', 'on') !== 'off';
@@ -86,6 +86,40 @@ const expandedUiInit =
 const autoExposureInit = option('auto-exposure', 'on') !== 'off';
 const initialEv = Number(option('ev', '0')) || 0;
 const initialOrbit = process.argv.includes('--orbit') || option('orbit', 'off') === 'on';
+const initialSunCycle = process.argv.includes('--sun-cycle') || option('sun-cycle', 'off') === 'on';
+const SUN_CYCLE_SECONDS = 20;
+const SUN_PRESETS = [
+  { name: 'Noon', phase: 1.07, elevDeg: 63.8, azimDeg: 66.0, dir: [0.45, -1.0, -0.2] },
+  { name: 'Afternoon', phase: 2.55, elevDeg: 58.6, azimDeg: -21.2 },
+  { name: 'Golden', phase: 3.65, elevDeg: 16.7, azimDeg: -102.7 },
+  { name: 'Sunset', phase: 4.08, elevDeg: 1.8, azimDeg: -133.1 },
+  { name: 'Midnight', phase: 5.03, elevDeg: -9.4, azimDeg: -186.4 },
+  { name: 'Dawn', phase: 5.76, elevDeg: 5.4, azimDeg: -209.9 },
+];
+
+function sunPoseAtPhase(phase) {
+  const twoPi = Math.PI * 2;
+  const wrapped = ((phase % twoPi) + twoPi) % twoPi;
+  const elevDeg = 31 + 41 * Math.sin(wrapped - 0.15);
+  const azimDeg = -65 + 150 * Math.cos(wrapped * 0.5);
+  const er = (elevDeg * Math.PI) / 180;
+  const ar = (azimDeg * Math.PI) / 180;
+  const c = Math.cos(er);
+  return {
+    phase: wrapped,
+    elevDeg,
+    azimDeg,
+    dir: [-Math.sin(ar) * c, -Math.sin(er), -Math.cos(ar) * c],
+  };
+}
+
+function sunLabelForElev(elevDeg, presetName) {
+  if (presetName) return presetName;
+  if (elevDeg < -2) return 'Night';
+  if (elevDeg < 8) return 'Twilight';
+  if (elevDeg < 28) return 'Golden';
+  return 'Day';
+}
 const raysPerProbe = /** @type {1 | 2 | 3 | 4} */ (
   Math.min(4, Math.max(1, Number(option('rays-per-probe', '2')) | 0))
 );
@@ -109,6 +143,10 @@ const CURATED_DEBUG_VIEWS = [
   'lit',
   'indirect-gi',
   'reflections',
+  'surface-cache',
+  'surface-cache-card-placement',
+  'surface-cache-cards-3d',
+  'surface-cache-atlas',
   'screen-probes',
   'radiance-cache',
   'radiance-cache-surface',
@@ -170,8 +208,9 @@ function applyCameraExposure(world, cameraEntity, state) {
       exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
       exposure: exp.fallback,
       compensationEv: exp.compensationEv,
-      rangeEv: [exp.rangeEv[0], exp.rangeEv[1]],
-      rates: [exp.rates[0], exp.rates[1]],
+      // Cover sunlit noon through twilight/sunrise while keeping pitch-dark midnight genuinely dark.
+      rangeEv: [-6.0, 9.0],
+      rates: [3.0, 2.0],
       tonemap: TONEMAP_UE_FILMIC,
     })
     .unwrap();
@@ -184,7 +223,6 @@ function syncLumenParams(lumenHandle, state) {
     giEnabled: giActive,
     reflectionsEnabled: state.reflections,
     mode: state.mode,
-    hardwareRayQuery: state.hardwareRayTracing,
   });
 }
 
@@ -271,13 +309,10 @@ function enableLumenIfSupported(host, initStats, SPONZA) {
     giEnabled: initialMode !== 'off',
     reflectionsEnabled: reflectionsInit,
     mode: initialMode,
-    hardwareRayQuery: hardwareRtInit,
     giIntensity: 0.85,
     reflectionsIntensity: 1.0,
     aoRadius: 0.55,
     aoIntensity: 0.6,
-    skyColor: [SPONZA.environment[0], SPONZA.environment[1], SPONZA.environment[2]],
-    skyIntensity: 0.78,
     maxDistance: 60.0,
   });
   if (!lumenRes.ok) {
@@ -290,30 +325,47 @@ async function setupSponzaWorld(state, shaderManifestUrl, onAssetsLoaded) {
   const assets = await createPublicationAssets({ shaderManifestUrl });
   const world = new World({ assets });
   const cameraEntity = await gi.spawnSponza(world, assets, dist, onAssetsLoaded);
-  // Match Direct-RHI Sponza lighting/exposure parity: 4-cascade texel-snapped CSM, zero unoccluded
-  // skylight IBL (sky enters through HWRT ray misses), UE Filmic + GPU Histogram Eye Adaptation.
+  world.spawn({ component: Atmosphere, data: {} }).unwrap();
+  let sunEntity = null;
   world
     .query({ read: [DirectionalLight] })
     .unwrap()
     .forEach((row) => {
+      if (sunEntity === null) sunEntity = row.entity;
       world
-        .set(row.entity, DirectionalLight, { castShadow: true, cascadeCount: 4, shadowDistance: 45 })
+        .set(row.entity, DirectionalLight, {
+          castShadow: true,
+          cascadeCount: 4,
+          shadowDistance: 45,
+          mapSize: 2048,
+          splitLambda: 0.65,
+          contactShadowLength: 0.15,
+        })
         .unwrap();
     });
+  let hasSky = false;
   world
     .query({ read: [Skylight] })
     .unwrap()
     .forEach((row) => {
-      world.set(row.entity, Skylight, { intensity: 0 }).unwrap();
+      hasSky = true;
+      world.set(row.entity, Skylight, { color: [1, 1, 1], intensity: 1.0 }).unwrap();
     });
+  if (!hasSky) {
+    world.spawn({ component: Skylight, data: { color: [1, 1, 1], intensity: 1.0 } }).unwrap();
+  }
   world.set(cameraEntity, CameraComponent, { aspect: state.curWidth / state.curHeight }).unwrap();
   applyCameraExposure(world, cameraEntity, state);
-  return { world, cameraEntity };
+  return { world, cameraEntity, sunEntity };
 }
 
 function extraCommandForKey(code) {
   if (code === 'KeyT') return 'cycle-tsr';
   if (code === 'KeyC') return 'toggle-orbit';
+  if (code === 'KeyU') return 'toggle-sun-cycle';
+  if (code === 'KeyN') return 'cycle-sun-preset';
+  if (code === 'Comma') return 'sun-step-prev';
+  if (code === 'Period') return 'sun-step-next';
   if (code === 'KeyP' || code === 'F9') return 'capture-case';
   return undefined;
 }
@@ -393,16 +445,70 @@ function applyDebugCommand(cmd, ctx) {
   return false;
 }
 
+function applySunPose(world, sunEntity, state) {
+  if (sunEntity === null) return;
+  const preset = state.sunPresetIdx >= 0 ? SUN_PRESETS[state.sunPresetIdx] : undefined;
+  const pose = preset?.dir
+    ? { phase: preset.phase, elevDeg: preset.elevDeg, azimDeg: preset.azimDeg, dir: preset.dir }
+    : sunPoseAtPhase(state.sunPhase);
+  state.sunElevDeg = pose.elevDeg;
+  state.sunLabel = sunLabelForElev(pose.elevDeg, preset?.name);
+  world.set(sunEntity, DirectionalLight, { direction: pose.dir }).unwrap();
+}
+
+function applySunCommand(cmd, ctx) {
+  const { world, sunEntity, debugUi, state } = ctx;
+  if (cmd === 'toggle-sun-cycle') {
+    state.sunCycle = !state.sunCycle;
+    if (state.sunCycle) state.sunPresetIdx = -1;
+    debugUi?.showToast(
+      state.sunCycle ? 'Sun Cycle ON (U to pause · N presets · ,/. scrub)' : 'Sun Cycle PAUSED',
+      2600,
+    );
+    return true;
+  }
+  if (cmd === 'cycle-sun-preset') {
+    state.sunCycle = false;
+    state.sunPresetIdx = (state.sunPresetIdx + 1) % SUN_PRESETS.length;
+    const preset = SUN_PRESETS[state.sunPresetIdx];
+    state.sunPhase = preset.phase;
+    applySunPose(world, sunEntity, state);
+    debugUi?.showToast(`Time: ${preset.name} (${preset.elevDeg >= 0 ? '+' : ''}${preset.elevDeg.toFixed(1)}°)`, 2200);
+    return true;
+  }
+  if (cmd === 'sun-step-prev' || cmd === 'sun-step-next') {
+    state.sunCycle = false;
+    state.sunPresetIdx = -1;
+    state.sunPhase += (cmd === 'sun-step-next' ? 1 : -1) * (Math.PI / 18);
+    applySunPose(world, sunEntity, state);
+    return true;
+  }
+  return false;
+}
+
+function applyExposureCommand(cmd, ctx) {
+  const { world, cameraEntity, autoExpHandle, state } = ctx;
+  if (cmd === 'toggle-exposure') {
+    state.automaticExposure = !state.automaticExposure;
+    applyCameraExposure(world, cameraEntity, state);
+    autoExpHandle?.resetHistory();
+    return true;
+  }
+  if (cmd === 'exposure-down' || cmd === 'exposure-up') {
+    const delta = cmd === 'exposure-up' ? 0.5 : -0.5;
+    state.exposureEv = Math.max(-8, Math.min(8, state.exposureEv + delta));
+    applyCameraExposure(world, cameraEntity, state);
+    return true;
+  }
+  return false;
+}
+
 function applyCommand(cmd, ctx) {
-  const { kernel, world, cameraEntity, lumenHandle, tsrHandle, autoExpHandle, state, defaultCamera } =
-    ctx;
-  if (!cmd) return;
-  if (applyDebugCommand(cmd, ctx)) return;
+  const { kernel, lumenHandle, tsrHandle, autoExpHandle, state, defaultCamera } = ctx;
+  if (!cmd || applyDebugCommand(cmd, ctx) || applySunCommand(cmd, ctx)) return;
+  if (applyExposureCommand(cmd, ctx)) return;
   if (cmd === 'off' || cmd === 'irradiance-field' || cmd === 'screen-probe') {
     state.mode = cmd;
-    syncLumenParams(lumenHandle, state);
-  } else if (cmd === 'toggle-hardware') {
-    state.hardwareRayTracing = !state.hardwareRayTracing;
     syncLumenParams(lumenHandle, state);
   } else if (cmd === 'toggle-reflections') {
     state.reflections = !state.reflections;
@@ -412,16 +518,6 @@ function applyCommand(cmd, ctx) {
     const next = TSR_SCALE_STEPS[(curIdx + 1) % TSR_SCALE_STEPS.length] ?? 1.0;
     state.tsrScale = next;
     tsrHandle?.setRenderScale(next);
-  } else if (cmd === 'toggle-exposure') {
-    state.automaticExposure = !state.automaticExposure;
-    applyCameraExposure(world, cameraEntity, state);
-    autoExpHandle?.resetHistory();
-  } else if (cmd === 'exposure-down') {
-    state.exposureEv = Math.max(-8, state.exposureEv - 0.5);
-    applyCameraExposure(world, cameraEntity, state);
-  } else if (cmd === 'exposure-up') {
-    state.exposureEv = Math.min(8, state.exposureEv + 0.5);
-    applyCameraExposure(world, cameraEntity, state);
   } else if (cmd === 'reset-camera') {
     state.roam = createRoamCamera(defaultCamera);
     state.autoOrbit = false;
@@ -429,6 +525,7 @@ function applyCommand(cmd, ctx) {
     autoExpHandle?.resetHistory();
   } else if (cmd === 'toggle-orbit') {
     state.autoOrbit = !state.autoOrbit;
+    if (state.autoOrbit) state.orbitDeltaSmoother.reset();
   } else if (cmd === 'toggle-fullscreen' && !headless) {
     const nextFs = !state.fullscreen;
     kernel.flush();
@@ -493,7 +590,6 @@ function updateAndPaintHud(debugUi, host, autoExpHandle, state, pose, nowMs, sta
       debugView: state.debugView,
       rhiCaptureBusy: state.rhiCaptureBusy,
       rhiCaptureStatus: state.rhiCaptureStatus,
-      hardwareRayTracing: state.hardwareRayTracing,
       rayQuerySupported: state.rayQuerySupported,
       reflections: state.reflections,
       automaticExposure: state.automaticExposure,
@@ -503,6 +599,9 @@ function updateAndPaintHud(debugUi, host, autoExpHandle, state, pose, nowMs, sta
         : 'manual',
       fullscreen: state.fullscreen,
       autoOrbit: state.autoOrbit,
+      sunCycle: state.sunCycle,
+      sunElevDeg: state.sunElevDeg,
+      sunLabel: state.sunLabel,
       tsrPercent: Math.round(state.tsrScale * 100),
       fps: state.displayFps,
       maxGapMs: state.displayMaxGapMs,
@@ -528,7 +627,6 @@ async function saveCaptureCase(rb, state, pose, debugUi, bgra) {
     tsrScale: state.tsrScale,
     mode: state.mode,
     debugView: state.debugView,
-    hardwareRayTracing: state.hardwareRayTracing,
     reflections: state.reflections,
     automaticExposure: state.automaticExposure,
     exposureEv: state.exposureEv,
@@ -570,7 +668,6 @@ function buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSav
     mode: state.mode,
     debugView: state.debugView,
     giEnabled: state.mode !== 'off',
-    hardwareRayTracing: state.hardwareRayTracing,
     reflectionsEnabled: state.reflections,
     raysPerProbe,
     rtBlasCount: finalStats.rtBlasCount ?? 0,
@@ -685,7 +782,6 @@ function observeStartupFrameReadiness(
   const statsRes = kernel.getThreadStats();
   const blasReady =
     state.mode === 'off' ||
-    !state.hardwareRayTracing ||
     !state.rayQuerySupported ||
     (statsRes.ok &&
       (statsRes.value.rtBlasCount ?? 0) > 0 &&
@@ -777,13 +873,18 @@ function createInitialRunnerState(kernel, initStats, defaultCamera) {
     frameIndex: 0,
     rhiCaptureBusy: false,
     rhiCaptureStatus: '',
-    hardwareRayTracing: hardwareRtInit,
     rayQuerySupported: initStats.rayQuery === true,
     reflections: reflectionsInit,
     tsrScale: tsrScaleInit,
     automaticExposure: autoExposureInit,
     exposureEv: initialEv,
     autoOrbit: initialOrbit,
+    sunCycle: initialSunCycle,
+    sunPresetIdx: initialSunCycle ? -1 : 0,
+    sunPhase: SUN_PRESETS[0].phase,
+    sunElevDeg: SUN_PRESETS[0].elevDeg,
+    sunLabel: SUN_PRESETS[0].name,
+    orbitDeltaSmoother: createOrbitDeltaSmoother(),
     roam: createRoamCamera(defaultCamera),
     displayFps: 60.0,
     displayMaxGapMs: 16.7,
@@ -801,6 +902,12 @@ function resetStartupHistory(showStartupCover, lumenHandle, tsrHandle, autoExpHa
   lumenHandle?.resetHistory();
   tsrHandle?.resetHistory();
   autoExpHandle?.resetHistory();
+}
+
+function advanceSunIfCycling(world, ctx, deltaSeconds) {
+  if (!ctx.state.sunCycle || ctx.sunEntity === null) return;
+  ctx.state.sunPhase += (Math.PI * 2 * deltaSeconds) / SUN_CYCLE_SECONDS;
+  applySunPose(world, ctx.sunEntity, ctx.state);
 }
 
 async function runFrameLoop(ctx, cameraTransform, startup, aliveDuringStartup, outputIsBgra) {
@@ -825,8 +932,12 @@ async function runFrameLoop(ctx, cameraTransform, startup, aliveDuringStartup, o
     if (!ev.alive) break;
     while (state.pendingCommands.length > 0) applyCommand(state.pendingCommands.shift(), ctx);
 
+    const orbitDeltaSeconds = headless
+      ? frameDeltaSeconds
+      : state.orbitDeltaSmoother.next(frameDeltaSeconds);
+    advanceSunIfCycling(world, ctx, orbitDeltaSeconds);
     state.roam = state.autoOrbit
-      ? { ...state.roam, yaw: state.roam.yaw + 0.35 * frameDeltaSeconds }
+      ? { ...state.roam, yaw: state.roam.yaw + 0.35 * orbitDeltaSeconds }
       : advanceRoamCamera(state.roam, state.heldKeys, frameDeltaSeconds, ev.look);
     const pose = roamCameraPose(state.roam);
     world.set(cameraEntity, Transform, cameraTransform(pose)).unwrap();
@@ -903,7 +1014,8 @@ async function main() {
     startup,
     scenePromise,
   );
-  const { world, cameraEntity } = await scenePromise;
+  const { world, cameraEntity, sunEntity } = await scenePromise;
+  applySunPose(world, sunEntity, state);
   resetStartupHistory(showStartupCover, lumenHandle, tsrHandle, autoExpHandle);
   startup?.finish('scene-setup');
   startup?.beginSceneFrames();
@@ -912,6 +1024,7 @@ async function main() {
     host,
     world,
     cameraEntity,
+    sunEntity,
     lumenHandle,
     tsrHandle,
     autoExpHandle,

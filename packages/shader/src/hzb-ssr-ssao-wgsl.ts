@@ -491,7 +491,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
 
   let r_dims = vec2<i32>(textureDimensions(t_rough, 0));
   let rp = clamp(vec2<i32>(in.uv * vec2<f32>(r_dims)), vec2<i32>(0), r_dims - vec2<i32>(1));
-  let roughness = clamp(textureLoad(t_rough, rp, 0).r, 0.0, 1.0);
+  let roughness = saturate(textureLoad(t_rough, rp, 0).r);
   let max_rough = max(u_view.ssrParams.z, 0.05);
   let fade = screenSpaceReflectionRoughnessFade(roughness, max_rough, u_view.ssrQuality.w > 0.0);
   if (fade <= 0.0) { return base_col; }
@@ -513,7 +513,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     }
   }
   if (refl.a <= 0.0) { return base_col; }
-  let ndotv = clamp(dot(world_n, to_cam), 0.0, 1.0);
+  let ndotv = saturate(dot(world_n, to_cam));
   let fresnel = 0.08 + 0.92 * pow(1.0 - ndotv, 5.0);
   let weight = clamp(refl.a * fresnel * u_extra.params.x, 0.0, 0.95);
   let refl_rgb = refl.rgb / max(refl.a, 1e-6);
@@ -544,6 +544,19 @@ const HDRP_SCREEN_SSAO_STRUCT_AND_HELPERS = wgslSection(
   'struct ScreenSsaoUniform {',
   'fn screenSsaoNormalData(',
 );
+
+export function buildForwardSsaoUpsampleWgsl(fragment: string): string {
+  return [
+    FULLSCREEN_COMMON_WGSL,
+    HDRP_SSAO_STRUCT_AND_VS,
+    wgslSection(
+      HDRP_SCREEN_SSAO_STRUCT_AND_HELPERS,
+      'struct ScreenSsaoUniform {',
+      'fn screenSsaoPositionAtDistance(',
+    ),
+    fragment,
+  ].join('\n');
+}
 
 const HDRP_SCREEN_SSAO_NORMAL_DATA = wgslSection(
   HDRP_SSAO_CLEAN,

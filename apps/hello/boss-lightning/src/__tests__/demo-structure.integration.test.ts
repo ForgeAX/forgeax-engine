@@ -48,7 +48,7 @@ describe('Boss Lightning source and Pack declaration', () => {
       ...arcNovaEmitterIds,
     ]);
     expect(new Set(authored.value.emitters.flatMap((emitter) => emitter.renderers.map((renderer) => renderer.kind)))).toEqual(
-      new Set(['billboard', 'ribbon', 'trail', 'beam', 'mesh']),
+      new Set(['billboard', 'ribbon', 'trail', 'mesh']),
     );
     for (const emitter of authored.value.emitters.slice(5)) {
       expect(emitter.backend.required).toBe('gpu');

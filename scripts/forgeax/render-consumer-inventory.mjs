@@ -43,12 +43,8 @@ const RHI_OWNER_PREFIXES = [
   'apps/hello/debug-draw/',
   'apps/hello/cube/scripts/',
   'apps/hello/triangle/scripts/',
-  'apps/dual-impl-spike/',
 ];
-const RHI_PROBE_PREFIXES = [
-  'apps/hello/m3-programmable-rendering/',
-  'apps/learn-render/1.getting-started/2.hello-triangle/src/r5-probe.ts',
-];
+const RHI_PROBE_PREFIXES = ['apps/hello/m3-programmable-rendering/'];
 
 export function isRhiOwnedRawHandle(relativePath, token) {
   if (

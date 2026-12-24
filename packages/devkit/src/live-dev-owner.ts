@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, unlinkSync } from 'node:fs';
 import { readdir, readFile, realpath, stat, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import {
@@ -186,16 +187,57 @@ async function lockHolderGone(path: string): Promise<boolean> {
   return !processAlive(pid);
 }
 
+export interface StartLockDiagnostics {
+  readonly lockPath: string;
+  readonly holderPid?: number;
+  readonly holderAlive?: boolean;
+  readonly lockAgeMs?: number;
+}
+
+/** Read current lock ownership metadata so lock timeouts report the owning PID directly. */
+export async function inspectStartLock(path: string): Promise<StartLockDiagnostics> {
+  const age = await fileAgeMs(path, 0);
+  let raw: string;
+  try {
+    raw = await readFile(path, 'utf8');
+  } catch {
+    return { lockPath: path };
+  }
+  try {
+    const parsed = JSON.parse(raw) as { readonly pid?: unknown };
+    if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      return {
+        lockPath: path,
+        holderPid: parsed.pid,
+        holderAlive: processAlive(parsed.pid),
+        lockAgeMs: Math.max(0, Math.round(age)),
+      };
+    }
+  } catch {
+    // Unparseable lock payload; report path and age only.
+  }
+  return { lockPath: path, lockAgeMs: Math.max(0, Math.round(age)) };
+}
+
+function removeFileIfExactSync(path: string, expected: string): void {
+  try {
+    if (readFileSync(path, 'utf8') === expected) unlinkSync(path);
+  } catch {
+    // Lock already gone or replaced by another owner.
+  }
+}
+
 /**
  * Serialize owner creation for one project, so parallel `dev start` calls
- * converge on one owner. A lock left by a crashed caller is removed.
+ * converge on one owner. A lock left by a crashed caller is removed; signal
+ * handlers also release the exact owned lock when the caller is cancelled.
  */
-export function acquireStartLock(
+export async function acquireStartLock(
   path: string,
   deadline: number,
 ): Promise<(() => Promise<void>) | undefined> {
   const payload = JSON.stringify({ pid: process.pid, token: randomUUID() });
-  return acquirePollingLock({
+  const acquired = await acquirePollingLock({
     dir: dirname(path),
     pollMs: 100,
     deadline,
@@ -209,6 +251,28 @@ export function acquireStartLock(
       return true;
     },
   });
+  if (acquired === undefined) return undefined;
+  let released = false;
+  const cleanupSync = () => {
+    if (released) return;
+    released = true;
+    removeFileIfExactSync(path, payload);
+  };
+  const onSignal = (signal: NodeJS.Signals) => {
+    cleanupSync();
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    process.kill(process.pid, signal);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  return async () => {
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
+    if (released) return;
+    released = true;
+    await acquired();
+  };
 }
 
 /**

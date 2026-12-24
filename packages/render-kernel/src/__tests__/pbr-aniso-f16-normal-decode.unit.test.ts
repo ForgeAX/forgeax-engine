@@ -1,3 +1,4 @@
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomShadowWgsl,
@@ -15,7 +16,6 @@ import {
   KERNEL_WGSL_PBR_BRDF,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
 } from '../pipeline/shared-shaders.js';
-import { packMaterialParams } from '../pipeline/standard-renderer-helpers.js';
 
 const PI = Math.PI;
 const F16_SAFE_MAX = 65000.0;
@@ -59,7 +59,7 @@ function decodeTangentNormalZ(r: number, g: number): number {
 describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', () => {
   it('aligns anisotropic GGX roughness to Three.js alphaT = mix(a, 1, aniso^2), alphaB = a with clamped anisotropy', () => {
     expect(KERNEL_WGSL_PBR_BRDF).toContain('let alpha_r = max(roughness * roughness, 0.002);');
-    expect(KERNEL_WGSL_PBR_BRDF).toContain('let aniso_c = clamp(anisotropy, 0.0, 1.0);');
+    expect(KERNEL_WGSL_PBR_BRDF).toContain('let aniso_c = saturate(anisotropy);');
     expect(KERNEL_WGSL_PBR_BRDF).toContain('let at = mix(alpha_r, 1.0, aniso_c * aniso_c);');
     expect(KERNEL_WGSL_PBR_BRDF).toContain('let ab = alpha_r;');
   });
@@ -157,7 +157,10 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
 
   it('applies Turquin / UE direct-light GGX multiple-scattering energy compensation across all 5 PBR BRDF paths', () => {
     expect(KERNEL_WGSL_PBR_BRDF).toContain('fn pbr_multiscatter_comp(');
-    expect(KERNEL_WGSL_PBR_BRDF).toContain('let dfg = env_approximate_dfg(roughness, ndotv);');
+    expect(KERNEL_WGSL_PBR_BRDF).toContain(
+      'return pbr_comp_from_energy(f0, directDfgTerms(roughness, ndotv).energy);',
+    );
+    expect(KERNEL_WGSL_PBR_BRDF).not.toContain('let dfg = env_approximate_dfg(roughness, ndotv);');
     expect(KERNEL_WGSL_PBR_BRDF).toContain('return vec3<f32>(1.0) + f0 * (1.0 / ess - 1.0);');
     const compCalls = KERNEL_WGSL_PBR_BRDF.match(/pbr_multiscatter_comp\(f0, roughness, ndotv\)/g);
     expect(compCalls?.length).toBe(2);
@@ -251,7 +254,10 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
       expect(alphaShader).toContain('discard;');
       expect(alphaShader).toContain('kernel_light_in_range(i, light, in.world_pos)');
       expect(alphaShader).toContain('if (dot(n, l) <= 0.0)');
-      expect(alphaShader).toContain('if (!any(light_mod > vec3<f32>(0.0)))');
+      // Both directional and local accumulation must guard the BRDF.
+      expect(
+        alphaShader.match(/if \(atten > 0\.0 && any\(light_mod > vec3<f32>\(0\.0\)\)\)/g),
+      ).toHaveLength(2);
       expect(alphaShader).not.toContain('select(eval_pbr_brdf_ext(');
     }
   });

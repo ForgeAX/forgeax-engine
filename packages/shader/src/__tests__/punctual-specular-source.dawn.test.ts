@@ -161,3 +161,22 @@ it('slides along a tube to the point nearest the mirror ray, clamped to its ends
     true,
   );
 });
+
+it('keeps clearcoat D_GGX * energy strictly energy-conserving on smooth coats under wide sphere lights', async () => {
+  // Regression for R12B clearcoat overexposure: a smooth coat (roughness=0.09, alpha=0.0081)
+  // over a rough base (roughness=0.6, alpha=0.36) under a nearby sphere light (sourceRadius=0.30..1.05)
+  // must normalize with the coat's own alpha so peak D_GGX(1, ccAlpha) * energy <= 1 / PI.
+  const ccAlpha = 0.09 * 0.09;
+  const baseAlpha = 0.6 * 0.6;
+  const [coatNear, coatWide, baseWide] = await run([
+    { toLight: [0, 0.71, 0], alpha: ccAlpha, source: [0, 0, 0, 0.3], view: [0, 0.13, 0.99] },
+    { toLight: [0, 0.71, 0], alpha: ccAlpha, source: [0, 0, 0, 1.05], view: [0, 0.13, 0.99] },
+    { toLight: [0, 0.71, 0], alpha: baseAlpha, source: [0, 0, 0, 1.05], view: [0, 0.13, 0.99] },
+  ]);
+  const dPeakCoat = 1 / (Math.PI * ccAlpha * ccAlpha);
+  // Karis 2013: peak D_GGX * energy equals 1 / (PI * alpha'^2), bounded by ~1/(PI * (R/(2d))^2).
+  expect(dPeakCoat * (coatNear?.[3] ?? 1)).toBeLessThan(3.0);
+  expect(dPeakCoat * (coatWide?.[3] ?? 1)).toBeLessThanOrEqual(1 / Math.PI + 1e-3);
+  // Reusing base energy on smooth clearcoat used to explode > 1000x over physical bounds.
+  expect((baseWide?.[3] ?? 0) / (coatWide?.[3] ?? 1)).toBeGreaterThan(1000);
+});

@@ -1,0 +1,330 @@
+// Shared UE 5.8.1 LumenSceneDirectLighting & Combine data structures and analytic lighting math.
+
+const SC_MAX_LIGHTS_PER_TILE: u32 = 8u;
+const SC_SHADOW_DS_WORDS_PER_TILE: u32 = 2u; // 64 shadow-casting lights per 8x8 physical tile
+const SC_PAGE_FLAG_JUST_CAPTURED: u32 = 1u;
+const SC_PAGE_FLAG_LIGHT_DIRTY: u32 = 2u;
+const SC_PAGE_FLAG_UNCAPTURED: u32 = 4u;
+const SC_DEPTH_INVALID: f32 = 0.9995;
+const SC_TILE_EMPTY_DEPTH: u32 = 0xffffffffu;
+const SC_PI: f32 = 3.141592654;
+
+struct GpuCardData {
+  rot0_origin_x: vec4<f32>,
+  rot1_origin_y: vec4<f32>,
+  rot2_origin_z: vec4<f32>,
+  mc_origin_axes: vec4<f32>,
+  mc_extent_texel: vec4<f32>,
+  page_meta: vec4<u32>,
+};
+
+struct GpuCardPageData {
+  card_meta: vec4<u32>,   // x=card_idx, y=page_table_offset, z=size_xy, w=tiles_xy
+  card_uv_rect: vec4<f32>,
+  atlas_uv_rect: vec4<f32>,
+  temporal: vec4<u32>,    // x=state_slot, y=phys_xy, z=page_flags, w=viewer_dist_cm
+};
+
+struct GpuSurfaceCacheParams {
+  counts: vec4<u32>,        // x=num_mesh_cards, y=num_cards, z=num_pages, w=atlas_size_u32
+  atlas_pre_exp: vec4<f32>, // x=atlas_size_f, y=inv_atlas, z=cached_pre_exp, w=inv_pre_exp
+};
+
+struct SceneLightGpu {
+  position_range: vec4<f32>,
+  direction_intensity: vec4<f32>,
+  color_outer_cos: vec4<f32>,
+  flags_meta: vec4<u32>,
+  extra: vec4<f32>,
+  source_ext: vec4<f32>,
+};
+
+struct ScDirectUniforms {
+  // x=frame_idx, y=max_update_tiles, z=max_card_tiles, w=max_light_tiles
+  params0: vec4<u32>,
+  // x=max_shadow_traces, y=num_lights, z=atlas_tiles_per_axis, w=update_factor
+  params1: vec4<u32>,
+  // xyz=camera_pos, w=cached_pre_exposure
+  cam_pos_pre_exp: vec4<f32>,
+  // x=inv_pre_exposure, y=shadow_bias_m, z=direct_temporal_idx, w=0
+  tuning: vec4<f32>,
+  // xyz=pre_view_translation (s_lights are in translated-world = world_pos + pre_view_translation)
+  pre_view_translation: vec4<f32>,
+  // 6 world-space camera frustum planes (nx, ny, nz, d) for UE 2x in-frustum priority boost
+  frustum_planes: array<vec4<f32>, 6>,
+  // rgb = ground solar transmittance for atmosphere sun light, w = reserved
+  solar_transmittance: vec4<f32>,
+  // x = atmosphere sun light index (0xffffffff if none), y = global_lighting_epoch (u16), z = local_change_sc_frame, w = local_rad_sweep_sc_frame
+  solar_meta: vec4<u32>,
+  // xyz = affected local-light dirty world sphere center, w = radius (<= 0 when none)
+  local_dirty_sphere: vec4<f32>,
+};
+
+struct ScUpdateContext {
+  histogram: array<atomic<u32>, 16>,
+  max_update_bucket: u32,
+  max_update_bucket_max_tiles: u32,
+  bucket_tile_accum: atomic<u32>,
+  update_page_count: atomic<u32>,
+  card_tile_count: atomic<u32>,
+  light_tile_count: atomic<u32>,
+  shadow_trace_count: atomic<u32>,
+  pad0: u32,
+};
+
+struct ScCardTile {
+  page_idx: u32,
+  phys_tile_xy: u32, // x = phys_tx | (phys_ty << 16)
+  page_tile_xy: u32, // x = local_tx | (local_ty << 16)
+  depth_min_max: u32, // pack2x16float(min_d, max_d), or SC_TILE_EMPTY_DEPTH if empty
+};
+
+struct ScLightTile {
+  card_tile_idx: u32,
+  light_idx: u32,
+  slot_and_ds: u32, // bits 0..15 = slot (0..7), bits 16..31 = downsample_level (0 or 1)
+  light_kind: u32,
+};
+
+struct ScShadowTrace {
+  light_tile_idx: u32,
+  local_and_ds: u32, // bits 0..2 = lx, bits 3..5 = ly, bit 6 = downsample_level
+  card_tile_idx: u32,
+  light_idx: u32,
+};
+
+fn sc_shuffle_pick_abs(v: vec3<f32>, code: u32) -> f32 {
+  let axis = (code >> 1u) & 3u;
+  return abs(select(select(v.z, v.y, axis == 1u), v.x, axis == 0u));
+}
+
+fn sc_card_local_extent(card: GpuCardData) -> vec3<f32> {
+  let packed = bitcast<u32>(card.mc_origin_axes.w) & 0x1ffu;
+  return max(
+    vec3<f32>(
+      sc_shuffle_pick_abs(card.mc_extent_texel.xyz, packed & 7u),
+      sc_shuffle_pick_abs(card.mc_extent_texel.xyz, (packed >> 3u) & 7u),
+      sc_shuffle_pick_abs(card.mc_extent_texel.xyz, (packed >> 6u) & 7u),
+    ),
+    vec3<f32>(1e-4),
+  );
+}
+
+fn sc_card_world_axes(card: GpuCardData) -> mat3x3<f32> {
+  // GpuCardData stores WorldToLocalRot rows = [AxisX, AxisY, AxisZ] transposed,
+  // so columns of (rot0, rot1, rot2) are world_axis_x, world_axis_y, world_axis_z.
+  let ax = vec3<f32>(card.rot0_origin_x.x, card.rot1_origin_y.x, card.rot2_origin_z.x);
+  let ay = vec3<f32>(card.rot0_origin_x.y, card.rot1_origin_y.y, card.rot2_origin_z.y);
+  let az = vec3<f32>(card.rot0_origin_x.z, card.rot1_origin_y.z, card.rot2_origin_z.z);
+  return mat3x3<f32>(ax, ay, az);
+}
+
+fn sc_card_world_origin(card: GpuCardData) -> vec3<f32> {
+  return vec3<f32>(card.rot0_origin_x.w, card.rot1_origin_y.w, card.rot2_origin_z.w);
+}
+
+// Reconstruct world position from card-page texel coordinate and linear depth in [0, 1].
+// Matches `compute_card_capture_matrices` in `surface_cache_capture.rs` & `016.wgsl`.
+fn sc_reconstruct_world_pos(
+  card: GpuCardData,
+  page: GpuCardPageData,
+  texel_in_page: vec2<f32>,
+  depth01: f32,
+) -> vec3<f32> {
+  let pw = max(f32(page.card_meta.z & 0xffffu), 1.0);
+  let ph = max(f32(page.card_meta.z >> 16u), 1.0);
+  let page_uv = (texel_in_page + vec2<f32>(0.5)) / vec2<f32>(pw, ph);
+  let card_uv = mix(page.card_uv_rect.xy, page.card_uv_rect.zw, page_uv);
+  let ext = sc_card_local_extent(card);
+  let local_p = vec3<f32>(
+    (card_uv.x * 2.0 - 1.0) * ext.x,
+    (1.0 - card_uv.y * 2.0) * ext.y,
+    (1.0 - 2.0 * depth01) * ext.z,
+  );
+  let axes = sc_card_world_axes(card);
+  return sc_card_world_origin(card) + axes * local_p;
+}
+
+fn sc_decode_card_normal_world(card: GpuCardData, raw_rg: vec2<f32>) -> vec3<f32> {
+  let nxy = raw_rg * 2.0 - vec2<f32>(1.0);
+  let nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+  let cn = vec3<f32>(nxy.x, nxy.y, nz);
+  let wn = vec3<f32>(
+    dot(card.rot0_origin_x.xyz, cn),
+    dot(card.rot1_origin_y.xyz, cn),
+    dot(card.rot2_origin_z.xyz, cn),
+  );
+  let l = length(wn);
+  return select(vec3<f32>(0.0, 1.0, 0.0), wn / l, l > 1e-5);
+}
+
+// Compact 2D Morton (Z-Order) decode matching UE `ZOrder2D`.
+fn sc_morton_compact1by1(v_in: u32) -> u32 {
+  var v = v_in & 0x55555555u;
+  v = (v | (v >> 1u)) & 0x33333333u;
+  v = (v | (v >> 2u)) & 0x0f0f0f0fu;
+  v = (v | (v >> 4u)) & 0x00ff00ffu;
+  v = (v | (v >> 8u)) & 0x0000ffffu;
+  return v;
+}
+
+fn sc_morton_decode_2d(idx: u32) -> vec2<u32> {
+  return vec2<u32>(sc_morton_compact1by1(idx), sc_morton_compact1by1(idx >> 1u));
+}
+
+fn sc_eval_distance_atten(d_sq: f32, inv_range_sq: f32, decay: f32) -> f32 {
+  let dist_atten = 1.0 / pow(max(d_sq, 0.01), max(decay, 0.001) * 0.5);
+  if (inv_range_sq <= 0.0) {
+    return dist_atten;
+  }
+  let r2 = d_sq * inv_range_sq;
+  let win = saturate(1.0 - r2 * r2);
+  return dist_atten * win * win;
+}
+
+fn sc_eval_spot_cone(inner_cos: f32, outer_cos: f32, cos_theta: f32) -> f32 {
+  let inv_span = 1.0 / max(inner_cos - outer_cos, 1e-4);
+  let t = saturate((cos_theta - outer_cos) * inv_span);
+  return t * t;
+}
+
+// Evaluates analytic unshadowed direct irradiance E (without albedo/PI) and shadow ray setup
+// matching ForgeaX `SceneLightGpu` (Directional=0, Point=1, Spot=2, RectArea=3).
+struct ScLightEval {
+  irradiance: vec3<f32>,
+  ray_dir: vec3<f32>,
+  ray_dist: f32,
+  casts_shadow: bool,
+};
+
+fn sc_light_solar_scale(
+  light_idx: u32,
+  light_kind: u32,
+  sun_light_idx: u32,
+  solar_trans: vec3<f32>,
+) -> vec3<f32> {
+  if (light_kind == 0u && sun_light_idx != 0xffffffffu && light_idx == sun_light_idx) {
+    return solar_trans;
+  }
+  return vec3<f32>(1.0);
+}
+
+fn sc_eval_light_irradiance(
+  light: SceneLightGpu,
+  light_idx: u32,
+  world_pos: vec3<f32>,
+  world_n: vec3<f32>,
+  pre_view_translation: vec3<f32>,
+  sun_light_idx: u32,
+  solar_trans: vec3<f32>,
+) -> ScLightEval {
+  var out = ScLightEval(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.0, false);
+  let kind = light.flags_meta.x;
+  let lcol =
+    light.color_outer_cos.rgb *
+    light.direction_intensity.w *
+    sc_light_solar_scale(light_idx, kind, sun_light_idx, solar_trans);
+  if (max(lcol.r, max(lcol.g, lcol.b)) <= 1e-6) {
+    return out;
+  }
+
+  if (kind == 0u) {
+    // Directional light: direction_intensity.xyz points light->scene, so L = -dir.
+    let dlen = length(light.direction_intensity.xyz);
+    let l = select(vec3<f32>(0.0, 1.0, 0.0), -light.direction_intensity.xyz / dlen, dlen > 1e-6);
+    let ndl = dot(world_n, l);
+    if (ndl <= 0.001) {
+      return out;
+    }
+    out.irradiance = lcol * ndl;
+    out.ray_dir = l;
+    out.ray_dist = 200.0;
+    out.casts_shadow = true;
+    return out;
+  }
+
+  // Align world-space card texel with translated-world s_lights positions.
+  let tw_pos = world_pos + pre_view_translation;
+  let to_light = light.position_range.xyz - tw_pos;
+  let d_sq = dot(to_light, to_light);
+
+  if (kind == 3u) {
+    // RectArea light: position_range.w = half_width, direction_intensity.xyz = right axis,
+    // extra.xyz = up axis, extra.w = half_height, flags_meta.z & 1 = two_sided.
+    let half_w_len = max(light.position_range.w, 1e-4);
+    let half_h_len = max(light.extra.w, 1e-4);
+    let half_w = light.direction_intensity.xyz * half_w_len;
+    let half_h = light.extra.xyz * half_h_len;
+    let ln_raw = cross(half_w, half_h);
+    let ln_len2 = dot(ln_raw, ln_raw);
+    if (ln_len2 < 1e-10) {
+      return out;
+    }
+    let side = dot(ln_raw, tw_pos - light.position_range.xyz);
+    let two_sided = (light.flags_meta.z & 1u) != 0u;
+    if (!two_sided && side <= 0.0) {
+      return out;
+    }
+    let dist = sqrt(max(d_sq, 1e-4));
+    let l = to_light / dist;
+    let ndl = dot(world_n, l);
+    if (ndl <= 0.001) {
+      return out;
+    }
+    let light_n = ln_raw * inverseSqrt(ln_len2) * select(1.0, -1.0, side < 0.0);
+    let cos_l = max(dot(light_n, -l), 0.0);
+    if (cos_l <= 0.001) {
+      return out;
+    }
+    let area = 4.0 * half_w_len * half_h_len;
+    let solid_angle = area * cos_l / max(d_sq + area * (1.0 / SC_PI), 0.01);
+    out.irradiance = lcol * (solid_angle * ndl);
+    out.ray_dir = l;
+    out.ray_dist = max(dist - 0.02, 0.01);
+    out.casts_shadow = true;
+    return out;
+  }
+
+  let range = light.position_range.w;
+  if (range > 0.0 && range < 1e8 && d_sq >= range * range) {
+    return out;
+  }
+  let dist = sqrt(max(d_sq, 1e-4));
+  let l = to_light / dist;
+  let ndl = dot(world_n, l);
+  if (ndl <= 0.001) {
+    return out;
+  }
+
+  // Point (kind==1) or Spot (kind==2)
+  let inv_rng_sq = select(0.0, 1.0 / (range * range), range > 0.0 && range < 1e8);
+  var atten = sc_eval_distance_atten(d_sq, inv_rng_sq, light.extra.y);
+  if (kind == 2u) {
+    let sd_len = length(light.direction_intensity.xyz);
+    let spot_dir = select(vec3<f32>(0.0, -1.0, 0.0), light.direction_intensity.xyz / sd_len, sd_len > 1e-6);
+    let cos_theta = dot(-l, spot_dir);
+    let outer_cos = light.color_outer_cos.w;
+    let inner_cos = max(light.extra.x, outer_cos);
+    atten *= sc_eval_spot_cone(inner_cos, outer_cos, cos_theta);
+  }
+  if (atten <= 1e-5) {
+    return out;
+  }
+  out.irradiance = lcol * (atten * ndl);
+  out.ray_dir = l;
+  out.ray_dist = max(dist - 0.02, 0.01);
+  out.casts_shadow = true;
+  return out;
+}
+
+fn sc_pcg_hash(v_in: u32) -> u32 {
+  let state = v_in * 747796405u + 2891336453u;
+  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn sc_make_finite3(v: vec3<f32>) -> vec3<f32> {
+  // Clamp NaN/Inf cleanly without backend-dependent isnan/isinf quirks.
+  let ok = (v >= vec3<f32>(-65000.0)) & (v <= vec3<f32>(65000.0));
+  return select(vec3<f32>(0.0), v, ok);
+}

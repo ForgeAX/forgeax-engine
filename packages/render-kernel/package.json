@@ -30,8 +30,7 @@
   },
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "README.md"
   ],
   "scripts": {

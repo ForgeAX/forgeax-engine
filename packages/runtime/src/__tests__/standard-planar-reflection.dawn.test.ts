@@ -8,6 +8,7 @@ import {
   MeshRenderer,
   PlanarReflection,
   perspective,
+  setActiveCamera,
 } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
@@ -187,6 +188,8 @@ it.each([
       buffer.destroy();
       const bgra = target.format.startsWith('bgra');
       let count = 0;
+      let floorLeftRed = 0;
+      let floorRightRed = 0;
       // Red channel statistics over the lower half, where the floor and its mirror image lie.
       const floor: number[] = [];
       for (let y = 0; y < SIZE; y++)
@@ -195,12 +198,19 @@ it.each([
           const r = bytes[o + (bgra ? 2 : 0)] as number;
           const g = bytes[o + 1] as number;
           const b = bytes[o + (bgra ? 0 : 2)] as number;
-          if (r > 40 && r > 2 * g && r > 2 * b) count++;
+          const isRed = r > 40 && r > 2 * g && r > 2 * b;
+          if (isRed) {
+            count++;
+            if (y >= SIZE / 2) {
+              if (x < SIZE / 2) floorLeftRed++;
+              else floorRightRed++;
+            }
+          }
           if (y >= SIZE / 2) floor.push(r);
         }
       const mean = floor.reduce((sum, r) => sum + r, 0) / floor.length;
       const variance = floor.reduce((sum, r) => sum + (r - mean) ** 2, 0) / floor.length;
-      return { count, mean, variance };
+      return { count, mean, variance, floorLeftRed, floorRightRed };
     };
     type Planar = 'none' | 'game' | 'owned-mips';
     let current: Planar = 'none';
@@ -267,6 +277,43 @@ it.each([
     expect(smooth.count, `the owned mirror reflects the box`).toBeGreaterThan(box * 1.6);
     expect(blurred.mean, `a mipped rough floor keeps the mirror`).toBeGreaterThan(faded.mean + 1);
     expect(blurred.variance, `the rough mip is blurred`).toBeLessThan(smooth.variance * 0.75);
+
+    // ActiveCamera { entity: observer, viewEntity: camera }: moving and rotating the observer
+    // camera so the box sits on the RIGHT half of the observer's frame must reflect the box
+    // on the RIGHT half of the floor, never from the frozen game camera pose.
+    const obsEye = [-3.5, 1.6, 2.2] as const;
+    const observer = world
+      .spawn(
+        {
+          component: Transform,
+          data: {
+            pos: obsEye,
+            quat: quat.fromLookAt(quat.create(), obsEye, [-1.4, 0.2, -1.5], [0, 1, 0]),
+          },
+        },
+        {
+          component: Camera,
+          data: {
+            ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 40 }),
+            antialias: 0,
+            bloom: 0,
+            tonemap: 1,
+            clearColor: [0, 0, 0, 1],
+          } as never,
+        },
+      )
+      .unwrap();
+    setActiveCamera(world, observer, camera);
+    const observedMirror = await frameStats('owned-mips', mirror);
+    expect(
+      observedMirror.floorRightRed,
+      'observed camera reflects box on the right half of the floor',
+    ).toBeGreaterThan(15);
+    expect(
+      observedMirror.floorLeftRed,
+      'observed camera does not smear frozen game-camera reflection onto the left half',
+    ).toBe(0);
+    setActiveCamera(world, camera);
     expect(errors).toEqual([]);
     expect(nativeErrors).toEqual([]);
   } finally {

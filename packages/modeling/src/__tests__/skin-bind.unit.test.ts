@@ -2,7 +2,7 @@ import { PackageId } from '@forgeax/engine-pack/guid';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { runComputeJob } from '../compute/job';
-import { tsSkinBackend } from '../compute/skin-ts';
+import { rustSkinBackend } from '../compute/skin-rust';
 import { encodeSnapshot } from '../fxem';
 import { type Model, model } from '../model';
 import { type Rig, type RigSpec, rig, type SkinWeights } from '../rig';
@@ -255,12 +255,12 @@ describe('rig.bindAuto (skin.bind TS baseline)', () => {
         prune: 0,
       },
     };
-    const invalid = runComputeJob(request, tsSkinBackend);
+    const invalid = runComputeJob(request, rustSkinBackend);
     expect(invalid.ok).toBe(false);
     if (!invalid.ok) expect(invalid.error.code).toBe('model-invalid-argument');
     const native = runComputeJob(
       { ...request, params: { ...request.params, maxInfluences: 4 } },
-      tsSkinBackend,
+      rustSkinBackend,
       {
         policy: 'native',
       },
@@ -269,7 +269,7 @@ describe('rig.bindAuto (skin.bind TS baseline)', () => {
     if (!native.ok) expect(native.error.code).toBe('model-capability-unavailable');
     const budget = runComputeJob(
       { ...request, params: { ...request.params, maxInfluences: 4 } },
-      tsSkinBackend,
+      rustSkinBackend,
       {
         budget: 1000,
       },

@@ -13,12 +13,10 @@ const CATALOG_KINDS = [
   'sampler',
   'font',
   'render-pipeline',
-  'tileset',
   'video',
   'skeleton',
   'skin',
   'animation-clip',
-  'animation-graph',
   'audio',
   'particle-effect',
 ] as const;

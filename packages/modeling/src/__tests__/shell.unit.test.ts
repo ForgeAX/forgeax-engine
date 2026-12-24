@@ -77,7 +77,7 @@ describe('shell', () => {
   it('keeps corner values on the inner copy and inherits tags and materials', () => {
     const m = cube();
     m.uv.project({ mode: 'box', scale: 1 });
-    m.assign(sel.facing('+x'), 'metal');
+    m.attributes(sel.facing('+x'), { material: 'metal' });
     m.shell(sel.all(), { thickness: 0.1, open: sel.facing('-y') });
     expect(m.count(sel.material('metal'))).toBe(3);
     expect(m.count(sel.tag('body'))).toBe(m.editMesh.faceCount);

@@ -1,3 +1,7 @@
+import type {
+  KernelStandardGraphTopology,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   CMD_BEGIN_RENDER_PASS,
@@ -26,10 +30,9 @@ import {
   computeTsrJitter,
   createTsrKernelFeature,
   TSR_OPAQUE_GUIDE_EXTRA_KEY,
+  TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY,
 } from '../pipeline/features/tsr-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import type { KernelStandardGraphTopology } from '../pipeline/standard-graph-passes.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 function createMockAssets() {
   let nextId = 1;
@@ -222,14 +225,124 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
     tsr.dispose();
   });
 
+  it.each([
+    { width: 3840, height: 2160, compute: true, thin: false, history: 1 },
+    { width: 1918, height: 1078, compute: true, thin: true, history: 2 },
+    { width: 1918, height: 1078, compute: false, thin: false, history: 1 },
+  ] as const)('matches TSR analysis to the aligned scene and accounts for all temporary targets at $width x $height (compute $compute)', ({
+    width,
+    height,
+    compute,
+    thin,
+    history,
+  }) => {
+    const { assets } = createMockAssets();
+    const tsr = createTsrKernelFeature(assets, {
+      renderScale: 0.5,
+      supportsCompute: compute,
+      thinGeometryDetection: thin,
+      historyScale: history,
+      emitHalfOutput: true,
+      maxColorAttachments: 4,
+      maxColorAttachmentBytesPerSample: 32,
+      rgba16floatRenderable: true,
+    }).unwrap();
+    const graph = compileKernelRenderPipeline(
+      createKernelStandardPipeline({
+        hdrFormat: 'rgba16float',
+        outputFormat: 'rgba8unorm',
+        headless: true,
+        supportsScene4Bgl: true,
+        hasShadowLight: false,
+        shadowAtlasDim: 0,
+        hasSkybox: false,
+        hasTransparent: false,
+        bloomEnabled: false,
+        fxaaEnabled: false,
+        hasDebugLines: false,
+        hasUiOverlay: false,
+        hasReadback: false,
+        renderScale: 0.5,
+        surfaceWidth: width,
+        surfaceHeight: height,
+      }),
+      [tsr.opaqueFeature, tsr.feature],
+      { surfaceSize: { width, height } },
+    )
+      .unwrap()
+      .inspect();
+    const budget = tsr.inspectHistoryBudget(width, height, 0.5);
+    const targets = graph.resources.filter(
+      (r) => r.origin === 'transient' && r.name.startsWith('tsr-'),
+    );
+    expect(graph.resources.find((r) => r.name === 'standard-hdr-color')).toMatchObject(
+      budget.inputExtent,
+    );
+    expect(budget.historyExtent).toEqual({ width: width * history, height: height * history });
+    for (const suffix of [
+      'hist-color-read',
+      'hist-color-write',
+      'hist-stab-read',
+      'hist-stab-write',
+      'res-source-color',
+      'res-store-stab',
+    ]) {
+      expect(
+        graph.resources.find((r) => r.name === `kernel.tsr.${suffix}`),
+        suffix,
+      ).toMatchObject(budget.historyExtent);
+    }
+    for (const suffix of ['res-source-guide', 'res-store-guide', 'fallback-vel']) {
+      expect(
+        graph.resources.find((r) => r.name === `kernel.tsr.${suffix}`),
+        suffix,
+      ).toMatchObject(budget.inputExtent);
+    }
+    const moire = compute ? budget.inputExtent : { width, height };
+    const dilated = compute ? budget.inputExtent : budget.historyExtent;
+    for (const side of ['read', 'write']) {
+      for (const [name, extent] of Object.entries({ guide: { width, height }, moire, dilated })) {
+        const label = `kernel.tsr.${name}-${side}`;
+        expect(
+          graph.resources.find((r) => r.name === label),
+          label,
+        ).toMatchObject(extent);
+      }
+    }
+    expect(budget.dilatedHistoryBytes).toBe(2 * dilated.width * dilated.height * 8);
+    expect(budget.guideHistoryBytes).toBe(2 * width * height * 8);
+    expect(budget.moireHistoryBytes).toBe(2 * moire.width * moire.height * 8);
+    expect(targets.some((r) => r.name === 'tsr-rejection')).toBe(true);
+    expect(targets.some((r) => r.name === 'tsr-half-color')).toBe(compute);
+    expect(targets.some((r) => r.name === 'tsr-resolved-color')).toBe(history === 2);
+    for (const target of targets) {
+      const outputSized =
+        target.name === 'tsr-resolved-color' ||
+        (!compute && (target.name === 'tsr-rejection' || target.name === 'tsr-flicker-error'));
+      const size =
+        target.name === 'tsr-half-color'
+          ? { width: width / 2, height: height / 2 }
+          : outputSized
+            ? budget.outputExtent
+            : budget.inputExtent;
+      expect(target, target.name).toMatchObject(size);
+    }
+    expect(budget.transientGraphBytes).toBe(targets.reduce((sum, t) => sum + t.estimatedBytes, 0));
+    tsr.dispose();
+  });
+
   it('switches TSR to full reconstruction when sceneCoverage or secondaryReactivity is attached (A7)', () => {
     const { assets } = createMockAssets();
     const tsr = createTsrKernelFeature(assets).unwrap();
 
     const compileWithExtras = (withCov: boolean, withSec: boolean) => {
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const sceneColor = builder.createTexture('scene-color', { format: 'rgba16float' }).unwrap();
-      const sceneDepth = builder.createTexture('scene-depth', { format: 'depth32float' }).unwrap();
+      const sceneColor = builder
+        .createTexture('scene-color', { format: 'rgba16float', scale: 0.5 })
+        .unwrap();
+      const sceneDepth = builder
+        .createTexture('scene-depth', { format: 'depth32float', scale: 0.5 })
+        .unwrap();
       const outputTarget = builder.importSurface('surface', { format: 'bgra8unorm' }).unwrap();
       builder
         .addRasterPass('opaque-scene', {
@@ -244,6 +357,13 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
           .importTexture('cov', { format: 'rgba16float' }, () => 1 as TextureId)
           .unwrap();
       }
+      extras[TSR_SEPARATE_TRANSLUCENCY_EXTRA_KEY] = builder
+        .importTexture(
+          'translucency',
+          { format: 'rgba16float', width: 32, height: 32 },
+          () => 3 as TextureId,
+        )
+        .unwrap();
       if (withSec) {
         extras[SCENE_SECONDARY_REACTIVITY_EXTRA_KEY] = builder
           .importTexture('sec', { format: 'rgba8unorm' }, () => 2 as TextureId)
@@ -254,6 +374,7 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
       const targets: MutableKernelPipelineTargets = {
         sceneColor,
         sceneDepth,
+        sceneScale: 0.5,
         currentColor: sceneColor,
         outputTarget,
         extras,
@@ -286,6 +407,13 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
 
     const secGraph = compileWithExtras(false, true);
     expect(secGraph.resources.some((r) => r.name === 'tsr-dilated-current')).toBe(true);
+    for (const graph of [leanGraph, covGraph, secGraph]) {
+      // Reconstruction derives the sampling lattice from the bound scene texture.
+      expect(graph.resources.find((r) => r.name === 'tsr-composed-scene')).toMatchObject({
+        width: 32,
+        height: 32,
+      });
+    }
 
     tsr.dispose();
   });

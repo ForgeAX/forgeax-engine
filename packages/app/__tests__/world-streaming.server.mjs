@@ -139,10 +139,10 @@ function cookFixtureWorld(outputs, { packageId, guidText }) {
         'detail-0': group(0),
         'detail-1': group(1),
         far: group(3),
-        // A gameplay object over the first detail group: it is cooked into that cell's objects.
+        // A gameplay object centered squarely on n1's static collider so it rests inside detail-0.
         crate: {
           components: {
-            Transform: { pos: [1.2, 1.5, 0.5] },
+            Transform: { pos: [1.0, 1.0, 0.0] },
             RigidBody: { type: RigidBodyTypeValue.dynamic },
             Collider: { shape: ColliderShapeValue.cuboid, halfExtents: [0.25, 0.25, 0.25] },
           },

@@ -9,7 +9,7 @@ function scene(withSlab: boolean): Model {
   const m = model();
   m.box({ size: [2, 1, 1], center: [0, 0.5, 0], label: 'block' });
   if (withSlab) m.box({ size: [12, 1, 12], center: [0, -0.5, 0], label: 'slab' });
-  m.markSharp(sel.edges.dihedral('>', 30));
+  m.attributes(sel.edges.dihedral('>', 30), { sharp: true });
   m.uv.unwrap({ seams: 'sharp' });
   m.uv.pack({ resolution: 256, padding: 2, method: 'raster' });
   return m;

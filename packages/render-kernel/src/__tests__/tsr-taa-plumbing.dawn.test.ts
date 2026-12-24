@@ -3,6 +3,7 @@ import {
   SCENE_VELOCITY_WRITER_WGSL,
   TSR_OPAQUE_WGSL,
 } from '@forgeax/engine-shader';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { CMD_COPY_BUFFER, FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
@@ -15,7 +16,6 @@ import type {
 } from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import { createTsrKernelFeature } from '../pipeline/features/tsr-feature.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 interface DawnBufferEntry {
   readonly id: BufferId;

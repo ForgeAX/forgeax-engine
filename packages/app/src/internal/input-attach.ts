@@ -28,7 +28,7 @@ export interface InputAttachHandle {
 /** Gameplay input options admitted by both local and Worker App hosts. */
 export type InputAttachOptions = Pick<
   BrowserInputBackendOptions,
-  'uiRoot' | 'pointerLockAllowed' | 'virtualJoysticks' | 'lockProvider'
+  'uiRoot' | 'pointerLockAllowed' | 'lockProvider'
 >;
 
 /** Project only App-owned options; DOM test overrides stay with the Input owner. */
@@ -36,7 +36,6 @@ export function browserInputOptions(options: InputAttachOptions): InputAttachOpt
   return {
     ...(options.uiRoot ? { uiRoot: options.uiRoot } : {}),
     ...(options.pointerLockAllowed ? { pointerLockAllowed: options.pointerLockAllowed } : {}),
-    ...(options.virtualJoysticks ? { virtualJoysticks: options.virtualJoysticks } : {}),
     ...(options.lockProvider ? { lockProvider: options.lockProvider } : {}),
   };
 }

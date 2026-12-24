@@ -24,6 +24,7 @@ import {
 import { type BakeJobParams, WorkMeter } from '../compute/job';
 import { decodeSnapshot } from '../fxem';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 type V3 = [number, number, number];
@@ -76,7 +77,7 @@ const ROTATION = 30;
 function flatBase(segments = 2, turn = ROTATION): Model {
   const m = model();
   m.plane({ width: 1, height: 1, widthSegments: segments, heightSegments: segments });
-  m.rotate(sel.all(), 'z', turn);
+  m.transform(sel.all(), rotateMatrix('z', turn));
   expect(m.uv.auto({ resolution: 64, padding: 2 }).status).toBe('ok');
   return m;
 }
@@ -85,12 +86,13 @@ function flatBase(segments = 2, turn = ROTATION): Model {
 function bumped(turn = ROTATION): Model {
   const m = model();
   m.plane({ width: 1, height: 1, widthSegments: 48, heightSegments: 48 });
-  const mesh = m.editMesh;
-  for (const v of mesh.vertices()) {
-    const [x, y, z] = mesh.position(v);
-    mesh.setPosition(v, x, y, z + AMPLITUDE * Math.sin(x * FREQUENCY));
-  }
-  m.rotate(sel.all(), 'z', turn);
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    for (const v of mesh.vertices()) {
+      const [x, y, z] = mesh.position(v);
+      mesh.setPosition(v, x, y, z + AMPLITUDE * Math.sin(x * FREQUENCY));
+    }
+  });
+  m.transform(sel.all(), rotateMatrix('z', turn));
   return m;
 }
 
@@ -251,7 +253,7 @@ describe('bake evaluators', () => {
     const base = flatBase();
     const lifted = model();
     lifted.append(base);
-    lifted.translate(sel.all(), [0, 0, 0.005]);
+    lifted.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.005]);
     const near = bake({
       base,
       detail: lifted,
@@ -263,7 +265,7 @@ describe('bake evaluators', () => {
     expect(near.issues).toEqual([]);
     const far = model();
     far.append(base);
-    far.translate(sel.all(), [0, 0, 0.05]);
+    far.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.05]);
     const missed = bake({
       base,
       detail: far,
@@ -326,7 +328,7 @@ describe('bake evaluators', () => {
   it('material ids follow the detail slots; curvature is convex-positive on bump crests', () => {
     const base = flatBase(2, 0);
     const detail = bumped(0);
-    detail.assign(sel.inBox([0, -9, -9], [9, 9, 9], { by: 'centroid' }), 'metal');
+    detail.attributes(sel.inBox([0, -9, -9], [9, 9, 9], { by: 'centroid' }), { material: 'metal' });
     const r = bake({
       base,
       detail,
@@ -357,7 +359,7 @@ describe('bake evaluators', () => {
   it('samples that miss a thinner detail take its nearest facing point, so the base rims stay flat', () => {
     const base = model();
     base.box({ size: [1, 0.06, 1] });
-    base.markSharp(sel.edges.dihedral('>', 40));
+    base.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     base.uv.auto({ resolution: 64, padding: 2 });
     const detail = model();
     detail.box({ size: [0.98, 0.04, 0.98] });
@@ -511,32 +513,33 @@ describe('bake job contract', () => {
 
   it('a triangle that joins three touching UV fans gives them one chart and four shading frames', () => {
     const m = model();
-    const mesh = m.editMesh;
-    const points = [
-      [0, 0],
-      [0.5, 0],
-      [0.25, 0.5],
-      [-1, -0.1],
-      [-0.1, -0.2],
-      [-3, -2],
-      [0.9, -0.3],
-      [-2, 0.9],
-      [-0.2, 0.8],
-    ] as const;
-    for (const [x, y] of points) mesh.addVertex(x, y, 0);
-    for (const ids of [
-      [0, 3, 4],
-      [1, 5, 6],
-      [2, 7, 8],
-      [0, 1, 2],
-    ]) {
-      const face = mesh.addFace(ids);
-      if (!face.ok) throw face.error;
-      for (const h of mesh.faceHalves(face.value)) {
-        const [x, y] = points[mesh.hVert[h] as number] as readonly [number, number];
-        mesh.setCorner('uv0', h, [0.6 + x * 0.09, 0.6 + y * 0.09]);
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      const points = [
+        [0, 0],
+        [0.5, 0],
+        [0.25, 0.5],
+        [-1, -0.1],
+        [-0.1, -0.2],
+        [-3, -2],
+        [0.9, -0.3],
+        [-2, 0.9],
+        [-0.2, 0.8],
+      ] as const;
+      for (const [x, y] of points) mesh.addVertex(x, y, 0);
+      for (const ids of [
+        [0, 3, 4],
+        [1, 5, 6],
+        [2, 7, 8],
+        [0, 1, 2],
+      ]) {
+        const face = mesh.addFace(ids);
+        if (!face.ok) throw face.error;
+        for (const h of mesh.faceHalves(face.value)) {
+          const [x, y] = points[mesh.hVert[h] as number] as readonly [number, number];
+          mesh.setCorner('uv0', h, [0.6 + x * 0.09, 0.6 + y * 0.09]);
+        }
       }
-    }
+    });
     const source = bakeSources({
       base: m,
       detail: m,
@@ -621,16 +624,17 @@ describe('bake job contract', () => {
     const outside = model();
     outside.plane({ width: 1, height: 1 });
     outside.uv.project({ mode: 'box', scale: 1 });
-    outside.translate(sel.all(), [0, 0, 0]);
+    outside.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]);
     const shifted = model();
     shifted.append(outside);
-    const mesh = shifted.editMesh;
-    for (const f of mesh.faces()) {
-      for (const h of mesh.faceHalves(f)) {
-        const uv = mesh.corner('uv0', h) as Float32Array;
-        mesh.setCorner('uv0', h, [(uv[0] as number) + 5, uv[1] as number]);
+    shifted.editSnapshot(shifted.readSnapshot(), (mesh) => {
+      for (const f of mesh.faces()) {
+        for (const h of mesh.faceHalves(f)) {
+          const uv = mesh.corner('uv0', h) as Float32Array;
+          mesh.setCorner('uv0', h, [(uv[0] as number) + 5, uv[1] as number]);
+        }
       }
-    }
+    });
     expect(bakeMaps({ base: shifted, detail, maps: ['normal'], resolution: 8 })).toMatchObject({
       ok: false,
       error: { code: 'model-precondition' },

@@ -158,7 +158,7 @@ Requires Web Audio API (`AudioContext`, `AudioBuffer`, `AudioBufferSourceNode`, 
 | `context-suspended` | `AudioContext.resume()` was refused while the existing context remained suspended | retry after the next user gesture (click/tap/keydown); the backend keeps the same context and re-arms its bounded listeners |
 | `invalid-clip-handle` | AudioSource.clip handle is dangling | verify clip was registered via AssetRegistry.register() before spawning |
 | `bus-not-found` | Source play, reroute or bus volume names an unconfigured bus | Configure the referenced ID in the existing bus graph before sending the control |
-| `control-failed` | Invalid graph, acoustic weights/environment, native parameter range or node connection | Follow `detail.reason` and `.hint`; the failed request retains the accepted graph and controls |
+| `control-failed` | Invalid graph, native parameter range or node connection | Follow `detail.reason` and `.hint`; the failed request retains the accepted graph and controls |
 
 ## Related packages
 
@@ -293,7 +293,7 @@ backend.seek(entityId, 12.5);
 
 Seeking preserves native effect history. A discontinuity in clip samples may
 produce a click; this API adds no crossfade and does not reset filter tails.
-Worker controls remain ordered POD. See native samples and performance.
+Worker controls remain ordered POD.
 
 ## Spatial validation
 
@@ -302,7 +302,7 @@ panner and ignores ended, stopped or 2D sources. Invalid finite-position or
 nonzero-forward requirements leave the native panner unchanged and report
 `control-failed` through `getState().lastError`; invalid initial poses or cone
 ranges are rejected before node creation. Native pose writes allocate no nodes
-and schedule no automation events. G18 signal, performance and Worker evidence.
+and schedule no automation events.
 
 ## Long audio through source Meta and GUID
 
@@ -321,7 +321,7 @@ Dev and build finalizers preserve the descriptor and source bytes. GUID loading 
 
 `getStreamState(entityId)` exposes `buffering/playing/paused/ended/failed`, position, `pendingSeek`, byte/read counts, underruns and structured error. Seek rounds to the nearest source frame; while running it completes when a verified node is scheduled, and `playing` waits for its native start. Paused seek changes the retained position without I/O. Rate changes speed and pitch. Loop windows share the native scheduling clock; sufficient buffer permits a gap-free boundary, but network/Host stalls can cause a counted underrun. The playhead freezes during starvation, then resumes with a new verified window. No terminal network/integrity/Range/budget failure retries automatically; repair then seek or replay explicitly. Initial index-admission failure requires a fresh play after repairing the budget: seek/pause/rate cannot revive an uncharged player.
 
-The ten-second window timeout, corrupt/oversized body, unsupported Range and byte admission failures use the closed `stream-failed` detail reasons in Types. `AudioState.streaming` and App reports project aggregate counters; these account for Engine-held buffers and are **not a native process memory cap**. Browser/network/decoder/device memory is measured separately in the acceptance report. Short and streamed sources share gain, panner, bus/send, filters, analyser and disposal. Stop/despawn/entity replacement/dispose/Worker rebuild fence late work by source and play generation.
+The ten-second window timeout, corrupt/oversized body, unsupported Range and byte admission failures use the closed `stream-failed` detail reasons in Types. `AudioState.streaming` and App reports project aggregate counters; these account for Engine-held buffers and are **not a native process memory cap**. Browser/network/decoder/device memory is measured separately. Short and streamed sources share gain, panner, bus/send, filters, analyser and disposal. Stop/despawn/entity replacement/dispose/Worker rebuild fence late work by source and play generation.
 
 ## App Host effect assembly
 
@@ -345,85 +345,21 @@ const created = await createApp(canvas, {
 
 Use this single provider for App-managed audio; do not also install another `webAudioPlugin` provider. Manual local Cordis assembly can still own `webAudioPlugin(engine)` when no App audio policy/factory is supplied. The legacy `execution.createHostAudio` field remains available until 0.7; defining both fields is rejected before construction.
 
-## Native musical transport
-
-The [public music contract](../../README.md#quantized-layered-music) consumes
-ordinary buffered clip publications through the same Host decode cache as SFX.
-`createHostAudioConsumer` owns one bounded transport. `WebAudioEngine.musicOutput`
-is the Host-only seam into the existing Context and an engine-owned stable music
-bus input; graph replacement reconnects that input and cannot remove its retained
-bus. Private stem gains multiply bus controls, including region automation.
-
-`consumer.prepareMusic(requestId, preparedScore)` admits ordinary Host-loaded clip
-bytes into the shared decode cache. In execution-bootstrap projects, the Host factory
-prepares each fresh consumer, including rebuilds. Worker music intents contain only
-ordered controls; they carry no encoded bytes or native objects. The direct Host
-`createWebAudioBackend` adapter also accepts the `prepare` command locally.
-
-```mermaid
-flowchart LR
-  A["Ordinary buffered GUIDs"] --> B["Shared decode/cache admission"]
-  B --> S["Common-phase native loop sources"]
-  C["POD musical command and Host epoch"] --> G["Native sample-rounded gain automation"]
-  S --> G --> T["Retained music bus input"] --> U["Existing bus effects/fader/sends"]
-```
-
-All decoded stems adopt together after content and epoch fencing. A decoded buffer
-that cannot enclose its declared offset and loop returns `invalid-score`; the receipt
-names the native rate, loop frames and decoded rate/frame dimensions. Decode can
-shorten an exact-duration source during resampling; no silent padding is applied.
-Native source
-creation failure stops/disconnects already-created voices and produces a structured
-music receipt. Polling only retires metadata and observes Context time; it never
-fires a stem or envelope. `AudioState.music` exposes admission/results and bounded
-queue/node high water; `AudioState.cache` reports retained sources, encoded/decoded
-bytes, byte high water and pending entity plays. Native platform working memory is
-outside the explicit cache budget.
-
-Clean cost measurements require the frozen quiet admission.
-Final acceptance additionally runs the full
-Browser/Dawn/Smoke and SDK gates; these probes do not substitute for those gates.
-
-## Acoustic route consumption
+## Direct bus parameters and Context lifetime
 
 Send targets must remain finite after native float conversion. Oversized finite
-JavaScript values refuse with `control-failed` before changing the accepted base
-or environment. Every 10 ms bus ramp anchors its current value at the admitted
-control time, including after a previous ramp ended or when interrupted.
+JavaScript values refuse with `control-failed` before changing the accepted bus
+graph. Every 10 ms bus ramp anchors its current value at the admitted control
+time, including after a previous ramp ended or when interrupted.
 
-The existing Host consumer admits `set-acoustic-routes` and
-`set-acoustic-environment` POD intents. Per-source retained gain taps crossfade
-into configured bus inputs; explicit source gain, panning, pause/rate/seek and
-musical gain keep their owners. Route weights sum to one and the fallback names
-the latest explicit source bus. Pending native decode keeps the latest admitted
-route; stop, replacement and disposal use the existing epoch fences.
+`setBusWet(bus, wet)`, `setBusSendGain(bus, target, gain)`, `setBusLowPass(bus, owner, filter)`,
+`setBusVolume(bus, volume)` and `setBusMute(bus, muted)` update the live bus graph
+without restarting active voices. `WebAudioEngine.currentTime` observes the live
+`AudioContext.currentTime` (or `null` before creation / after close) for optional
+`AudioPlayOptions.startAt` scheduling; `stop(entityId)` cancels scheduled playback.
 
-Listener controls overlay existing shared effect wet and send AudioParams. Empty
-environment restores explicit settings. `setBusWet(bus, wet)` and
-`setBusSendGain(bus, target, gain)` change the underlying explicit values; no
-per-frame graph rebuild occurs. Effect wet and send ranges remain those of the
-existing graph. `setBusEffects(..., wet)` establishes a new explicit wet value.
-Accepted graph/effect replacement reconnects the retained taps and keeps the
-current environment. Invalid candidates preserve the accepted graph.
-
-| Lifecycle | Retention |
-|:--|:--|
-| Enter/leave/overlap | 10 ms native gain ramps, interrupted from the current envelope value |
-| Stationary movement history | Previously used taps remain silent and reusable; at most one per configured bus/source |
-| Remove a used bus | Refused while a source retains its tap, including a silent tap; stop that source before removing the bus |
-| Source stop/despawn/end | All its taps disconnect; pending decode cannot resurrect it |
-| World rebuild/consumer disposal | Existing Host generation cleanup releases the old graph and source projection |
-
-A region references an existing effect/send; it does not authorize a new effect
-factory or bus. Missing references and malformed weights use structured control
-failures. Native node/accounting probes measure Engine-owned connections; they
-cannot certify immediate browser audio-thread garbage collection.
-
-See [regional semantics and saved authoring](../../README.md#acoustic-regions),
-and fixed source mechanisms and acceptance.
-
-If the caller closes a supplied native Context, the next state read or admitted playback/listener/acoustic control retires the old source taps, pending playback controls and bus graph through the existing destroy path. Closed listener access returns `undefined`; playback cannot create another Context. A rebuilt App creates its fresh Host owner explicitly. Native regressions cover both an active regional source at close and disposal while real clip decode is pending.
+If the caller closes a supplied native Context, the next state read or admitted playback/listener/bus control retires active voices, pending playback controls and the bus graph through the existing destroy path. Closed listener access returns `undefined`; playback cannot create another Context. A rebuilt App creates its fresh Host owner explicitly.
 
 ## Owned global playback speed
 
-`acquireAudioPlaybackRate(backend, scale)` returns an owned lease with `active`, `scale`, `set(scale)` and idempotent `release()`. Finite positive scales are accepted. The minimum active contribution wins; releasing the last contribution restores 1. This composes independent slowdown owners without overwriting per-source pitch. Use an unscaled game clock for recovery. The realm-neutral intent reaches the Host, which applies the multiplier to active and future buffered/streaming voices and synchronized music. Music beat and pending fade timing follow the same speed. Release leases before destroying the audio backend.
+`acquireAudioPlaybackRate(backend, scale)` returns an owned lease with `active`, `scale`, `set(scale)` and idempotent `release()`. Finite positive scales are accepted. The minimum active contribution wins; releasing the last contribution restores 1. This composes independent slowdown owners without overwriting per-source pitch. Use an unscaled game clock for recovery. The realm-neutral intent reaches the Host, which applies the multiplier to active and future buffered/streaming voices. Release leases before destroying the audio backend.

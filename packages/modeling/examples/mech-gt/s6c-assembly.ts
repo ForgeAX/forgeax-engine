@@ -1,4 +1,5 @@
-import { type Model, model, sel, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import type { StandardMaterialOptions, TextureSink } from '@forgeax/engine-modeling/bake';
 import type { SessionFactory } from '../case/record.ts';
 import { gtPaintScheme, stencilMaterial, stencilSlot } from './s6b-paint.ts';
 import { bodyAnchors, CABIN } from './s6c-anchors.ts';
@@ -117,13 +118,13 @@ function place(m: Model, p: Placement): { readonly name: string; readonly pieces
   both.mirror({ axis: 'x' });
   const l = sel.side([0, 0, 0], [1, 0, 0], { by: 'centroid' });
   const r = sel.all().minus(l);
-  both.tag(l, `part:${p.anchor.part}`);
-  both.tag(l, 'side:l');
+  both.attributes(l, { tag: `part:${p.anchor.part}` });
+  both.attributes(l, { tag: 'side:l' });
   // Mirroring would print the stencil text backwards: the right-hand copy drops its stencils.
   const stencils = Object.values(S6C_STENCILS).map((spec) => sel.material(stencilSlot(spec.key))).reduce((a, b) => a.or(b));
   if (both.count(r.and(stencils)) > 0) both.delete(r.and(stencils));
-  both.tag(r, `part:${rightOf(p.anchor.part)}`);
-  both.tag(r, 'side:r');
+  both.attributes(r, { tag: `part:${rightOf(p.anchor.part)}` });
+  both.attributes(r, { tag: 'side:r' });
   if (both.poisoned !== undefined) throw both.poisoned;
   m.append(both);
   return { name: part.name, pieces: [...part.pieces.map((x) => `${x}-l`), ...part.pieces.filter((x) => !x.endsWith('-stencil')).map((x) => `${x}-r`)] };
@@ -138,7 +139,7 @@ export function buildS6c(group: S6cGroup, session: SessionFactory = () => model(
     pieces.push(...placed.pieces);
     m.checkpoint(placed.name);
   }
-  for (const [from, to] of Object.entries(S6C_TO_GT)) if (m.count(sel.material(from)) > 0) m.assign(sel.material(from), to);
+  for (const [from, to] of Object.entries(S6C_TO_GT)) if (m.count(sel.material(from)) > 0) m.attributes(sel.material(from), { material: to });
   m.checkpoint('paint');
   if (m.poisoned !== undefined) throw m.poisoned;
   return { model: m, pieces };

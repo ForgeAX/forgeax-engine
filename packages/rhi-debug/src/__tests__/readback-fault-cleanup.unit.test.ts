@@ -16,7 +16,7 @@ const buffer: BootstrapResource = {
 };
 
 const tape: Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+  header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
   bootstrap: [buffer],
   events: [],
   blobs: [],

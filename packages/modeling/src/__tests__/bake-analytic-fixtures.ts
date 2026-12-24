@@ -107,10 +107,11 @@ export function patchModel(
 
 /** Give every corner without a uv1 value [0, 0]: a part that carries no patch domain next to patched ones. */
 export function fillUv1(m: Model): void {
-  const mesh = m.editMesh;
-  for (const f of mesh.faces())
-    for (const h of mesh.faceHalves(f))
-      if (mesh.corner('uv1', h) === undefined) mesh.setCorner('uv1', h, [0, 0]);
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    for (const f of mesh.faces())
+      for (const h of mesh.faceHalves(f))
+        if (mesh.corner('uv1', h) === undefined) mesh.setCorner('uv1', h, [0, 0]);
+  });
 }
 
 export interface Scene {

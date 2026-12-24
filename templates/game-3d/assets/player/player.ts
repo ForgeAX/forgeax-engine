@@ -14,13 +14,12 @@ import {
   type EntityHandle,
   type World,
 } from '@forgeax/engine/ecs';
-import { INPUT_SNAPSHOT_RESOURCE_KEY, installInputMap } from '@forgeax/engine/input';
+import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
 import { quat, vec3 } from '@forgeax/engine/math';
-import { CharacterController, CharacterMotor, stepCharacterMotor } from '@forgeax/engine/physics';
+import { CharacterController } from '@forgeax/engine/physics';
 import type { Plugin } from '@forgeax/engine/plugin';
 import { resetTransformInterpolation, Transform } from '@forgeax/engine/scene';
-import { cameraRelativeMove, facingYaw } from '@forgeax/engine/scene';
-import { INITIAL_CAMERA_PITCH } from '../shared/third-person.ts';
+import { cameraRelativeMove, facingYaw, INITIAL_CAMERA_PITCH } from '../shared/third-person.ts';
 import { resolveGameEntity, type GameScene } from '../shared/scene-refs.ts';
 import {
   CONVOY_WHEELS, PLAYER_JOINT_NAMES, PLAYER_RIG, PLAYER_TRANSFORM_SECONDS, PLAYER_WALK_SECONDS,
@@ -31,7 +30,11 @@ import {
 } from '../shared/player-protocol.ts';
 import { installCheckpoint } from './checkpoint.ts';
 import { createGroundSounds, installPlayerSounds, type PlayerSounds } from './player-sounds.ts';
-import { createPlayerInput, PLAYER_ACTIONS } from './player-input.ts';
+import { createPlayerInput } from './player-input.ts';
+
+const GRAVITY = 17;
+const JUMP_SPEED = 6.25;
+const GROUND_STICK_VELOCITY = -0.5;
 
 export const ThirdPersonRig = defineComponent(
   'Game3dThirdPersonRig',
@@ -66,9 +69,11 @@ const playerPlugin: Plugin.Object<PlayerConfig> = {
     await ctx.effect(async function* () {
       const sampleInput = createPlayerInput();
       let frameInput: PlayerInput = { horizontal: 0, vertical: 0, lookX: 0, lookY: 0, run: false };
-      yield installInputMap(world, PLAYER_ACTIONS);
       const hud = host.port === undefined ? undefined : PlayerHud.publish(host.port);
       yield () => hud?.dispose();
+      const releaseTouch = hud?.onCommand((command) => sampleInput.applyTouchCommand(command));
+      yield () => releaseTouch?.();
+      const motion = { planarSpeed: 0, verticalVelocity: 0 };
       let checkpointStatus = '';
       const lease = world.components.register(ThirdPersonRig).unwrap();
       yield () => lease.dispose().unwrap();
@@ -90,7 +95,7 @@ const playerPlugin: Plugin.Object<PlayerConfig> = {
         teleport: (position) => {
           const physics = world.getResource(PhysicsWorldResource);
           physics.teleport(player, vec3.create(position[0], position[1], position[2]));
-          world.set(player, CharacterMotor, { verticalVelocity: 0 }).unwrap();
+          motion.verticalVelocity = 0;
           resetTransformInterpolation(world, player);
           for (const listener of teleportListeners) listener();
         },
@@ -135,7 +140,6 @@ world.addSystem(Update, systemToken1).unwrap();
         world, host, playerService, config.music, sounds?.confirm, hud,
         (status) => { checkpointStatus = status; },
       );
-      const motion = { planarSpeed: 0 };
       const systemToken2 = defineSystem({
         name: 'game-3d-player-hud',
         after: [FixedUpdate, systemToken1],
@@ -260,10 +264,11 @@ function planarSpeed(applied: ArrayLike<number>, dt: number): number {
 function installMovement(
   world: World, player: EntityHandle, config: PlayerConfig,
   readInput: () => PlayerInput, takeJump: () => boolean, readTransform: () => number,
-  motion: { planarSpeed: number },
+  motion: { planarSpeed: number; verticalVelocity: number },
   sounds: PlayerSounds | undefined,
 ): () => void {
   const groundSounds = createGroundSounds(sounds);
+  const desired = vec3.create(0, 0, 0);
   const systemToken3 = defineSystem({
       name: 'game-3d-player-movement',
       queries: [],
@@ -284,16 +289,23 @@ function installMovement(
         if (progress === 1) {
           ({ move, vehicleSpeed, distance } = vehicleMotion(dt, speed, horizontal, vertical, rig));
         }
-        const applied = stepCharacterMotor(world, physics, player, {
-          velocityX: move.x * distance / dt,
-          velocityZ: move.z * distance / dt,
-          jump: jump && progress === 0,
-        }, dt);
+        const wasGrounded = world.get(player, CharacterController).unwrap().grounded;
+        if (jump && progress === 0 && wasGrounded) {
+          motion.verticalVelocity = JUMP_SPEED;
+        } else if (wasGrounded && motion.verticalVelocity < 0) {
+          motion.verticalVelocity = GROUND_STICK_VELOCITY;
+        }
+        motion.verticalVelocity -= GRAVITY * dt;
+        vec3.set(desired, move.x * distance, motion.verticalVelocity * dt, move.z * distance);
+        const applied = physics.moveAndSlide(player, desired, { deltaTime: dt });
+        const grounded = world.get(player, CharacterController).unwrap().grounded;
+        if (grounded && motion.verticalVelocity < 0) {
+          motion.verticalVelocity = 0;
+        } else if (!grounded && motion.verticalVelocity > 0 && (applied[1] ?? 0) <= 1e-4) {
+          motion.verticalVelocity = 0;
+        }
         motion.planarSpeed = planarSpeed(applied, dt);
-        groundSounds(
-          world.get(player, CharacterController).unwrap().grounded,
-          world.get(player, CharacterMotor).unwrap().verticalVelocity > 0,
-        );
+        groundSounds(grounded, motion.verticalVelocity > 0);
         if (move.length > 0.001) {
           const rotation = quat.eulerY(facingYaw(move.x, move.z));
           world

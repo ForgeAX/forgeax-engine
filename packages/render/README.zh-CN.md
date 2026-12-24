@@ -1,90 +1,39 @@
-# @forgeax/engine-render
+# `@forgeax/engine-render`
 
 [English](README.md) · **简体中文**
 
-Render 把 World 的场景与资产事实投影为持久渲染场景，通过 Renderer 和 RenderGraph 提交画面。材质、相机、光照、视图、捕获和完成帧的观察都经过公开契约，应用不需要接触底层 GPU 句柄。
+ForgeAX 线性 HDR WebGPU/WebGL2 渲染管线的 ECS 渲染组件、`Materials` 材质工厂、`ActiveCamera` 机位路由、`RenderFeature` 扩展点与 `KernelRenderHost` 编排入口。
 
-> [!NOTE]
-> 这是面向人的中文阅读入口，不是逐段译文。[英文 README](README.md) 保留完整 API、算法边界、预算、恢复与验证要求；以下按工作流链接原章节。
+## 特性文档索引
 
-## 第一帧与生命周期
+所有渲染特性均在 [schemas/engine-features.json](../../schemas/engine-features.json) 注册并按单特性独立维护：
 
-| 任务 | 入口与约束 |
-|:--|:--|
-| 构造并提交画面 | [公开帧契约](README.md#public-frame-contract)与[常规渲染路径](README.md#render-happy-path) |
-| 理解场景提取 | [持久渲染场景](README.md#persistent-render-scene)：Renderer 消费 World 的变化，避免另建场景权威 |
-| 等待并观察结果 | [稳定场景提交](README.md)：完成回执对应特定帧，提交不等于 GPU 已完成 |
-| 跨执行域传输 | [渲染发布](README.md#render-publication)：捕获精确资产版本，接纳后推进源游标 |
-| 分析缺失物体 | [可见性契约](README.md#visibility-contract)与[语义场景数据](README.md#semantic-scene-data) |
-| 读取完成帧材质事实 | [材质绘制观察](README.md#material-draw-observation-for-completed-frames) |
-| 处理资源失效 | [提取与图事务所有权](README.md#extraction-and-graph-transaction-ownership)：旧 generation 的回执不能作为新设备的证据 |
+- [Standard Render Pipeline & Cameras](features/standard-pipeline.md)（`rendering.pipeline`）
+- [簇选级与几何流送](features/cluster-lod.md)（`rendering.cluster-lod`）
+- [Direct Lights & Cascaded Shadows](features/cascaded-shadows.md)（`rendering.lighting.shadows`）
+- [Physical Atmosphere & Skylight IBL](features/atmosphere-sky.md)（`rendering.lighting.atmosphere`）
+- [Volumetric Clouds](features/volumetric-clouds.md)（`rendering.lighting.volumetric-clouds`）
+- [Height Fog & Volumetric Fog](features/fog-and-volumetric-fog.md)（`rendering.lighting.fog`）
+- [Planar Reflections](features/planar-reflection.md)（`rendering.reflections.planar`）
+- [Screen-Space Reflections (SSR)](features/screen-space-reflection.md)（`rendering.reflections.ssr`）
+- [Reflection Probes & Cube Cameras](features/reflection-probes.md)（`rendering.reflections.probes`）
+- [PBR Materials & Surface Extensions](features/pbr-materials.md)（`rendering.materials`）
+- [Post-Processing, AA & Tone Mapping](features/post-processing.md)（`rendering.post-processing`）
 
-质量设置是对已创作效果的工作预算投影，不会启用原本关闭的效果或回写场景组件。App 选择预设或设备建议，Render 在 `quality.ts` 拥有预算投影。具体边界见[质量预算](README.md#quality-budgets)。
+包级契约与外部锚点索引见英文 [README.md](README.md)；工作流与排查指南见 [Render Pipeline Skill](features/standard-pipeline.md) 与 [Material Skill](features/pbr-materials.md)。
 
-## 材质与几何
+## 体积雾的聚光阴影
 
-材质通过统一 `MaterialAsset`、公开 Pass 与参数 schema 创作。Cook 发布反射和 ABI 回执，运行时消费已接纳的事实；应用不能通过猜测 WGSL 名字修补绑定。
+当介质通过 `VolumetricFog.light` 或配对字段 `spotLight` 指定聚光灯时，同时开启该灯的 `castShadow` 和 `castVolumetricShadow` 即可复用表面阴影。后者默认关闭，不额外申请阴影图。当视图没有为该灯分配可用层时，该聚光灯按无遮挡处理。配对的点光源独立计算。自动收集的局部光源不走这条显式关联路径。
 
-自定义参数 schema 消费场景光照、Skylight IBL 和 pass 前深度快照时，使用原生 prepared/普通绘制契约 `render-lit-material-and-scene-depth`。它保留 cooked 参数布局，提供完整的 Renderer-owned View/灯光资源，并只在用户绑定区域之后追加已声明 IBL 输入。创作 WGSL 导入 compiler 生成的 `forgeax_material::lighting_inputs`；独立的 `render-standard-material-and-scene-depth` 仍保留固定 Standard 粒子参数前缀。自定义管线将 `topology.materialSceneDepth` 传给使用该契约的 `addTypedScenePass`；省略或为 false 时，保留普通附件与批处理路径。
+## 移动端默认配置
 
-| 主题 | 完整契约 |
-|:--|:--|
-| 材质入口 | [MaterialAsset 渲染契约](README.md#materialasset-render-contract)与[Standard 物理材质](README.md#standard-physical-material-authoring) |
-| 自定义表面 | [Standard Surface](README.md#standard-surface-authoring)与[Standard 光照](README.md#standard-lighting-contract) |
-| 顶点与视差位移 | [顶点位移](README.md#standard-vertex-displacement)、[视差位移](README.md#standard-parallax-displacement) |
-| 材质槽位与颜色 | [网格材质绑定](README.md#mesh-material-binding-resolution)、[工厂颜色输入](README.md#materials-factory-color-inputs) |
-| 点、线与实例 | [点线创作](README.md#points-and-lines-authoring)、[点线运行时](README.md#points-and-lines-runtime-contract)、[World 实例与 CPU 包围体](README.md#world-owned-instances-and-cpu-bounds) |
-| 网格与 LOD | [动态网格候选](README.md#standard-dynamic-meshasset-candidates)、[普通网格与 LOD 组合](README.md#ordinary-meshasset--lod-composition)、[相邻 LOD 覆盖](README.md#adjacent-lod-coverage) |
-| 透明 | [顺序无关透明](README.md#order-independent-transparency)、[Alpha Hash](README.md#alpha-hash) |
-| 折射与薄片 | [透射与折射](README.md#transmission-and-refraction-route)、[薄叶漫透射](README.md#diffuse-transmission-thin-foliage)、[次表面扩散](README.md#subsurface-profile) |
-| 扩展输出 | [材质 MRT](README.md#public-material-mrt)、[颜色写入与深度偏移](README.md#material-color-writes-and-polygon-depth-offset)、[输出与阴影投影](README.md#material-output-and-shadow-projection) |
-| 地形、文字与贴花 | [地形提交](README.md#landscape-terrain-submission)、[GlyphText](README.md#native-glyphtext-assets)、[投射贴花](README.md#projected-decals) |
+App 和 Runtime 通过内部入口 `render/internal/host-data` 共用[硬件选择规则](src/device/mobile-device-policy.ts)。Android 的图形后端选择和画质推荐共用 GPU 架构信息。代码里指定的画质优先。机型和实测帧率不参与默认分档。
 
-## 光照、阴影与环境
+## 投影贴花
 
-| 主题 | 完整契约 |
-|:--|:--|
-| 光照入口 | [光照索引](README.md#lighting-entry-points)与[扩展光照](README.md#extended-lighting-consumer-route) |
-| IES | [方向发光分布](README.md#ies-directional-emission) |
-| 方向光阴影 | [创作、检查与恢复](README.md#directional-shadow-quality-author--inspect--recover)、[地形 PCF](README.md#terrain-directional-pcf-families) |
-| 点光源、聚光灯阴影 | [阴影创作与视图检查](README.md#point-and-spot-shadow-authoring--view-inspection) |
-| 接触与角色阴影 | [屏幕空间接触阴影](README.md#screen-space-contact-shadows)、[胶囊角色阴影](README.md#capsule-character-shadows) |
-| 大气、雾与云 | [大气与空气透视](README.md#atmosphere-and-aerial-perspective)、[体积雾](README.md#volumetricfog-authoring-world-time-and-recovery)、[体积云](README.md#volumetric-cloud-authoring-and-transport) |
-| 环境项 | [恒定环境辐照](README.md#constant-ambient-irradiance)、[半球环境光](README.md#hemisphere-ambient) |
-| 全局光照 | [全局光照（Lumen HWRT）](README.md#global-illumination-lumen-hwrt) |
-| 反射 | [SSR 准入与检查](README.md#ssr-admission-and-bounded-inspection)、[动态反射探针](README.md#dynamic-reflection-probes)、[平面反射](README.md#planar-reflection-capture)、[Lumen HWRT 反射](README.md#global-illumination-lumen-hwrt) |
-| 距离场与光线查询 | [有界距离场组合](README.md#bounded-world-distance-field-composition) |
+支持预投射的 Standard Forward 视图中，`ProjectedDecal` 使用深度预通道。普通网格和 Cluster LOD 的内置不透明 PBR 材质在直接光照前采样贴花的颜色、法线和粗糙度。启用独立 Forward GBuffer 时，内置接收材质复用同一图集，让间接光照使用投影后的材质。自定义 GBuffer 写入器保留自己的材质响应。开启硬件光追方向阴影时，原有追踪和滤波结果写入 2×2 屏幕图集的可见性通道。单独投射无需深度金字塔。关闭最后一个贴花后不再自动请求图集，其他屏幕效果仍可申请自己的资源。按场景内部分辨率计算图集预算，宽高翻倍后都须符合设备纹理尺寸上限。3840×2160 内部视图对应 7680×4320 图集，RGBA16F 图集加三路投射通道在资源复用前合计每个内部像素 48 字节。关闭前向深度预通道时保留 HDR 贴花通道。延迟渲染沿用自身的 GBuffer 路径。
 
-局部、屏幕空间、世界空间与烘焙技术各有准入和回退边界。不能从某条参考路径的通过推断另一条路径已完成；优先读取所选功能的检查结果和对应真实帧证据。
+## Standard 材质共享
 
-## 相机、输出与后处理
-
-| 主题 | 完整契约 |
-|:--|:--|
-| 几何层与辅助显示 | [相机几何层](README.md#camera-geometry-layers)、[编辑器辅助](README.md#editor-assistance) |
-| 视图与立体输出 | [多相机视口合成](README.md#multi-camera-viewports-and-composition)、[镜头偏移](README.md#camera-lens-offsets)、[非 XR 立体输出](README.md#stereo-output-non-xr) |
-| 深度与裁剪 | [Reverse-Z](README.md#reverse-z-depth)、[裁剪平面](README.md#public-clipping-planes) |
-| 输出颜色 | [色调映射](README.md#tone-mapping-output-contract)、[Display-P3](README.md#display-p3-output-colour-space)、[自动曝光与 3D LUT](README.md#auto-exposure-and-3d-lut-authoring) |
-| 抗锯齿与缩放 | [SMAA](README.md#smaa)、[时域超分辨率](README.md#temporal-super-resolution)、[TAA](README.md#taa-accumulation-and-private-stability)、[动态分辨率](README.md#adaptive-dynamic-resolution) |
-| 遮蔽 | [屏幕空间环境光遮蔽](README.md#screen-space-ambient-occlusion) |
-| 镜头效果 | [运动模糊](README.md#motion-blur-temporal-consumer)、[Bloom](README.md#multiscale-hdr-bloom)、[耀斑](README.md#camera-lens-flare)、[光束](README.md#camera-light-shafts)、[景深](README.md#camera-depth-of-field)、[桶形畸变](README.md#standard-camera-barrel-distortion) |
-| 选择反馈 | [选择轮廓](README.md#selection-outline)、[距离场轮廓](README.md#camera-distance-field-outlines) |
-
-## 资源、捕获与扩展
-
-| 任务 | 完整契约 |
-|:--|:--|
-| 渲染目标、立方体相机与探针 | [目标和探针生命周期](README.md#target-and-probe-lifecycle-index) |
-| 区域快照与分层目标 | [帧缓冲区域快照](README.md#framebuffer-region-snapshot)、[3D 与数组目标](README.md#layered-targets-3d-and-2d-array) |
-| 纹理准入与驻留 | [静态纹理准入](README.md#static-textureasset-admission)、[纹理 Mip 跳过](README.md#texture-mip-skip)、[显式 CPU 纹理驻留](README.md#explicit-cpu-texture-residency) |
-| 外部、画布与 GPU 纹理 | [画布纹理](README.md#canvas-textures)、[外部纹理](README.md#external-textures)、[运行时 GPU 纹理生成](README.md#runtime-gpu-texture-generation) |
-| GPU 水面 | [GPU Water Mesh](README.md#gpu-water-mesh)与[高级水体生产入口](README.md#advanced-water-producer-entry) |
-| 新增渲染贡献 | [RenderFeature 扩展契约](README.md#renderfeature-the-producer-seam)：依赖、资源和生命周期仍由既有图所有者管理 |
-| VFX | [粒子贡献边界](README.md#particle-feature-boundary) |
-| 性能与故障检查 | [GPU Pass 计时](README.md#gpu-pass-timing-opt-in-draw-observe-branch-on-status)、[CPU 分析](README.md#optional-cpu-profiling)、[离线检查与恢复](README.md#offline-inspect--repair-owner--retry) |
-
-## 恢复与验证
-
-先读取 `renderer.inspect()` 与结构化错误，沿所属模块修复源输入，再提交并检查新的完成回执。保持设备、图、帧和资产 generation 对齐；不要把旧回执、缺失 PNG、RhiNull 结果或 CPU 时间当作新画面的 GPU 证据。
-
-相关包：[Types](../types/README.zh-CN.md)、[Shader](../shader/README.zh-CN.md)、RHI、[DevKit](../devkit/README.zh-CN.md)。
+内置 `Materials.standard()` 每次校验输入并生成一份独立的扁平材质资产。在同一模块内，声明和静态开关相同的实例共享只读参数表和材质层配置。两个只用 Base Color 的实例可以分别绑定不同的贴图和粗糙度。换图沿用原定义，增加法线贴图会选择另一份定义。蒙皮和透射按需选择绘制工序。显式队列和光栅化设置只影响当前实例，仍复用程序声明。自定义 Surface 保持自己的声明方式。详见[共享 Standard 材质定义](features/pbr-materials.md#shared-standard-definitions)。

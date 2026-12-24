@@ -22,6 +22,7 @@ import {
   toolJsonSchema,
 } from '@forgeax/engine-tool-runtime';
 import { sha256 } from '@forgeax/engine-types';
+import { createEvidenceHistoryTools } from './evidence-reference.js';
 import { writeFileAtomic } from './filesystem-path.js';
 
 export interface OperationHistoryEntry {
@@ -47,9 +48,46 @@ export interface OperationHistoryPage {
   items: OperationHistorySummary[];
   nextCursor?: string;
 }
+export interface OperationHistoryStoreOptions {
+  readonly maxEntries?: number;
+  readonly maxBytes?: number;
+}
+export type OperationHistoryStore = Awaited<ReturnType<typeof createOperationHistoryStore>>;
 const ID = /^\d{13}-[0-9a-f-]{36}$/;
 const MAX_IMAGE = 32 * 1024 * 1024;
+const DEFAULT_MAX_ENTRIES = 200;
+const DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
+const DATA_PNG_PREFIX = 'data:image/png;base64,';
 const digest = (bytes: Uint8Array) => `sha256:${sha256(bytes)}`;
+
+function positiveBound(value: number | undefined, envKey: string, fallback: number, min: number) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= min) return value;
+  const raw = process.env[envKey];
+  if (raw !== undefined) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= min) return parsed;
+  }
+  return fallback;
+}
+
+async function entryDiskBytes(folder: string): Promise<number> {
+  let total = 0;
+  try {
+    total += (await stat(join(folder, 'record.json'))).size;
+  } catch {
+    return 0;
+  }
+  const artifactDir = join(folder, 'artifacts');
+  const names = await readdir(artifactDir).catch(() => [] as string[]);
+  for (const name of names) {
+    try {
+      total += (await stat(join(artifactDir, name))).size;
+    } catch {
+      /* Concurrent prune or missing artifact. */
+    }
+  }
+  return total;
+}
 
 /** Bounded diagnostic projection. Binary payloads and credentials are never history text. */
 function project(value: unknown, depth = 0, budget = { remaining: 65536 }): JsonValue {
@@ -103,13 +141,29 @@ function summary(entry: OperationHistoryEntry): OperationHistorySummary {
 }
 
 /** Node-owned durable command receipts; no renderer, View, background game, or parallel run authority. */
-export async function createOperationHistoryStore(rootInput: string, directoryInput?: string) {
+export async function createOperationHistoryStore(
+  rootInput: string,
+  directoryInput?: string,
+  options: OperationHistoryStoreOptions = {},
+) {
   let root = resolve(rootInput);
   try {
     root = await realpath(root);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  const maxEntries = positiveBound(
+    options.maxEntries,
+    'FORGEAX_HISTORY_MAX_ENTRIES',
+    DEFAULT_MAX_ENTRIES,
+    1,
+  );
+  const maxBytes = positiveBound(
+    options.maxBytes,
+    'FORGEAX_HISTORY_MAX_BYTES',
+    DEFAULT_MAX_BYTES,
+    1024,
+  );
   const directory =
     directoryInput ??
     join(
@@ -117,6 +171,48 @@ export async function createOperationHistoryStore(rootInput: string, directoryIn
         join(process.env.XDG_DATA_HOME || join(homedir(), '.local/share'), 'ForgeaX/operations'),
       sha256(root),
     );
+  const enforceRetention = async (preserveId: string): Promise<void> => {
+    const ids = (
+      await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [] as string[];
+        throw error;
+      })
+    )
+      .filter((id) => ID.test(id))
+      .sort(); // oldest first
+    if (ids.length <= maxEntries) {
+      let totalBytes = 0;
+      const sizes: { id: string; bytes: number }[] = [];
+      for (const id of ids) {
+        const bytes = await entryDiskBytes(join(directory, id));
+        sizes.push({ id, bytes });
+        totalBytes += bytes;
+      }
+      if (totalBytes <= maxBytes) return;
+      for (const item of sizes) {
+        if (totalBytes <= maxBytes) break;
+        if (item.id === preserveId) continue;
+        await rm(join(directory, item.id), { recursive: true, force: true }).catch(() => {});
+        totalBytes -= item.bytes;
+      }
+      return;
+    }
+    const sizes: { id: string; bytes: number }[] = [];
+    let totalBytes = 0;
+    for (const id of ids) {
+      const bytes = await entryDiskBytes(join(directory, id));
+      sizes.push({ id, bytes });
+      totalBytes += bytes;
+    }
+    let remaining = sizes.length;
+    for (const item of sizes) {
+      if (remaining <= maxEntries && totalBytes <= maxBytes) break;
+      if (item.id === preserveId) continue;
+      await rm(join(directory, item.id), { recursive: true, force: true }).catch(() => {});
+      remaining -= 1;
+      totalBytes -= item.bytes;
+    }
+  };
   const read = async (id: string): Promise<OperationHistoryEntry> => {
     requireId(id);
     const path = join(directory, id, 'record.json');
@@ -178,15 +274,62 @@ export async function createOperationHistoryStore(rootInput: string, directoryIn
       };
     },
     get: read,
+    async readArtifactBytes(id: string, index: number) {
+      artifactIndex(index);
+      const entry = await read(id);
+      const artifact = entry.artifacts[index];
+      if (!artifact?.available)
+        throw Object.assign(
+          new Error(artifact?.unavailableReason ?? 'Screenshot artifact is unavailable'),
+          { code: 'artifact-expired' },
+        );
+      let bytes: Buffer;
+      try {
+        bytes = await readFile(join(directory, id, 'artifacts', `${index}.png`));
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw Object.assign(
+            new Error('Screenshot artifact has expired or is no longer present on disk', { cause }),
+            { code: 'artifact-expired' },
+          );
+        }
+        throw cause;
+      }
+      if (bytes.length > MAX_IMAGE || digest(bytes) !== artifact.digest)
+        throw Object.assign(new Error('Screenshot artifact digest mismatch'), {
+          code: 'artifact-digest-mismatch',
+        });
+      return {
+        mediaType: 'image/png' as const,
+        digest: artifact.digest,
+        bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+      };
+    },
     async readArtifact(id: string, index: number) {
       artifactIndex(index);
       const entry = await read(id);
       const artifact = entry.artifacts[index];
       if (!artifact?.available)
-        throw new Error(artifact?.unavailableReason ?? 'Screenshot artifact is unavailable');
-      const bytes = await readFile(join(directory, id, 'artifacts', `${index}.png`));
+        throw Object.assign(
+          new Error(artifact?.unavailableReason ?? 'Screenshot artifact is unavailable'),
+          { code: 'artifact-expired' },
+        );
+      let bytes: Buffer;
+      try {
+        bytes = await readFile(join(directory, id, 'artifacts', `${index}.png`));
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw Object.assign(
+            new Error('Screenshot artifact has expired or is no longer present on disk', { cause }),
+            { code: 'artifact-expired' },
+          );
+        }
+        throw cause;
+      }
       if (bytes.length > MAX_IMAGE || digest(bytes) !== artifact.digest)
-        throw new Error('Screenshot artifact digest mismatch');
+        throw Object.assign(new Error('Screenshot artifact digest mismatch'), {
+          code: 'artifact-digest-mismatch',
+        });
       return {
         mediaType: 'image/png' as const,
         digest: artifact.digest,
@@ -197,6 +340,7 @@ export async function createOperationHistoryStore(rootInput: string, directoryIn
       operation: string,
       args: unknown,
       execute: () => Promise<ToolTerminal<T>>,
+      onRecorded?: (id: string) => void,
     ): Promise<ToolTerminal<T>> {
       // Reading history never creates more history. Help has no execution effect.
       if (
@@ -251,24 +395,39 @@ export async function createOperationHistoryStore(rootInput: string, directoryIn
         if (artifact.mediaType !== 'image/png' && artifact.kind !== 'png') continue;
         try {
           if (!artifact.uri) throw new Error('Producer returned no image URI');
-          const path = artifact.uri.startsWith('file:')
-            ? fileURLToPath(artifact.uri)
-            : resolve(root, artifact.uri);
-          if ((await stat(path)).size > MAX_IMAGE) throw new Error('Screenshot exceeds 32 MiB');
-          const bytes = await readFile(path);
-          if (bytes.length > MAX_IMAGE) throw new Error('Screenshot exceeds 32 MiB');
+          let bytes: Buffer;
+          if (artifact.uri.startsWith(DATA_PNG_PREFIX)) {
+            const b64 = artifact.uri.slice(DATA_PNG_PREFIX.length);
+            if (b64.length > Math.ceil((MAX_IMAGE * 4) / 3) + 8)
+              throw new Error('Screenshot exceeds 32 MiB');
+            bytes = Buffer.from(b64, 'base64');
+            if (bytes.length > MAX_IMAGE) throw new Error('Screenshot exceeds 32 MiB');
+          } else {
+            const path = artifact.uri.startsWith('file:')
+              ? fileURLToPath(artifact.uri)
+              : resolve(root, artifact.uri);
+            if ((await stat(path)).size > MAX_IMAGE) throw new Error('Screenshot exceeds 32 MiB');
+            bytes = await readFile(path);
+            if (bytes.length > MAX_IMAGE) throw new Error('Screenshot exceeds 32 MiB');
+          }
           if (digest(bytes) !== artifact.digest) throw new Error('Producer image digest mismatch');
           if (bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a')
             throw new Error('Producer image is not PNG');
           const folder = join(directory, entry.id, 'artifacts');
           await mkdir(folder, { recursive: true });
           await writeFile(join(folder, `${index}.png`), bytes, { mode: 0o600 });
-          artifact.available = true;
+          entry.artifacts[index] = {
+            ...artifact,
+            available: true,
+            ...(artifact.uri.startsWith(DATA_PNG_PREFIX) ? { uri: `artifacts/${index}.png` } : {}),
+          };
         } catch (error) {
           artifact.unavailableReason = error instanceof Error ? error.message : String(error);
         }
       }
       await save(entry);
+      await enforceRetention(entry.id).catch(() => {});
+      onRecorded?.(entry.id);
       return terminal;
     },
   };
@@ -322,5 +481,6 @@ export function createOperationHistoryTools(defaultRoot?: string) {
       ['id', 'index'],
       (store, args) => store.readArtifact(String(args.id), Number(args.index)),
     ),
+    ...createEvidenceHistoryTools(createOperationHistoryStore, defaultRoot),
   ];
 }

@@ -1,5 +1,7 @@
 import { copyFile, cp, lstat, mkdir, readdir, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { hashFile, isFilesystemPathWithin } from './filesystem-path.js';
 import { scanBundleForNodeImports } from './native-host-scaffold.js';
 import type { CommandResult, PackageOptions, ProjectFacts } from './types.js';
@@ -265,7 +267,27 @@ export async function stageMobileNativeBundle(
   return completeCommand(manifest);
 }
 
-async function resolveDefaultMobileAddon(
+function resolveEngineNativeRuntimeRoots(projectRoot: string): string[] {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const roots = [
+    join(projectRoot, 'packages', 'native-runtime'),
+    join(projectRoot, 'node_modules', '@forgeax', 'engine-native-runtime'),
+    resolve(here, '..', '..', 'native-runtime'),
+    resolve(here, '..', '..', '..', 'native-runtime'),
+  ];
+  try {
+    const req = createRequire(resolve(projectRoot, 'package.json'));
+    const enginePkg = req.resolve('@forgeax/engine/package.json');
+    const engineDir = dirname(enginePkg);
+    roots.push(resolve(engineDir, '..', 'native-runtime'));
+    roots.push(resolve(engineDir, 'node_modules', '@forgeax', 'engine-native-runtime'));
+  } catch {
+    // Optional workspace resolution fallback.
+  }
+  return [...new Set(roots)];
+}
+
+export async function resolveDefaultMobileAddon(
   root: string,
   platform: MobileNativePlatform,
   runtime: MobileNativeRuntimeMode = 'node-legacy',
@@ -273,10 +295,16 @@ async function resolveDefaultMobileAddon(
   if (runtime === 'v8-host') {
     const artifact = platform === 'android' ? 'forgeax-runtime.aar' : 'ForgeaxRuntime.xcframework';
     const kind = platform === 'ios' ? 'dir' : 'file';
-    for (const candidate of [
-      join(root, 'packages', 'native-runtime', 'dist-mobile', artifact),
-      join(root, 'node_modules', '@forgeax', 'engine-native-runtime', 'dist-mobile', artifact),
-    ]) {
+    const envOverride = process.env.FORGEAX_MOBILE_RUNTIME_PATH?.trim();
+    const candidates = [
+      ...(envOverride
+        ? [resolve(root, envOverride), join(resolve(root, envOverride), artifact)]
+        : []),
+      ...resolveEngineNativeRuntimeRoots(root).map((rtRoot) =>
+        join(rtRoot, 'dist-mobile', artifact),
+      ),
+    ];
+    for (const candidate of candidates) {
       if (await isStat(candidate, kind)) return candidate;
     }
     return undefined;

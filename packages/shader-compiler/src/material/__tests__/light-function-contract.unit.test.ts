@@ -1,10 +1,5 @@
 import { validateCookedMaterialRecord } from '@forgeax/engine-pack/material-cook';
-import type {
-  AssetGuid,
-  MaterialAsset,
-  MaterialRootAsset,
-  ShaderReflection,
-} from '@forgeax/engine-types';
+import type { MaterialAsset, MaterialRootAsset, ShaderReflection } from '@forgeax/engine-types';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import LIGHT_FUNCTION_V1_WGSL from '../../../../shader/src/light-function_v1.wgsl?raw';
@@ -238,7 +233,7 @@ describe('Light Function composition and 3-variant cooking', () => {
 #import forgeax_material::parameters::{material}
 fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
   let d = length(input.uv - vec2<f32>(0.5));
-  return vec3<f32>(clamp(1.0 - d * 2.0, 0.0, 1.0)) * material.intensity;
+  return vec3<f32>(saturate(1.0 - d * 2.0)) * material.intensity;
 }`;
     const composed = composeLightFunctionSource({
       material: 'mat-radial',
@@ -317,9 +312,8 @@ fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
       values: { intensity: 1.0 },
     };
     const micChild: MaterialAsset = {
-      kind: 'material',
-      parent: 'root-gobo' as unknown as AssetGuid,
-      values: { intensity: 2.0 },
+      ...root,
+      values: { ...root.values, intensity: 2.0 },
     };
     const spyStatic = spyCompileShader();
     const cookedStatic = await cookLightFunctionMaterial(
@@ -602,9 +596,8 @@ fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
       values: { gain: 1.0, maskTex: textureGuid },
     };
     const mic: MaterialAsset = {
-      kind: 'material',
-      parent: rootGuid as unknown as AssetGuid,
-      values: { gain: 2.5 },
+      ...root,
+      values: { ...root.values, gain: 2.5 },
     };
     const cooker = createMaterialPackCooker([], {
       sourceSnapshot: {
@@ -636,7 +629,7 @@ fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
     ]);
     expect(validated.value.programs).toHaveLength(3);
     expect(Object.keys(cookedMic.artifacts)).toHaveLength(3);
-    expect(cookedMic.refs).toEqual(expect.arrayContaining([rootGuid, textureGuid]));
+    expect(cookedMic.refs).toEqual(expect.arrayContaining([textureGuid]));
     expect(validated.value.refs.modules).toContain('demo::lf_pack_test');
     expect(cookedMic.sourceDependencies?.some((dep) => dep.endsWith('lf_pack_test.wgsl'))).toBe(
       true,

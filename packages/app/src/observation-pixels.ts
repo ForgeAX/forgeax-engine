@@ -1,13 +1,13 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
+import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import {
-  type BarrelDistortionMapping,
-  freezeBarrelDistortionMapping,
-  MeshFilter,
-  MeshRenderer,
-  mapDisplayToScene,
-} from '@forgeax/engine-render';
-import { pickTriangleDisplay, type TriangleHit } from '@forgeax/engine-runtime/picking';
+  displayToScenePixel,
+  freezeSubmittedDisplayMapping,
+  pickTriangleDisplay,
+  type SubmittedDisplayMapping,
+  type TriangleHit,
+} from '@forgeax/engine-runtime/picking';
 import type {
   ExecutionHdrFrameObservation,
   ExecutionHdrObservationResult,
@@ -465,10 +465,10 @@ function validatePickRequest(value: unknown): PixelPickRequest {
   return { x: candidate.x, y: candidate.y };
 }
 
-function displayMapping(frame: ExecutionHdrFrameObservation): BarrelDistortionMapping {
-  if (frame.barrelDistortion?.camera === undefined)
+function displayMapping(frame: ExecutionHdrFrameObservation): SubmittedDisplayMapping {
+  if (frame.displayMapping?.camera === undefined)
     throw new Error('live-pick-unavailable: the observed frame carries no display camera mapping');
-  return freezeBarrelDistortionMapping(frame.barrelDistortion);
+  return freezeSubmittedDisplayMapping(frame.displayMapping);
 }
 
 /**
@@ -486,7 +486,7 @@ export async function pickPixel(deps: PixelObservationDeps, value: unknown) {
   if (px > mapping.width || py > mapping.height || px < 0 || py < 0)
     throw new RangeError(`pick expects 0 <= x < ${mapping.width} and 0 <= y < ${mapping.height}`);
   const scene = { x: 0, y: 0 };
-  const inside = mapDisplayToScene(scene, mapping, px, py);
+  const inside = displayToScenePixel(scene, mapping, px, py);
   const header = {
     frameId: frame.frameId,
     display: {

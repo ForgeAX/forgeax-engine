@@ -12,6 +12,7 @@ try {
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), [
     'forgeax_asset_inspect', 'forgeax_engine_asset_inspect', 'forgeax_engine_entity_inspect',
+    'forgeax_engine_history_compare', 'forgeax_engine_history_evidence_resolve',
     'forgeax_engine_scene_tree_get', 'forgeax_view_status', 'forgeax_view_workspace_pack_reveal',
   ]);
   const status = await client.callTool({ name: 'forgeax_view_status', arguments: {} });

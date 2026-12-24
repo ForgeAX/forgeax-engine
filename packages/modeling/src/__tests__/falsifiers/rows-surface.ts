@@ -56,12 +56,12 @@ function curveVerdict(result: ReturnType<typeof curveFairness>): Verdict {
     ...(f.spikes.length > 0 ? ['curve-spike'] : []),
     ...(f.rateRatio > 15 ? ['curve-curvature-rate'] : []),
   ];
-  return { pass: f.pass, codes };
+  return { pass: f.pass === true, codes };
 }
 
 function surfaceVerdict(result: ReturnType<typeof checkSurfaceQuality>): Verdict {
   if (!result.ok) return { pass: false, codes: [result.error.code] };
-  return { pass: result.value.pass, codes: result.value.issues.map((i) => i.code) };
+  return { pass: result.value.pass === true, codes: result.value.issues.map((i) => i.code) };
 }
 
 /** Mirrors the G1 rule checkSurfaceQuality applies to a primary edge (default continuity). */
@@ -86,14 +86,15 @@ function overlapVerdict(pairs: readonly [number, number][]): Verdict {
 export const SURFACE_ROWS: readonly FalsifierRow[] = [
   {
     check: 'curveFairness',
-    pass: () => curveVerdict(curveFairness({ name: 'roof', curve: curveThrough(arc(6)) })),
+    pass: () =>
+      curveVerdict(curveFairness({ name: 'roof', curve: curveThrough(arc(6)) }, { spike: 0.5 })),
     fail: () => {
       const base = curveThrough(arc(20));
       const bump: NurbsCurve = {
         ...base,
         points: base.points.map((p, i): Tuple3 => (i === 10 ? [p[0], p[1], p[2] - 0.003] : p)),
       };
-      return curveVerdict(curveFairness({ name: 'bump', curve: bump }));
+      return curveVerdict(curveFairness({ name: 'bump', curve: bump }, { spike: 0.5 }));
     },
     expect: 'curve-spike',
   },
@@ -101,21 +102,27 @@ export const SURFACE_ROWS: readonly FalsifierRow[] = [
     check: 'checkSurfaceQuality',
     pass: () =>
       surfaceVerdict(
-        checkSurfaceQuality({
-          surfaces: [
-            { name: 'left', surface: heightPatch([-1, 0], [-1, 1], paraboloid) },
-            { name: 'right', surface: heightPatch([0, 1], [-1, 1], paraboloid) },
-          ],
-        }),
+        checkSurfaceQuality(
+          {
+            surfaces: [
+              { name: 'left', surface: heightPatch([-1, 0], [-1, 1], paraboloid) },
+              { name: 'right', surface: heightPatch([0, 1], [-1, 1], paraboloid) },
+            ],
+          },
+          { continuity: 'G1' },
+        ),
       ),
     fail: () =>
       surfaceVerdict(
-        checkSurfaceQuality({
-          surfaces: [
-            { name: 'flat', surface: flatLeft() },
-            { name: 'fold', surface: foldRight() },
-          ],
-        }),
+        checkSurfaceQuality(
+          {
+            surfaces: [
+              { name: 'flat', surface: flatLeft() },
+              { name: 'fold', surface: foldRight() },
+            ],
+          },
+          { continuity: 'G1' },
+        ),
       ),
     expect: 'surface-continuity',
   },

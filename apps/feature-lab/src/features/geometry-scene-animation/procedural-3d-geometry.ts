@@ -6,7 +6,6 @@ import {
   createPrimitiveMesh,
   createRevolutionGeometry,
   createSweepGeometry,
-  createTeapotGeometry,
   createTorusGeometry,
 } from '@forgeax/engine/geometry';
 import { MeshFilter } from '@forgeax/engine/render';
@@ -18,9 +17,9 @@ export default defineFeature({
   catalog: '3D Procedural Geometry',
   kind: 'visual',
   summary:
-    'Pure geometry factories (torus, cone, capsule, Utah teapot, sweep, revolution) return Result<MeshAsset> with tangents and AABB; allocSharedRef makes them drawable.',
+    'Pure geometry factories (torus, cone, capsule, sweep, revolution) return Result<MeshAsset> with tangents and AABB; AssetRegistry.create makes them drawable.',
   expect:
-    'ON: a row of six distinct shapes - torus, cone, capsule, teapot, swept tube and revolved vase. OFF: every shape is replaced by the same unit cube.',
+    'ON: a row of five distinct shapes - torus, cone, capsule, swept tube and revolved vase. OFF: every shape is replaced by the same unit cube.',
   setup({ world }) {
     const primitiveAssets = world.assets;
     if (!(primitiveAssets instanceof AssetRegistry))
@@ -37,7 +36,6 @@ export default defineFeature({
       ['torus', createTorusGeometry(0.4, 0.15, 24, 12)],
       ['cone', createConeGeometry(0.45, 1, 24)],
       ['capsule', createCapsuleGeometry(0.3, 0.6, 6)],
-      ['teapot', createTeapotGeometry(0.4, 10)],
       [
         'sweep',
         createSweepGeometry(
@@ -68,7 +66,6 @@ export default defineFeature({
       [1, 0.2, 0.2, 1],
       [1, 0.7, 0.1, 1],
       [0.3, 1, 0.3, 1],
-      [0.2, 0.8, 1, 1],
       [0.5, 0.3, 1, 1],
       [1, 0.3, 0.9, 1],
     ];
@@ -82,7 +79,7 @@ export default defineFeature({
         return;
       }
       const mesh = sceneAssets.create(result.value).unwrap();
-      const x = (index - 2.5) * 1.15;
+      const x = (index - 2) * 1.25;
       const lift = name === 'torus' ? 0.6 : name === 'capsule' ? 0.6 : 0;
       const entity = spawnMesh(
         world,

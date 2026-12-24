@@ -7,36 +7,35 @@ import {
   bakeMaps,
   dilateAtlas,
   evaluateBakeMaps,
-  model,
   resolveBakeCages,
-  sel,
-} from '..';
+} from '../bake/index';
+import { model, sel } from '../index';
 
 function makeMixedArmorPair() {
   const high = model();
   high.box({ size: [1.0, 0.2, 0.8] });
   high.bevel(sel.edges.dihedral('>', 45), { width: 0.03, segments: 2 });
-  high.assign(sel.all(), 'armor');
+  high.attributes(sel.all(), { material: 'armor' });
 
   // Add a raised louver detail & floating rivet on top
   const detailFin = model();
   detailFin.box({ size: [0.3, 0.08, 0.2] });
-  detailFin.translate(sel.all(), [0, 0.14, 0]);
-  detailFin.assign(sel.all(), 'trim');
-  detailFin.markRole(sel.all(), 'detail');
+  detailFin.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0.14, 0, 0, 1, 0]);
+  detailFin.attributes(sel.all(), { material: 'trim' });
+  detailFin.attributes(sel.all(), { role: 'detail' });
   high.append(detailFin);
 
   const rivet = model();
   rivet.box({ size: [0.06, 0.04, 0.06] });
-  rivet.translate(sel.all(), [-0.3, 0.125, 0.2]);
-  rivet.assign(sel.all(), 'trim');
-  rivet.tag(sel.all(), 'floater');
-  rivet.markRole(sel.all(), 'detail');
+  rivet.transform(sel.all(), [1, 0, 0, -0.3, 0, 1, 0, 0.125, 0, 0, 1, 0.2]);
+  rivet.attributes(sel.all(), { material: 'trim' });
+  rivet.attributes(sel.all(), { tag: 'floater' });
+  rivet.attributes(sel.all(), { role: 'detail' });
   high.append(rivet);
 
   const low = model();
   low.box({ size: [1.0, 0.2, 0.8] });
-  low.markSharp(sel.edges.dihedral('>', 45));
+  low.attributes(sel.edges.dihedral('>', 45), { sharp: true });
   low.uv.auto({ resolution: 128, respectSharp: true, padding: { mips: 2 } });
   return { high, low };
 }
@@ -46,21 +45,21 @@ function makeMultiGroupModel() {
   const hull = model();
   hull.box({ size: [1.2, 0.3, 0.9] });
   hull.bevel(sel.edges.dihedral('>', 45), { width: 0.03, segments: 2 });
-  hull.tag(sel.all(), 'bake:hull');
-  hull.assign(sel.all(), 'hullMat');
+  hull.attributes(sel.all(), { tag: 'bake:hull' });
+  hull.attributes(sel.all(), { material: 'hullMat' });
 
   const turret = model();
   turret.cylinder({ radiusTop: 0.28, radiusBottom: 0.28, height: 0.24, radialSegments: 24 });
-  turret.translate(sel.all(), [0, 0.27, 0]);
-  turret.tag(sel.all(), 'bake:turret');
-  turret.assign(sel.all(), 'turretMat');
+  turret.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0.27, 0, 0, 1, 0]);
+  turret.attributes(sel.all(), { tag: 'bake:turret' });
+  turret.attributes(sel.all(), { material: 'turretMat' });
 
   const floater = model();
   floater.box({ size: [0.1, 0.03, 0.1] });
-  floater.translate(sel.all(), [0.35, 0.17, 0]);
-  floater.tag(sel.all(), 'bake:hull');
-  floater.tag(sel.all(), 'floater');
-  floater.assign(sel.all(), 'trimMat');
+  floater.transform(sel.all(), [1, 0, 0, 0.35, 0, 1, 0, 0.17, 0, 0, 1, 0]);
+  floater.attributes(sel.all(), { tag: 'bake:hull' });
+  floater.attributes(sel.all(), { tag: 'floater' });
+  floater.attributes(sel.all(), { material: 'trimMat' });
 
   high.append(hull);
   high.append(turret);
@@ -103,7 +102,7 @@ describe('high-to-low decomposed bake atoms (CPU)', () => {
     // Adding an untagged hovering box triggers stray-detail preflight warning before raycasting
     const stray = model();
     stray.box({ size: [0.06, 0.04, 0.06] });
-    stray.translate(sel.all(), [0, 0.26, 0]);
+    stray.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0.26, 0, 0, 1, 0]);
     high.append(stray);
     const strayPlan = resolveBakeCages({
       base: low,
@@ -114,7 +113,7 @@ describe('high-to-low decomposed bake atoms (CPU)', () => {
     expect(strayPlan.ok).toBe(true);
     if (!strayPlan.ok) return;
     expect(strayPlan.value.strayParts).toBeGreaterThan(0);
-    expect(strayPlan.value.pass).toBe(false);
+    expect('pass' in strayPlan.value).toBe(false);
     expect(strayPlan.value.issues.some((i) => i.code === 'stray-detail')).toBe(true);
   });
 
@@ -287,7 +286,8 @@ describe('high-to-low decomposed bake atoms (CPU)', () => {
     // Non-destructive: high-poly input untouched
     expect(high.inspect().faces).toBe(beforeFaces);
     // Low-poly excludes the floater box and keeps both bake groups matching high-poly
-    expect(result.pass).toBe(true);
+    expect(result.bake.issues).toEqual([]);
+    expect('pass' in result).toBe(false);
     expect(result.assetKey).toBe('mesh/tank-turret');
     expect(result.mesh.kind).toBe('mesh');
     expect(result.validation.pass).toBe(true);

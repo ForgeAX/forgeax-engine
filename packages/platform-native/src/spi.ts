@@ -88,6 +88,11 @@ export interface NativeHostSpi {
   readonly platform: NativeOsPlatform;
   readonly arch: 'arm64' | 'x64';
   readonly hardwareConcurrency: number;
+  readonly observedLogicalCores?: number;
+  readonly memoryGiB?: number;
+  readonly osVersion?: string;
+  readonly deviceModel?: string;
+  readonly v8Version?: string;
 
   // 1. Read-only game assets (Android AAssetManager zero-unpack / Bundle / dist dir)
   readAsset(relPath: string): Uint8Array;

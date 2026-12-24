@@ -1,5 +1,6 @@
-// Zero-allocation FXP1 World driving the Rust C-ABI / V8 Host Native Physics engine.
+// Zero-allocation 3D FXP1 World driving the Rust C-ABI / V8 Host Native Physics engine.
 
+import { PhysicsError } from '@forgeax/engine-types';
 import {
   align4,
   decodeUtf8,
@@ -172,7 +173,7 @@ export interface PhysicsHooksLike {
 
 export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   readonly isFxp1World = true as const;
-  readonly dim: 2 | 3;
+  readonly dim: 3 = 3;
   private readonly host: NativePhysicsCAbiHost;
   private nativeHandle: bigint;
   private disposed = false;
@@ -288,17 +289,24 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   private packedCount = 0;
 
   constructor(
-    dim: 2 | 3,
+    dim: 3,
     gravity: { x: number; y: number; z?: number },
     options?: Fxp1WorldInitOptions,
   ) {
-    this.dim = dim;
+    if ((dim as number) !== 3) {
+      throw PhysicsError.fromDetail(
+        '3D physics dimension (dim === 3)',
+        { code: 'invalid-body-config', field: 'dim', value: dim },
+        '2D physics (World2D / rapier2d) was retired in Engine v5; use 3D physics instead.',
+      );
+    }
+    this.dim = 3;
     const resolved = getNativePhysicsHost();
     if (!resolved) {
       throw new Error('Native Physics C-ABI host is not available on globalThis');
     }
     this.host = resolved;
-    this.gravityVec = { x: gravity.x, y: gravity.y, z: dim === 2 ? 0 : (gravity.z ?? 0) };
+    this.gravityVec = { x: gravity.x, y: gravity.y, z: gravity.z ?? 0 };
     if (options?.batchMode) this.batchMode = options.batchMode;
     if (options?.deterministic !== undefined) this.deterministic = options.deterministic;
     if (options?.simdMode !== undefined) this.simdMode = options.simdMode;
@@ -425,7 +433,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     >;
     return {
       backend: raw.backend === 'wasm-rapier' ? 'wasm-rapier' : 'native-rust',
-      dim: this.pickCapNum(raw, 'dim', 'dim', this.dim) as 2 | 3,
+      dim: 3,
       ...this.pickCapOptionalStrings(raw),
       simdEnabled: this.pickCapBool(raw, 'simdEnabled', 'simd_enabled', true),
       simdWidth: this.pickCapNum(raw, 'simdWidth', 'simd_width', 4),
@@ -464,7 +472,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
 
   private buildWorldConfig(): NativePhysicsWorldConfig {
     return {
-      gravity: [this.gravityVec.x, this.gravityVec.y, this.dim === 2 ? 0 : this.gravityVec.z],
+      gravity: [this.gravityVec.x, this.gravityVec.y, this.gravityVec.z],
       dt: this.integrationParameters.dt,
       solverIterations: this.integrationParameters.numSolverIterations,
       deterministic: this.deterministic,
@@ -479,7 +487,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     return { ...this.gravityVec };
   }
   set gravity(g: { x: number; y: number; z?: number }) {
-    const gz = this.dim === 2 ? 0 : (g.z ?? 0);
+    const gz = g.z ?? 0;
     if (this.gravityVec.x !== g.x || this.gravityVec.y !== g.y || this.gravityVec.z !== gz) {
       this.gravityVec = { x: g.x, y: g.y, z: gz };
       this.configDirty = true;
@@ -1070,7 +1078,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     isKinematicNext: boolean,
   ): void {
     const p3 = slot * 3;
-    const zVal = this.dim === 2 ? 0 : z;
+    const zVal = z;
     if (isKinematicNext) {
       if (((this.dirtyMaskCol[slot] as number) & POSE_VEL_MASK.SET_POSITION) !== 0) {
         this.flushPoseVelBatchInto(this.cmdEncoder);
@@ -1116,19 +1124,6 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       z: this.bodyNextQuatCol[q4 + 2] as number,
       w: this.bodyNextQuatCol[q4 + 3] as number,
     };
-  }
-
-  getBodyRotation2D(slot: number): number {
-    const q4 = slot * 4;
-    return 2 * Math.atan2(this.bodyQuatCol[q4 + 2] as number, this.bodyQuatCol[q4 + 3] as number);
-  }
-
-  getBodyNextRotation2D(slot: number): number {
-    if (this.bodyHasNextQuatCol[slot] === 0) return this.getBodyRotation2D(slot);
-    const q4 = slot * 4;
-    return (
-      2 * Math.atan2(this.bodyNextQuatCol[q4 + 2] as number, this.bodyNextQuatCol[q4 + 3] as number)
-    );
   }
 
   setBodyRotation(
@@ -1228,7 +1223,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const p3 = slot * 3;
     this.bodyLinvelCol[p3] = x;
     this.bodyLinvelCol[p3 + 1] = y;
-    this.bodyLinvelCol[p3 + 2] = this.dim === 2 ? 0 : z;
+    this.bodyLinvelCol[p3 + 2] = z;
     this.velDirtyCol[slot] = 0;
     if (wakeUp) this.bodyFlagsCol[slot] = (this.bodyFlagsCol[slot] as number) & ~BODY_FLAG_SLEEPING;
     this.markBodyPoseVelDirty(slot, POSE_VEL_MASK.SET_LINVEL | (wakeUp ? POSE_VEL_MASK.WAKE : 0));
@@ -1253,8 +1248,8 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     wakeUp: boolean,
   ): void {
     const p3 = slot * 3;
-    this.bodyAngvelCol[p3] = this.dim === 2 ? 0 : x;
-    this.bodyAngvelCol[p3 + 1] = this.dim === 2 ? 0 : y;
+    this.bodyAngvelCol[p3] = x;
+    this.bodyAngvelCol[p3 + 1] = y;
     this.bodyAngvelCol[p3 + 2] = z;
     this.velDirtyCol[slot] = 0;
     if (wakeUp) this.bodyFlagsCol[slot] = (this.bodyFlagsCol[slot] as number) & ~BODY_FLAG_SLEEPING;
@@ -2718,7 +2713,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     excludeRigidBody?: Fxp1RigidBody | null,
     filterPredicate?: (collider: Fxp1Collider) => boolean,
   ): void {
-    const tiny = new Fxp1Cuboid(1e-4, 1e-4, this.dim === 2 ? 0.5 : 1e-4);
+    const tiny = new Fxp1Cuboid(1e-4, 1e-4, 1e-4);
     this.intersectionsWithShape(
       point,
       { x: 0, y: 0, z: 0, w: 1 },
@@ -2740,7 +2735,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const box = new Fxp1Cuboid(
       Math.max(1e-5, halfExtents.x),
       Math.max(1e-5, halfExtents.y),
-      this.dim === 2 ? 0.5 : Math.max(1e-5, halfExtents.z ?? 0.5),
+      Math.max(1e-5, halfExtents.z ?? 0.5),
     );
     this.intersectionsWithShape(center, { x: 0, y: 0, z: 0, w: 1 }, box, callback);
   }
@@ -2856,21 +2851,6 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     this.flushPendingMutations(true);
     const parent = collider1.parent();
     if (!parent) return;
-    if (this.dim === 2) {
-      const manifolds = this.narrowPhase.queryBodyContacts(parent.handle);
-      const visited = new Set<number>();
-      for (const m of manifolds) {
-        const otherBody = this.bodies.map.get(m.otherBodyHandle);
-        if (!otherBody) continue;
-        for (const ch of otherBody.colliderHandles) {
-          if (visited.has(ch)) continue;
-          visited.add(ch);
-          const col = this.colliders.map.get(ch);
-          if (col) callback(col);
-        }
-      }
-      return;
-    }
     const raw = this.narrowPhase.bodyContactPairs(this.bodies, this.colliders, parent.handle);
     let idx = 0;
     while (idx + 1 < raw.length) {
@@ -3057,16 +3037,11 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const metaLen = view.getUint32(8, true);
     const paddedRustLen = align4(rustLen);
     if (12 + paddedRustLen + metaLen > data.byteLength) return false;
-    const rustSlice = data.subarray(12, 12 + rustLen);
-    this.cmdEncoder.reset(0);
-    this.dirtyCount = 0;
-    this.forceCount = 0;
-    this.ffiCallCounters.restoreCalls += 1;
-    if (!this.host.physicsRestore(this.nativeHandle, rustSlice)) return false;
 
     const meta = JSON.parse(
       decodeUtf8(data.subarray(12 + paddedRustLen, 12 + paddedRustLen + metaLen)),
     ) as {
+      dim?: number;
       nextHandleId: number;
       gravity: [number, number, number];
       dt: number;
@@ -3095,6 +3070,20 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         sg: number;
       }>;
     };
+    if (meta.dim !== undefined && meta.dim !== 3) {
+      throw PhysicsError.fromDetail(
+        'a 3D physics snapshot (dim === 3)',
+        { code: 'invalid-body-config', field: 'snapshot.dim', value: meta.dim },
+        'Legacy 2D physics snapshots are not supported in 3D-only Engine v5 and cannot be restored as 3D.',
+      );
+    }
+
+    const rustSlice = data.subarray(12, 12 + rustLen);
+    this.cmdEncoder.reset(0);
+    this.dirtyCount = 0;
+    this.forceCount = 0;
+    this.ffiCallCounters.restoreCalls += 1;
+    if (!this.host.physicsRestore(this.nativeHandle, rustSlice)) return false;
 
     this.nextHandleId = meta.nextHandleId;
     this.gravityVec = { x: meta.gravity[0], y: meta.gravity[1], z: meta.gravity[2] };
@@ -3145,8 +3134,14 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     return true;
   }
 
-  static restoreSnapshot(data: Uint8Array, fallbackDim: 2 | 3 = 3): Fxp1World {
-    let dim: 2 | 3 = fallbackDim;
+  static restoreSnapshot(data: Uint8Array, fallbackDim: 3 = 3): Fxp1World {
+    if ((fallbackDim as number) !== 3) {
+      throw PhysicsError.fromDetail(
+        '3D physics snapshot restoration (dim === 3)',
+        { code: 'invalid-body-config', field: 'snapshot.dim', value: fallbackDim },
+        'Legacy 2D physics snapshots are not supported in 3D-only Engine v5 and cannot be restored as 3D.',
+      );
+    }
     if (data.byteLength >= 12) {
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
       if (view.getUint32(0, true) === FXTS_MAGIC) {
@@ -3156,12 +3151,18 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         if (12 + paddedRustLen + metaLen <= data.byteLength) {
           const parsed = JSON.parse(
             decodeUtf8(data.subarray(12 + paddedRustLen, 12 + paddedRustLen + metaLen)),
-          ) as { dim?: 2 | 3 };
-          if (parsed.dim === 2 || parsed.dim === 3) dim = parsed.dim;
+          ) as { dim?: number };
+          if (parsed.dim !== undefined && parsed.dim !== 3) {
+            throw PhysicsError.fromDetail(
+              'a 3D physics snapshot (dim === 3)',
+              { code: 'invalid-body-config', field: 'snapshot.dim', value: parsed.dim },
+              'Legacy 2D physics snapshots are not supported in 3D-only Engine v5 and cannot be restored as 3D.',
+            );
+          }
         }
       }
     }
-    const world = new Fxp1World(dim, { x: 0, y: -9.81, z: 0 });
+    const world = new Fxp1World(3, { x: 0, y: -9.81, z: 0 });
     if (!world.restoreFromSnapshotBytes(data)) {
       world.free();
       throw new Error('Failed to restore FXP1 native physics snapshot');

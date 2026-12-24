@@ -100,16 +100,21 @@ pub struct JsThreadStats {
     pub surface_presents: f64,
     pub gpu_memory_bytes: f64,
     pub pool_memory_bytes: f64,
+    pub peak_mesh_retiring_bytes: f64,
     pub device_generation: f64,
     pub recovery_count: f64,
     pub surface_format: Option<String>,
     pub adapter_name: String,
     pub backend_name: String,
+    pub adapter_driver: String,
+    pub adapter_driver_info: String,
     pub texture_compression_bc: bool,
     pub texture_compression_etc2: bool,
     pub texture_compression_astc: bool,
     pub max_texture_array_layers: u32,
+    pub shader_f16: bool,
     pub ray_query: bool,
+    pub texture_atomic64: bool,
     pub max_blas_primitive_count: u32,
     pub max_blas_geometry_count: u32,
     pub max_tlas_instance_count: u32,
@@ -411,6 +416,13 @@ impl NativeRenderKernelHandle {
     }
 
     #[napi(catch_unwind)]
+    pub fn set_mesh_external_vertex_buffer(&self, id: u32, buffer_id: u32) -> Result<()> {
+        self.rt()?
+            .set_mesh_external_vertex_buffer(id, (buffer_id != 0).then_some(buffer_id))
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
     pub fn update_mesh_vertices(&self, id: u32, bytes: Uint8Array) -> Result<()> {
         self.rt()?
             .update_mesh_vertices(id, bytes.as_ref().to_vec())
@@ -620,6 +632,16 @@ impl NativeRenderKernelHandle {
     }
 
     #[napi(catch_unwind)]
+    pub fn supports_primitive_index(&self) -> Result<bool> {
+        self.rt()?.supports_primitive_index().map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn device_limits(&self) -> Result<Vec<u32>> {
+        self.rt()?.device_limits().map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
     pub fn commit_scene_delta(&self, bytes: Uint8Array) -> Result<u32> {
         self.rt()?
             .commit_scene_delta(bytes.as_ref().to_vec())
@@ -772,6 +794,17 @@ impl NativeRenderKernelHandle {
     }
 
     #[napi(catch_unwind)]
+    pub fn begin_read_buffer(&self, buf_id: u32, size: u32) -> Result<u32> {
+        self.rt()?.begin_read_buffer(buf_id, size).map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn poll_read_buffer(&self, ticket_id: u32) -> Result<Buffer> {
+        let opt = self.rt()?.poll_read_buffer(ticket_id).map_err(map_err)?;
+        Ok(Buffer::from(opt.unwrap_or_default()))
+    }
+
+    #[napi(catch_unwind)]
     pub fn readback_ticket(&self, ticket_id: u32) -> Result<JsReadbackTicket> {
         let (width, height, format, pixels) =
             self.rt()?.readback_ticket(ticket_id).map_err(map_err)?;
@@ -818,16 +851,21 @@ impl NativeRenderKernelHandle {
             surface_presents: s.surface_presents as f64,
             gpu_memory_bytes: s.gpu_memory_bytes as f64,
             pool_memory_bytes: s.pool_memory_bytes as f64,
+            peak_mesh_retiring_bytes: s.peak_mesh_retiring_bytes as f64,
             device_generation: s.device_generation as f64,
             recovery_count: s.recovery_count as f64,
             surface_format: s.surface_format,
             adapter_name: s.adapter_name,
             backend_name: s.backend_name,
+            adapter_driver: s.adapter_driver,
+            adapter_driver_info: s.adapter_driver_info,
             texture_compression_bc: s.texture_compression_bc,
             texture_compression_etc2: s.texture_compression_etc2,
             texture_compression_astc: s.texture_compression_astc,
             max_texture_array_layers: s.max_texture_array_layers,
+            shader_f16: s.shader_f16,
             ray_query: s.ray_query,
+            texture_atomic64: s.texture_atomic64,
             max_blas_primitive_count: s.max_blas_primitive_count,
             max_blas_geometry_count: s.max_blas_geometry_count,
             max_tlas_instance_count: s.max_tlas_instance_count,
@@ -838,6 +876,23 @@ impl NativeRenderKernelHandle {
         })
     }
 
+
+    #[napi(catch_unwind)]
+    pub fn set_pass_labels(&self, labels: Vec<String>) -> Result<()> {
+        self.rt()?.set_pass_labels(labels).map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn enable_pass_timing(&self, max_passes: u32, max_frames: u32) -> Result<bool> {
+        self.rt()?
+            .enable_pass_timing(max_passes, max_frames)
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn take_pass_timing_json(&self) -> Result<String> {
+        self.rt()?.take_pass_timing_json().map_err(map_err)
+    }
 
     #[napi(catch_unwind)]
     pub fn arm_rhi_capture(&self, options_json: Option<String>) -> Result<f64> {

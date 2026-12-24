@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { WATER_CAUSTICS_REACTIVITY_OUTPUT as CAUSTICS_REACTIVITY_OUTPUT } from '../field.js';
+import { WATER_CAUSTICS_REACTIVITY_OUTPUT as CAUSTICS_REACTIVITY_OUTPUT } from '../../caustics.js';
 
 const FRAMES = 240;
 const WIDTH = 4;

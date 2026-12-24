@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Model, model, sel, studioEnvironment, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { studioEnvironment } from '@forgeax/engine-modeling/bake';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { CASE_FOV, createCaseRenderer, frame } from '../../case/render';
@@ -64,9 +65,9 @@ describe('C-100 criterion 14: car-form closure', () => {
 
     const paint = joined([car]);
     for (const [from, to] of Object.entries({ ...S6C_TO_GT, louvre: 'gt-paint', 'number-l': 'gt-paint', 'number-r': 'gt-paint', badge: 'gt-metal-steel', underside: 'gt-frame', intake: 'gt-primer', tire: 'gt-primer', harness: 'gt-primer' })) {
-      if (paint.count(sel.material(from)) > 0) paint.assign(sel.material(from), to);
+      if (paint.count(sel.material(from)) > 0) paint.attributes(sel.material(from), { material: to });
     }
-    for (const slot of paint.inspect().materials) if (paint.count(sel.material(slot)) > 0 && !slot.startsWith('gt-')) paint.assign(sel.material(slot), 'gt-frame');
+    for (const slot of paint.inspect().materials) if (paint.count(sel.material(slot)) > 0 && !slot.startsWith('gt-')) paint.attributes(sel.material(slot), { material: 'gt-frame' });
     const recipes = s6cMaterials({ mips: false });
     const used = paint.inspect().materials.filter((s) => paint.count(sel.material(s)) > 0);
     const mesh = unwrap(paint.toMesh({ normals: S6_NORMALS })).mesh;

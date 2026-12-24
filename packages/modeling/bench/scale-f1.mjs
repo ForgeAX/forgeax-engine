@@ -1,199 +1,125 @@
-// F1-scale measurement (K5-6, AS-10-T2): builds a many-part assembly with the public
-// modeling API, exports it and generates LODs, and reports face and triangle counts, phase
-// times and memory. A measurement, not a threshold: it fails only on an error.
-//
-//   npx tsup && node bench/scale-f1.mjs [--fixture tiny|f1] [--parts N] [--radial N]
-//     [--height-segments N] [--target-triangles N] [--out baselines/scale-<date>.json]
-//
-// Needs a built `dist` (the script imports the package as a game would). Run it under
-// `forgeax-heavy` on the shared pub server; add `--expose-gc` to sample heap after a GC.
+// Run after building the package. Use --fixture tiny for a quick round trip.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { cpus, loadavg } from 'node:os';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { generateMeshLods } from '@forgeax/engine-import/mesh-lod-generator';
+import { model, sel } from '@forgeax/engine-modeling';
+import { lodTopologyReport } from '@forgeax/engine-modeling/recipes';
+import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 
-/** Part counts and per-part density: f1 is >= 400 parts at 0.5-1 M triangles (AS-10-T2). */
-export const FIXTURES = {
+const { values } = parseArgs({
+  options: {
+    fixture: { type: 'string', default: 'f1' },
+    parts: { type: 'string' },
+    radial: { type: 'string' },
+    'height-segments': { type: 'string' },
+    out: { type: 'string' },
+  },
+});
+const fixtures = {
   tiny: { parts: 6, radial: 8, heightSegments: 2 },
   f1: { parts: 400, radial: 40, heightSegments: 16 },
 };
-
-/** The F1 triangle budget the measured run is extrapolated to (middle of 0.5-1 M). */
-export const F1_TARGET_TRIANGLES = 750_000;
-
-const LODS = {
-  maxError: 0.004,
-  levels: [
-    { triangleRatio: 0.5, screenSize: 0.25 },
-    { triangleRatio: 0.25, screenSize: 0.1, maxError: 0.015 },
-  ],
+if (!Object.hasOwn(fixtures, values.fixture)) throw new Error('--fixture must be tiny or f1');
+const base = fixtures[values.fixture];
+function dimension(key, fallback) {
+  const value = Number(values[key] ?? fallback);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`--${key} must be a positive integer`);
+  }
+  return value;
+}
+const fixture = {
+  parts: dimension('parts', base.parts),
+  radial: dimension('radial', base.radial),
+  heightSegments: dimension('height-segments', base.heightSegments),
 };
-
-const round = (x, digits = 1) => Math.round(x * 10 ** digits) / 10 ** digits;
+const packageId = definePackageId('01900000-0000-7000-8000-0000000c1056');
+const round = (n) => Math.round(n * 10) / 10;
 const mb = (bytes) => round(bytes / 1048576);
-
-/** One part: a bevelled cylinder with box-projected UVs, so every part adds a few thousand faces. */
-function prototype(model, sel, { radial, heightSegments }) {
-  const m = model();
-  m.cylinder({
-    radiusTop: 0.4,
-    radiusBottom: 0.5,
-    height: 1,
-    radialSegments: radial,
-    heightSegments,
-  });
-  m.bevel(sel.facing('+y').boundary(), { width: 0.04, segments: 2 });
-  m.uv.project({ mode: 'box', scale: 1 });
-  return m;
+const phasesMs = {};
+let peakHeap = 0;
+async function measure(name, run) {
+  peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed);
+  const start = performance.now();
+  const value = await run();
+  phasesMs[name] = round(performance.now() - start);
+  peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed);
+  return value;
 }
 
-/** Samples the process high-water marks; heap is read at phase boundaries only. */
-function memorySampler() {
-  let peakHeap = 0;
-  return {
-    sample() {
-      peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed);
-    },
-    summary: () => ({
-      peakRssMb: mb(process.resourceUsage().maxRSS * 1024),
-      peakHeapUsedMb: mb(peakHeap),
-    }),
-  };
-}
-
-/**
- * Runs the fixture through build, export and LOD generation.
- * `deps`: `{ model, sel, lodTopologyReport, generateMeshLods, deriveGuid }` (the dist exports
- * in the CLI, the source modules in the unit test).
- */
-export async function runScale(deps, fixture, targetTriangles = F1_TARGET_TRIANGLES) {
-  const { model, sel, lodTopologyReport, generateMeshLods, deriveGuid } = deps;
-  const memory = memorySampler();
-  const phase = async (fn) => {
-    memory.sample();
-    const started = performance.now();
-    const value = await fn();
-    const ms = performance.now() - started;
-    memory.sample();
-    return { value, ms };
-  };
-
-  const built = await phase(() => {
-    const part = prototype(model, sel, fixture);
-    const assembly = model();
+function assemble(assembly) {
+  const part = model();
+  try {
+    part.cylinder({
+      radiusTop: 0.4,
+      radiusBottom: 0.5,
+      height: 1,
+      radialSegments: fixture.radial,
+      heightSegments: fixture.heightSegments,
+    });
+    part.bevel(sel.facing('+y').boundary(), { width: 0.04, segments: 2 });
+    part.uv.project({ mode: 'box', scale: 1 });
     const columns = Math.ceil(Math.sqrt(fixture.parts));
     for (let i = 0; i < fixture.parts; i++) {
       const at = [(i % columns) * 1.5, 0, Math.floor(i / columns) * 1.5];
-      const r = assembly.append(part, { translate: at, label: `part:${i}` });
-      if (r.error !== undefined) throw new Error(`append part ${i}: ${r.error.message}`);
+      const op = assembly.append(part, { translate: at, label: `part:${i}` });
+      if (op.error) throw new Error(`append part ${i}: ${op.error.message}`);
     }
-    return assembly;
-  });
-  const assembly = built.value;
+  } finally {
+    part.dispose();
+  }
+}
 
-  const exported = await phase(() => {
-    const out = assembly.toMesh({ normals: { mode: 'autoSmooth', angle: 40 } });
+async function buildMesh() {
+  const assembly = model();
+  try {
+    await measure('build', () => assemble(assembly));
+    const out = await measure('export', () =>
+      assembly.toMesh({ normals: { mode: 'autoSmooth', angle: 40 } }),
+    );
     if (!out.ok) throw new Error(`export: ${out.error.message}`);
     return out.value;
-  });
-  const { mesh, report } = exported.value;
-
-  const lods = await phase(async () => {
-    const out = await generateMeshLods(mesh, {
-      ...LODS,
-      levels: LODS.levels.map((level, k) => ({ ...level, mesh: deriveGuid(`scale-f1/lod/${k}`) })),
-    });
-    if (!out.ok) throw new Error(`lod: ${JSON.stringify(out.error)}`);
-    return out.value;
-  });
-
-  const topology = await phase(() => lodTopologyReport([mesh, ...lods.value.meshes]));
-  memory.sample();
-
-  const triangles = report.triangles;
-  const factor = round(targetTriangles / triangles, 3);
-  const phasesMs = {
-    build: round(built.ms),
-    export: round(exported.ms),
-    lod: round(lods.ms),
-    lodTopology: round(topology.ms),
-  };
-  const lodTriangles = lods.value.reports.map((r) => r.triangleCount);
-  return {
-    fixture,
-    host: {
-      cpu: cpus()[0]?.model ?? 'unknown',
-      cores: cpus().length,
-      node: process.version,
-      loadAverage: round(loadavg()[0] ?? 0, 2),
-    },
-    parts: fixture.parts,
-    faces: assembly.editMesh.faceCount,
-    triangles,
-    gpuVertices: report.gpuVertices,
-    lodTriangles: [triangles, ...lodTriangles],
-    lodTopology: topology.value,
-    phasesMs,
-    totalMs: round(Object.values(phasesMs).reduce((a, b) => a + b, 0)),
-    memory: { ...memory.summary(), gcExposed: typeof globalThis.gc === 'function' },
-    extrapolation: {
-      model: 'linear in triangle count, an assumption: super-linear phases make it a lower bound',
-      targetTriangles,
-      factor,
-      phasesMs: Object.fromEntries(
-        Object.entries(phasesMs).map(([k, v]) => [k, round(v * factor)]),
-      ),
-    },
-  };
+  } finally {
+    assembly.dispose();
+  }
 }
 
-function option(argv, name) {
-  const at = argv.indexOf(`--${name}`);
-  return at === -1 ? undefined : argv[at + 1];
-}
-
-async function main(argv) {
-  const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  const modeling = await import(pathToFileURL(resolve(root, 'dist/index.mjs')).href);
-  const { generateMeshLods } = await import('@forgeax/engine-import/mesh-lod-generator');
-  const { AssetGuid, definePackageId } = await import('@forgeax/engine-pack/source');
-  const packageId = definePackageId('01900000-0000-7000-8000-0000000c1056');
-
-  const named = FIXTURES[option(argv, 'fixture') ?? 'f1'];
-  if (named === undefined)
-    throw new Error(`--fixture is one of ${Object.keys(FIXTURES).join(', ')}`);
-  const number = (name, fallback) => {
-    const raw = option(argv, name);
-    return raw === undefined ? fallback : Number(raw);
-  };
-  const fixture = {
-    parts: number('parts', named.parts),
-    radial: number('radial', named.radial),
-    heightSegments: number('height-segments', named.heightSegments),
-  };
-  const result = await runScale(
-    {
-      model: modeling.model,
-      sel: modeling.sel,
-      lodTopologyReport: modeling.lodTopologyReport,
-      generateMeshLods,
-      deriveGuid: (name) => AssetGuid.derive(packageId, name),
-    },
-    fixture,
-    number('target-triangles', F1_TARGET_TRIANGLES),
-  );
-  const date = new Date().toISOString().slice(0, 10);
-  const out = resolve(root, option(argv, 'out') ?? `baselines/scale-${date}.json`);
-  mkdirSync(dirname(out), { recursive: true });
-  writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
-  process.stdout.write(`${JSON.stringify(result, null, 2)}\nwrote ${out}\n`);
-}
-
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main(process.argv.slice(2)).catch((error) => {
-    process.stderr.write(
-      `${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
-    );
-    process.exit(1);
-  });
-}
+const { mesh, report } = await buildMesh();
+const lods = await measure('lod', () =>
+  generateMeshLods(mesh, {
+    maxError: 0.004,
+    levels: [
+      { triangleRatio: 0.5, screenSize: 0.25 },
+      { triangleRatio: 0.25, screenSize: 0.1, maxError: 0.015 },
+    ].map((level, i) => ({ ...level, mesh: AssetGuid.derive(packageId, `scale-f1/lod/${i}`) })),
+  }),
+);
+if (!lods.ok) throw new Error(`lod: ${JSON.stringify(lods.error)}`);
+const lodTopology = await measure('lodTopology', () => lodTopologyReport([mesh, ...lods.value.meshes]));
+const result = {
+  fixture,
+  host: {
+    cpu: cpus()[0]?.model ?? 'unknown',
+    cores: cpus().length,
+    node: process.version,
+    loadAverage: round(loadavg()[0] ?? 0),
+  },
+  parts: fixture.parts,
+  faces: report.faces,
+  triangles: report.triangles,
+  gpuVertices: report.gpuVertices,
+  lodTriangles: [report.triangles, ...lods.value.reports.map((r) => r.triangleCount)],
+  lodTopology,
+  phasesMs,
+  totalMs: round(Object.values(phasesMs).reduce((a, b) => a + b, 0)),
+  memory: { peakRssMb: mb(process.resourceUsage().maxRSS * 1024), peakHeapUsedMb: mb(peakHeap) },
+};
+const root = fileURLToPath(new URL('../', import.meta.url));
+const out = resolve(root, values.out ?? `.scratch/scale-${new Date().toISOString().slice(0, 10)}.json`);
+mkdirSync(dirname(out), { recursive: true });
+const json = JSON.stringify(result, null, 2);
+writeFileSync(out, `${json}\n`);
+process.stdout.write(`${json}\nwrote ${out}\n`);

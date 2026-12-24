@@ -11,7 +11,7 @@ fn evalDistanceAttenuation(
   dSquared : f32, invRangeSquared : f32, decay : f32, nearFloor : f32,
 ) -> f32 {
   let safeDistance = max(dSquared, nearFloor);
-  let window = clamp(1.0 - (safeDistance * invRangeSquared) * (safeDistance * invRangeSquared), 0.0, 1.0);
+  let window = saturate(1.0 - (safeDistance * invRangeSquared) * (safeDistance * invRangeSquared));
   // Keep the established inverse-square path, including its rounding and each
   // consumer's near-light floor. Zero exponent leaves only the range window.
   if (decay == 2.0) { return window * window / safeDistance; }

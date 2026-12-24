@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { chromium } from 'playwright';
-import { DEFAULT_REPLICATION_LIMITS, decodeReplicationPacket } from '@forgeax/engine-net';
+import { decodeSnakePacketHeader } from './snake-wire.mjs';
 import { startAuthority } from './authority-e2e.mjs';
 import { startChaosWebSocketProxy } from './chaos-websocket.mjs';
 import { installTestCanvasBudget } from '../../../scripts/test/browser-canvas-budget.mjs';
@@ -528,14 +528,14 @@ function recordRecoveryPacketsFrom(journey, page) {
     webSocket.on('framereceived', ({ payload }) => {
       if (!journey.captureRecoveryPackets) return;
       const bytes = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
-      const decoded = decodeReplicationPacket(bytes, DEFAULT_REPLICATION_LIMITS);
-      if (!decoded.ok || (decoded.value.kind !== 'baseline' && decoded.value.kind !== 'delta')) return;
+      const decoded = decodeSnakePacketHeader(bytes);
+      if (decoded === undefined || (decoded.kind !== 'baseline' && decoded.kind !== 'delta')) return;
       journey.recoveryPackets.push({
-        kind: decoded.value.kind,
-        sessionId: decoded.value.sessionId,
-        epoch: decoded.value.epoch,
-        sequence: decoded.value.sequence,
-        tick: decoded.value.tick,
+        kind: decoded.kind,
+        sessionId: decoded.sessionId,
+        epoch: decoded.epoch,
+        sequence: decoded.sequence,
+        tick: decoded.tick,
       });
     });
   });

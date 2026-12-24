@@ -1,0 +1,53 @@
+{
+  "name": "@forgeax/app-showcase-volumetric-clouds",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "GPU-generated 4-texture volumetric clouds showcase with physical atmosphere, dual-lobe silver lining, multi-scattering, Beer Shadow Map toggle, and multi-preset sky camera views.",
+  "forgeax": {
+    "startupTimeoutMs": 300000,
+    "frameTimeoutMs": 120000,
+    "buildMemoryClass": "heavy",
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Procedural volumetric cloud showcase without a fixed release size budget."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Volumetric cloud rendering performance is benchmarked separately on a recorded GPU."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "No standalone numerical benchmark."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-showcase-volumetric-clouds smoke:browser"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Maintained volumetric cloud visual showcase."
+      }
+    }
+  },
+  "scripts": {
+    "dev": "forgeax dev start",
+    "build": "forgeax project build",
+    "preview": "forgeax project preview",
+    "check": "forgeax project engine use-local ../../.. && forgeax project check",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "smoke:browser": "forgeax project play scripts/smoke.mjs --release --dist dist --viewports 384x216 --timeout-ms 600000 --json"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.40",
+    "playwright": "1.63.0",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  }
+}

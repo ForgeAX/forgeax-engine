@@ -4,7 +4,7 @@ import { noiseTables, wgslFloat as f, wgslVec as v, type CloudBake } from './gpu
 
 const ridgeSource = /* wgsl */ `
 fn ridge(value: f32, sharpness: f32, epsilon: f32) -> f32 {
-  return clamp(1.0-sqrt(value*value*sharpness*sharpness+epsilon)+0.5*sqrt(epsilon), 0.0, 1.0);
+  return saturate(1.0-sqrt(value*value*sharpness*sharpness+epsilon)+0.5*sqrt(epsilon));
 }`;
 
 function weatherShader(noise: ReturnType<typeof noiseTables>, mask: boolean) {
@@ -41,7 +41,7 @@ fn warp(p: vec2f) -> vec4f {
   return vec4f(broad, fine);
 }
 fn cleanLane(raw: f32) -> f32 {
-  return smoothstep(0.10, 0.19, raw)*clamp(raw, 0.0, 1.0)*${f(PROFILE_LAYOUT_MAX)};
+  return smoothstep(0.10, 0.19, raw)*saturate(raw)*${f(PROFILE_LAYOUT_MAX)};
 }
 fn pattern(p: vec2f, broad: vec2f, fine: vec2f) -> vec4f {
   let regionalClimate = climate(broad + vec2f(0.14, -0.09));
@@ -101,11 +101,11 @@ fn deck(height: f32, p: f32, curve: f32, base: f32, lift: f32, peakMax: f32, bel
   let d = height-(base+lift*p);
   let slope = select(above,below,d<0.0);
   let peak = mix(0.18,peakMax,curve);
-  return clamp(peak-slope*(sqrt(d*d+radius*radius)-radius),0.0,1.0);
+  return saturate(peak-slope*(sqrt(d*d+radius*radius)-radius));
 }
 fn field(uv: vec3f) -> vec4f {
   let h = uv.x;
-  let p = clamp(uv.y/${f(PROFILE_LAYOUT_MAX)},0.0,1.0);
+  let p = saturate(uv.y/${f(PROFILE_LAYOUT_MAX)});
   let activation = smoothstep(0.003,0.035,p)*(1.0-smoothstep(${f(PROFILE_LAYOUT_MAX)}, ${f(1 - 1 / DAWN_SIZE['height-profile'])}, uv.y));
   let curve = pow(p,0.30)*smoothstep(0.015,0.14,p);
   return activation*vec4f(deck(h,p,curve,0.25,0.040,0.568,1.32,1.08,0.032),

@@ -10,7 +10,7 @@ it('opens a file by path, verifies optional identity, and preserves typed recove
   const path = join(root, 'frame.rhitape');
   try {
     const bytes = encodeTape({
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 7, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 7, blobCount: 0 },
       bootstrap: [],
       events: [
         { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1', desc: {} },

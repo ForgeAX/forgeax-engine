@@ -1,15 +1,22 @@
-import { EngineContent } from '@forgeax/engine/content';
 import { createIcosahedronGeometry, createMeshBuilder } from '@forgeax/engine/geometry';
 import { AssetGuid, definePack } from '@forgeax/engine/pack/source';
 import { Materials } from '@forgeax/engine/render';
 import { buildTerrainAssets } from '@forgeax/engine/terrain/cook';
-import { ok, type TerrainSource } from '@forgeax/engine/types';
+import {
+  type MaterialAsset,
+  type MaterialStaticSwitches,
+  type MaterialValue,
+  ok,
+  type TerrainSource,
+} from '@forgeax/engine/types';
 import {
   buildWaterMaterialFamily,
   buildWaterPackOutputs,
   cookWaterAsset,
+  type WaterMaterialFamilyKey,
   waterMaterialFamilySlots,
 } from '@forgeax/engine/water';
+import { WaterContent } from '@forgeax/engine/water/content';
 import { demoWaveSetSource } from '../../demo-wave-set';
 import { environment, surfaceTexture } from '../../r8-integration-acceptance/assets/procedural';
 import { WATER_MESH_DEMO_PACKAGE } from '../src/identity';
@@ -191,9 +198,8 @@ export default definePack({
       ].map(([parameter, texture]) => [
         parameter,
         {
-          texture:
-            EngineContent.water.textures[texture as keyof typeof EngineContent.water.textures],
-          sampler: EngineContent.water.sampler,
+          texture: WaterContent.textures[texture as keyof typeof WaterContent.textures],
+          sampler: WaterContent.sampler,
         },
       ]),
     );
@@ -314,8 +320,6 @@ export default definePack({
         },
         riverToLakeTransitionMaterialGuid: g('material/transition-lake'),
         riverToOceanTransitionMaterialGuid: g('material/transition-ocean'),
-        // The shared estuary edge reaches 129 m upstream; include its paired grid triangles.
-        transitionContinuity: { target: 'ocean', endpoint: 'end', reachM: 144, blendWidthM: 12 },
       },
       'body/custom': {
         kind: 'water-body',
@@ -352,9 +356,24 @@ export default definePack({
       },
     });
     if (!built.ok) return built;
+    const deriveWatershedWater = (
+      key: WaterMaterialFamilyKey,
+      values?: Readonly<Record<string, MaterialValue>>,
+      staticSwitches?: MaterialStaticSwitches,
+    ): MaterialAsset => {
+      const base = family.outputs[`material/watershed/${key}`];
+      if (base === undefined) throw new Error(`Missing watershed water material ${key}`);
+      return {
+        ...base,
+        ...(staticSwitches === undefined
+          ? {}
+          : { staticSwitches: { ...base.staticSwitches, ...staticSwitches } }),
+        ...(values === undefined ? {} : { values: { ...base.values, ...values } }),
+      };
+    };
     const waterMaterials = Object.fromEntries(
-      ['river', 'lake', 'ocean'].flatMap((type) => {
-        const optics =
+      (['river', 'lake', 'ocean'] as const).flatMap((type) => {
+        const optics: Readonly<Record<string, MaterialValue>> =
           type === 'lake'
             ? {
                 roughness: 0.065,
@@ -365,22 +384,8 @@ export default definePack({
               ? { roughness: 0.12 }
               : {};
         return [
-          [
-            `material/${type}`,
-            {
-              kind: 'material',
-              parent: family.guids[type as keyof typeof family.guids],
-              values: optics,
-            },
-          ],
-          [
-            `material/${type}-lod`,
-            {
-              kind: 'material',
-              parent: family.guids[`${type}-lod` as keyof typeof family.guids],
-              values: optics,
-            },
-          ],
+          [`material/${type}`, deriveWatershedWater(type, optics)],
+          [`material/${type}-lod`, deriveWatershedWater(`${type}-lod`, optics)],
         ];
       }),
     );
@@ -419,25 +424,16 @@ export default definePack({
           }),
         ]),
       ),
-      'material/far': { kind: 'material', parent: family.guids.far },
-      'material/transition-lake': {
-        kind: 'material',
-        parent: family.guids['river-to-lake'],
-        values: { roughness: 0.12 },
-      },
-      'material/transition-ocean': {
-        kind: 'material',
-        parent: family.guids['river-to-ocean'],
-        // Explicit terminal continuity supplies waves across both River material regions.
-        // Keep their base deformation equal; the stock velocity-masked transition is separate.
-        staticSwitches: { waterFlowmap: false, waterTransitionOcean: false },
-        values: { roughness: 0.075 },
-      },
-      'material/custom': {
-        kind: 'material',
-        parent: family.guids.custom,
-        values: { roughness: 0.12 },
-      },
+      'material/far': deriveWatershedWater('far'),
+      'material/transition-lake': deriveWatershedWater('river-to-lake', { roughness: 0.12 }),
+      // Explicit terminal continuity supplies waves across both River material regions.
+      // Keep their base deformation equal; the stock velocity-masked transition is separate.
+      'material/transition-ocean': deriveWatershedWater(
+        'river-to-ocean',
+        { roughness: 0.075 },
+        { waterFlowmap: false, waterTransitionOcean: false },
+      ),
+      'material/custom': deriveWatershedWater('custom', { roughness: 0.12 }),
       'mesh/custom': custom,
       'waves/seed-731-v1': waves,
       'waves/calm': calm,

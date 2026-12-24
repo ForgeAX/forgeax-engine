@@ -1,7 +1,5 @@
-import type { EntityHandle } from '@forgeax/engine-ecs';
-import { encodeReplicationPacket, type PeerId } from '@forgeax/engine-net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { Networked, Snake, SnakeBody, SnakeSegment, snakeProfile } from '../shared/components';
+import { encodeSnakePacket } from '../shared/protocol';
 import { createMemorySnake } from './fixtures/memory-session';
 
 const fixtures: Awaited<ReturnType<typeof createMemorySnake>>[] = [];
@@ -40,7 +38,8 @@ describe('assembled Snake authority', () => {
     expect(server.game.tick).toBe(1);
     expect(server.game.snakes.get(1)?.cells[0]).not.toEqual(before);
   });
-  it('installs deterministic fixed-tick simulation over a memory endpoint', async () => {
+
+  it('installs deterministic fixed-tick simulation over a memory transport', async () => {
     const memory = await createStartedServer();
     const { server } = memory;
     expect(server.game.tick).toBe(0);
@@ -48,7 +47,7 @@ describe('assembled Snake authority', () => {
     expect(server.game.tick).toBe(4);
   });
 
-  it('rejects malformed and opposite commands at the assembled boundary', async () => {
+  it('rejects malformed, oversized, unsupported, and opposite commands at the assembled boundary', async () => {
     const memory = await fixture([2]);
     const { server } = memory;
     memory.command(2, { kind: 'join' });
@@ -61,7 +60,20 @@ describe('assembled Snake authority', () => {
     expect(server.game.snakes.get(2)).toEqual(
       expect.objectContaining({ direction: before?.direction }),
     );
-    // A payload with an extra identity field is malformed; identity comes from the event.
+    // Unsupported wire version or arbitrary bytes must not alter authority state.
+    memory.inject({
+      kind: 'message',
+      connectionId: 2,
+      data: new Uint8Array([0x53, 99, 6, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0]),
+    });
+    memory.inject({
+      kind: 'message',
+      connectionId: 2,
+      data: new Uint8Array(256).fill(0xff),
+    });
+    expect(memory.update(0.25).ok).toBe(true);
+    expect(server.game.snakes.get(2)?.direction).toBe(before?.direction);
+    // A payload with an extra identity field is malformed; identity comes from the connection.
     memory.send(2, new Uint8Array([1, 2, 7]));
     expect(memory.update(0.25).ok).toBe(true);
     expect(server.game.snakes.get(2)?.direction).toBe(before?.direction);
@@ -105,30 +117,20 @@ describe('assembled Snake authority', () => {
     expect(snake.cells).toHaveLength(3);
   });
 
-  it('projects authoritative snakes, segments, and remapped body references into ECS', async () => {
+  it('publishes live snake cells directly without ECS replication projection', async () => {
     const memory = await createStartedServer();
     const { server } = memory;
     server.game.snakes.delete(1);
-    const authoritySnake = server.game.snakes.get(2);
-    expect(authoritySnake).toBeDefined();
-    authoritySnake?.cells.splice(0, authoritySnake.cells.length, { x: 4, y: 2 }, { x: 3, y: 2 });
-    expect(memory.update(1).ok).toBe(true);
-    const snakes: EntityHandle[] = [];
-    const segments: EntityHandle[] = [];
-    const networked = server.world.query({ with: [Networked] }).unwrap();
-    for (const row of networked) {
-      const entity = row.entity;
-      if (server.world.get(entity, Snake).ok) snakes.push(entity);
-      if (server.world.get(entity, SnakeSegment).ok) segments.push(entity);
-    }
-    expect(snakes).toHaveLength(1);
-    expect(segments).toHaveLength(1);
-    const body = server.world.get(snakes[0] as EntityHandle, SnakeBody).unwrap();
-    expect(body.segments).toHaveLength(1);
-    expect(body.segments[0]).toBe(segments[0]);
+    const snake = server.game.snakes.get(2);
+    expect(snake).toBeDefined();
+    snake?.cells.splice(0, snake.cells.length, { x: 4, y: 2 }, { x: 3, y: 2 });
+    expect(memory.update(1 / 60).ok).toBe(true);
+    const clientView = memory.client(2).session.latestState;
+    expect(clientView?.snakes).toHaveLength(1);
+    expect(clientView?.snakes[0]?.cells).toHaveLength(2);
   });
 
-  it('despawns the snake and segments after an authority death', async () => {
+  it('omits the snake after an authority death until respawn', async () => {
     const memory = await createStartedServer();
     const { server } = memory;
     server.game.snakes.delete(1);
@@ -137,22 +139,21 @@ describe('assembled Snake authority', () => {
     snake?.cells.splice(0, snake.cells.length, { x: 23, y: 1 }, { x: 22, y: 1 });
     expect(memory.update(1).ok).toBe(true);
     expect(snake?.respawnAt).not.toBeNull();
-    const projected = [] as EntityHandle[];
-    const networked = server.world.query({ with: [Networked] }).unwrap();
-    for (const row of networked) projected.push(row.entity);
-    expect(projected.every((entity) => !server.world.get(entity, Snake).ok)).toBe(true);
+    expect(memory.client(2).session.latestState?.snakes).toHaveLength(0);
   });
 
   it('refuses a fifth peer without creating a fifth snake', async () => {
     const memory = await fixture([1, 2, 3, 4, 5]);
     const { server } = memory;
-    for (const id of [1, 2, 3, 4, 5]) memory.command(id, { kind: 'join' });
+    for (const id of [1, 2, 3, 4]) memory.command(id, { kind: 'join' });
+    // Session 5 exceeds maxPeers and never receives an active baseline.
+    expect(memory.client(5).session.getRecoverySnapshot().state.kind).toBe('resyncing');
     expect(memory.update(1).ok).toBe(true);
     expect(server.game.snakes.size).toBe(4);
     expect(server.game.snakes.has(5)).toBe(false);
   });
 
-  it('binds commands to endpoint PeerId and ignores an identity-confused event', async () => {
+  it('binds commands to connection identity and ignores a spoofed connection event', async () => {
     const memory = await fixture([7]);
     const { server } = memory;
     memory.command(7, { kind: 'join' });
@@ -165,23 +166,16 @@ describe('assembled Snake authority', () => {
     expect(server.game.lastDirectionCommandPlayerNetworkId).toBe(7);
     expect(server.game.lastDirectionCommandGameplayTick).toBe(0);
 
-    // The command bytes contain no peer field. A transport event claiming a
-    // different peer cannot steer the connected snake because PeerId comes
-    // from the endpoint event and must match the connected-peer snapshot.
     const current = memory.client(7).session.getRecoverySnapshot();
     memory.inject({
       kind: 'message',
-      peerId: 99 as PeerId,
-      data: encodeReplicationPacket(
-        {
-          version: 2,
-          kind: 'application',
-          sessionId: current.sessionId,
-          epoch: current.epoch,
-          payload: [1, 0],
-        },
-        snakeProfile.limits,
-      ).unwrap(),
+      connectionId: 99,
+      data: encodeSnakePacket({
+        kind: 'command',
+        sessionId: current.sessionId,
+        epoch: current.epoch,
+        payload: new Uint8Array([1, 0]),
+      }),
     });
     expect(memory.update(1).ok).toBe(true);
     expect(server.game.snakes.get(7)?.direction).toBe('down');

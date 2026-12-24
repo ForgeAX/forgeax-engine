@@ -4,6 +4,7 @@ import { facetRegions } from '../facet-metrics.ts';
 import { buildFaceted, facetedContacts } from '../faceting.ts';
 import { bangLabels } from '../hair.ts';
 import { fringeCapBorder } from '../hair-metrics.ts';
+import { PLAN_TILING_LIMITS } from '../plan-units.ts';
 import PLAN from '../facet-plan.json' with { type: 'json' };
 
 /**
@@ -20,7 +21,7 @@ describe('C-200 G6 remodel: bangs', () => {
   const clumps = bangLabels();
   const fringe = clumps.reduce((s, l) => s.or(sel.createdBy(l)), sel.tag('__none__'));
   const gate = (faces: typeof fringe) => {
-    const q = m.meshQuality(faces.minus(spikes));
+    const q = m.meshQuality(faces.minus(spikes), PLAN_TILING_LIMITS);
     if (!q.ok) throw q.error;
     return q.value.failed;
   };

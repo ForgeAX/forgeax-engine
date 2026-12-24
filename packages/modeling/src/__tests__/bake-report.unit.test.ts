@@ -3,6 +3,7 @@ import { type BakeExecutor, type BakeOptions, bakeMaps, bakeMapsParallel } from 
 import { bakePhases } from '../compute/bake-ts';
 import { WorkMeter } from '../compute/job';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 
 /**
@@ -22,18 +23,19 @@ function plates(mirror: boolean): Model {
   for (const cx of [-P, P]) {
     const plate = model();
     plate.plane({ width: P, height: P, widthSegments: 4, heightSegments: 4 });
-    plate.translate(sel.all(), [cx, 0, 0]);
+    plate.transform(sel.all(), [1, 0, 0, cx, 0, 1, 0, 0, 0, 0, 1, 0]);
     m.append(plate);
   }
-  const mesh = m.editMesh;
-  for (const f of mesh.faces()) {
-    for (const h of mesh.faceHalves(f)) {
-      const [x, y] = mesh.position(mesh.hVert[h] as number);
-      const second = x > 0;
-      const local = (x - (second ? P : -P)) / P;
-      mesh.setCorner('uv0', h, [second && mirror ? 0.5 - local : local + 0.5, y / P + 0.5]);
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    for (const f of mesh.faces()) {
+      for (const h of mesh.faceHalves(f)) {
+        const [x, y] = mesh.position(mesh.hVert[h] as number);
+        const second = x > 0;
+        const local = (x - (second ? P : -P)) / P;
+        mesh.setCorner('uv0', h, [second && mirror ? 0.5 - local : local + 0.5, y / P + 0.5]);
+      }
     }
-  }
+  });
   return m;
 }
 
@@ -46,8 +48,8 @@ function tilted(first: number, second: number): Model {
   ] as const) {
     const plane = model();
     plane.plane({ width: 1.2 * P, height: 1.2 * P, widthSegments: 2, heightSegments: 2 });
-    if (angle !== 0) plane.rotate(sel.all(), 'y', angle);
-    plane.translate(sel.all(), [cx, 0, 0.005]);
+    if (angle !== 0) plane.transform(sel.all(), rotateMatrix('y', angle));
+    plane.transform(sel.all(), [1, 0, 0, cx, 0, 1, 0, 0, 0, 0, 1, 0.005]);
     m.append(plane);
   }
   return m;
@@ -78,10 +80,10 @@ describe('stacked and mirrored UVs (V5): one tangent-space normal per shared sam
     expect(mirrored.provenance.stack.samples).toBeGreaterThan(RES * RES * 0.9);
     expect(mirrored.provenance.stack.conflicts).toBe(0);
     expect(mirrored.issues).toEqual([]);
-    expect(mirrored.pass).toBe(true);
+    expect('pass' in mirrored).toBe(false);
     const wrong = bake(plates(true), tilted(TILT, TILT));
-    expect(wrong.pass).toBe(false);
     const issue = wrong.issues.find((i) => i.code === 'stack-conflict');
+    expect(issue).toBeDefined();
     expect(issue?.severity).toBe('warn');
     expect(issue?.detail.conflicts).toBe(wrong.provenance.stack.samples);
     // The two tilts mirror into opposite tangent-space x: 2 * TILT apart.

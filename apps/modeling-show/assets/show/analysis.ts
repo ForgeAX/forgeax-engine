@@ -1,4 +1,5 @@
-import { coloredMesh, curvatureShading, overlayMesh, surfaceField, zebraStripes } from '@forgeax/engine-modeling';
+import { coloredMesh, overlayMesh } from '@forgeax/engine-modeling/recipes';
+import { curvatureShading, surfaceField, zebraStripes } from '@forgeax/engine-modeling/surface';
 import type { MeshAsset } from '@forgeax/engine/types';
 import { err, ok, type Result } from '@forgeax/engine/types';
 

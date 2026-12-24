@@ -32,10 +32,14 @@ const documentationExtensions = new Set(['.md', '.mdx', '.txt']);
 // source dependency reference. Avoid decoding them on every polling pass.
 const binaryExtensions = new Set([
   '.basis',
+  '.bin',
   '.bmp',
   '.dds',
+  '.exr',
   '.gif',
   '.glb',
+  '.gz',
+  '.hdr',
   '.ico',
   '.jpeg',
   '.jpg',
@@ -43,10 +47,15 @@ const binaryExtensions = new Set([
   '.ktx2',
   '.mp3',
   '.ogg',
+  '.pdf',
   '.png',
+  '.rhitape',
+  '.tar',
+  '.tgz',
   '.wav',
   '.webp',
   '.wasm',
+  '.zip',
 ]);
 
 function isAuthorFile(name: string): boolean {

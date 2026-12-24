@@ -1,4 +1,5 @@
-import { nurbs, type NurbsCurve, type NurbsSurface, type Point2, type Tuple3 } from '@forgeax/engine-modeling';
+import { nurbs, type NurbsCurve, type NurbsSurface } from '@forgeax/engine-modeling/surface';
+import type { Point2, Tuple3 } from '@forgeax/engine-modeling';
 import type { View } from './reference.ts';
 import { INTAKE } from './s2-body.ts';
 import { BODY_NOSE, BODY_TAIL, bodyPatches, bodyPoint } from './s3-rough.ts';

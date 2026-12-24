@@ -11,17 +11,14 @@ Owners:
 | Concern | Reference |
 |:--|:--|
 | `rig`, joints, loops, `solve`, `mobility`, poses, paths | [rig](../reference/rig.md) |
-| `interference`, `scan`, `stopReport`, `connectivity`, `mountHardware`, `actuation` | [rig](../reference/rig.md) |
-| `recipes.*` machine parts and `isoFit` | [rig](../reference/rig.md), [operations](../reference/operations.md) |
+| `interference`, `scan`, `stopReport`, `connectivity`, `actuation` | [rig](../reference/rig.md) |
 | `rig.sweep`, `phaseClaims`, `draft`, `release` | [sweep-deform](../reference/sweep-deform.md) |
 | Validate options, `designed-contact` | [validation](../reference/validation.md) |
 | Timing the motion | [animation-presentation](animation-presentation.md) |
 | Planning order for transforming designs | [design-methodology](design-methodology.md) |
 
-Runnable shapes: `examples/hood-linkage` (four-bar plus hydraulic strut), `examples/door-hinge`
-(hinge, bolts, spring), `examples/hydraulic-joint` (cylinder, bearing, fits),
-`examples/suspension` (parameter ranges and designed contacts), `examples/transforming-limb`
-and `examples/limb-choreography` (stowed-first transformation).
+Examples include the [hood linkage](../examples/hood-linkage/), the
+[suspension](../examples/suspension/) and a [transforming limb](../examples/transforming-limb/).
 
 ## 1. Decide the kinematics first
 
@@ -108,37 +105,14 @@ poses of the stroke; do the same for any linkage and tune the pivot positions un
 worst value is healthy.
 
 Over-centre locks (toggle clamps, strut stays) hold by passing the dead point by a small
-margin. `recipes.overCenterLock` builds one and refuses `overCentre <= 0`; the margin sets
-the holding force and the release effort, so sample both sides of the dead point with
-`solve`.
+margin. Allow for the pivot clearance throughout the stroke.
 
 ## 3. Standard parts and fits
 
-Reach for `recipes.*` before modeling a machine element by hand. Each returns
-`Result<RecipePart>` with `model`, `anchors` (named attachment points) and `dimensions`, and
-the part drops into a session with `m.append(part.model, { translate, tag })`:
-
-| Recipe | Notes |
-|:--|:--|
-| `gear`, `rack` | tooth form from module and teeth; mate by anchor distance |
-| `hydraulicCylinder({ bore, rod, stroke, extension, pin, name })` | barrel, rod, end clevises; `extension` poses the rod |
-| `ballBearing`, `hexBolt`, `hexNut`, `washer`, `coilSpring` | stock elements |
-| `hinge`, `slideRail` | leaf hinge with knuckle, linear guide |
-| `pinJoint({ d, name })` plus lug, clevis, bushing, rodEnd | refuses lug edge ratio e/D below 1.5 |
-| `overCenterLock` | see section 2 |
-
-Fits decide whether a pin turns or sticks. `isoFit(d, 'H7/h6' | 'H7/g6' | 'H8/f7' |
-'H11/c11')` returns the bore and shaft limits for a nominal diameter from 1 to 180 mm;
-`fitSegments` and `clearanceRadius` turn a fit into modeled radii. Choose by role: H7/h6 is a
-locating fit, H7/g6 a slow sliding or pivot fit, H8/f7 a free running fit, H11/c11 a loose
-fit for dirty or hot service. Model the bore and the pin at their actual radii rather than
-the same radius: a zero-clearance pin is a self-intersection, and the validator will say so.
-
-When parts touch on purpose (a pin in its bore, a gear mesh, a roller on a rail), declare it:
-`validate({ contacts: [{ parts: [a, b], tolerance }] })`. The report then carries a
-`designed-contact` issue with `detail.fits` for the pair instead of a `self-intersection`,
-so real clashes stay visible. `examples/suspension` builds a whole axle this way and probes
-parameter ranges to see which combinations leave the designed set.
+Use the [local hardware builders](../examples/local-hardware.ts) as examples.
+Use the same dimensions to place the pin, bore and rotation axis. Check radial
+clearance on the finished polygon loops, since a low segment count changes the
+distance to a flat. Test the closed pose, the open pose and the intervening sweep.
 
 ## 4. Clearance through the motion
 
@@ -163,9 +137,8 @@ Weigh these when reading a scan:
 - A `confirmed` pair at the very first sample is usually a modeling fault (a bolt not
   subtracted from its hole), not a motion fault.
 - Anticipation or overshoot added for animation widens the scan range; scan the path you
-  will actually play, not the nominal one. In `examples/limb-choreography`, an anticipation
-  that stayed inside the joint limit still drove the upper arm into the chassis, so the beats
-  were reduced to overshoot only.
+  will actually play. A small anticipation can drive the arm into the chassis even when the angle is legal.
+
 - `clamped` in a scan means a sampled pose was pushed to a limit; the path asks for more
   than the rig allows.
 
@@ -269,16 +242,8 @@ A mechanism that moves correctly can still be unbuildable if a part floats.
   surfaces come within `gap` or one encloses the other; across a joint only hardware
   (default the `mount-*` part names) connects. Run it at several poses; a panel can be
   supported when closed and floating when open.
-- `mountHardware({ metal, frame, roots, hardware, poses, within, reach: 0.25, clearance: 0.1
-  mm, seat: 0.2 mm, size })` builds one rigid part per joint, `mount-<joint>`: a hinge for
-  revolute and fixed joints, a ball in a ring for spherical, a rail with carriage for
-  prismatic. Arms run to the nearest faces, posts join separate touch groups (at most `reach`
-  long), and every element keeps clear of other parts in each of `poses`. What cannot be
-  routed is listed in `unroutable` (`element`, `arm` or `standoff`); move the joint nearer to
-  structure or open a path. Check the result with `connectivity` and `scan`.
-- Put loads through the stiffest section and keep pivot pins in double shear (a clevis
-  rather than a single lug) when the load is large; `recipes.pinJoint` with clevis and lug
-  builds the pair, and the e/D ratio guard keeps the lug from tearing out.
+- Test a bolt or lug at both end poses and at the nearest approach to the frame.
+  Keep the fastener and the part that carries it on the same moving joint.
 
 ## 9. Stow first, then unfold
 
@@ -295,7 +260,7 @@ positions; the unfolded state has slack. Procedure:
 4. Check every stop with `stopReport` at both ends.
 5. Sample the loops with `solve` over the path and read `branchRisk`.
 
-`examples/transforming-limb` and `examples/limb-choreography` follow this order. The timing
+`examples/transforming-limb` follows this order. The timing
 of the phases is covered in [animation-presentation](animation-presentation.md).
 
 ## 10. Delivery

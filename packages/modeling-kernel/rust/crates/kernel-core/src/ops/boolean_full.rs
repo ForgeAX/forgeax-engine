@@ -358,7 +358,10 @@ fn part_role_of(mesh: &EditMesh, f: i32) -> PartRole {
 
 fn all_detail(mesh: &EditMesh) -> bool {
     let faces = mesh.faces();
-    !faces.is_empty() && faces.iter().all(|&f| part_role_of(mesh, f) == PartRole::Detail)
+    !faces.is_empty()
+        && faces
+            .iter()
+            .all(|&f| part_role_of(mesh, f) == PartRole::Detail)
 }
 
 fn floating_faces(mesh: &EditMesh) -> Vec<i32> {
@@ -687,6 +690,7 @@ fn stray_vertex(
 fn extract_faces_i32(source: &EditMesh, faces: &[i32]) -> EditMesh {
     let mut out = EditMesh::new();
     out.tag_names = source.tag_names.clone();
+    out.patch_count = source.patch_count;
     out.label_names = source.label_names.clone();
     out.role_names = source.role_names.clone();
     out.material_names = source.material_names.clone();
@@ -877,8 +881,8 @@ fn component_check(
         return Ok(());
     }
     if which == "operand" {
-        let fault = cavity_fault(mesh, tolerance, budget)
-            .map_err(|e| map_boolean_error(e, budget))?;
+        let fault =
+            cavity_fault(mesh, tolerance, budget).map_err(|e| map_boolean_error(e, budget))?;
         let Some(f) = fault else {
             return Ok(());
         };
@@ -1089,6 +1093,10 @@ fn write_output(
         }
     }
 
+    let p0 = sources[0].domain_patch_count();
+    let p1 = sources[1].domain_patch_count();
+    let patch_offsets = [0i32, p0 as i32];
+    target.patch_count = p0 + p1;
     let src_channels: [Vec<CornerChannelKind>; 2] = [
         CornerChannelKind::ALL
             .into_iter()
@@ -1157,7 +1165,15 @@ fn write_output(
             .copied();
 
         let halves = target.face_halves(g);
-        let flagged = flagged_near(&mut flagged_cache, operand, src, sf, target, &halves, tolerance);
+        let flagged = flagged_near(
+            &mut flagged_cache,
+            operand,
+            src,
+            sf,
+            target,
+            &halves,
+            tolerance,
+        );
         let channels = &src_channels[operand as usize];
 
         if let Some(tri) = tri_opt {
@@ -1178,11 +1194,26 @@ fn write_output(
                             continue;
                         };
                         let dim = kind.dim();
+                        if kind == CornerChannelKind::Domain {
+                            if (v0[0] - v1[0]).abs() > 0.5 || (v1[0] - v2[0]).abs() > 0.5 {
+                                continue;
+                            }
+                            let pid = v0[0].round() as i32 + patch_offsets[operand as usize];
+                            let u = ((v0[1] as f64) * w[0]
+                                + (v1[1] as f64) * w[1]
+                                + (v2[1] as f64) * w[2]) as f32;
+                            let v = ((v0[2] as f64) * w[0]
+                                + (v1[2] as f64) * w[1]
+                                + (v2[2] as f64) * w[2]) as f32;
+                            target.set_corner(kind, h, &[pid as f32, u, v]);
+                            continue;
+                        }
                         let mut val = [0.0f32; 4];
                         for i in 0..dim {
                             val[i] = ((v0[i] as f64) * w[0]
                                 + (v1[i] as f64) * w[1]
-                                + (v2[i] as f64) * w[2]) as f32;
+                                + (v2[i] as f64) * w[2])
+                                as f32;
                         }
                         target.set_corner(kind, h, &val[..dim]);
                     }
@@ -1438,8 +1469,8 @@ fn bisect_mesh_within(
         });
     }
 
-    let created = rewrite_faces_with_parent(mesh, &rewrites, &parent)
-        .map_err(FxemJobError::from_kernel)?;
+    let created =
+        rewrite_faces_with_parent(mesh, &rewrites, &parent).map_err(FxemJobError::from_kernel)?;
     let rewritten = rewrites
         .into_iter()
         .zip(created)
@@ -1515,7 +1546,10 @@ fn cut_holes(
 
         let mut cuts: Vec<f64> = Vec::new();
         for (lo, hi) in holes {
-            if cuts.iter().any(|&c| c > lo + tolerance && c < hi - tolerance) {
+            if cuts
+                .iter()
+                .any(|&c| c > lo + tolerance && c < hi - tolerance)
+            {
                 continue;
             }
             cuts.push((lo + hi) * 0.5);
@@ -1626,7 +1660,13 @@ fn planar_joinable(
     }
     let halves = mesh.face_halves(g);
     for &h in &halves {
-        if dot(sub(mesh.position(mesh.h_vert[h as usize]), plane_c), plane_n).abs() > distance {
+        if dot(
+            sub(mesh.position(mesh.h_vert[h as usize]), plane_c),
+            plane_n,
+        )
+        .abs()
+            > distance
+        {
             return false;
         }
     }
@@ -1743,7 +1783,10 @@ fn remove_collinear_with_origin(
             if corners.is_empty() || corners.len() > 2 {
                 continue;
             }
-            if !corners.iter().all(|&h| current.contains(&mesh.h_face[h as usize])) {
+            if !corners
+                .iter()
+                .all(|&h| current.contains(&mesh.h_face[h as usize]))
+            {
                 continue;
             }
             let mut neighbors: BTreeSet<i32> = BTreeSet::new();
@@ -1899,7 +1942,8 @@ fn merge_planar_by_key(
         let mut queue: VecDeque<i32> = VecDeque::new();
         for h in mesh.face_halves(seed) {
             let nb = mesh.h_face[(h ^ 1) as usize];
-            if nb != NONE && !assigned.contains(&nb) && candidates.contains(&nb) && &keys[&nb] == k {
+            if nb != NONE && !assigned.contains(&nb) && candidates.contains(&nb) && &keys[&nb] == k
+            {
                 queue.push_back(nb);
             }
         }
@@ -2096,10 +2140,7 @@ struct PieceResult {
 
 fn parse_source_key(k: &str) -> SourceKey {
     let mut parts = k.split(':');
-    let operand = parts
-        .next()
-        .and_then(|s| s.parse::<u8>().ok())
-        .unwrap_or(0);
+    let operand = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
     let face = parts
         .next()
         .and_then(|s| s.parse::<i32>().ok())
@@ -2792,8 +2833,11 @@ pub fn boolean_op_full(
     );
 
     if status == "partial" {
-        let capped: Vec<BooleanFullLocation> =
-            locations.iter().take(BOOLEAN_MAX_LOCATIONS).cloned().collect();
+        let capped: Vec<BooleanFullLocation> = locations
+            .iter()
+            .take(BOOLEAN_MAX_LOCATIONS)
+            .cloned()
+            .collect();
         let detail_json = format!(
             "{{\"operation\":{},\"status\":{},\"backend\":\"ts\",\"quality\":\"baseline\",\"metrics\":{},\"locations\":{}}}",
             json_escape(op_str),
@@ -3182,9 +3226,18 @@ mod tests {
         assert_eq!(extracted.face_count(), 1);
         assert_eq!(extracted.vertex_count(), 4);
         let g = extracted.faces()[0];
-        assert_eq!(extracted.label_names[extracted.f_label[g as usize] as usize], "plate");
-        assert_eq!(extracted.role_names[extracted.f_role[g as usize] as usize], "body");
-        assert_eq!(extracted.material_names[extracted.f_material[g as usize] as usize], "steel");
+        assert_eq!(
+            extracted.label_names[extracted.f_label[g as usize] as usize],
+            "plate"
+        );
+        assert_eq!(
+            extracted.role_names[extracted.f_role[g as usize] as usize],
+            "body"
+        );
+        assert_eq!(
+            extracted.material_names[extracted.f_material[g as usize] as usize],
+            "steel"
+        );
         assert_eq!(extracted.f_flags[g as usize], FACE_FLOAT);
         assert!(extracted.has_tag(g, extracted.find_tag_index("top")));
         for (i, h) in extracted.face_halves(g).into_iter().enumerate() {
@@ -3247,7 +3300,8 @@ mod tests {
         assert_eq!(report.boundary_edges, 0);
         assert_eq!(report.roles.get("cutB").copied(), Some(48));
 
-        let prism_vol = (16.0 / 2.0) * 0.01 * 0.01 * (2.0 * std::f64::consts::PI / 16.0).sin() * 0.02;
+        let prism_vol =
+            (16.0 / 2.0) * 0.01 * 0.01 * (2.0 * std::f64::consts::PI / 16.0).sin() * 0.02;
         let expected_vol = 0.4 * 0.02 * 0.25 - 3.0 * prism_vol;
         assert!((mesh_vol(&plate) - expected_vol).abs() < 1e-9);
 
@@ -3279,8 +3333,13 @@ mod tests {
         let overlap = 0.05 * 0.02 * 0.05;
 
         let mut u = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        let ru =
-            boolean_op_full(&mut u, Some(&block), BooleanJobOp::Union, &Default::default()).unwrap();
+        let ru = boolean_op_full(
+            &mut u,
+            Some(&block),
+            BooleanJobOp::Union,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(ru.status, "ok");
         assert!(is_closed(&u));
         assert!((mesh_vol(&u) - (0.002 + 0.001 - overlap)).abs() < 1e-9);
@@ -3395,9 +3454,13 @@ mod tests {
 
         // Cut right through the floated bolt: bolt stays untouched!
         let cutter = make_box([0.3, 0.3, 0.3], [0.5, 0.5, 0.0]);
-        let r_cut =
-            boolean_op_full(&mut host, Some(&cutter), BooleanJobOp::Difference, &Default::default())
-                .unwrap();
+        let r_cut = boolean_op_full(
+            &mut host,
+            Some(&cutter),
+            BooleanJobOp::Difference,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(r_cut.status, "ok");
         assert_eq!(floating_faces(&host).len(), 6);
 
@@ -3415,7 +3478,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(floating_faces(&arm).len(), 6);
-        boolean_op_full(&mut host, Some(&arm), BooleanJobOp::Union, &Default::default()).unwrap();
+        boolean_op_full(
+            &mut host,
+            Some(&arm),
+            BooleanJobOp::Union,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(floating_faces(&host).len(), 12);
 
         // Difference drops operand's floating faces
@@ -3553,7 +3622,8 @@ mod tests {
         let r = boolean_op_full(&mut m, None, BooleanJobOp::Difference, &opts).unwrap();
         assert_eq!(r.status, "ok");
         assert!(is_closed(&m));
-        let prism_vol = (12.0 / 2.0) * 0.02 * 0.02 * (2.0 * std::f64::consts::PI / 12.0).sin() * 0.02;
+        let prism_vol =
+            (12.0 / 2.0) * 0.02 * 0.02 * (2.0 * std::f64::consts::PI / 12.0).sin() * 0.02;
         assert!((mesh_vol(&m) - (0.002 - prism_vol)).abs() < 1e-9);
     }
 
@@ -3762,15 +3832,25 @@ mod tests {
         let mut t1 = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
         let big = make_box([2.0, 2.0, 2.0], [0.0, 0.0, 0.0]);
         assert_eq!(
-            boolean_op_full(&mut t1, Some(&big), BooleanJobOp::Difference, &Default::default())
-                .unwrap_err()
-                .code,
+            boolean_op_full(
+                &mut t1,
+                Some(&big),
+                BooleanJobOp::Difference,
+                &Default::default()
+            )
+            .unwrap_err()
+            .code,
             "model-degenerate"
         );
         assert_eq!(
-            boolean_op_full(&mut t1, Some(&big), BooleanJobOp::Split, &Default::default())
-                .unwrap_err()
-                .code,
+            boolean_op_full(
+                &mut t1,
+                Some(&big),
+                BooleanJobOp::Split,
+                &Default::default()
+            )
+            .unwrap_err()
+            .code,
             "model-degenerate"
         );
 

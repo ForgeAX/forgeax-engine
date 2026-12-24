@@ -92,9 +92,34 @@ function quatFromMat4(m: ArrayLike<number>): [number, number, number, number] {
   return [x / len, y / len, z / len, w / len];
 }
 
+function isEyeViewValid(view: Fxr1FrameState['views'][0]): boolean {
+  if (
+    !Number.isFinite(view.tanLeft) ||
+    !Number.isFinite(view.tanRight) ||
+    !Number.isFinite(view.tanUp) ||
+    !Number.isFinite(view.tanDown) ||
+    view.tanLeft >= view.tanRight ||
+    view.tanDown >= view.tanUp
+  ) {
+    return false;
+  }
+  const pos = view.pose.pos;
+  const quat = view.pose.quat;
+  return (
+    Number.isFinite(pos[0]) &&
+    Number.isFinite(pos[1]) &&
+    Number.isFinite(pos[2]) &&
+    Number.isFinite(quat[0]) &&
+    Number.isFinite(quat[1]) &&
+    Number.isFinite(quat[2]) &&
+    Number.isFinite(quat[3])
+  );
+}
+
 /**
  * Composes `XrOrigin.GlobalTransform.world × FXR1.views[0|1]` into reusable
  * stereo world-space camera descriptors with zero heap allocation per frame.
+ * Never substitutes a stale or duplicate eye view when either eye is missing or invalid.
  */
 export function syncXrStereoCameras(
   world: World,
@@ -102,7 +127,8 @@ export function syncXrStereoCameras(
   frame: Fxr1FrameState,
   out: XrStereoCameraPairMutable,
 ): boolean {
-  if (!frame.viewsValid) return false;
+  if (!frame.viewsValid || frame.viewCount < 2) return false;
+  if (!isEyeViewValid(frame.views[0]) || !isEyeViewValid(frame.views[1])) return false;
   const gtr = world.get(originEntity, GlobalTransform);
   if (!gtr.ok) return false;
   const m = gtr.value.world;

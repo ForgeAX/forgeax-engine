@@ -1,0 +1,16 @@
+{
+  "id": "volumetric-clouds",
+  "name": "Volumetric Clouds",
+  "schemaVersion": "3.0.0",
+  "assetRoots": [
+    "assets"
+  ],
+  "assetLibraries": [
+    "@forgeax/engine/content"
+  ],
+  "roots": {
+    "build": "0df176f2-1ee5-5e9d-a6b6-6224e7da1f6a",
+    "engine": "f5526247-9451-5696-83f3-60566b591857",
+    "frontend": "47433e92-7381-554c-a950-d6e83339485e"
+  }
+}

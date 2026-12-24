@@ -1,4 +1,5 @@
 import { model, sel, type DesignedContact, type Model, type Tuple3 } from '@forgeax/engine/modeling';
+import { rotateMatrix, scaleMatrix, translateMatrix } from '@forgeax/engine/modeling/recipes';
 import { createPlayerRig, nativeJointName as native } from '../shared/player-rig.ts';
 import { CONVOY_LAYOUT, type ConvoyLayout } from '../shared/convoy-layout.ts';
 import { addConvoyPart, appendConvoyParts, type ConvoyBinding } from './convoy-parts.ts';
@@ -13,15 +14,15 @@ export function convoyFrame(base: Model, detail: Model, binding: ConvoyBinding[]
     addConvoyPart([lowParts, highParts], binding, joint, tag, (part, high) => {
       build(part, high);
       const sharp = sel.edges.dihedral('>', 40);
-      if (part.count(sharp) > 0) part.markSharp(sharp);
+      if (part.count(sharp) > 0) part.attributes(sharp, { sharp: true });
       part.uv.project({ mode: 'box', scale: 8 });
     }, { structural: true });
   };
   const tube = (joint: string, center: Tuple3, outer: number, inner: number, length: number, axis: 'x' | 'y' | 'z', material = 'steel') => add(joint, (part, high) => {
     if (inner > 0) part.revolve({ points: [[inner, -length / 2], [outer, -length / 2], [outer, length / 2], [inner, length / 2], [inner, -length / 2]], segments: high ? 48 : 16, material });
     else part.cylinder({ radiusTop: outer, radiusBottom: outer, height: length, radialSegments: high ? 40 : 16, material });
-    if (axis !== 'y') part.rotate(sel.all(), axis === 'x' ? 'z' : 'x', 90);
-    part.translate(sel.all(), center);
+    if (axis !== 'y') part.transform(sel.all(), rotateMatrix(axis === 'x' ? 'z' : 'x', 90));
+    part.transform(sel.all(), translateMatrix(center));
   });
   const rod = (joint: string, a: Tuple3, b: Tuple3, radius = 0.012) => add(joint, (part, high) => {
     const count = high ? 16 : 8;
@@ -40,8 +41,8 @@ export function convoyFrame(base: Model, detail: Model, binding: ConvoyBinding[]
     });
     const points = [...arc(inner, true), ...arc(outer)];
     part.revolve({ points, segments: high ? 40 : 16, material: 'dark' });
-    if (outward !== 0) part.rotate(sel.all(), 'z', -outward * 90);
-    part.translate(sel.all(), center);
+    if (outward !== 0) part.transform(sel.all(), rotateMatrix('z', -outward * 90));
+    part.transform(sel.all(), translateMatrix(center));
   });
   const { body, cab, leg, arm, rear, head, abdomen } = layout;
   const anchors = new Map(createPlayerRig(layout).map(joint => [joint.name, joint.world]));
@@ -69,8 +70,8 @@ export function convoyFrame(base: Model, detail: Model, binding: ConvoyBinding[]
   for (const offset of [-0.022, -0.006, 0.010, 0.026]) add('AbdomenSlide', (part, high) => {
     part.revolve({ points: [[0.19, -0.003], [0.21, -0.003], [0.21, 0.003], [0.19, 0.003], [0.19, -0.003]], segments: high ? 48 : 16, angle: 270, material: 'rubber' });
     part.fillHoles(sel.edges.meshBoundary(), { material: 'rubber' });
-    part.rotate(sel.all(), 'y', 45);
-    part.scale(sel.all(), [1, 1, 0.75]); part.translate(sel.all(), [0, abdomen.centerY - abdomen.height / 2 + offset, -0.02]);
+    part.transform(sel.all(), rotateMatrix('y', 45));
+    part.transform(sel.all(), scaleMatrix([1, 1, 0.75])); part.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, abdomen.centerY - abdomen.height / 2 + offset, 0, 0, 1, -0.02]);
   });
   for (const side of [-1, 1]) {
     rod('AbdomenSlide', [side * 0.215, abdomen.centerY - abdomen.height / 2 - 0.022, -0.02], [side * 0.215, body.hipsY + 0.12, -0.02], 0.006);
@@ -157,8 +158,8 @@ export function convoyFrame(base: Model, detail: Model, binding: ConvoyBinding[]
       for (const z of [0, rear.pitch]) {
         const bore = model();
         bore.cylinder({ radiusTop: 0.032, radiusBottom: 0.032, height: 0.04, radialSegments: high ? 48 : 16, material: 'dark' });
-        bore.rotate(sel.all(), 'z', 90); bore.translate(sel.all(), [bridgeX, rear.wheelY, z]);
-        part.difference(bore);
+        bore.transform(sel.all(), rotateMatrix('z', 90)); bore.transform(sel.all(), [1, 0, 0, bridgeX, 0, 1, 0, rear.wheelY, 0, 0, 1, z]);
+        part.boolean('difference', bore);
       }
       if (high) part.bevel(sel.edges.all(), { width: 0.0018, segments: 2, material: 'steel' });
     });

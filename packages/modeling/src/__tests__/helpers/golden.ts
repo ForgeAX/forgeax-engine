@@ -8,14 +8,9 @@
  * same ray cone.
  */
 
-import {
-  type BakeSurface,
-  bakeSurface,
-  decodeSnapshot,
-  type Model,
-  model,
-  sel,
-} from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type BakeSurface, bakeSurface } from '@forgeax/engine-modeling/bake';
+import { decodeSnapshot } from '@forgeax/engine-modeling/recipes';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { maxOf } from '../../arrays';
 import type { BakeResult } from '../../bake';

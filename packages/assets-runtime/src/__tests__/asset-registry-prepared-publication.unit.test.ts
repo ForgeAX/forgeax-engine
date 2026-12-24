@@ -273,45 +273,46 @@ it('rejects shared mutable bytes and accessors before preparing any owner payloa
 it.each([
   true,
   false,
-])('keeps material Pack refs and parent errors when Catalog refs are omitted (valid parent: %s)', async (validParent) => {
-  const child = '01900000-0000-7000-8000-000000000992';
-  const make = (id: string, payload: unknown, refs: string[]) => {
+])('keeps material Pack refs and dependency errors when Catalog refs are omitted (valid dependency: %s)', async (validDependency) => {
+  const matGuid = '01900000-0000-7000-8000-000000000992';
+  const make = (id: string, kind: 'material' | 'texture', payload: unknown, refs: string[]) => {
     const url = `https://prepared.invalid/${id}.pack.json`;
-    const publication = catalogPack(
-      [{ guid: id, kind: 'material', payload, refs, artifacts: {} }],
-      {
-        scopeId: 'prepared-test',
-        sourcePath: 'candidate.pack.ts',
-        sourceRevision: 'test',
-        packageUrl: url,
-      },
-    );
+    const publication = catalogPack([{ guid: id, kind, payload, refs, artifacts: {} }], {
+      scopeId: 'prepared-test',
+      sourcePath: 'candidate.pack.ts',
+      sourceRevision: 'test',
+      packageUrl: url,
+    });
     const row: CatalogEntry = {
       guid: id,
-      kind: 'material',
+      kind,
       sourcePath: 'candidate.pack.ts',
       packageUrl: url,
       publication: publication.publication,
     };
     return { pack: publication.pack, row };
   };
-  const parent = make(
+  const dep = make(
     guid,
-    { passes: validParent ? [{ program: { module: 'test' } }] : [], values: {} },
+    'material',
+    { passes: validDependency ? [{ name: 'main', program: { module: 'test' } }] : [], values: {} },
     [],
   );
-  const dependent = make(child, { parent: guid, values: {} }, [guid]);
+  const dependent = make(
+    matGuid,
+    'material',
+    { passes: [{ name: 'main', program: { module: 'test' } }], values: {} },
+    [guid],
+  );
   const read: typeof fetch = async (input) =>
-    new Response(
-      JSON.stringify(String(input) === parent.row.packageUrl ? parent.pack : dependent.pack),
-    );
+    new Response(JSON.stringify(String(input) === dep.row.packageUrl ? dep.pack : dependent.pack));
   for (const prepared of [false, true]) {
     const registry = new AssetRegistry({ scopeId: 'prepared-test' });
     registry.installDecoder(materialContribution.kind, materialContribution.decoder);
     let listener: CatalogListener | undefined;
     registry.setCatalogSource(
       createCatalogSource({
-        entries: [parent.row, ...(prepared ? [] : [dependent.row])],
+        entries: [dep.row, ...(prepared ? [] : [dependent.row])],
         subscribe(next) {
           listener = next;
           return () => {
@@ -326,7 +327,7 @@ it.each([
         (
           await registry.preparePublication([dependent.row], read, undefined, {
             pack: dependent.pack,
-            dependencies: new Map([[guid, { row: parent.row }]]),
+            dependencies: new Map([[guid, { row: dep.row }]]),
           })
         ).unwrap();
         registry.commitPreparedPublication(dependent.pack);
@@ -338,9 +339,9 @@ it.each([
           removed: [],
         });
       }
-      const result = await registry.load(child, 'material');
-      if (validParent && !result.ok) throw result.error;
-      expect(result.ok).toBe(validParent);
+      const result = await registry.load(matGuid, 'material');
+      if (validDependency && !result.ok) throw result.error;
+      expect(result.ok).toBe(validDependency);
       if (!result.ok) expect(result.error.code).toBe('asset-dependency-failed');
       else registry.release(result.value).unwrap();
     } finally {
@@ -349,23 +350,23 @@ it.each([
   }
 });
 
-it('normalizes a wire parentGuid child once and reports child-contract failures', () => {
+it('rejects legacy wire parentGuid and parent fields explicitly with material-parent-unsupported', () => {
   const parent = '01900000-0000-7000-8000-000000000992';
   const child = (extra: Record<string, unknown>) =>
     ({ kind: 'material', parentGuid: parent, values: { a: 1 }, ...extra }) as unknown as Asset;
-  const ok = prepareAssetPayload(child({}));
-  expect(ok.ok && ok.value).toMatchObject({ kind: 'material', values: { a: 1 } });
-  expect(ok.ok && 'parentGuid' in ok.value).toBe(false);
+  expect(prepareAssetPayload(child({}))).toMatchObject({
+    ok: false,
+    error: { code: 'material-parent-unsupported', detail: { parent } },
+  });
   expect(prepareAssetPayload(child({ parentGuid: 'not-a-guid' }))).toMatchObject({
     ok: false,
-    error: {
-      code: 'asset-parse-failed',
-      hint: "parent GUID 'not-a-guid' is not a valid UUID format",
-    },
+    error: { code: 'material-parent-unsupported', detail: { parent: 'not-a-guid' } },
   });
-  expect(prepareAssetPayload(child({ passes: [] }))).toMatchObject({
+  expect(
+    prepareAssetPayload({ kind: 'material', parent, values: { a: 1 } } as unknown as Asset),
+  ).toMatchObject({
     ok: false,
-    error: { code: 'asset-parse-failed', detail: { field: 'material-child-contract' } },
+    error: { code: 'material-parent-unsupported', detail: { parent } },
   });
 });
 

@@ -78,11 +78,18 @@ before removing a recorded edge.
 `--write --accept-increase`; a name may have only one recorded owner entry.
 
 The focused `@forgeax/engine-*` packages remain physical ownership units.
-The official npm tarball includes their complete locked runtime dependency graph
-through standard `bundledDependencies`, with unpatched, single-version third-party
-platform leaves pinned as optional registry dependencies. Installation never needs separately
-published focused-package versions. Generated ESM facades retain focused imports;
-shipping one tarball does not eagerly import every capability into a game.
+The official npm tarball bundles every internal `@forgeax/*` owner, patched
+dependency, and script-bearing package through standard `bundledDependencies`,
+while keeping unpatched, single-version third-party registry packages as exact
+`dependencies` / `optionalDependencies`. Installation never needs separately
+published focused-package versions. Because third-party dependencies are
+resolved by the package manager at install time, always install the `.tgz` with
+`npm` or `pnpm` (for example `npm install -g ./forgeax-engine-<version>.tgz` or
+`npm install --prefix <dir> ./forgeax-engine-<version>.tgz`) rather than
+extracting the archive and invoking `dist/bin/forgeax.mjs` directly or running
+`npm install` inside the extracted folder. Generated ESM facades retain focused
+imports; shipping one tarball does not eagerly import every capability into a
+game.
 The cross-platform npm archive bundles portable JS and WASM payloads rather than
 OS-specific Node-API `.node` addons; Node desktop RenderKernel probes
 (`@forgeax/engine/render-kernel/native`) resolve `forgeax-native.<platform>-<arch>.node`
@@ -91,9 +98,7 @@ from an Engine workspace build, an explicit `addonPath`, or `FORGEAX_NATIVE_ADDO
 Install the stable channel with `pnpm add --save-exact @forgeax/engine`.
 Test builds require `pnpm add --save-exact @forgeax/engine@rc`; development builds
 require `pnpm add --save-exact @forgeax/engine@next`.
-Release producers and hotfix maintainers follow this repository's [release contract](./RELEASING.md), including the local Linux development release route. The broader shared policy is documented in ForgeaX Engine release guidance.
-The single-package release report
-records the 0.4.0 source, publication and consumer evidence.
+Release producers and hotfix maintainers follow this repository's [release contract](./RELEASING.md), including the local Linux development release route.
 
 The facade build stages the complete forwarding inventory before publishing each
 changed file by atomic rename. Existing imports remain readable during a rebuild;

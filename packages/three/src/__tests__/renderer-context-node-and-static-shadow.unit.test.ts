@@ -32,18 +32,15 @@ import {
 } from '../../../render-kernel/src/pipeline/output-effects';
 import { WGSL_KERNEL_4BGL_PBR } from '../../../render-kernel/src/pipeline/shaders';
 import { packMaterialParams } from '../../../render-kernel/src/pipeline/standard-renderer-helpers';
+import { canBlendReduceOpaqueAlpha, resolveThreeMaterialBlend } from '../assets/thin-asset-bridge';
+import { resolveContextNodeOutput } from '../output-effects';
+import { WebGPURenderer } from '../renderer';
 import {
   clearPendingShadowUpdates,
   type DirectShadowLightLike,
   evaluateDirectShadowUpdates,
   extractDirectCameraInput,
-} from '../direct/direct-camera-env';
-import {
-  canBlendReduceOpaqueAlpha,
-  resolveThreeMaterialBlend,
-} from '../direct/direct-material-blend';
-import { resolveContextNodeOutput } from '../output-effects';
-import { WebGPURenderer } from '../renderer';
+} from '../scene/thin-scene-sync';
 
 describe('renderer.contextNode output extraction and static shadow persistence', () => {
   it('extracts ACESFilmic + SRGB + per-material toneMapped=false contract from standard r187 contextNode', () => {

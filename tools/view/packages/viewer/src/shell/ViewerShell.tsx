@@ -702,6 +702,16 @@ function DockPageWorkbench({
     }
   }, [active, claims, dockExtent.height, dockExtent.width, dockReadyRevision, layoutReady, onCrossDockDrop, resolveDropDock, sidebar.applyNow, slotRegistry, titleForClaim]);
   useLayoutEffect(() => {
+    if (!layoutReady || !active) return;
+    const api = apiRef.current;
+    if (!api) return;
+    const availableWidth =
+      dockHostRef.current?.clientWidth || workbenchRef.current?.clientWidth || dockExtent.width;
+    const availableHeight =
+      dockHostRef.current?.clientHeight || workbenchRef.current?.clientHeight || dockExtent.height;
+    if (availableWidth > 0 && availableHeight > 0) api.layout(availableWidth, availableHeight);
+  }, [active, dockExtent.height, dockExtent.width, dockReadyRevision, layoutReady]);
+  useLayoutEffect(() => {
     if (!layoutReady) return;
     const api = apiRef.current;
     if (!api) return;

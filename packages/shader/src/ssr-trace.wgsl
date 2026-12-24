@@ -63,7 +63,7 @@ fn ssrSourceReactivity(pixel : vec2<i32>) -> f32 {
   if (!isFinite(speed) || !isFinite(temporal.z) || temporal.z < 0.0 || !isFinite(temporal.w)) {
     return 1.0;
   }
-  return clamp(max(speed * 64.0, temporal.w), 0.0, 1.0);
+  return saturate(max(speed * 64.0, temporal.w));
 }
 
 // Reject motion from a different layer. In particular, SLW may have
@@ -369,7 +369,8 @@ fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : b
     if (glossy && view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5) {
       let previousUv = ssrPreviousHitUv(hit, sourcePixel);
       weight = min(weight, ssrVignette(previousUv));
-      color = sampleSsrSceneColor(sceneColorHistory, previousUv);
+      let preExpCorr = select(1.0, view.temporalProjection.w, view.temporalProjection.w > 0.0);
+      color = min(sampleSsrSceneColor(sceneColorHistory, previousUv) * preExpCorr, vec3<f32>(65504.0));
     } else {
       color = sampleSsrSceneColor(sceneColor, hit.uv);
     }

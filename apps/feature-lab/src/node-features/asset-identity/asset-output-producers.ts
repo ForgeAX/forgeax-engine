@@ -11,7 +11,6 @@ function guid(value: string): AssetGuidType {
 }
 
 const MATERIAL = '019ffa97-3000-7000-8000-000000000001';
-const PARENT = '019ffa97-3000-7000-8000-000000000002';
 const TEXTURE = '019ffa97-3000-7000-8000-000000000003';
 
 export default defineFeature({
@@ -50,7 +49,7 @@ export default defineFeature({
 
     const material: MaterialAsset = {
       kind: 'material',
-      parent: guid(PARENT),
+      passes: [{ name: 'Forward', program: { module: 'forgeax::default-standard-pbr' } }],
       values: { baseColorTexture: { texture: guid(TEXTURE) } },
     };
     const materialProduct = await registry
@@ -59,9 +58,9 @@ export default defineFeature({
     checks.ok('material producer succeeds', materialProduct?.ok === true);
     if (materialProduct?.ok === true) {
       checks.equal(
-        'material refs list parent then texture slot',
+        'material refs list the texture slot',
         materialProduct.value.refs.map((ref) => ref.guid),
-        [PARENT, TEXTURE],
+        [TEXTURE],
       );
     }
 

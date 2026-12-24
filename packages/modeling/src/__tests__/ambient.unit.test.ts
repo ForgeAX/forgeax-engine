@@ -63,8 +63,6 @@ const EXACT_MATH = new Set([
 const ALLOWED: Readonly<Record<string, number>> = {
   'model.ts:performance': 2,
   'capture.ts:globalThis': 1,
-  'brep/intersect.ts:window': 2,
-  'brep/boolean.ts:window': 1,
   'bom.ts:process': 3,
 };
 

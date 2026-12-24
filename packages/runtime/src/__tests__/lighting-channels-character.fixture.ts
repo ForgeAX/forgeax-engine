@@ -124,7 +124,9 @@ export async function verifyCharacterFill(
     propagateTransforms(world).unwrap();
     const pending = name === undefined ? undefined : recorder.captureFrame();
     if (pending) (await recorder.frameBoundary()).unwrap();
-    const receipt = await drawReadyFrame(renderer, { source: lease }, ['linear-hdr']);
+    const receipt = await drawReadyFrame(renderer, { source: lease }, ['linear-hdr'], {
+      stageTimeoutMs: 60_000,
+    });
     if (pending && name) {
       (await recorder.frameBoundary()).unwrap();
       const tape = compactTape((await pending).unwrap());

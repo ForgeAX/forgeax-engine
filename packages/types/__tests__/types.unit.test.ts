@@ -180,9 +180,6 @@ describe('AssetErrorCode closed union - 5 members', () => {
         // === 1 new code (feat-20260523-shader-template-instance-split M1-T02) ===
         case 'material-shader-ref-broken':
           return 'ref-broken';
-        // === 1 new code (feat-20260526-material-asset-multipass-renderstate M1 / w6) ===
-        case 'material-circular-inheritance':
-          return 'circular-inheritance';
         // === 2 new codes (feat-20260603-asset-import-loader-injection M1 / w1) ===
         case 'loader-not-registered':
           return 'loader-not-registered';
@@ -202,12 +199,6 @@ describe('AssetErrorCode closed union - 5 members', () => {
           return 'mesh-asset-material-slot-index-out-of-range';
         case 'mesh-submesh-index-range-out-of-bounds':
           return 'mesh-submesh-index-range-out-of-bounds';
-        // === 1 new code (feat-20260608-tilemap-object-layer-rendering M0 baseline rebuild) ===
-        case 'tileset-region-index-out-of-range':
-          return 'tileset-region-index-out-of-range';
-        // === 1 new code (feat-20260608-tilemap-object-layer-rendering M1 schema extension) ===
-        case 'tileset-tile-entry-malformed':
-          return 'tileset-tile-entry-malformed';
         // === 1 new code (feat-20260621-asset-registry-robustness M2 / w4) ===
         case 'asset-invalidated':
           return 'asset-invalidated';
@@ -837,9 +828,6 @@ describe('AssetErrorCode - 1 new member (M1-T02)', () => {
           return 'mesh-stride';
         case 'material-shader-ref-broken':
           return 'ref-broken';
-        // === 1 new code (feat-20260526-material-asset-multipass-renderstate M1 / w6) ===
-        case 'material-circular-inheritance':
-          return 'circular-inheritance';
         // === 2 new codes (feat-20260603-asset-import-loader-injection M1 / w1) ===
         case 'loader-not-registered':
           return 'loader-not-registered';
@@ -859,12 +847,6 @@ describe('AssetErrorCode - 1 new member (M1-T02)', () => {
           return 'mesh-asset-material-slot-index-out-of-range';
         case 'mesh-submesh-index-range-out-of-bounds':
           return 'mesh-submesh-index-range-out-of-bounds';
-        // === 1 new code (feat-20260608-tilemap-object-layer-rendering M0 baseline rebuild) ===
-        case 'tileset-region-index-out-of-range':
-          return 'tileset-region-index-out-of-range';
-        // === 1 new code (feat-20260608-tilemap-object-layer-rendering M1 schema extension) ===
-        case 'tileset-tile-entry-malformed':
-          return 'tileset-tile-entry-malformed';
         // === 1 new code (feat-20260621-asset-registry-robustness M2 / w4) ===
         case 'asset-invalidated':
           return 'asset-invalidated';
@@ -1963,16 +1945,6 @@ describe('AssetErrorCode — closed union', () => {
     }
   });
 
-  it('M0 baseline-restored code tileset-region-index-out-of-range has a hint string', () => {
-    expect(ASSET_ERROR_HINTS['tileset-region-index-out-of-range']).toBeDefined();
-    expect(ASSET_ERROR_HINTS['tileset-region-index-out-of-range'].length).toBeGreaterThan(0);
-  });
-
-  it('M1 new code tileset-tile-entry-malformed has a hint string', () => {
-    expect(ASSET_ERROR_HINTS['tileset-tile-entry-malformed']).toBeDefined();
-    expect(ASSET_ERROR_HINTS['tileset-tile-entry-malformed'].length).toBeGreaterThan(0);
-  });
-
   it('new code asset-invalidated has a hint string', () => {
     expect(ASSET_ERROR_HINTS['asset-invalidated']).toBeDefined();
     expect(ASSET_ERROR_HINTS['asset-invalidated'].length).toBeGreaterThan(0);
@@ -2037,8 +2009,6 @@ describe('AssetErrorCode — closed union', () => {
       const remainingCode = code;
       function describePayloadError(): string {
         switch (remainingCode) {
-          case 'material-circular-inheritance':
-            return 'circular';
           case 'loader-not-registered':
             return 'loader not registered';
           case 'asset-not-imported':
@@ -2055,10 +2025,6 @@ describe('AssetErrorCode — closed union', () => {
             return 'material slot index oob';
           case 'mesh-submesh-index-range-out-of-bounds':
             return 'index oob';
-          case 'tileset-region-index-out-of-range':
-            return 'tileset region index oob';
-          case 'tileset-tile-entry-malformed':
-            return 'tileset tile entry malformed';
           case 'asset-invalidated':
             return 'invalidated';
           case 'mesh-bin-contract-violation':

@@ -78,7 +78,7 @@ export function groundReferenceScene(refs: GroundSceneReferences) {
       } },
       skylight: { components: {
         Name: { value: 'Sky irradiance' },
-        Skylight: { ambientIrradiance: [6000, 7500, 10000], intensity: 1 },
+        Skylight: { intensity: 1 },
       } },
       atmosphere: { components: {
         Name: { value: 'Clear atmosphere' },

@@ -55,7 +55,6 @@ describe('code-first VFX program cook', () => {
       'forgeax_vfx_trail_history_main',
       'forgeax_vfx_trail_offsets_main',
       'forgeax_vfx_trail_main',
-      'forgeax_vfx_beam_main',
     ]);
     expect(emitter.wgsl).toContain('@compute');
     expect(emitter.wgsl).toContain('forgeax_vfx_particles');

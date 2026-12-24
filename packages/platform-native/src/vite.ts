@@ -95,10 +95,6 @@ export function createDefaultEnginePackageAliases(
       engineRoot,
       'packages/platform-native/dist/index.mjs',
     ),
-    '@forgeax/engine-platform-native/web-compat': resolve(
-      engineRoot,
-      'packages/platform-native/dist/web-compat.mjs',
-    ),
     '@forgeax/engine-runtime': resolve(engineRoot, 'packages/runtime/dist/index.mjs'),
     '@forgeax/engine-runtime/internal/backend-selection': resolve(
       engineRoot,
@@ -113,14 +109,6 @@ export function createDefaultEnginePackageAliases(
       engineRoot,
       'packages/physics-rapier3d/dist/native.mjs',
     ),
-    '@forgeax/engine/physics-rapier2d': resolve(
-      engineRoot,
-      'packages/physics-rapier2d/dist/index.mjs',
-    ),
-    '@forgeax/engine/physics-rapier2d/native': resolve(
-      engineRoot,
-      'packages/physics-rapier2d/dist/native.mjs',
-    ),
     '@forgeax/engine-physics': resolve(engineRoot, 'packages/physics/dist/index.mjs'),
     '@forgeax/engine-physics/rapier': resolve(engineRoot, 'packages/physics/dist/rapier.mjs'),
     '@forgeax/engine-physics-rapier3d': resolve(
@@ -134,18 +122,6 @@ export function createDefaultEnginePackageAliases(
     '@forgeax/engine-physics-rapier3d/wasm-runtime': resolve(
       engineRoot,
       'packages/physics-rapier3d/dist/native.mjs',
-    ),
-    '@forgeax/engine-physics-rapier2d': resolve(
-      engineRoot,
-      'packages/physics-rapier2d/dist/index.mjs',
-    ),
-    '@forgeax/engine-physics-rapier2d/native': resolve(
-      engineRoot,
-      'packages/physics-rapier2d/dist/native.mjs',
-    ),
-    '@forgeax/engine-physics-rapier2d/wasm-runtime': resolve(
-      engineRoot,
-      'packages/physics-rapier2d/dist/native.mjs',
     ),
     '@forgeax/engine-codec': resolve(engineRoot, 'packages/codec/dist/index.mjs'),
     '@forgeax/engine-types': resolve(engineRoot, 'packages/types/dist/index.mjs'),

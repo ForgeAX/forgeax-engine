@@ -51,7 +51,7 @@ function physicalPath(path: string): string {
 
 function buildEntry(target: unknown): string {
   if (target === 'native') return NATIVE_GAME_ENTRY;
-  return target === 'wechat' ? 'game.js' : target === 'tauri' ? 'web/index.html' : 'index.html';
+  return target === 'wechat' ? 'game.js' : 'index.html';
 }
 
 function compactBuild(result: UnifiedCliResult, context: CliPresentationContext): UnifiedCliResult {

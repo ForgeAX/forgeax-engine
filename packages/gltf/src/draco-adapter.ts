@@ -9,7 +9,10 @@ export function createDracoDecoder(
   let modulePromise: Promise<DecoderModule> | undefined;
   return {
     async decode({ source, attributes }) {
-      modulePromise ??= loadModule();
+      modulePromise ??= loadModule().catch((cause: unknown) => {
+        modulePromise = undefined;
+        throw cause;
+      });
       const module = await modulePromise;
       const decoder = new module.Decoder();
       const buffer = new module.DecoderBuffer();

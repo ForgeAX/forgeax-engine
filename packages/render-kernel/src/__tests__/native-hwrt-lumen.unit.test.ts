@@ -1,23 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import type { KernelMeshVertexStreamDesc } from '../contract.js';
-import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
-import {
-  createNativeStandardSceneRenderer,
-  isNativeRenderKernelAvailable,
-} from '../desktop/index.js';
-import { TemporalHistoryPool } from '../graph/temporal-history.js';
-import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
 import {
   LUMEN_RC_SAMPLING_WGSL,
   LUMEN_RT_HELPERS_WGSL,
   LUMEN_SHARED_COMMON_WGSL,
+  WGSL_LUMEN_COMPOSITE_V2,
+  WGSL_LUMEN_GI_RESOLVE,
   WGSL_LUMEN_RC_FILTER,
   WGSL_LUMEN_RC_SH,
   WGSL_LUMEN_RC_UPDATE,
-} from '../pipeline/features/lumen-radiance-cache.js';
-import {
-  WGSL_LUMEN_COMPOSITE_V2,
-  WGSL_LUMEN_GI_RESOLVE,
   WGSL_LUMEN_REFL_DENOISE,
   WGSL_LUMEN_REFL_RESOLVE,
   WGSL_LUMEN_REFL_SPATIAL,
@@ -34,13 +23,23 @@ import {
   WGSL_LUMEN_SP_PROJECT_SH,
   WGSL_LUMEN_SP_SETUP_INDIRECT,
   WGSL_LUMEN_SP_TRACE_HWRT,
-} from '../pipeline/features/lumen-screen-probe-shaders.js';
+} from '@forgeax/engine-shader';
 import {
+  createAutoExposureKernelFeature,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
   packKernelMeshChannels,
-} from '../pipeline/math.js';
+} from '@forgeax/engine-shader/kernel-srp';
+import { describe, expect, it } from 'vitest';
+import type { KernelMeshVertexStreamDesc } from '../contract.js';
+import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
+import {
+  createNativeStandardSceneRenderer,
+  isNativeRenderKernelAvailable,
+} from '../desktop/index.js';
+import { TemporalHistoryPool } from '../graph/temporal-history.js';
+import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
 
 function createBoxMesh(hx: number, hy: number, hz: number) {
   const positions = new Float32Array([
@@ -233,7 +232,6 @@ function renderSoaTestVariant(
             historyPool,
             giEnabled: true,
             mode: 'screen-probe',
-            hardwareRayQuery: true,
             reflectionsEnabled: false,
             raysPerProbe: 4,
             giIntensity: 1.5,
@@ -573,7 +571,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
             }
           } else {
             const r = renderer.renderFrame(frame);
-            expect(r.ok).toBe(true);
+            if (!r.ok) throw r.error;
           }
           historyPool.advanceFrame();
         }
@@ -665,11 +663,13 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_SP_GATHER).toContain('var t_scene_velocity: texture_2d<u32>;');
     expect(WGSL_LUMEN_SP_GATHER).not.toContain('mix(vec2<f32>(0.15)');
     expect(WGSL_LUMEN_SP_SETUP_INDIRECT).toContain('sp_indirect_args[0]');
-    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('RayDesc(0x01u, 0xffu, tmin, tmax, origin, rd)');
+    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain(
+      'rt_trace_primary_masked(origin, rd, tmin, tmax, 0xffu)',
+    );
     expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('sample_rc_radiance_parallax(');
     expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('rel_speed_diff > 0.005');
     expect(WGSL_LUMEN_SP_COMPOSITE_OCT).not.toContain('SP_PROBE_TEMPORAL_HISTORY_WEIGHT');
-    expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('abs(dot(n0.xyz - cp, c1.xyz))');
+    expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('abs(n0.w - c0.w) / c_depth');
     expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('10.0 * PI / 180.0');
     expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('let tap_count = select(4, 12, expand_12);');
     expect(WGSL_LUMEN_SP_FILTER_OCT).not.toContain('dist_w');
@@ -691,7 +691,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('sp_adaptive_header');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('var t_scene_velocity: texture_2d<u32>;');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('var t_sp_oct_mip: texture_2d<f32>;');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('/ 16.0;');
+    expect(WGSL_LUMEN_GI_RESOLVE).toContain('floor(full_coord / 16.0)');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('scene_tlas');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('macro_luma');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('steady_cap');
@@ -706,7 +706,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('contact_band');
     expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('near_floor_alpha');
     expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('sample_sp_oct_lobe');
-    expect(WGSL_LUMEN_REFL_TRACE_HWRT).toContain('RayDesc(0x01u,');
+    expect(WGSL_LUMEN_REFL_TRACE_HWRT).toContain('rt_trace_primary_masked(');
     expect(WGSL_LUMEN_REFL_RESOLVE).toContain('refl_d_ggx(');
     expect(WGSL_LUMEN_REFL_RESOLVE).toContain('refl_tile_jitter(');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain(
@@ -715,7 +715,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('pack2x16float(');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('const REFL_NEIGHBORHOOD_CLAMP_SCALE: f32 = 1.0;');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('get_specular_dominant_dir_factor(roughness) > 0.5');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('mix(2.0, 12.0, clamp(roughness / 0.05, 0.0, 1.0))');
+    expect(WGSL_LUMEN_REFL_DENOISE).toContain('mix(2.0, 12.0, saturate(roughness / 0.05))');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('var t_scene_velocity: texture_2d<u32>;');
     expect(WGSL_LUMEN_REFL_DENOISE).not.toContain('static_rough_bonus');
     expect(WGSL_LUMEN_REFL_SPATIAL).toContain('std_dev / max(c_luma, 0.1) > 0.5');
@@ -1229,6 +1229,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
 
       renderer.ensureMesh({ key: 'floor-ceil', ...createBoxMesh(3.5, 0.2, 3.5) }).unwrap();
       renderer.ensureMesh({ key: 'side-wall', ...createBoxMesh(0.2, 2.2, 3.5) }).unwrap();
+      renderer.ensureMesh({ key: 'window-sill', ...createBoxMesh(0.2, 0.45, 3.5) }).unwrap();
       renderer.ensureMesh({ key: 'back-wall', ...createBoxMesh(3.5, 2.2, 0.2) }).unwrap();
       renderer
         .ensureMaterial({
@@ -1268,9 +1269,9 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
         },
         {
           entityId: 4,
-          meshKey: 'side-wall',
+          meshKey: 'window-sill',
           materialKey: 'matte-stone',
-          worldMatrix: translationMatrix(3.2, 2.1, 0),
+          worldMatrix: translationMatrix(3.2, 0.45, 0),
         },
         {
           entityId: 5,
@@ -1643,7 +1644,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     }
     expect(sumCh / ((soaPixels.length / 4) * 3)).toBeGreaterThan(25);
     expect(maxDiff).toBeLessThanOrEqual(2);
-  });
+  }, 60_000);
 
   it('preserves SH3 white-furnace energy conservation between screen-probe (RC cutoff) and irradiance-field modes', () => {
     const runMode = (mode: 'screen-probe' | 'irradiance-field'): number | undefined => {
@@ -1661,7 +1662,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode,
-        hardwareRayQuery: true,
         reflectionsEnabled: false,
         giIntensity: 1.0,
         aoIntensity: 0.0,
@@ -1766,7 +1766,6 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
-        hardwareRayQuery: true,
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -1886,5 +1885,1261 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     // Glossy floor preserves directional color separation cleanly after 5-tap resolve + temporal + spatial.
     expect(glossy?.left.r ?? 0).toBeGreaterThan((glossy?.left.b ?? 0) + 25);
     expect(glossy?.right.b ?? 0).toBeGreaterThan((glossy?.right.r ?? 0) + 25);
+  }, 60_000);
+
+  it('samples per-hit bindless textures with barycentric UVs and updates cleanly on texture replacement', () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const createUvQuadMesh = (hx: number, hy: number) => {
+      const positions = new Float32Array([-hx, -hy, 0, hx, -hy, 0, hx, hy, 0, -hx, hy, 0]);
+      const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+      const uvs = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+      const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+      const packed = packKernelMeshChannels(positions, normals, uvs);
+      return {
+        vertices: packed.vertices,
+        indices,
+        boundsMin: [-hx, -hy, -0.05] as const,
+        boundsMax: [hx, hy, 0.05] as const,
+      };
+    };
+    const makeSplitRgba = (
+      left: readonly [number, number, number, number],
+      right: readonly [number, number, number, number],
+    ) => {
+      const bytes = new Uint8Array(64 * 64 * 4);
+      for (let y = 0; y < 64; y++) {
+        for (let x = 0; x < 64; x++) {
+          const c = x < 32 ? left : right;
+          const off = (y * 64 + x) * 4;
+          bytes[off] = c[0];
+          bytes[off + 1] = c[1];
+          bytes[off + 2] = c[2];
+          bytes[off + 3] = c[3];
+        }
+      }
+      return bytes;
+    };
+    const session = openNativeRayQuerySession({
+      headless: true,
+      maxInFlight: 2,
+      hdrFormat: 'rgba16float',
+      shadowMapSize: 256,
+      defaultClearColor: [0, 0, 0, 1],
+      defaultAmbientColor: [0, 0, 0],
+    });
+    if (session === undefined) return;
+    const { kernel, renderer } = session;
+    const hp = new TemporalHistoryPool(kernel.assets);
+    const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+      historyPool: hp,
+      mode: 'screen-probe',
+      reflectionsEnabled: true,
+      giIntensity: 0.0,
+      reflectionsIntensity: 1.0,
+      maxReflectionRoughness: 0.45,
+      skyColor: [0, 0, 0],
+      skyIntensity: 0.0,
+      maxDistance: 32,
+    }).unwrap();
+    try {
+      renderer.registerFeature(lumen.feature).unwrap();
+      renderer.ensureMesh({ key: 'floor', ...createBoxMesh(8.0, 0.1, 8.0) }).unwrap();
+      renderer.ensureMesh({ key: 'wall', ...createUvQuadMesh(4.2, 2.5) }).unwrap();
+      renderer
+        .ensureTexture({
+          key: 'split-tex',
+          width: 64,
+          height: 64,
+          rgbaBytes: makeSplitRgba([255, 8, 8, 255], [8, 8, 255, 255]),
+          srgb: false,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'mirror-floor',
+          baseColor: [0.95, 0.95, 0.95, 1],
+          roughness: 0.04,
+          metallic: 1.0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'split-wall',
+          baseColor: [1.0, 1.0, 1.0, 1],
+          baseColorTextureKey: 'split-tex',
+          roughness: 0.85,
+          metallic: 0.0,
+        })
+        .unwrap();
+      const cam = makeCameraMatrices([0, 1.6, 4.0], [0, 0.2, -1.5], 1);
+      const renderAndSample = (frames: number) => {
+        let lastPixels: Uint8Array = new Uint8Array(0);
+        for (let f = 0; f < frames; f++) {
+          const out = renderer
+            .renderWitnessFrame({
+              width: 96,
+              height: 96,
+              camera: { ...cam, tonemap: 'aces' as const, exposure: 1.0 },
+              objects: [
+                {
+                  entityId: 1,
+                  meshKey: 'floor',
+                  materialKey: 'mirror-floor',
+                  worldMatrix: translationMatrix(0, -0.1, 0),
+                },
+                {
+                  entityId: 2,
+                  meshKey: 'wall',
+                  materialKey: 'split-wall',
+                  worldMatrix: translationMatrix(0, 2.2, -3.5),
+                },
+              ],
+              lights: [
+                {
+                  id: 1,
+                  kind: 'directional' as const,
+                  direction: [0, -0.25, -1] as const,
+                  color: [1, 1, 1] as const,
+                  intensity: 6.0,
+                  castShadow: false,
+                },
+              ],
+              ambientColor: [0, 0, 0] as const,
+              mrtGBuffer: true,
+            })
+            .unwrap();
+          lastPixels = new Uint8Array(out.image.pixels);
+        }
+        const sampleRgb = (x0: number, x1: number, y0: number, y1: number) => {
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          let n = 0;
+          for (let y = y0; y < y1; y++) {
+            for (let x = x0; x < x1; x++) {
+              const idx = (y * 96 + x) * 4;
+              r += lastPixels[idx] ?? 0;
+              g += lastPixels[idx + 1] ?? 0;
+              b += lastPixels[idx + 2] ?? 0;
+              n++;
+            }
+          }
+          return { r: r / Math.max(n, 1), g: g / Math.max(n, 1), b: b / Math.max(n, 1) };
+        };
+        return { left: sampleRgb(12, 38, 62, 86), right: sampleRgb(58, 84, 62, 86) };
+      };
+      const splitRes = renderAndSample(6);
+      expect(splitRes.left.r).toBeGreaterThan(splitRes.left.b + 40);
+      expect(splitRes.right.b).toBeGreaterThan(splitRes.right.r + 40);
+
+      // Replace the texture with solid green and confirm bindless table updates cleanly.
+      renderer
+        .updateTexture({
+          key: 'split-tex',
+          width: 64,
+          height: 64,
+          rgbaBytes: makeSplitRgba([8, 255, 8, 255], [8, 255, 8, 255]),
+          srgb: false,
+        })
+        .unwrap();
+      lumen.resetHistory();
+      const greenRes = renderAndSample(6);
+      expect(greenRes.left.g).toBeGreaterThan(greenRes.left.r + 35);
+      expect(greenRes.right.g).toBeGreaterThan(greenRes.right.b + 35);
+    } finally {
+      lumen.dispose();
+      hp.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  }, 60_000);
+
+  it('passes primary and shadow HWRT rays through alpha-masked cutouts while blocking opaque regions', () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const createUvQuadMesh = (hx: number, hy: number) => {
+      const positions = new Float32Array([-hx, -hy, 0, hx, -hy, 0, hx, hy, 0, -hx, hy, 0]);
+      const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+      const uvs = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+      const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+      const packed = packKernelMeshChannels(positions, normals, uvs);
+      return {
+        vertices: packed.vertices,
+        indices,
+        boundsMin: [-hx, -hy, -0.05] as const,
+        boundsMax: [hx, hy, 0.05] as const,
+      };
+    };
+    const maskBytes = new Uint8Array(64 * 64 * 4);
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        const off = (y * 64 + x) * 4;
+        if (x < 32) {
+          maskBytes[off] = 255;
+          maskBytes[off + 1] = 10;
+          maskBytes[off + 2] = 10;
+          maskBytes[off + 3] = 255;
+        } else {
+          maskBytes[off] = 0;
+          maskBytes[off + 1] = 0;
+          maskBytes[off + 2] = 0;
+          maskBytes[off + 3] = 0;
+        }
+      }
+    }
+    const session = openNativeRayQuerySession({
+      headless: true,
+      maxInFlight: 2,
+      hdrFormat: 'rgba16float',
+      shadowMapSize: 256,
+      defaultClearColor: [0, 0, 0, 1],
+      defaultAmbientColor: [0, 0, 0],
+    });
+    if (session === undefined) return;
+    const { kernel, renderer } = session;
+    const hp = new TemporalHistoryPool(kernel.assets);
+    const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+      historyPool: hp,
+      mode: 'screen-probe',
+      reflectionsEnabled: true,
+      giIntensity: 0.0,
+      reflectionsIntensity: 1.0,
+      maxReflectionRoughness: 0.45,
+      skyColor: [0, 0, 0],
+      skyIntensity: 0.0,
+      maxDistance: 32,
+    }).unwrap();
+    try {
+      renderer.registerFeature(lumen.feature).unwrap();
+      renderer.ensureMesh({ key: 'floor', ...createBoxMesh(8.0, 0.1, 8.0) }).unwrap();
+      renderer.ensureMesh({ key: 'quad', ...createUvQuadMesh(4.2, 2.5) }).unwrap();
+      renderer
+        .ensureTexture({
+          key: 'mask-tex',
+          width: 64,
+          height: 64,
+          rgbaBytes: maskBytes,
+          srgb: false,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'mirror-floor',
+          baseColor: [0.95, 0.95, 0.95, 1],
+          roughness: 0.04,
+          metallic: 1.0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'masked-screen',
+          baseColor: [1.0, 1.0, 1.0, 1],
+          baseColorTextureKey: 'mask-tex',
+          alphaMode: 'mask',
+          alphaCutoff: 0.5,
+          doubleSided: true,
+          roughness: 0.85,
+          metallic: 0.0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'white-back',
+          baseColor: [0.95, 0.95, 0.95, 1],
+          roughness: 0.85,
+          metallic: 0.0,
+        })
+        .unwrap();
+      const cam = makeCameraMatrices([0, 1.6, 4.0], [0, 0.2, -1.5], 1);
+      let lastPixels: Uint8Array = new Uint8Array(0);
+      for (let f = 0; f < 6; f++) {
+        const out = renderer
+          .renderWitnessFrame({
+            width: 96,
+            height: 96,
+            camera: { ...cam, tonemap: 'aces' as const, exposure: 1.0 },
+            objects: [
+              {
+                entityId: 1,
+                meshKey: 'floor',
+                materialKey: 'mirror-floor',
+                worldMatrix: translationMatrix(0, -0.1, 0),
+              },
+              {
+                entityId: 2,
+                meshKey: 'quad',
+                materialKey: 'masked-screen',
+                worldMatrix: translationMatrix(0, 2.2, -2.5),
+              },
+              {
+                entityId: 3,
+                meshKey: 'quad',
+                materialKey: 'white-back',
+                worldMatrix: translationMatrix(0, 2.2, -3.8),
+              },
+            ],
+            lights: [
+              {
+                id: 1,
+                kind: 'directional' as const,
+                direction: [0, -0.2, -1] as const,
+                color: [1, 1, 1] as const,
+                intensity: 6.0,
+                castShadow: false,
+              },
+            ],
+            ambientColor: [0, 0, 0] as const,
+            mrtGBuffer: true,
+          })
+          .unwrap();
+        lastPixels = new Uint8Array(out.image.pixels);
+      }
+      const sampleRgb = (x0: number, x1: number, y0: number, y1: number) => {
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let n = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const idx = (y * 96 + x) * 4;
+            r += lastPixels[idx] ?? 0;
+            g += lastPixels[idx + 1] ?? 0;
+            b += lastPixels[idx + 2] ?? 0;
+            n++;
+          }
+        }
+        return { r: r / Math.max(n, 1), g: g / Math.max(n, 1), b: b / Math.max(n, 1) };
+      };
+      const left = sampleRgb(12, 36, 62, 86);
+      const right = sampleRgb(60, 84, 62, 86);
+      // Left half hits opaque red masked surface.
+      expect(left.r).toBeGreaterThan(left.b + 40);
+      expect(left.r).toBeGreaterThan(left.g + 40);
+      // Right half passes both primary and sun-shadow rays through the alpha=0 cutout to the sunlit white back wall.
+      expect(right.r).toBeGreaterThan(80);
+      expect(right.g).toBeGreaterThan(80);
+      expect(right.b).toBeGreaterThan(80);
+      expect(Math.abs(right.r - right.b)).toBeLessThan(25);
+    } finally {
+      lumen.dispose();
+      hp.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  }, 60_000);
+
+  it('evaluates real doubleSided opaque backfaces while rejecting single-sided backfaces', () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const createBackFacingQuad = (hx: number, hy: number) => {
+      // Wound so geometric face normal points -Z (away from floor/sun at +Z).
+      const positions = new Float32Array([-hx, -hy, 0, -hx, hy, 0, hx, hy, 0, hx, -hy, 0]);
+      const normals = new Float32Array([0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, -1]);
+      const uvs = new Float32Array([0, 0, 0, 1, 1, 1, 1, 0]);
+      const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+      const packed = packKernelMeshChannels(positions, normals, uvs);
+      return {
+        vertices: packed.vertices,
+        indices,
+        boundsMin: [-hx, -hy, -0.05] as const,
+        boundsMax: [hx, hy, 0.05] as const,
+      };
+    };
+    const runBackface = (doubleSided: boolean) => {
+      const session = openNativeRayQuerySession({
+        headless: true,
+        maxInFlight: 2,
+        hdrFormat: 'rgba16float',
+        shadowMapSize: 256,
+        defaultClearColor: [0, 0, 0, 1],
+        defaultAmbientColor: [0, 0, 0],
+      });
+      if (session === undefined) return undefined;
+      const { kernel, renderer } = session;
+      const hp = new TemporalHistoryPool(kernel.assets);
+      const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+        historyPool: hp,
+        mode: 'screen-probe',
+        reflectionsEnabled: true,
+        giIntensity: 0.0,
+        reflectionsIntensity: 1.0,
+        maxReflectionRoughness: 0.45,
+        skyColor: [0, 0, 0],
+        skyIntensity: 0.0,
+        maxDistance: 32,
+      }).unwrap();
+      try {
+        renderer.registerFeature(lumen.feature).unwrap();
+        renderer.ensureMesh({ key: 'floor', ...createBoxMesh(8.0, 0.1, 8.0) }).unwrap();
+        renderer.ensureMesh({ key: 'curtain', ...createBackFacingQuad(4.2, 2.5) }).unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'mirror-floor',
+            baseColor: [0.95, 0.95, 0.95, 1],
+            roughness: 0.04,
+            metallic: 1.0,
+          })
+          .unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'curtain-mat',
+            baseColor: [0.95, 0.05, 0.05, 1],
+            alphaMode: 'opaque',
+            doubleSided,
+            roughness: 0.85,
+            metallic: 0.0,
+          })
+          .unwrap();
+        const cam = makeCameraMatrices([0, 1.6, 4.0], [0, 0.2, -1.5], 1);
+        let lastPixels: Uint8Array = new Uint8Array(0);
+        for (let f = 0; f < 6; f++) {
+          const out = renderer
+            .renderWitnessFrame({
+              width: 96,
+              height: 96,
+              camera: { ...cam, tonemap: 'aces' as const, exposure: 1.0 },
+              objects: [
+                {
+                  entityId: 1,
+                  meshKey: 'floor',
+                  materialKey: 'mirror-floor',
+                  worldMatrix: translationMatrix(0, -0.1, 0),
+                },
+                {
+                  entityId: 2,
+                  meshKey: 'curtain',
+                  materialKey: 'curtain-mat',
+                  worldMatrix: translationMatrix(0, 2.2, -3.5),
+                },
+              ],
+              lights: [
+                {
+                  id: 1,
+                  kind: 'directional' as const,
+                  direction: [0, -0.2, -1] as const,
+                  color: [1, 1, 1] as const,
+                  intensity: 6.0,
+                  castShadow: false,
+                },
+              ],
+              ambientColor: [0, 0, 0] as const,
+              mrtGBuffer: true,
+            })
+            .unwrap();
+          lastPixels = new Uint8Array(out.image.pixels);
+        }
+        let r = 0;
+        let b = 0;
+        let n = 0;
+        for (let y = 62; y < 86; y++) {
+          for (let x = 24; x < 72; x++) {
+            const idx = (y * 96 + x) * 4;
+            r += lastPixels[idx] ?? 0;
+            b += lastPixels[idx + 2] ?? 0;
+            n++;
+          }
+        }
+        return { r: r / Math.max(n, 1), b: b / Math.max(n, 1) };
+      } finally {
+        lumen.dispose();
+        hp.dispose();
+        renderer.dispose();
+        kernel.dispose();
+      }
+    };
+    const single = runBackface(false);
+    if (single === undefined) return;
+    const dbl = runBackface(true);
+    expect(dbl).toBeDefined();
+    // Single-sided backface rejects radiance (neutral specular only, zero red bounce).
+    expect(Math.abs(single.r - single.b)).toBeLessThan(8);
+    // Double-sided opaque backface bounces bright sunlit red onto the mirror floor.
+    expect(dbl?.r ?? 0).toBeGreaterThan(single.r + 45);
+    expect(dbl?.r ?? 0).toBeGreaterThan((dbl?.b ?? 0) + 45);
+  }, 60_000);
+
+  it('evaluates zero-sun Point, Spot and Rect local lights via s_light_tree in Reflections and Screen Probe GI', () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const session = openNativeRayQuerySession({
+      headless: true,
+      maxInFlight: 2,
+      hdrFormat: 'rgba16float',
+      shadowMapSize: 256,
+      defaultClearColor: [0, 0, 0, 1],
+      defaultAmbientColor: [0, 0, 0],
+    });
+    if (session === undefined) return;
+    const { kernel, renderer } = session;
+    const hp = new TemporalHistoryPool(kernel.assets);
+    const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+      historyPool: hp,
+      mode: 'screen-probe',
+      reflectionsEnabled: true,
+      giIntensity: 0.0,
+      reflectionsIntensity: 1.0,
+      maxReflectionRoughness: 0.45,
+      skyColor: [0, 0, 0],
+      skyIntensity: 0.0,
+      maxDistance: 32,
+    }).unwrap();
+    try {
+      renderer.registerFeature(lumen.feature).unwrap();
+      renderer.ensureMesh({ key: 'floor', ...createBoxMesh(9.0, 0.1, 8.0) }).unwrap();
+      renderer.ensureMesh({ key: 'wall', ...createBoxMesh(9.0, 4.0, 0.2) }).unwrap();
+      renderer.ensureMesh({ key: 'divider', ...createBoxMesh(0.15, 4.0, 2.0) }).unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'mirror-floor',
+          baseColor: [0.95, 0.95, 0.95, 1],
+          roughness: 0.04,
+          metallic: 1.0,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'white-wall',
+          baseColor: [0.9, 0.9, 0.9, 1],
+          roughness: 0.85,
+          metallic: 0.0,
+        })
+        .unwrap();
+      const cam = makeCameraMatrices([0, 2.6, 3.0], [0, 0.0, -0.4], 1);
+      const localLights = [
+        // Left bay: Red Point light
+        {
+          id: 10,
+          kind: 'point' as const,
+          position: [-2.4, 2.2, -2.2] as const,
+          color: [1.0, 0.0, 0.0] as const,
+          intensity: 10.0,
+          range: 3.0,
+          decay: 2.0,
+          castShadow: false,
+        },
+        // Center bay: Green Spot light aimed straight at center wall (-Z)
+        {
+          id: 11,
+          kind: 'spot' as const,
+          position: [0.0, 2.2, -1.6] as const,
+          direction: [0.0, 0.0, -1.0] as const,
+          color: [0.0, 1.0, 0.0] as const,
+          intensity: 14.0,
+          range: 4.2,
+          outerConeCos: 0.82,
+          innerConeCos: 0.94,
+          decay: 2.0,
+          castShadow: false,
+        },
+        // Right bay: Blue Rect area light facing -Z (cross(-X, +Y) = -Z)
+        {
+          id: 12,
+          kind: 'rect' as const,
+          position: [2.4, 2.2, -2.2] as const,
+          direction: [-1.0, 0.0, 0.0] as const,
+          range: 0.8,
+          rectHalfHeight: [0.0, 1.0, 0.0, 0.8] as const,
+          color: [0.0, 0.0, 1.0] as const,
+          intensity: 4.5,
+          castShadow: false,
+        },
+      ];
+      const objects = [
+        {
+          entityId: 1,
+          meshKey: 'floor',
+          materialKey: 'mirror-floor',
+          worldMatrix: translationMatrix(0, -0.1, 0),
+        },
+        {
+          entityId: 2,
+          meshKey: 'wall',
+          materialKey: 'white-wall',
+          worldMatrix: translationMatrix(0, 3.0, -3.5),
+        },
+        {
+          entityId: 3,
+          meshKey: 'divider',
+          materialKey: 'white-wall',
+          worldMatrix: translationMatrix(-1.2, 3.0, -2.5),
+        },
+        {
+          entityId: 4,
+          meshKey: 'divider',
+          materialKey: 'white-wall',
+          worldMatrix: translationMatrix(1.2, 3.0, -2.5),
+        },
+      ];
+      let lastPixels: Uint8Array = new Uint8Array(0);
+      for (let f = 0; f < 6; f++) {
+        const out = renderer
+          .renderWitnessFrame({
+            width: 96,
+            height: 96,
+            camera: { ...cam, tonemap: 'aces' as const, exposure: 1.0 },
+            objects,
+            lights: localLights,
+            ambientColor: [0, 0, 0] as const,
+            mrtGBuffer: true,
+          })
+          .unwrap();
+        lastPixels = new Uint8Array(out.image.pixels);
+      }
+      const sampleRgb = (x0: number, x1: number, y0: number, y1: number) => {
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let n = 0;
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            const idx = (y * 96 + x) * 4;
+            r += lastPixels[idx] ?? 0;
+            g += lastPixels[idx + 1] ?? 0;
+            b += lastPixels[idx + 2] ?? 0;
+            n++;
+          }
+        }
+        return { r: r / Math.max(n, 1), g: g / Math.max(n, 1), b: b / Math.max(n, 1) };
+      };
+      const left = sampleRgb(10, 28, 38, 62);
+      const center = sampleRgb(39, 57, 38, 62);
+      const right = sampleRgb(68, 86, 38, 62);
+      // Left bay reflected via PointLight must be vivid red.
+      expect(left.r).toBeGreaterThan(left.g + 35);
+      expect(left.r).toBeGreaterThan(left.b + 35);
+      // Center bay reflected via SpotLight must be vivid green.
+      expect(center.g).toBeGreaterThan(center.r + 35);
+      expect(center.g).toBeGreaterThan(center.b + 35);
+      // Right bay reflected via RectLight must be vivid blue.
+      expect(right.b).toBeGreaterThan(right.r + 35);
+      expect(right.b).toBeGreaterThan(right.g + 25);
+
+      // Also verify Screen Probe Diffuse GI bounces a zero-sun PointLight onto an occluded matte floor.
+      lumen.setParams({
+        giIntensity: 2.0,
+        reflectionsEnabled: false,
+        reflectionsIntensity: 0.0,
+      });
+      lumen.resetHistory();
+      renderer
+        .ensureMaterial({
+          key: 'matte-floor',
+          baseColor: [0.9, 0.9, 0.9, 1],
+          roughness: 0.92,
+          metallic: 0.0,
+        })
+        .unwrap();
+      let giPixels: Uint8Array = new Uint8Array(0);
+      for (let f = 0; f < 10; f++) {
+        const out = renderer
+          .renderWitnessFrame({
+            width: 96,
+            height: 96,
+            camera: { ...cam, tonemap: 'aces' as const, exposure: 1.0 },
+            objects: [
+              {
+                entityId: 1,
+                meshKey: 'floor',
+                materialKey: 'matte-floor',
+                worldMatrix: translationMatrix(0, -0.1, 0),
+              },
+              {
+                entityId: 2,
+                meshKey: 'wall',
+                materialKey: 'white-wall',
+                worldMatrix: translationMatrix(0, 2.0, -3.5),
+              },
+            ],
+            lights: [
+              {
+                id: 20,
+                kind: 'point' as const,
+                position: [0.0, 2.4, -2.5] as const,
+                color: [1.0, 0.05, 0.05] as const,
+                intensity: 50.0,
+                range: 2.4, // reaches the wall (d=1.0m) but NOT the near floor (d>2.4m)!
+                decay: 2.0,
+                castShadow: false,
+              },
+            ],
+            ambientColor: [0, 0, 0] as const,
+            mrtGBuffer: true,
+          })
+          .unwrap();
+        giPixels = new Uint8Array(out.image.pixels);
+      }
+      let gr = 0;
+      let gb = 0;
+      let gn = 0;
+      for (let y = 74; y < 90; y++) {
+        for (let x = 28; x < 68; x++) {
+          const idx = (y * 96 + x) * 4;
+          gr += giPixels[idx] ?? 0;
+          gb += giPixels[idx + 2] ?? 0;
+          gn++;
+        }
+      }
+      gr /= Math.max(gn, 1);
+      gb /= Math.max(gn, 1);
+      // Foreground matte floor (outside the point light's 2.4m range) receives red GI bounce from the wall.
+      expect(gr).toBeGreaterThan(gb + 18);
+    } finally {
+      lumen.dispose();
+      hp.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  }, 60_000);
+
+  it('evaluates back-lit Two-Sided Foliage transmission without self-shadowing in HWRT hit lighting', () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const createFrontQuad = (hx: number, hy: number) => {
+      const positions = new Float32Array([-hx, -hy, 0, hx, -hy, 0, hx, hy, 0, -hx, hy, 0]);
+      const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+      const uvs = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+      const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+      const packed = packKernelMeshChannels(positions, normals, uvs);
+      return {
+        vertices: packed.vertices,
+        indices,
+        boundsMin: [-hx, -hy, -0.05] as const,
+        boundsMax: [hx, hy, 0.05] as const,
+      };
+    };
+    const runFoliage = (twoSidedFoliage: boolean) => {
+      const session = openNativeRayQuerySession({
+        headless: true,
+        maxInFlight: 2,
+        hdrFormat: 'rgba16float',
+        shadowMapSize: 256,
+        defaultClearColor: [0, 0, 0, 1],
+        defaultAmbientColor: [0, 0, 0],
+      });
+      if (session === undefined) return undefined;
+      const { kernel, renderer } = session;
+      const hp = new TemporalHistoryPool(kernel.assets);
+      const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+        historyPool: hp,
+        mode: 'screen-probe',
+        reflectionsEnabled: true,
+        giIntensity: 0.0,
+        reflectionsIntensity: 1.0,
+        maxReflectionRoughness: 0.45,
+        skyColor: [0, 0, 0],
+        skyIntensity: 0.0,
+        maxDistance: 32,
+      }).unwrap();
+      try {
+        renderer.registerFeature(lumen.feature).unwrap();
+        renderer.ensureMesh({ key: 'floor', ...createBoxMesh(8.0, 0.1, 8.0) }).unwrap();
+        renderer.ensureMesh({ key: 'leaf-wall', ...createFrontQuad(4.2, 2.5) }).unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'mirror-floor',
+            baseColor: [0.95, 0.95, 0.95, 1],
+            roughness: 0.04,
+            metallic: 1.0,
+          })
+          .unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'leaf-mat',
+            baseColor: [0.15, 0.25, 0.12, 1],
+            doubleSided: true,
+            roughness: 0.75,
+            metallic: 0.0,
+            ...(twoSidedFoliage
+              ? {
+                  shadingModel: 'two-sided-foliage' as const,
+                  twoSidedFoliage: true,
+                  diffuseTransmission: 0.85,
+                  diffuseTransmissionColor: [0.05, 0.95, 0.05] as const,
+                }
+              : {}),
+          })
+          .unwrap();
+        const cam = makeCameraMatrices([0, 2.6, 3.0], [0, 0.0, -0.4], 1);
+        let lastPixels: Uint8Array = new Uint8Array(0);
+        for (let f = 0; f < 6; f++) {
+          const out = renderer
+            .renderWitnessFrame({
+              width: 96,
+              height: 96,
+              camera: { ...cam, tonemap: 'aces' as const, exposure: 1.0 },
+              objects: [
+                {
+                  entityId: 1,
+                  meshKey: 'floor',
+                  materialKey: 'mirror-floor',
+                  worldMatrix: translationMatrix(0, -0.1, 0),
+                },
+                {
+                  entityId: 2,
+                  meshKey: 'leaf-wall',
+                  materialKey: 'leaf-mat',
+                  worldMatrix: translationMatrix(0, 3.0, -3.5),
+                },
+              ],
+              // Sun shines from BEHIND the leaf wall (+Z travel dir => toward-sun L = [0, 0, -1], so dot(N, L) = -1 < 0!).
+              lights: [
+                {
+                  id: 1,
+                  kind: 'directional' as const,
+                  direction: [0.0, 0.0, 1.0] as const,
+                  color: [1.0, 1.0, 1.0] as const,
+                  intensity: 2.5,
+                  castShadow: false,
+                },
+              ],
+              ambientColor: [0, 0, 0] as const,
+              mrtGBuffer: true,
+            })
+            .unwrap();
+          lastPixels = new Uint8Array(out.image.pixels);
+        }
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        let n = 0;
+        for (let y = 38; y < 62; y++) {
+          for (let x = 24; x < 72; x++) {
+            const idx = (y * 96 + x) * 4;
+            r += lastPixels[idx] ?? 0;
+            g += lastPixels[idx + 1] ?? 0;
+            b += lastPixels[idx + 2] ?? 0;
+            n++;
+          }
+        }
+        return { r: r / Math.max(n, 1), g: g / Math.max(n, 1), b: b / Math.max(n, 1) };
+      } finally {
+        lumen.dispose();
+        hp.dispose();
+        renderer.dispose();
+        kernel.dispose();
+      }
+    };
+    const opaqueLeaf = runFoliage(false);
+    if (opaqueLeaf === undefined) return;
+    const sssLeaf = runFoliage(true);
+    expect(sssLeaf).toBeDefined();
+    // Standard opaque back-lit wall has zero direct reflection onto the mirror floor.
+    expect(opaqueLeaf.g).toBeLessThan(15);
+    // Two-Sided Foliage transmits bright green light from behind the leaf wall without self-shadowing!
+    expect(sssLeaf?.g ?? 0).toBeGreaterThan(opaqueLeaf.g + 55);
+    expect(sssLeaf?.g ?? 0).toBeGreaterThan((sssLeaf?.r ?? 0) + 35);
+    expect(sssLeaf?.g ?? 0).toBeGreaterThan((sssLeaf?.b ?? 0) + 40);
+  }, 60_000);
+
+  it('traces 2-bounce recursive GGX mirror reflections with maxReflectionBounces=2 vs 1', () => {
+    if (!isNativeRenderKernelAvailable()) return;
+    const runMirrorBounce = (maxReflectionBounces: 1 | 2, wallRoughness: number) => {
+      const session = openNativeRayQuerySession({
+        headless: true,
+        maxInFlight: 2,
+        hdrFormat: 'rgba16float',
+        shadowMapSize: 256,
+        defaultClearColor: [0, 0, 0, 1],
+        defaultAmbientColor: [0, 0, 0],
+      });
+      if (session === undefined) return undefined;
+      const { kernel, renderer } = session;
+      const hp = new TemporalHistoryPool(kernel.assets);
+      const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+        historyPool: hp,
+        mode: 'screen-probe',
+        reflectionsEnabled: true,
+        giIntensity: 0.0,
+        reflectionsIntensity: 1.0,
+        maxReflectionRoughness: 0.45,
+        maxReflectionBounces,
+        skyColor: [0, 0, 0],
+        skyIntensity: 0.0,
+        maxDistance: 40,
+      }).unwrap();
+      try {
+        renderer.registerFeature(lumen.feature).unwrap();
+        renderer.ensureMesh({ key: 'floor', ...createBoxMesh(8.0, 0.1, 8.0) }).unwrap();
+        renderer.ensureMesh({ key: 'wall', ...createBoxMesh(10.0, 6.0, 0.2) }).unwrap();
+        renderer.ensureMesh({ key: 'target', ...createBoxMesh(1.4, 1.4, 0.2) }).unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'mirror-floor',
+            baseColor: [0.96, 0.96, 0.96, 1],
+            roughness: 0.04,
+            metallic: 1.0,
+          })
+          .unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'mirror-wall',
+            baseColor: [0.96, 0.96, 0.96, 1],
+            roughness: wallRoughness,
+            metallic: 1.0,
+          })
+          .unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'red-behind',
+            baseColor: [0.95, 0.04, 0.04, 1],
+            emissive: [6.0, 0.05, 0.05],
+            roughness: 0.9,
+            metallic: 0.0,
+          })
+          .unwrap();
+        // Steep downward camera looking at mirror floor: wall at z=-3.0 is off-screen (pure HWRT),
+        // floor reflection bounces off mirror-wall back toward (0, ~4.0, +4.0) where red-behind sits.
+        const cam = makeCameraMatrices([0, 2.2, 2.6], [0, 0.0, -0.4], 1);
+        let lastPixels: Uint8Array = new Uint8Array(0);
+        for (let f = 0; f < 6; f++) {
+          const out = renderer
+            .renderWitnessFrame({
+              width: 96,
+              height: 96,
+              camera: { ...cam, tonemap: 'aces' as const, exposure: 1.0 },
+              objects: [
+                {
+                  entityId: 1,
+                  meshKey: 'floor',
+                  materialKey: 'mirror-floor',
+                  worldMatrix: translationMatrix(0, -0.1, 0),
+                },
+                {
+                  entityId: 2,
+                  meshKey: 'wall',
+                  materialKey: 'mirror-wall',
+                  worldMatrix: translationMatrix(0, 6.2, -3.0),
+                },
+                {
+                  entityId: 3,
+                  meshKey: 'target',
+                  materialKey: 'red-behind',
+                  worldMatrix: translationMatrix(0, 5.2, 3.2),
+                },
+              ],
+              lights: [],
+              ambientColor: [0, 0, 0] as const,
+              mrtGBuffer: true,
+            })
+            .unwrap();
+          lastPixels = new Uint8Array(out.image.pixels);
+        }
+        let r = 0;
+        let b = 0;
+        let n = 0;
+        for (let y = 36; y < 60; y++) {
+          for (let x = 36; x < 60; x++) {
+            const idx = (y * 96 + x) * 4;
+            r += lastPixels[idx] ?? 0;
+            b += lastPixels[idx + 2] ?? 0;
+            n++;
+          }
+        }
+        return { r: r / Math.max(n, 1), b: b / Math.max(n, 1) };
+      } finally {
+        lumen.dispose();
+        hp.dispose();
+        renderer.dispose();
+        kernel.dispose();
+      }
+    };
+    const oneBounce = runMirrorBounce(1, 0.04);
+    if (oneBounce === undefined) return;
+    const twoBounceMirror = runMirrorBounce(2, 0.04);
+    const twoBounceRough = runMirrorBounce(2, 0.85);
+    expect(twoBounceMirror).toBeDefined();
+    expect(twoBounceRough).toBeDefined();
+    // 2-bounce mirror-in-mirror reflects the bright red wall behind the camera!
+    expect(twoBounceMirror?.r ?? 0).toBeGreaterThan(oneBounce.r + 50);
+    expect(twoBounceMirror?.r ?? 0).toBeGreaterThan((twoBounceMirror?.b ?? 0) + 50);
+    // Rough wall (roughness=0.85 >= maxReflectionRoughness) terminates early after 1 bounce.
+    expect(twoBounceRough?.r ?? 0).toBeLessThan((twoBounceMirror?.r ?? 0) - 45);
+  }, 60_000);
+
+  it('preserves full-pipeline PreExposure invariance across 2048x luminance scaling without FP16 dark collapse', () => {
+    const renderScale = (scale: number): number | undefined => {
+      const session = openNativeRayQuerySession({
+        headless: true,
+        maxInFlight: 2,
+        hdrFormat: 'rgba16float',
+        shadowMapSize: 512,
+        defaultClearColor: [0, 0, 0, 1],
+        defaultAmbientColor: [0, 0, 0],
+      });
+      if (session === undefined) return undefined;
+      const { kernel, renderer } = session;
+      const historyPool = new TemporalHistoryPool(kernel.assets);
+      const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+        historyPool,
+        mode: 'screen-probe',
+        giEnabled: true,
+        reflectionsEnabled: true,
+        giIntensity: 1.0,
+        reflectionsIntensity: 1.0,
+        skyColor: [0.6, 0.7, 0.9],
+        skyIntensity: 0.4 / scale,
+        maxDistance: 40,
+      }).unwrap();
+      try {
+        renderer.registerFeature(lumen.feature).unwrap();
+        renderer.ensureMesh({ key: 'slab', ...createBoxMesh(6.0, 0.5, 6.0) }).unwrap();
+        renderer.ensureMesh({ key: 'wall-x', ...createBoxMesh(0.5, 3.0, 6.0) }).unwrap();
+        renderer.ensureMesh({ key: 'wall-z', ...createBoxMesh(6.0, 3.0, 0.5) }).unwrap();
+        renderer
+          .ensureMaterial({
+            key: 'plaster',
+            baseColor: [0.75, 0.72, 0.68, 1],
+            roughness: 0.8,
+            metallic: 0,
+          })
+          .unwrap();
+
+        const width = 96;
+        const height = 96;
+        const cam = makeCameraMatrices([0, 1.5, 2.2], [0, 1.5, -2.5], 1);
+        const objects = [
+          {
+            entityId: 1,
+            meshKey: 'slab',
+            materialKey: 'plaster',
+            worldMatrix: translationMatrix(0, -0.5, 0),
+          },
+          {
+            entityId: 2,
+            meshKey: 'slab',
+            materialKey: 'plaster',
+            worldMatrix: translationMatrix(0, 3.5, 0),
+          },
+          {
+            entityId: 3,
+            meshKey: 'wall-x',
+            materialKey: 'plaster',
+            worldMatrix: translationMatrix(-3.0, 1.5, 0),
+          },
+          {
+            entityId: 4,
+            meshKey: 'wall-x',
+            materialKey: 'plaster',
+            worldMatrix: translationMatrix(3.0, 1.5, 0),
+          },
+          {
+            entityId: 5,
+            meshKey: 'wall-z',
+            materialKey: 'plaster',
+            worldMatrix: translationMatrix(0, 1.5, -3.0),
+          },
+          {
+            entityId: 6,
+            meshKey: 'wall-z',
+            materialKey: 'plaster',
+            worldMatrix: translationMatrix(0, 1.5, 3.0),
+          },
+        ];
+
+        let pixels = new Uint8Array(0);
+        for (let f = 0; f < 18; f++) {
+          const out = renderer
+            .renderWitnessFrame({
+              width,
+              height,
+              camera: { ...cam, tonemap: 'ue-filmic' as const, exposure: scale },
+              objects,
+              lights: [
+                {
+                  id: 1,
+                  kind: 'point' as const,
+                  position: [1.4, 2.4, 0.8] as const,
+                  color: [1.0, 0.92, 0.8] as const,
+                  intensity: 6.0 / scale,
+                  range: 14.0,
+                },
+              ],
+              ambientColor: [0, 0, 0] as const,
+              mrtGBuffer: true,
+            })
+            .unwrap();
+          pixels = new Uint8Array(out.image.pixels);
+          historyPool.advanceFrame();
+        }
+        let sum = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          sum +=
+            0.2126 * (pixels[i] ?? 0) +
+            0.7152 * (pixels[i + 1] ?? 0) +
+            0.0722 * (pixels[i + 2] ?? 0);
+        }
+        return sum / (width * height);
+      } finally {
+        lumen.dispose();
+        historyPool.dispose();
+        session.dispose();
+      }
+    };
+
+    const mean1x = renderScale(1.0);
+    if (mean1x === undefined) return;
+    const mean2048x = renderScale(2048.0);
+    expect(mean2048x).toBeDefined();
+    expect(mean1x).toBeGreaterThan(35);
+    expect(mean2048x ?? 0).toBeGreaterThan(35);
+    expect(Math.abs(mean1x - (mean2048x ?? 0))).toBeLessThan(8.0);
+  }, 60_000);
+
+  it('converges async AutoExposure PreExposure readback in a dark interior with low steady-state temporal variance', () => {
+    const session = openNativeRayQuerySession({
+      headless: true,
+      maxInFlight: 2,
+      hdrFormat: 'rgba16float',
+      shadowMapSize: 512,
+      defaultClearColor: [0, 0, 0, 1],
+      defaultAmbientColor: [0, 0, 0],
+    });
+    if (session === undefined) return;
+    const { kernel, renderer } = session;
+    const historyPool = new TemporalHistoryPool(kernel.assets);
+    const lumen = createLumenHwrtKernelFeature(kernel.assets, {
+      historyPool,
+      mode: 'screen-probe',
+      giEnabled: true,
+      reflectionsEnabled: true,
+      giIntensity: 1.0,
+      reflectionsIntensity: 1.0,
+      skyColor: [0.5, 0.6, 0.8],
+      skyIntensity: 0.0002,
+      maxDistance: 40,
+    }).unwrap();
+    const ae = createAutoExposureKernelFeature(kernel.assets, {
+      mode: 'ue-eye-adaptation',
+      compensationEv: 0,
+      rangeEv: [-12, 16],
+      rates: [8, 8],
+      fallback: 1.0,
+    }).unwrap();
+    try {
+      renderer.registerFeature(lumen.feature).unwrap();
+      renderer.registerFeature(ae.feature).unwrap();
+      renderer.ensureMesh({ key: 'slab', ...createBoxMesh(6.0, 0.5, 6.0) }).unwrap();
+      renderer.ensureMesh({ key: 'wall-x', ...createBoxMesh(0.5, 3.0, 6.0) }).unwrap();
+      renderer.ensureMesh({ key: 'wall-z', ...createBoxMesh(6.0, 3.0, 0.5) }).unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'plaster',
+          baseColor: [0.75, 0.72, 0.68, 1],
+          roughness: 0.85,
+          metallic: 0,
+        })
+        .unwrap();
+
+      const width = 96;
+      const height = 96;
+      const cam = makeCameraMatrices([0, 1.5, 2.2], [0, 1.5, -2.5], 1);
+      const objects = [
+        {
+          entityId: 1,
+          meshKey: 'slab',
+          materialKey: 'plaster',
+          worldMatrix: translationMatrix(0, -0.5, 0),
+        },
+        {
+          entityId: 2,
+          meshKey: 'slab',
+          materialKey: 'plaster',
+          worldMatrix: translationMatrix(0, 3.5, 0),
+        },
+        {
+          entityId: 3,
+          meshKey: 'wall-x',
+          materialKey: 'plaster',
+          worldMatrix: translationMatrix(-3.0, 1.5, 0),
+        },
+        {
+          entityId: 4,
+          meshKey: 'wall-x',
+          materialKey: 'plaster',
+          worldMatrix: translationMatrix(3.0, 1.5, 0),
+        },
+        {
+          entityId: 5,
+          meshKey: 'wall-z',
+          materialKey: 'plaster',
+          worldMatrix: translationMatrix(0, 1.5, -3.0),
+        },
+        {
+          entityId: 6,
+          meshKey: 'wall-z',
+          materialKey: 'plaster',
+          worldMatrix: translationMatrix(0, 1.5, 3.0),
+        },
+      ];
+
+      const frames: Uint8Array[] = [];
+      for (let f = 0; f < 55; f++) {
+        const frameInput = {
+          width,
+          height,
+          deltaSeconds: 1 / 20,
+          camera: {
+            ...cam,
+            tonemap: 'ue-filmic' as const,
+            exposure: 1.0,
+            autoExposure: {
+              mode: 'ue-eye-adaptation' as const,
+              compensationEv: 0,
+              rangeEv: [-12, 16] as const,
+              rates: [8, 8] as const,
+              fallback: 1.0,
+            },
+          },
+          objects,
+          lights: [
+            {
+              id: 1,
+              kind: 'point' as const,
+              position: [1.4, 2.4, 0.8] as const,
+              color: [1.0, 0.92, 0.8] as const,
+              intensity: 0.003,
+              range: 14.0,
+            },
+          ],
+          ambientColor: [0, 0, 0] as const,
+          mrtGBuffer: true,
+        };
+        if (f >= 45) {
+          frames.push(
+            new Uint8Array(renderer.renderWitnessFrame(frameInput).unwrap().image.pixels),
+          );
+        } else {
+          expect(renderer.renderFrame(frameInput).ok).toBe(true);
+        }
+        historyPool.advanceFrame();
+      }
+
+      const last = frames[frames.length - 1] ?? new Uint8Array(0);
+      let meanLuma = 0;
+      for (let i = 0; i < last.length; i += 4) {
+        meanLuma +=
+          0.2126 * (last[i] ?? 0) + 0.7152 * (last[i + 1] ?? 0) + 0.0722 * (last[i + 2] ?? 0);
+      }
+      meanLuma /= width * height;
+
+      let maxStepMae = 0;
+      for (let f = 1; f < frames.length; f++) {
+        const a = frames[f - 1] ?? new Uint8Array(0);
+        const b = frames[f] ?? new Uint8Array(0);
+        let diff = 0;
+        for (let i = 0; i < a.length; i += 4) {
+          const ya = 0.2126 * (a[i] ?? 0) + 0.7152 * (a[i + 1] ?? 0) + 0.0722 * (a[i + 2] ?? 0);
+          const yb = 0.2126 * (b[i] ?? 0) + 0.7152 * (b[i + 1] ?? 0) + 0.0722 * (b[i + 2] ?? 0);
+          diff += Math.abs(yb - ya);
+        }
+        const mae = diff / (width * height);
+        if (mae > maxStepMae) maxStepMae = mae;
+      }
+
+      expect(meanLuma).toBeGreaterThan(30);
+      expect(meanLuma).toBeLessThan(210);
+      expect(maxStepMae).toBeLessThan(2.5);
+    } finally {
+      ae.dispose();
+      lumen.dispose();
+      historyPool.dispose();
+      session.dispose();
+    }
   }, 60_000);
 });

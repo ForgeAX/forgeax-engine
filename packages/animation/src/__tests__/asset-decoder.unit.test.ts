@@ -9,7 +9,7 @@ import {
   ok,
 } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { animationClipContribution, animationGraphContribution } from '../assets/animation-decoder';
+import { animationClipContribution } from '../assets/animation-decoder';
 
 async function decoded<P>(
   contribution: AssetDecoderContribution<P>,
@@ -217,28 +217,6 @@ describe('animationClipContribution', async () => {
   it('rejects a non-array channels payload', async () => {
     expect(await decoded(animationClipContribution, { channels: 'bad' })).toBeUndefined();
   });
-});
-
-it('resolves graph clip refs and enforces every node-table address', async () => {
-  const clip = { type: 'clip', clip: 0, weight: 1 };
-  const nodes = [
-    clip,
-    { type: 'blend', children: [0], weight: 1 },
-    { type: 'add', base: 0, additive: [1], weight: 1 },
-  ];
-  expect(
-    await decoded(animationGraphContribution, { root: 2, nodes }, ['clip-guid']),
-  ).toMatchObject({ root: 2, nodes: [{ ...clip, clip: 'clip-guid' }, nodes[1], nodes[2]] });
-  for (const graph of [
-    { root: 3, nodes },
-    { root: -1, nodes },
-    { root: 0, nodes: [{ ...clip, clip: 2 }] },
-    { root: 0, nodes: [{ type: 'blend', children: [1], weight: 1 }] },
-    { root: 0, nodes: [{ type: 'add', base: 1, additive: [], weight: 1 }] },
-    { root: 0, nodes: [{ type: 'add', base: 0, additive: [1], weight: 1 }] },
-    { root: 0, nodes: [{ ...clip, weight: NaN }] },
-  ])
-    expect(await decoded(animationGraphContribution, graph, ['clip-guid'])).toBeUndefined();
 });
 
 it('rejects malformed discrete sample counts and validates timeline events after sampler normalization', async () => {

@@ -1,11 +1,13 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type FaceSelector, type MeshDiff, type Model, model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel } from '@forgeax/engine-modeling';
+import type { MeshDiff } from '@forgeax/engine-modeling/recipes';
 import { createModelingTools, type ModelDiffReport } from '@forgeax/engine-modeling/tools';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
-import { attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
+import { booleanKind, attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
 import {
   CASE_FOV,
   createCaseRenderer,
@@ -66,7 +68,7 @@ const STABLE: readonly [string, FaceSelector][] = [
 function slotted(m: Model, slots: readonly [FaceSelector, string][]) {
   const view = model();
   view.append(m.snapshot());
-  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.assign(selector, slot);
+  for (const [selector, slot] of slots) if (view.count(selector) > 0) view.attributes(selector, { material: slot });
   view.uv.project({ mode: 'box', scale: 0.1 });
   const out = view.toMesh({ normals: { mode: 'weighted' } });
   if (!out.ok) throw out.error;
@@ -77,7 +79,7 @@ function slotted(m: Model, slots: readonly [FaceSelector, string][]) {
 function section(m: Model): Model {
   const cut = model();
   cut.append(m.snapshot());
-  cut.planeCut({ point: [0, 0, 0], normal: [-1, 0, 0], keep: 'positive', fillHoles: true, material: 'section' });
+  cut.cutPlane({ point: [0, 0, 0], normal: [-1, 0, 0], keep: 'positive', fillHoles: true, material: 'section' });
   return cut;
 }
 
@@ -140,7 +142,7 @@ describe('C-101 case evidence on the real renderer (Dawn)', () => {
       // The lights come from the face side, so the inboard side is shown on a copy turned over.
       const inboard = model();
       inboard.append(rim.snapshot());
-      inboard.rotate(sel.all(), 'x', 180);
+      inboard.transform(sel.all(), rotateMatrix('x', 180));
       const cut = section(rim);
       const at = async (view: ReturnType<typeof frameModel>, mesh: Parameters<typeof r.render>[0], legend?: readonly string[]) => {
         r.aim(view);
@@ -180,7 +182,7 @@ describe('C-101 case evidence on the real renderer (Dawn)', () => {
       writeFileSync(join(OUT, 'validate.json'), `${JSON.stringify(validated.value, null, 2)}\n`);
       const inspection = rim.inspect();
       const validation = rim.validate();
-      const booleans = steps.filter((s) => ['union', 'difference'].includes(s.entry.op));
+      const booleans = steps.filter((s) => s.entry.op === 'boolean');
       const bevels = steps.filter((s) => s.entry.op === 'bevel');
       const history = {
         case: 'C-101',
@@ -203,7 +205,7 @@ describe('C-101 case evidence on the real renderer (Dawn)', () => {
         steps: steps.map((step, i) => historyStep(step, i + 1)),
         jobs: booleans.map((step) => {
           const info = step.entry.diagnostics?.find((d) => d.severity === 'info');
-          return { line: step.line, session: step.session, op: step.entry.op, label: step.entry.label ?? null, ...info?.detail };
+          return { line: step.line, session: step.session, op: booleanKind(step.entry), label: step.entry.label ?? null, ...info?.detail };
         }),
         bevels: bevels.map((step) => ({
           line: step.line,

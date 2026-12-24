@@ -121,7 +121,7 @@ function triangleTape(layout: 'explicit' | 'auto' = 'explicit'): Tape {
     { kind: 'frameMark', frameIdx: 0 },
   ] as unknown as Tape['events'];
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 1 },
+    header: { rhiCaps: {}, eventCount: events.length, blobCount: 1 },
     bootstrap: bootstrapResources,
     events,
     blobs: [
@@ -219,7 +219,7 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
   ])('restores captured buffer bytes without COPY_DST (usage %i)', async (usage) => {
     const expected = new Uint8Array([17, 31, 63, 127, 5, 9, 13, 21]);
     const tape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 1 },
+      header: { rhiCaps: {}, eventCount: 0, blobCount: 1 },
       bootstrap: [
         bootstrap(
           'buffer:seed',

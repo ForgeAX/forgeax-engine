@@ -1,47 +1,44 @@
-// material-default.test.ts -- M4 t43: default PBR fallback unit test.
-//
-// R1 fixup: tests now import the real parseMaterial from src/parse-material.ts
-// (instead of an inline stub), closing the AC-02 coverage gap.
+// material-default.test.ts -- D20: fallback and Lambert explicit placeholders + diagnostics.
 
 import { describe, expect, it } from 'vitest';
-import type { MaterialPod } from '@forgeax/engine-types';
-import { parseMaterial } from '../src/parse-material.js';
-import type { FbxRawMaterial } from '../src/parse-material.js';
+import {
+  FBX_NEUTRAL_BASE_COLOR,
+  FBX_NEUTRAL_METALLIC,
+  FBX_NEUTRAL_ROUGHNESS,
+  type FbxRawMaterial,
+  parseMaterial,
+} from '../src/parse-material.js';
 
-describe('parseMaterial default fallback', () => {
-  it('returns default grey baseColor for kind=fallback', () => {
-    const raw: FbxRawMaterial = { kind: 'fallback' };
-    const pod: MaterialPod = parseMaterial(raw);
-    expect(pod.baseColorFactor[0]).toBeCloseTo(0.5);
-    expect(pod.baseColorFactor[1]).toBeCloseTo(0.5);
-    expect(pod.baseColorFactor[2]).toBeCloseTo(0.5);
-    expect(pod.baseColorFactor[3]).toBeCloseTo(1);
-    expect(pod.metallicFactor).toBeCloseTo(0);
-    expect(pod.roughnessFactor).toBeCloseTo(0.5);
+describe('parseMaterial fallback and lambert (D20)', () => {
+  it('emits explicit neutral placeholder + diagnostics for kind=fallback (never silently white)', () => {
+    const parsed = parseMaterial({ kind: 'fallback', name: 'Mystery' });
+    expect(parsed.name).toBe('Mystery');
+    expect(parsed.baseColorFactor).toEqual(FBX_NEUTRAL_BASE_COLOR);
+    expect(parsed.baseColorFactor).not.toEqual([1, 1, 1, 1]);
+    expect(parsed.metallicFactor).toBe(FBX_NEUTRAL_METALLIC);
+    expect(parsed.roughnessFactor).toBe(FBX_NEUTRAL_ROUGHNESS);
+    expect(parsed.diagnostics.map((d) => d.code)).toContain('fbx-material-fallback-placeholder');
+    expect(parsed.diagnostics.map((d) => [d.code, d.property])).toContainEqual([
+      'fbx-material-pbr-channel-missing',
+      'baseColor',
+    ]);
   });
 
-  it('returns default metallic=0 for fallback', () => {
-    const pod = parseMaterial({ kind: 'fallback' });
-    expect(pod.metallicFactor).toBeCloseTo(0);
-  });
-
-  it('returns default roughness=0.5 for fallback', () => {
-    const pod = parseMaterial({ kind: 'fallback' });
-    expect(pod.roughnessFactor).toBeCloseTo(0.5);
-  });
-
-  it('handles lambert material with diffuse', () => {
+  it('preserves lambert diffuse color and reports unmapped shading model + missing PBR channels', () => {
     const raw: FbxRawMaterial = {
       name: 'Lamb',
       kind: 'lambert',
       diffuse: [0.7, 0.3, 0.1],
     };
-    const pod = parseMaterial(raw);
-    expect(pod.name).toBe('Lamb');
-    expect(pod.baseColorFactor[0]).toBeCloseTo(0.7);
-    expect(pod.baseColorFactor[1]).toBeCloseTo(0.3);
-    expect(pod.baseColorFactor[2]).toBeCloseTo(0.1);
-    expect(pod.metallicFactor).toBeCloseTo(0);
-    expect(pod.roughnessFactor).toBeCloseTo(0.5); // lambert default
+    const parsed = parseMaterial(raw);
+    expect(parsed.name).toBe('Lamb');
+    expect(parsed.baseColorFactor).toEqual([0.7, 0.3, 0.1, 1]);
+    expect(parsed.metallicFactor).toBe(FBX_NEUTRAL_METALLIC);
+    expect(parsed.roughnessFactor).toBe(FBX_NEUTRAL_ROUGHNESS);
+    expect(parsed.diagnostics.map((d) => [d.code, d.property])).toEqual([
+      ['fbx-material-shading-model-unmapped', 'shadingModel'],
+      ['fbx-material-pbr-channel-missing', 'metallic'],
+      ['fbx-material-pbr-channel-missing', 'roughness'],
+    ]);
   });
 });

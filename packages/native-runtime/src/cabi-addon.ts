@@ -327,6 +327,7 @@ export interface CabiRenderKernelHandle {
   setPointerLock(locked: boolean): boolean;
   setImeArea(area?: number[] | null): number;
   createMesh(descJson: string, vertexBytes: Uint8Array, indexBytes?: Uint8Array): number;
+  setMeshExternalVertexBuffer(id: number, bufferId: number): void;
   updateMeshVertices(id: number, vertexBytes: Uint8Array): void;
   updateMeshIndices(id: number, indexBytes: Uint8Array, byteOffset?: number): void;
   updateMeshSubmeshes(id: number, submeshesJson: string): void;
@@ -366,6 +367,15 @@ export interface CabiRenderKernelHandle {
     lodBias: number,
   ): unknown;
   submitFrameSync(inputCmds: Uint32Array, uniformBytes: Uint8Array): unknown;
+  enqueueFrame(
+    frameId: number,
+    width: number,
+    height: number,
+    cullsBytes: Uint8Array,
+    inputCmds: Uint32Array,
+    uniformBytes: Uint8Array,
+  ): void;
+  finishFrame(wait: boolean): unknown;
   submitPipelinedFrameAsync(
     frameId: number,
     width: number,
@@ -377,6 +387,8 @@ export interface CabiRenderKernelHandle {
   ): number;
   readbackPoolTexture(slotId: number): { width: number; height: number; pixels: Uint8Array };
   readbackBuffer(bufId: number, offset: number, size: number): Uint8Array;
+  beginReadBuffer?(bufId: number, size: number): number;
+  pollReadBuffer?(ticketId: number): Uint8Array;
   readbackTicket(ticketId: number): {
     width: number;
     height: number;
@@ -801,6 +813,14 @@ export function createCabiNativeAddon(
       );
     }
 
+    setMeshExternalVertexBuffer(id: number, bufferId: number): void {
+      requireFn(host, 'kernelSetMeshExternalVertexBuffer')(
+        this[FORGEAX_NATIVE_HANDLE],
+        id,
+        bufferId,
+      );
+    }
+
     updateMeshVertices(id: number, vertexBytes: Uint8Array): void {
       requireFn(host, 'kernelUpdateMeshVertices')(
         this[FORGEAX_NATIVE_HANDLE],
@@ -988,6 +1008,30 @@ export function createCabiNativeAddon(
       return JSON.parse(raw);
     }
 
+    enqueueFrame(
+      frameId: number,
+      width: number,
+      height: number,
+      cullsBytes: Uint8Array,
+      inputCmds: Uint32Array,
+      uniformBytes: Uint8Array,
+    ): void {
+      requireFn(host, 'kernelEnqueueFrame')(
+        this[FORGEAX_NATIVE_HANDLE],
+        BigInt(frameId),
+        width,
+        height,
+        viewAsBytes(cullsBytes),
+        viewAsBytes(inputCmds),
+        viewAsBytes(uniformBytes),
+      );
+    }
+
+    finishFrame(wait: boolean): unknown {
+      const raw = requireFn(host, 'kernelFinishFrameJson')(this[FORGEAX_NATIVE_HANDLE], wait);
+      return raw === '' ? undefined : JSON.parse(raw);
+    }
+
     submitPipelinedFrameAsync(
       frameId: number,
       width: number,
@@ -1060,6 +1104,14 @@ export function createCabiNativeAddon(
         offset,
         size,
       );
+    }
+
+    beginReadBuffer(bufId: number, size: number): number {
+      return requireFn(host, 'kernelBeginReadBuffer')(this[FORGEAX_NATIVE_HANDLE], bufId, size);
+    }
+
+    pollReadBuffer(ticketId: number): Uint8Array {
+      return requireFn(host, 'kernelPollReadBuffer')(this[FORGEAX_NATIVE_HANDLE], ticketId);
     }
 
     readbackTicket(ticketId: number): {

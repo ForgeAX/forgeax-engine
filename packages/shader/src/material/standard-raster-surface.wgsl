@@ -25,7 +25,7 @@ fn encodeStandardDeferredSurface(
 #ifdef SUBSURFACE_DIFFUSION_AVAILABLE
   subsurface = evaluateSubsurfaceProfile(uvs);
 #endif
-  let specular = evaluateStandardSpecular(uvs, clamp(finiteScalar(surface.metallic, 0.0), 0.0, 1.0), standardDielectricF0(max(finiteScalar(material.ior, 1.5), 1.0)));
+  let specular = evaluateStandardSpecular(uvs, saturate(finiteScalar(surface.metallic, 0.0)), standardDielectricF0(max(finiteScalar(material.ior, 1.5), 1.0)));
   // Tint RGB and factor A, the same evaluation Forward splits its lobes with.
   var diffuseTransmission = vec4<f32>(0.0);
 #ifdef DIFFUSE_TRANSMISSION_AVAILABLE
@@ -37,7 +37,7 @@ fn encodeStandardDeferredSurface(
 #endif
   let hasDiffuseTransmission = diffuseTransmission.a > 0.0;
   let roughness = specularAntiAliasedRoughness(clamp(surface.roughness, 0.04, 1.0), normalSpread);
-  let metallic = clamp(surface.metallic, 0.0, 1.0);
+  let metallic = saturate(surface.metallic);
   let opacity = materialOutputAlpha(surface.opacity, alphaMode);
   var output : StandardGBufferPassOutput;
   if (compact) {

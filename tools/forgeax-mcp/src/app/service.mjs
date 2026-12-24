@@ -4,6 +4,15 @@ import { readResourceBytes } from './resource-bytes.ts';
 import { createNetworkBroker } from './broker.mjs';
 import { createRemoteBundler } from './bundler.mjs';
 
+const HTML_ENTITIES = { amp: '&', quot: '"', apos: "'", lt: '<', gt: '>' };
+
+const decodeHtmlAttribute = (value) =>
+  value.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|(amp|quot|apos|lt|gt));/gi, (match, hex, dec, named) => {
+    if (hex) return String.fromCodePoint(Number.parseInt(hex, 16));
+    if (dec) return String.fromCodePoint(Number.parseInt(dec, 10));
+    return HTML_ENTITIES[named.toLowerCase()] ?? match;
+  });
+
 /** Adapt public View startup and admitted Engine documents to MCP resource bytes. */
 export function createViewService(
   client,
@@ -128,6 +137,7 @@ export function createViewService(
     const entry = scripts
       .map((match) => match[1].match(/src\s*=\s*["']([^"']+)/)?.[1])
       .filter(Boolean)
+      .map(decodeHtmlAttribute)
       .findLast((value) => !value.includes('@vite/client'));
     const inline = scripts
       .filter((match) => !match[1].match(/src\s*=/))

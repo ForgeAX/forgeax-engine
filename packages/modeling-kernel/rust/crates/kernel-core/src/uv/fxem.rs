@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::mesh::{CornerChannelKind, EditMesh, NONE};
+use crate::mesh::{CornerChannelKind, EditMesh, CHANNEL_COUNT, NONE};
 use crate::ops::bevel_full::BevelError;
 use crate::query::export_mesh::compact_edit_mesh_with_names;
 
@@ -19,6 +19,7 @@ pub struct FxemNames {
     pub roles: Vec<String>,
     pub materials: Vec<String>,
     pub tag_words: usize,
+    pub patch_count: u32,
 }
 
 impl FxemNames {
@@ -43,6 +44,7 @@ impl FxemNames {
                 mesh.material_names.clone()
             },
             tag_words,
+            patch_count: mesh.domain_patch_count(),
         }
     }
 }
@@ -107,8 +109,10 @@ fn section_elem_size(kind: u32) -> Option<u32> {
         SEC_HALF_VERTEX | SEC_HALF_NEXT | SEC_HALF_FACE | SEC_FACE_HALF | SEC_FACE_LENGTH
         | SEC_FACE_MATERIAL | SEC_FACE_LABEL | SEC_FACE_ROLE | SEC_FACE_TAGS => Some(4),
         SEC_EDGE_FLAGS | SEC_FACE_FLAGS | SEC_STRINGS => Some(1),
-        k if (SEC_CHANNEL_VALUES..SEC_CHANNEL_VALUES + 9).contains(&k) => Some(4),
-        k if (SEC_CHANNEL_SET..SEC_CHANNEL_SET + 9).contains(&k) => Some(1),
+        k if (SEC_CHANNEL_VALUES..SEC_CHANNEL_VALUES + CHANNEL_COUNT as u32).contains(&k) => {
+            Some(4)
+        }
+        k if (SEC_CHANNEL_SET..SEC_CHANNEL_SET + CHANNEL_COUNT as u32).contains(&k) => Some(1),
         _ => None,
     }
 }
@@ -119,6 +123,7 @@ struct StringsSection {
     roles: Vec<String>,
     materials: Vec<String>,
     tag_words: usize,
+    patch_count: u32,
 }
 
 struct JsonCursor<'a> {
@@ -241,6 +246,7 @@ fn parse_strings(raw: &[u8]) -> Option<StringsSection> {
     let mut roles = None;
     let mut materials = None;
     let mut tag_words = None;
+    let mut patch_count = 0u32;
     if !cur.eat(b'}') {
         loop {
             let key = cur.parse_string()?;
@@ -253,6 +259,7 @@ fn parse_strings(raw: &[u8]) -> Option<StringsSection> {
                 "roles" => roles = Some(cur.parse_string_array()?),
                 "materials" => materials = Some(cur.parse_string_array()?),
                 "tagWords" => tag_words = Some(cur.parse_usize()?),
+                "patchCount" => patch_count = cur.parse_usize()? as u32,
                 _ => return None,
             }
             if cur.eat(b',') {
@@ -278,6 +285,7 @@ fn parse_strings(raw: &[u8]) -> Option<StringsSection> {
         roles,
         materials,
         tag_words,
+        patch_count,
     })
 }
 
@@ -295,6 +303,7 @@ pub fn decode_fxem_with_names(bytes: &[u8]) -> Result<(EditMesh, FxemNames), Bev
         roles: mesh.role_names.clone(),
         materials: mesh.material_names.clone(),
         tag_words: mesh.tag_words,
+        patch_count: mesh.patch_count,
     };
     Ok((mesh, names))
 }
@@ -492,6 +501,7 @@ fn decode_fxem_inner(bytes: &[u8], require_finite_corners: bool) -> Result<EditM
     mesh.role_names = strings.roles;
     mesh.material_names = strings.materials;
     mesh.tag_words = tag_words;
+    mesh.patch_count = strings.patch_count;
 
     for i in 0..v {
         mesh.add_vertex(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2])
@@ -583,6 +593,7 @@ fn decode_fxem_inner(bytes: &[u8], require_finite_corners: bool) -> Result<EditM
             }
         }
     }
+    mesh.patch_count = mesh.domain_patch_count();
     let _ = NONE;
     Ok(mesh)
 }
@@ -630,6 +641,7 @@ fn encode_strings_json(
     roles: &[String],
     materials: &[String],
     tag_words: usize,
+    patch_count: u32,
 ) -> Vec<u8> {
     let mut out = String::from("{\"tags\":");
     push_json_string_array(&mut out, tags);
@@ -641,6 +653,10 @@ fn encode_strings_json(
     push_json_string_array(&mut out, materials);
     out.push_str(",\"tagWords\":");
     out.push_str(&tag_words.to_string());
+    if patch_count > 0 {
+        out.push_str(",\"patchCount\":");
+        out.push_str(&patch_count.to_string());
+    }
     out.push('}');
     out.into_bytes()
 }
@@ -717,6 +733,7 @@ pub fn encode_fxem_with_names_json(
         roles: parsed.roles,
         materials: parsed.materials,
         tag_words: parsed.tag_words,
+        patch_count: parsed.patch_count,
     };
     Ok(encode_fxem(mesh, &names))
 }
@@ -891,7 +908,14 @@ fn encode_fxem_body(m: &EditMesh) -> Vec<u8> {
         });
     }
 
-    let strings_bytes = encode_strings_json(tags, labels, roles, materials, tag_words);
+    let strings_bytes = encode_strings_json(
+        tags,
+        labels,
+        roles,
+        materials,
+        tag_words,
+        m.domain_patch_count(),
+    );
     sections.push(EncodedSection {
         kind: SEC_STRINGS,
         elem_size: 1,
@@ -1239,6 +1263,7 @@ mod tests {
             roles: vec!["".into(), "unused_role".into(), "kept_role".into()],
             materials: vec!["Default".into(), "unused_mat".into(), "kept_mat".into()],
             tag_words: 1,
+            patch_count: 0,
         };
 
         let bytes = encode_fxem(&mesh, &external);

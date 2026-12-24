@@ -12,6 +12,7 @@ import type { RigidBody } from '../pkg/rapier.mjs';
 import {
   type RapierRigidBody,
   type RapierWorld,
+  rotateVecByQuat,
   toRapierQuat,
   toRapierVec3,
 } from './physics-entity-records.js';
@@ -102,6 +103,66 @@ export function translateAttachedColliders3D(
       y: position.y + delta.y,
       z: position.z + delta.z,
     });
+  }
+}
+
+/** Keep attached collider query poses aligned with an immediate body rotation. */
+export function rotateAttachedColliders3D(
+  body: RigidBody,
+  rotation: { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
+): void {
+  const bodyPos = body.translation();
+  const offset: [number, number, number] = [0, 0, 0];
+  for (let index = 0; index < body.numColliders(); index++) {
+    const attached = body.collider(index);
+    const localPos = attached.translationWrtParent();
+    const localRot = attached.rotationWrtParent();
+    if (localPos && (localPos.x !== 0 || localPos.y !== 0 || localPos.z !== 0)) {
+      rotateVecByQuat(
+        offset,
+        rotation.x,
+        rotation.y,
+        rotation.z,
+        rotation.w,
+        localPos.x,
+        localPos.y,
+        localPos.z,
+      );
+      attached.setTranslation({
+        x: bodyPos.x + offset[0],
+        y: bodyPos.y + offset[1],
+        z: bodyPos.z + offset[2],
+      });
+    }
+    if (
+      localRot &&
+      (localRot.x !== 0 || localRot.y !== 0 || localRot.z !== 0 || localRot.w !== 1)
+    ) {
+      attached.setRotation({
+        x:
+          rotation.w * localRot.x +
+          rotation.x * localRot.w +
+          rotation.y * localRot.z -
+          rotation.z * localRot.y,
+        y:
+          rotation.w * localRot.y -
+          rotation.x * localRot.z +
+          rotation.y * localRot.w +
+          rotation.z * localRot.x,
+        z:
+          rotation.w * localRot.z +
+          rotation.x * localRot.y -
+          rotation.y * localRot.x +
+          rotation.z * localRot.w,
+        w:
+          rotation.w * localRot.w -
+          rotation.x * localRot.x -
+          rotation.y * localRot.y -
+          rotation.z * localRot.z,
+      });
+    } else {
+      attached.setRotation(rotation);
+    }
   }
 }
 

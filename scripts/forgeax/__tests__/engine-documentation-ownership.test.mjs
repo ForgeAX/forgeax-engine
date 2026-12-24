@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -7,17 +7,36 @@ import { API_INDEX_FILE, API_INDEX_MAX_BYTES, renderApiReference } from '../engi
 import { localEngineDiscoveryLinks } from '../engine-package-lib.mjs';
 
 const root = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
+const skillEntries = readdirSync(resolve(root, 'skills'), { withFileTypes: true })
+  .filter((entry) => entry.isDirectory())
+  .flatMap((entry) =>
+    ['SKILL.md', 'SKILL.zh-CN.md']
+      .map((file) => `skills/${entry.name}/${file}`)
+      .filter((file) => existsSync(resolve(root, file))),
+  );
 const entries = [
   'AGENTS.md',
+  'AGENTS.zh-CN.md',
+  'PRINCIPLES.md',
+  'PRINCIPLES.zh-CN.md',
+  'README.md',
+  'README.zh-CN.md',
+  'rules/forgeax-engine-usage.md',
   'templates/AGENTS.md',
-  ...readdirSync(resolve(root, 'skills'), { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => `skills/${entry.name}/SKILL.md`),
+  'templates/AGENTS.zh-CN.md',
+  ...skillEntries,
 ];
+const externalHarnessPattern =
+  /forgeax-engine-harness|\.forgeax-harness|forgeax-harness|FORGEAX_SKIP_HARNESS_SYNC/i;
 
-test('shipped entrypoints route narrative reference guides to the canonical Harness owner', () => {
+test('shipped entrypoints and skills stay self-contained without external Harness references', () => {
   for (const entry of entries) {
     const source = readFileSync(resolve(root, entry), 'utf8');
+    assert.doesNotMatch(
+      source,
+      externalHarnessPattern,
+      `${entry} must not reference the external Harness repository`,
+    );
     for (const match of source.matchAll(/\]\(([^)\s]+)\)/g)) {
       const target = match[1];
       if (!target.includes('/references/') && !target.startsWith('references/')) continue;
@@ -25,19 +44,10 @@ test('shipped entrypoints route narrative reference guides to the canonical Harn
         /^(?:skills\/|\.\.\/)?(?:forgeax-engine-authoring\/)?references\/(?:api-index|feature-catalog|api\/play)\.md$/.test(
           target,
         ) &&
-        /^(?:templates\/AGENTS|skills\/forgeax-engine-(?:authoring|cli)\/SKILL)/.test(entry)
+        /^(?:templates\/AGENTS|skills\/forgeax-engine-authoring\/SKILL)/.test(entry)
       )
         continue;
-      if (
-        entry === 'skills/forgeax-engine-cloud-authoring/SKILL.md' &&
-        /^references\/[a-z0-9-]+\.md$/.test(target)
-      )
-        continue;
-      assert.match(
-        target,
-        /^https:\/\/github\.com\/ForgeAX\/forgeax-engine-harness\/blob\/main\/docs\/engine\//,
-        `${entry}: ${target}`,
-      );
+      assert.fail(`${entry} links to unowned reference path: ${target}`);
     }
     const prose = source.replaceAll(/\[[^\]]*\]\([^)]+\)/g, '');
     assert.doesNotMatch(prose, /`(?:skills\/forgeax-[^`]+\/)?references\/[^`]+\.md`/, entry);

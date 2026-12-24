@@ -685,7 +685,6 @@ function buildSsrReport(capture, works, readbacks, audit) {
     oracleSourceDigest: sha256Hex(readFileSync(new URL('./audit-tile-reflection.mjs', import.meta.url))),
     ...(candidate === undefined ? {} : { candidate }),
     artifact: { kind: 'rhi-tape', path: resolve(tapePath), digest: `sha256:${sha256Hex(bytes)}` },
-    formatVersion: tape.header.formatVersion,
     traceShaderSha256: sha256Hex(trace.pipeline.shaders.find(s => s.entryPoint === 'ssr_trace').source),
     composeShaderSha256: sha256Hex(compose.pipeline.shaders.find(s => s.entryPoint === 'fs_ssr_compose').source),
     materialTextureSpecialization,

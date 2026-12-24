@@ -33,14 +33,6 @@ describe('AssetErrorCode closed union', () => {
     expectTypeOf<'cubemap-handle-missing'>().toMatchTypeOf<AssetErrorCode>();
   });
 
-  it('type-level: contains tileset-region-index-out-of-range as the M0 baseline-restored member', () => {
-    expectTypeOf<'tileset-region-index-out-of-range'>().toMatchTypeOf<AssetErrorCode>();
-  });
-
-  it('type-level: contains tileset-tile-entry-malformed as the M1 new member', () => {
-    expectTypeOf<'tileset-tile-entry-malformed'>().toMatchTypeOf<AssetErrorCode>();
-  });
-
   it('type-level: contains asset-invalidated as the feat-20260621 new member', () => {
     expectTypeOf<'asset-invalidated'>().toMatchTypeOf<AssetErrorCode>();
   });

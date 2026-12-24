@@ -14,7 +14,12 @@ import {
   parseAnimationClips,
   resolveAnimationTargetIds,
 } from './parse-animation-clip.js';
-import { type FbxRawMaterial, parseMaterial } from './parse-material.js';
+import {
+  type FbxMaterialReplacement,
+  type FbxMaterialReplacements,
+  type FbxRawMaterial,
+  parseMaterial,
+} from './parse-material.js';
 import { type FbxRawDocument, type FbxRawMesh, parseMesh } from './parse-mesh.js';
 import { type FbxRawNodes, parseScene } from './parse-scene.js';
 import { type FbxRawSkeletonDoc, parseSkeleton } from './parse-skeleton.js';
@@ -81,6 +86,46 @@ export function applyFbxImportSettingsBounds(
   return bounds === undefined ? skeleton : { ...skeleton, bounds };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readMaterialReplacements(ctx: ImportContext): FbxMaterialReplacements | undefined {
+  const fromSettings = ctx.importSettings.materialReplacements;
+  const base: FbxMaterialReplacements | undefined =
+    typeof fromSettings === 'function'
+      ? (fromSettings as FbxMaterialReplacements)
+      : isPlainObject(fromSettings)
+        ? (fromSettings as Readonly<Record<string, FbxMaterialReplacement>>)
+        : undefined;
+
+  const overrideMap: Record<string, FbxMaterialReplacement> = {};
+  let hasOverrides = false;
+  if (ctx.sourceOverrides !== undefined) {
+    for (const [sourceKey, entry] of Object.entries(ctx.sourceOverrides)) {
+      if (!isPlainObject(entry)) continue;
+      const replacement = entry.materialReplacement;
+      if (isPlainObject(replacement)) {
+        overrideMap[sourceKey] = replacement as FbxMaterialReplacement;
+        hasOverrides = true;
+      }
+    }
+  }
+  if (!hasOverrides) return base;
+  if (base === undefined) return overrideMap;
+  if (typeof base === 'function') {
+    return (facts) => {
+      const name = facts.name?.trim();
+      if (name !== undefined && name.length > 0) {
+        const override = overrideMap[`fbx:material:${name}`] ?? overrideMap[name];
+        if (override !== undefined) return override;
+      }
+      return overrideMap[`slot:${facts.slotIndex}`] ?? base(facts);
+    };
+  }
+  return { ...base, ...overrideMap };
+}
+
 export const fbxImporter: Importer = {
   key: 'fbx',
   capabilities: { parallelPreparation: true },
@@ -121,10 +166,26 @@ export const fbxImporter: Importer = {
 
     const textures = parseTextures({ textures: doc.textures as never });
     const materialDocs = doc.materials ?? [];
+    const materialReplacements = readMaterialReplacements(ctx);
     const materials =
       materialDocs.length > 0
-        ? materialDocs.map(parseMaterial)
-        : [parseMaterial({ kind: 'fallback' })];
+        ? materialDocs.map((raw, slotIndex) =>
+            parseMaterial(raw, {
+              slotIndex,
+              textures,
+              ...(materialReplacements === undefined ? {} : { materialReplacements }),
+            }),
+          )
+        : [
+            parseMaterial(
+              { kind: 'fallback', sourceIndex: 0 },
+              {
+                slotIndex: 0,
+                textures,
+                ...(materialReplacements === undefined ? {} : { materialReplacements }),
+              },
+            ),
+          ];
 
     const authoredSkeleton = applyFbxImportSettingsBounds(parseSkeleton(doc), ctx.importSettings);
     const skin = parseSkin(doc);

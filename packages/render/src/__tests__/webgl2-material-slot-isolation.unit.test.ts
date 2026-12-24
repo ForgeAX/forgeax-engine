@@ -7,6 +7,7 @@ import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { validateCookedMaterialRecord } from '@forgeax/engine-pack';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
+  entityNumFromRowId,
   type KernelSceneSource,
   type KernelStandardMaterialInput,
   type KernelStandardRenderObjectInput,
@@ -25,6 +26,15 @@ import {
 } from '../../../render-kernel/src/pipeline/standard-fallback-custom-surface';
 import { installDefaultAssetDecoders } from '../../../runtime/src/asset-contributions';
 import {
+  applyReceivedScene,
+  createReceivedAssetTable,
+  createReceivedCameraTargets,
+  createReceivedReplica,
+  decodeRenderPublication,
+  encodeRenderPublication,
+} from '../../../runtime/src/publication';
+import { createRenderPublisher } from '../../../runtime/src/publication/record';
+import {
   Camera,
   Materials,
   MeshFilter,
@@ -33,16 +43,7 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '../index';
-import {
-  applyReceivedScene,
-  createReceivedAssetTable,
-  createReceivedCameraTargets,
-  createReceivedReplica,
-  decodeRenderPublication,
-  encodeRenderPublication,
-} from '../internal';
-import { EcsSceneSource } from '../kernel/ecs-scene-source';
-import { createRenderPublisher } from '../publication/publisher';
+import { EcsSceneSource } from '../kernel/index';
 
 const WEBGPU_ONLY_GUID = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
 const PORTABLE_GUID = 'b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e';
@@ -658,14 +659,22 @@ describe('WebGL2 cooked material per-slot failure isolation & portable custom su
       return decoded;
     };
 
-    const extractUpsertedEntities = (upserts: Uint32Array) =>
-      Array.from({ length: upserts.length / 2 }, (_, i) => upserts[i * 2] ?? 0).sort(
-        (a, b) => a - b,
-      );
+    const syncedSourceEntities: number[][] = [];
+    const origSyncInc = mock.source.syncIncremental.bind(mock.source);
+    mock.source.syncIncremental = vi.fn((delta) => {
+      const seen = new Set<number>();
+      for (const u of delta.upserts ?? []) {
+        const localEnt = entityNumFromRowId(u.entityId);
+        const srcEnt = replica.source(localEnt as never) ?? localEnt;
+        seen.add(srcEnt);
+      }
+      syncedSourceEntities.push([...seen].sort((a, b) => a - b));
+      return origSyncInc(delta);
+    }) as never;
 
     // Frame 1: healthyEntity (2 submeshes) + mixedEntity submesh 0 = 3 draws; brokenEntity = 0 draws.
-    const packet1 = pumpFrame();
-    expect(extractUpsertedEntities(packet1.upserts)).toEqual(
+    pumpFrame();
+    expect(syncedSourceEntities.at(-1)).toEqual(
       [Number(healthyEntity), Number(mixedEntity)].sort((a, b) => a - b),
     );
     expect(mock.objects.size).toBe(3);
@@ -691,8 +700,8 @@ describe('WebGL2 cooked material per-slot failure isolation & portable custom su
     // Frame 2: live rebind brokenEntity & mixedEntity slot 1 to portable WITHOUT touching healthyEntity!
     world.set(brokenEntity, MeshRenderer, { materials: [portable, portable] }).unwrap();
     world.set(mixedEntity, MeshRenderer, { materials: [healthyOrange, portable] }).unwrap();
-    const packet2 = pumpFrame();
-    expect(extractUpsertedEntities(packet2.upserts)).toEqual(
+    pumpFrame();
+    expect(syncedSourceEntities.at(-1)).toEqual(
       [Number(brokenEntity), Number(mixedEntity)].sort((a, b) => a - b),
     );
     // All 3 entities * 2 submeshes = 6 objects now render on the WebGL2 receiver!

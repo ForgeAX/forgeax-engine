@@ -139,7 +139,6 @@ function trimEnds(line: readonly Point2[], inset: number): Point2[] {
  * other's span (within `reach`), and `coverage`, the share of the drawn line (without `inset`
  * at each end) whose counterpart lies inside its span. The one owner of line comparison:
  * drawing features and shut-line breaks use it.
- * @internal
  */
 export function compareLines(
   drawn: readonly Point2[],

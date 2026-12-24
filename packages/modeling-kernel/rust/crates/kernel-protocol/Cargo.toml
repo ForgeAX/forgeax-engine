@@ -13,17 +13,14 @@ runtime-poly = ["forgeax-modeling-kernel/runtime-poly"]
 rpc-mesh = ["runtime-poly"]
 nurbs = ["runtime-poly", "forgeax-modeling-kernel/nurbs"]
 freeform = ["nurbs", "forgeax-modeling-kernel/freeform"]
-brep = ["nurbs", "forgeax-modeling-kernel/brep"]
 quad = ["runtime-poly", "forgeax-modeling-kernel/quad"]
 bake = ["runtime-poly", "forgeax-modeling-kernel/bake"]
 drawing = ["runtime-poly", "forgeax-modeling-kernel/drawing"]
-font = ["runtime-poly", "forgeax-modeling-kernel/font"]
 runtime-cad = [
     "forgeax-modeling-kernel/runtime-cad",
     "rpc-mesh",
     "nurbs",
     "freeform",
-    "brep",
     "quad",
     "bake",
 ]
@@ -32,11 +29,9 @@ full = [
     "rpc-mesh",
     "nurbs",
     "freeform",
-    "brep",
     "quad",
     "bake",
     "drawing",
-    "font",
 ]
 
 [dependencies]

@@ -29,7 +29,7 @@ ${useDepth ? '@group(0) @binding(2) var depth: texture_depth_2d;' : ''}
 @fragment fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
   let xy = vec2<i32>(position.xy);
   let color = textureLoad(image, xy, 0);
-  let amount = clamp(material.strength + inputs.x + view.cameraPos.x, 0.0, 1.0);
+  let amount = saturate(material.strength + inputs.x + view.cameraPos.x);
   ${useDepth ? 'let lit = select(0.0, amount, textureLoad(depth, xy, 0) > 0.0); return vec4<f32>(lit, color.g, color.b, color.a);' : 'return vec4<f32>(mix(color.rgb, color.grb, amount), color.a);'}
 }`;
 }

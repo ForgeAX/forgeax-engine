@@ -1,3 +1,4 @@
+import { resolveTextureUploadConfig } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA8_UNORM, TEXTURE_FORMAT_RGBA8_UNORM_SRGB } from '../dynamic-texture.js';
@@ -6,7 +7,6 @@ import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type { TextureId } from '../handles.js';
 import { WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_UI_OVERLAY } from '../pipeline/shaders.js';
 import { KERNEL_WGSL_PBR_BRDF, kernelPbrLighting } from '../pipeline/shared-shaders.js';
-import { resolveTextureUploadConfig } from '../pipeline/standard-renderer-helpers.js';
 import { LIGHT_RECORD_WORDS, SCENE_DELTA_HEADER_BYTES, SceneDeltaWriter } from '../scene-delta.js';
 
 function decodePackedShadowExtra(
@@ -36,6 +36,37 @@ function decodePackedShadowExtra(
 }
 
 describe('per-light shadow bias, zero hardware shadow slope bias, and 2D-array mip generation', () => {
+  it('uploads unit directional vectors, including the zero fallback, without rescaling spots', () => {
+    const writer = new SceneDeltaWriter();
+    writer.reset(1, 0);
+    const sun = {
+      id: 1,
+      kind: 'directional',
+      color: [1, 1, 1],
+      intensity: 1,
+      direction: [0, -3, 4],
+    } as const;
+    writer.setLights([
+      sun,
+      { ...sun, id: 2, direction: [0, 0, 0] },
+      { ...sun, id: 3, direction: [Number.NaN, 2, 3] },
+      { ...sun, id: 4, kind: 'spot' },
+    ]);
+    const bytes = writer.finish();
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (const [row, expected] of [
+      [0, -0.6, 0.8],
+      [0, -1, 0],
+      [0, -1, 0],
+      [0, -3, 4],
+    ].entries()) {
+      const offset = SCENE_DELTA_HEADER_BYTES + 8 + row * LIGHT_RECORD_WORDS * 4 + 32;
+      for (const [i, component] of expected.entries()) {
+        expect(dv.getFloat32(offset + i * 4, true)).toBeCloseTo(component, 6);
+      }
+    }
+  });
+
   it('packs per-light SpotLight shadowBias and shadowNormalBias without sharing global defaults', () => {
     const builder = new SceneDeltaWriter();
     builder.reset(1, 0);
@@ -112,9 +143,7 @@ describe('per-light shadow bias, zero hardware shadow slope bias, and 2D-array m
     expect(lightingWgsl).toContain(
       'let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);',
     );
-    expect(lightingWgsl).toContain(
-      'let base_depth = clamp(cmp_depth + receiver_slope_bias, 0.0, 1.0);',
-    );
+    expect(lightingWgsl).toContain('let base_depth = saturate(cmp_depth + receiver_slope_bias);');
     const typedLightingWgsl = kernelPbrLighting('textureSampleCompareLevel', {
       typedShadowArrays: true,
     });
@@ -171,7 +200,7 @@ describe('per-light shadow bias, zero hardware shadow slope bias, and 2D-array m
 
   it('guards WGSL_KERNEL_UI_OVERLAY unpremultiply division against 0/0 and >1 overshoot', () => {
     expect(WGSL_KERNEL_UI_OVERLAY).toContain('max(c.a, 1e-4)');
-    expect(WGSL_KERNEL_UI_OVERLAY).toContain('clamp(c.rgb / max(c.a, 1e-4)');
+    expect(WGSL_KERNEL_UI_OVERLAY).toContain('saturate(c.rgb / max(c.a, 1e-4)');
   });
 
   it('destroys old TemporalHistoryPool textures before allocating replacements on resize', () => {

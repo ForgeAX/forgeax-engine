@@ -1,12 +1,10 @@
 import { Disabled, FixedTime } from '@forgeax/engine-ecs';
+import { Camera, CameraView, perspective } from '@forgeax/engine-render';
 import {
-  Camera,
-  CameraView,
   createRenderPublisher,
-  perspective,
   renderPublicationAssetTransfers,
   renderPublicationTransfers,
-} from '@forgeax/engine-render';
+} from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';

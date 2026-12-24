@@ -2,10 +2,13 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import {
+  WATER_MESH_INSTANCE_SCHEMA_VERSION,
+  WATER_MESH_INSTANCE_STRIDE_BYTES,
+} from '../water-mesh.js';
 
 const packageRoot = resolve(import.meta.dirname, '../..');
 
-/** Source files each declaration project of this package compiles, after `extends`. */
 function projectSources(): ReadonlyMap<string, readonly string[]> {
   const projects = new Map<string, readonly string[]>();
   for (const name of readdirSync(packageRoot).filter((file) =>
@@ -13,8 +16,9 @@ function projectSources(): ReadonlyMap<string, readonly string[]> {
   )) {
     const path = resolve(packageRoot, name);
     const config = ts.readConfigFile(path, ts.sys.readFile);
-    if (config.error)
+    if (config.error) {
       throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'));
+    }
     const parsed = ts.parseJsonConfigFileContent(
       config.config,
       ts.sys,
@@ -30,9 +34,7 @@ function projectSources(): ReadonlyMap<string, readonly string[]> {
   return projects;
 }
 
-describe('water entry declarations', () => {
-  // `tsc -b` succeeds on a project whose inherited `exclude` removes its own entry and emits
-  // nothing, so a missing entry declaration surfaces only in a consumer typecheck.
+describe('water entry declarations and barrels', () => {
   it('compiles every typed export in exactly one declaration project', () => {
     const manifest = JSON.parse(readFileSync(resolve(packageRoot, 'package.json'), 'utf8')) as {
       exports: Record<string, { types?: string }>;
@@ -51,7 +53,37 @@ describe('water entry declarations', () => {
         return [subpath, names] as const;
       });
     expect(owners.length).toBeGreaterThan(0);
-    for (const [subpath, names] of owners)
+    for (const [subpath, names] of owners) {
       expect({ subpath, names }).toEqual({ subpath, names: [expect.any(String)] });
+    }
+  });
+
+  it('excludes retired bureaucracy and legacy dual-track exports from barrels', () => {
+    const indexSrc = readFileSync(resolve(packageRoot, 'src/index.ts'), 'utf8');
+    const renderSrc = readFileSync(resolve(packageRoot, 'src/render.ts'), 'utf8');
+    const internalSrc = readFileSync(resolve(packageRoot, 'src/internal.ts'), 'utf8');
+    const appSrc = readFileSync(resolve(packageRoot, 'src/app.ts'), 'utf8');
+    for (const dead of [
+      'capability-report',
+      'resource-budget',
+      'advanced-simulation',
+      'ocean-patch',
+      'query-residual',
+      'async-buoyancy',
+      'foam-input',
+      'surface-source',
+    ]) {
+      expect(indexSrc).not.toContain(dead);
+    }
+    expect(renderSrc).not.toContain('water-info-feature');
+    expect(renderSrc).not.toContain('water-info-publication-work');
+    expect(internalSrc).not.toContain('system-internal');
+    expect(internalSrc).not.toContain('asset-payload');
+    expect(appSrc).toContain('sourceFeatures: (): RenderFeature<unknown>[] => []');
+  });
+
+  it('retains WaterMesh instance ABI schema constants', () => {
+    expect(WATER_MESH_INSTANCE_SCHEMA_VERSION).toBe(8);
+    expect(WATER_MESH_INSTANCE_STRIDE_BYTES).toBe(96);
   });
 });

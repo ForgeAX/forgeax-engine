@@ -1,21 +1,12 @@
+import type { Region2 } from '@forgeax/engine-modeling';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { MeshAsset } from '@forgeax/engine-types';
-import {
-  type Model,
-  model,
-  nurbs,
-  sel,
-  type StandardMaterialOptions,
-  type TextureSink,
-  type Tuple3,
-  proceduralMaterials,
-  type Region2,
-  region2d,
-  studioEnvironment,
-  type SurfacePatch,
-} from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, model, sel, type Tuple3, region2d, type SurfacePatch } from '@forgeax/engine-modeling';
+import { nurbs } from '@forgeax/engine-modeling/surface';
+import { type StandardMaterialOptions, type TextureSink, proceduralMaterials, studioEnvironment } from '@forgeax/engine-modeling/bake';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, type RecordedStep, recordingSessions } from '../../case/record';
@@ -58,10 +49,10 @@ function unwrap<T>(r: { ok: true; value: T } | { ok: false; error: Error }): T {
 }
 
 /** A finished copy of a session state: highlight slot for the touched faces, weighted normals. */
-function finished(snapshot: Uint8Array, highlight?: Parameters<Model['assign']>[0]): MeshAsset {
+function finished(snapshot: Uint8Array, highlight?: FaceSelector): MeshAsset {
   const view = model();
   view.append(snapshot);
-  if (highlight !== undefined && view.count(highlight) > 0) view.assign(highlight, 'highlight');
+  if (highlight !== undefined && view.count(highlight) > 0) view.attributes(highlight, { material: 'highlight' });
   // Rims exist between the shell step and the UV step without corner values.
   const rims = sel.createdBy('wall', 'rim');
   if (view.count(rims) > 0) {
@@ -85,6 +76,7 @@ function swatch(material: string): MeshAsset {
   const s = unwrap(nurbs.grid(grid));
   const m = model();
   m.surface({ patches: [{ surface: s, flip: true }], chord: 0.0004, material });
+  if (material === 'number-l') m.uv.fromPatch({ mode: 'intrinsic', channel: 'uv1' });
   m.box({ size: [0.46, 0.01, 0.46], center: [0, -0.005, 0], material: 'plate' });
   m.uv.project({ mode: 'box', scale: 1, faces: sel.material('plate') });
   m.uv.project({ mode: 'box', scale: 0.46, faces: sel.material('plate'), channel: 'uv1' });
@@ -185,7 +177,7 @@ describe('C-106 case evidence on the real renderer (Dawn)', () => {
       const patches = model();
       patches.append(panels.snapshot());
       const patchNames = ['hood-l', 'hood-r', 'fender-l-front', 'fender-l-rear', 'fender-r-front', 'fender-r-rear'];
-      for (const name of patchNames) patches.assign(sel.tag(name), `label:${name}`);
+      for (const name of patchNames) patches.attributes(sel.tag(name), { material: `label:${name}` });
       const patchMesh = unwrap(patches.toMesh({ normals: { mode: 'autoSmooth', angle: 40 } })).mesh;
       const fenderRear = model();
       fenderRear.append(panels.snapshot());
@@ -233,7 +225,7 @@ describe('C-106 case evidence on the real renderer (Dawn)', () => {
         for (const shape of region) {
           m.extrudePolygon({ points: shape.outer, ...(shape.holes === undefined ? {} : { holes: shape.holes }), depth: 0.01, material });
         }
-        m.rotate(sel.all(), 'x', -90);
+        m.transform(sel.all(), rotateMatrix('x', -90));
         m.uv.project({ mode: 'box', scale: 1 });
         m.uv.project({ mode: 'box', scale: 1, channel: 'uv1' });
         return m;
@@ -284,7 +276,7 @@ describe('C-106 case evidence on the real renderer (Dawn)', () => {
         rear.delete(sel.all().minus(sel.tag('fender-l-rear')));
         const painted = model();
         painted.append(rear.snapshot());
-        painted.assign(sel.all(), 'paint');
+        painted.attributes(sel.all(), { material: 'paint' });
         tools['T-decal'] = [exportOf(painted), exportOf(rear), [1, 0.2, -0.1], rear];
       }
       for (const [tool, [before, after, direction, of]] of Object.entries(tools)) {

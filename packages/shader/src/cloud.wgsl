@@ -113,7 +113,7 @@ fn cloud_cellular_noise(position: vec3<f32>, seed: u32, periodXZ: i32, periodY: 
     if (dz >= 1) { break; }
     dz = dz + 1;
   }
-  return 1.0 - clamp(sqrt(nearest) * 1.25, 0.0, 1.0);
+  return 1.0 - saturate(sqrt(nearest) * 1.25);
 }
 
 fn cloud_weather_field(position: vec3<f32>, seed: u32) -> f32 {
@@ -173,7 +173,7 @@ fn cloud_formation_field(position: vec3<f32>, seed: u32) -> vec3<f32> {
   );
   // Keep the broad field responsible for the silhouette and use cellular
   // noise as bounded breakup, matching the renderer's cached formation.
-  let base = clamp(broad * 0.85 + cells * 0.15 + 0.15, 0.0, 1.0);
+  let base = saturate(broad * 0.85 + cells * 0.15 + 0.15);
   let weather = cloud_weather_field(position, seed);
   let detailPosition = position * 3.0;
   let warpX = cloud_value_noise(
@@ -218,7 +218,7 @@ fn cloud_compose_density(height: f32, formation: vec3<f32>, coverage: f32) -> f3
   let covered = smoothstep(0.0, 0.4, (formation.y - threshold) / max(0.001, 1.0 - threshold));
   let shaped = covered * cloud_height_profile(height, formation.y, formation.x);
   let erosion = (1.0 - formation.z) * 0.18;
-  return clamp((shaped - erosion) / (1.0 - erosion), 0.0, 1.0);
+  return saturate((shaped - erosion) / (1.0 - erosion));
 }
 
 fn cloud_density(params: CloudLayerParameters, worldPosition: vec3<f32>) -> f32 {
@@ -275,7 +275,7 @@ fn cloud_direct_solar_factor(
     return cloud_shadow_receiver_beer_factor(cloudShadowMap, uv, depthMeters, farMeters, shadowProjection.y);
   }
   if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) { return 1.0; }
-  return clamp(cloud_shadow_map_load_rgba(cloudShadowMap, uv, false).r, 0.0, 1.0);
+  return saturate(cloud_shadow_map_load_rgba(cloudShadowMap, uv, false).r);
 }
 
 fn cloud_apply_direct_solar(

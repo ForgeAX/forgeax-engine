@@ -67,7 +67,7 @@ function meshArea(mesh: EditMesh): number {
 }
 
 describe('surface tessellation', () => {
-  it('meets the chord tolerance along every edge and writes uv1 in the domain', () => {
+  it('meets the chord tolerance along every edge and writes tracked domain without touching uv1', () => {
     const m = model();
     const surface = bump(0, 1, 0.3);
     const report = m.surface({
@@ -82,16 +82,18 @@ describe('surface tessellation', () => {
     for (const f of mesh.faces()) {
       const halves = mesh.faceHalves(f);
       for (let k = 0; k < halves.length; k++) {
-        const a = mesh.corner('uv1', halves[k] as number) as Float32Array;
-        const b = mesh.corner('uv1', halves[(k + 1) % halves.length] as number) as Float32Array;
-        expect(a[0]).toBeGreaterThanOrEqual(0);
-        expect(a[0]).toBeLessThanOrEqual(1);
+        expect(mesh.corner('uv1', halves[k] as number)).toBeUndefined();
+        const a = mesh.corner('domain', halves[k] as number) as Float32Array;
+        const b = mesh.corner('domain', halves[(k + 1) % halves.length] as number) as Float32Array;
+        expect(a[0]).toBe(0);
+        expect(a[1]).toBeGreaterThanOrEqual(0);
+        expect(a[1]).toBeLessThanOrEqual(1);
         const pa = mesh.position(mesh.hVert[halves[k] as number] as number);
         const pb = mesh.position(mesh.hVert[halves[(k + 1) % halves.length] as number] as number);
         const mid = nurbs.surfacePoint(
           surface,
-          ((a[0] as number) + (b[0] as number)) / 2,
           ((a[1] as number) + (b[1] as number)) / 2,
+          ((a[2] as number) + (b[2] as number)) / 2,
         );
         worst = Math.max(
           worst,

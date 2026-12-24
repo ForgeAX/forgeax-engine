@@ -2,61 +2,19 @@ import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { EditMesh } from '../mesh';
 import { type Model, model } from '../model';
+import { attachDrawing } from '../recipes/index';
 import { sel } from '../selectors';
-import { DTS_ZONES, type DtsRow, measureShutLines } from '../shut-lines';
+import { measureShutLines, type SeamPair } from '../shut-lines';
+import { seamPanels as pair } from './fixtures/seam-panels';
 
 const unwrap = <T>(r: { ok: true; value: T } | { ok: false; error: Error }): T => {
   if (!r.ok) throw r.error;
   return r.value;
 };
 
-/**
- * Two panels in z = 0 facing +z, 3 mm sheet, shut line along y at x = `offset`: panel `a`
- * ends at x = offset - gapAt(y) / 2, panel `b` starts at offset + gapAt(y) / 2 (raised by
- * `step`). `round` rounds each panel's skin edges with that radius (0 keeps them square), a
- * labeled bevel; its faces carry the edge-treatment flag the gauge steps over.
- * Tags (and labels) are `prefix` + 'a' / 'b'; `into` adds the pair to an existing session.
- */
-function pair(
-  options: {
-    gap?: (y: number) => number;
-    step?: number;
-    round?: [number, number];
-    prefix?: string;
-    offset?: number;
-    into?: Model;
-    /** Edge vertex ys (default every 50 mm). */
-    ys?: readonly number[];
-  } = {},
-): Model {
-  const m = options.into ?? model();
-  const gapAt = options.gap ?? (() => 0.0035);
-  const prefix = options.prefix ?? '';
-  const x0 = options.offset ?? 0;
-  const ys = options.ys ?? Array.from({ length: 9 }, (_, k) => -0.2 + (0.4 * k) / 8);
-  for (const [side, name, z] of [
-    [-1, 'a', 0],
-    [1, 'b', options.step ?? 0],
-  ] as const) {
-    const near = ys.map((y): Tuple3 => [x0 + (side * gapAt(y)) / 2, y, z]);
-    const bottom: Tuple3 = [x0 + side * 0.3, -0.2, z];
-    const top: Tuple3 = [x0 + side * 0.3, 0.2, z];
-    // Counter-clockwise seen from +z: panel a runs up its near edge, panel b down it.
-    const ring = side === -1 ? [bottom, ...near, top] : [bottom, top, ...[...near].reverse()];
-    const tag = `${prefix}${name}`;
-    m.polygon({ points: ring, tag, label: tag });
-    m.shell(sel.tag(tag), { thickness: 0.003, label: `${tag}-wall` });
-    const r = options.round?.[side === -1 ? 0 : 1] ?? 0;
-    if (r > 0)
-      m.bevel(sel.createdBy(tag).boundary(), { width: r, segments: 6, label: `${tag}-round` });
-  }
-  return m;
-}
-
-const row = (extra: Partial<DtsRow> = {}): DtsRow => ({
+const row = (extra: Partial<SeamPair> = {}): SeamPair => ({
   id: 'D',
   parts: ['a', 'b'],
-  zone: 'A',
   ...extra,
 });
 
@@ -124,11 +82,10 @@ describe('measureShutLines', () => {
         0.0005 * Math.cos((degrees * Math.PI) / 360),
         4,
       );
-      expect(stepped?.failures).toContain('flush');
     }
   });
 
-  it('A15: centred creases of 45 degrees or more are measured, not dropped', () => {
+  it('centred creases of 45 degrees or more are measured, not dropped', () => {
     for (const degrees of [50, 60]) {
       const m = creased(degrees, 'centre');
       expect(m.poisoned).toBeUndefined();
@@ -196,14 +153,12 @@ describe('measureShutLines', () => {
     expect(Math.abs((r?.gap?.median as number) - 0.0035)).toBeLessThan(5e-5);
     expect(Math.abs((r?.gap?.min as number) - 0.0035)).toBeLessThan(5e-5);
     expect(r?.flush).toBeLessThan(0.0003);
-    expect(r?.failures).toEqual([]);
   });
 
-  it('a uniform 3.5 mm seam passes zone A', () => {
+  it('a uniform 3.5 mm seam has negligible taper and step', () => {
     const m = pair();
     expect(m.poisoned).toBeUndefined();
     const r = unwrap(measureShutLines(m.editMesh, { table: [row()] })).rows[0];
-    expect(r?.failures).toEqual([]);
     expect(r?.gap?.mean).toBeCloseTo(0.0035, 5);
     expect(r?.gap?.max).toBeLessThan(0.0035 + 2e-5);
     expect(r?.flush).toBeLessThan(1e-5);
@@ -211,36 +166,34 @@ describe('measureShutLines', () => {
     expect(r?.samples).toBeGreaterThan(40);
   });
 
-  it('a seam tapering from 3 to 5 mm fails on parallelism (and its band)', () => {
+  it('measures 2 mm and 0.4 mm tapers independently', () => {
     const m = pair({ gap: (y) => 0.003 + 0.002 * ((y + 0.2) / 0.4) });
     const r = unwrap(measureShutLines(m.editMesh, { table: [row()] })).rows[0];
-    expect(r?.failures).toContain('parallelism');
     expect(r?.parallelism).toBeGreaterThan(0.0015);
-    // Inside its band the taper itself fails.
     const inside = pair({ gap: (y) => 0.0033 + 0.0004 * ((y + 0.2) / 0.4) });
     const t = unwrap(measureShutLines(inside.editMesh, { table: [row()] })).rows[0];
-    expect(t?.failures).toEqual(['parallelism']);
+    expect(t?.parallelism).toBeCloseTo(0.0004, 4);
   });
 
-  it('a 1 mm step fails flush', () => {
+  it('reads a 1 mm step', () => {
     const r = unwrap(measureShutLines(pair({ step: 0.001 }).editMesh, { table: [row()] })).rows[0];
-    expect(r?.failures).toEqual(['flush']);
     expect(r?.flush).toBeCloseTo(0.001, 4);
   });
 
-  it('a mirrored pair 0.4 mm wider than its twin fails symmetry', () => {
+  it('measures the 0.4 mm difference between mirrored parts', () => {
     const m = pair({ prefix: 'l-', offset: -1, gap: () => 0.0033 });
     pair({ prefix: 'r-', offset: 1, gap: () => 0.0037, into: m });
-    const table: DtsRow[] = [
-      { id: 'L', parts: ['l-a', 'l-b'], zone: 'A', mirror: 'R' },
-      { id: 'R', parts: ['r-a', 'r-b'], zone: 'A', mirror: 'L' },
+    const table: SeamPair[] = [
+      { id: 'L', parts: ['l-a', 'l-b'], mirror: 'R' },
+      { id: 'R', parts: ['r-a', 'r-b'], mirror: 'L' },
     ];
     const r = unwrap(measureShutLines(m.editMesh, { table })).rows;
-    expect(r.map((x) => x.failures)).toEqual([['symmetry'], ['symmetry']]);
+    expect(r[1]?.symmetryDelta).toBeCloseTo(0.0004, 4);
     expect(r[0]?.symmetryDelta).toBeCloseTo(0.0004, 4);
     const same = pair({ prefix: 'l-', offset: -1 });
     pair({ prefix: 'r-', offset: 1, into: same });
-    expect(unwrap(measureShutLines(same.editMesh, { table })).pass).toBe(true);
+    for (const twin of unwrap(measureShutLines(same.editMesh, { table })).rows)
+      expect(twin.symmetryDelta).toBeCloseTo(0, 6);
   });
 
   it('falsifier: a 3 mm edge round instead of 1 mm widens the visual gap, not the gap', () => {
@@ -259,21 +212,11 @@ describe('measureShutLines', () => {
     expect(r1?.visualGap?.mean).toBeGreaterThan(0.0035 + 0.001);
   });
 
-  it('validate({ shutLines }) reports the failing rows as shut-line errors', () => {
-    const m = pair({ step: 0.001 });
-    const report = m.validate({ shutLines: { table: [row()] } });
-    const issues = report.issues.filter((i) => i.code === 'shut-line');
-    expect(issues.map((i) => [i.severity, i.detail.id, i.detail.failures])).toEqual([
-      ['error', 'D', ['flush']],
-    ]);
-    expect(report.pass).toBe(false);
-    expect(pair().validate({ shutLines: { table: [row()] } }).pass).toBe(true);
-    expect(
-      pair()
-        .validate({ shutLines: { table: [row()] } })
-        .issues.filter((i) => i.code === 'shut-line'),
-    ).toEqual([]);
-    expect(unwrap(pair().shutLines({ table: [row()] })).pass).toBe(true);
+  it('reports a submillimeter step without assigning a verdict', () => {
+    const report = unwrap(measureShutLines(pair({ step: 0.0008 }), { table: [row()] }));
+    expect(report.rows[0]?.flush).toBeCloseTo(0.0008, 5);
+    expect(report).not.toHaveProperty('pass');
+    expect(report.rows[0]).not.toHaveProperty('status');
   });
 
   it('drops stations with no theoretical edge (a turned edge) instead of reporting meters', () => {
@@ -333,30 +276,24 @@ describe('measureShutLines', () => {
       [row({ parts: ['a', 'a'] })],
       [row(), row()],
       [row({ mirror: 'X' })],
-      [row({ zone: 'Z' as never })],
       // A5: a row mirroring itself, or a mirror that does not name it back.
       [row({ mirror: 'D' })],
       [row({ mirror: 'E' }), row({ id: 'E' })],
-      // A6: limits are finite and only tighten the zone's.
-      [row({ limits: { gap: [Number.NaN, Number.NaN], flush: Number.NaN } })],
-      [row({ limits: { gap: [0, 1], flush: 1, parallelism: 1 } })],
-      [row({ limits: { gap: [0.0036, 0.0034] } })],
-      [row({ limits: { visualGap: 0.01 } })],
-      [row({ limits: { gaps: [0.0033, 0.0037] } as never })],
+      [row({ clearance: { min: Number.NaN } })],
     ]) {
       const r = measureShutLines(m.editMesh, { table });
       expect(r.ok ? '' : r.error.code).toBe('model-invalid-argument');
     }
     const lost = unwrap(measureShutLines(m.editMesh, { table: [row({ parts: ['a', 'nowhere'] })] }))
       .rows[0];
-    expect(lost?.failures).toEqual(['unmeasured']);
-    expect(DTS_ZONES.A.gap).toEqual([0.00325, 0.00375]);
+    expect(lost?.measured).toBe(false);
+    expect(lost?.unmeasuredReason).toBe('missing-part');
   });
 
   it('checks a seam against the panel break drawn for it', () => {
     const run = (points: [number, number][], extra: Record<string, unknown> = {}) => {
       const m = pair();
-      m.drawing({
+      attachDrawing(m, {
         name: 'sheet',
         views: [{ id: 'front', ortho: 'front' }],
         items: [
@@ -370,57 +307,46 @@ describe('measureShutLines', () => {
           } as never,
         ],
       });
-      return unwrap(m.shutLines({ table: [row({ break: { drawing: 'sheet', item: 'shut' } })] }))
-        .rows[0];
+      return unwrap(
+        measureShutLines(m, { table: [row({ break: { drawing: 'sheet', item: 'shut' } })] }),
+      ).rows[0];
     };
     const on = run([
       [0, -0.2],
       [0, 0.2],
     ]);
-    expect(on?.failures).toEqual([]);
     expect(on?.break?.max as number).toBeLessThan(0.0005);
     expect(on?.break?.coverage as number).toBeGreaterThan(0.98);
-    // The seam 5 mm off the drawn break fails.
-    expect(
-      run([
-        [0.005, -0.2],
-        [0.005, 0.2],
-      ])?.failures,
-    ).toEqual(['break']);
-    // A break drawn 20 cm longer at each end fails coverage unless it declares the inset.
-    expect(
-      run([
-        [0, -0.4],
-        [0, 0.4],
-      ])?.failures,
-    ).toEqual(['break']);
-    expect(
-      run(
-        [
-          [0, -0.4],
-          [0, 0.4],
-        ],
-        { inset: 0.21 },
-      )?.failures,
-    ).toEqual([]);
+    const offset = run([
+      [0.005, -0.2],
+      [0.005, 0.2],
+    ]);
+    expect(offset?.break?.max).toBeCloseTo(0.005, 4);
+    const long: [number, number][] = [
+      [0, -0.4],
+      [0, 0.4],
+    ];
+    expect(run(long)?.break?.coverage).toBeLessThan(0.6);
+    expect(run(long, { inset: 0.21 })?.break?.coverage).toBeGreaterThan(0.98);
     // A row break that names no break curve is an argument error.
     const m = pair();
-    expect(m.shutLines({ table: [row({ break: { drawing: 'none', item: 'x' } })] }).ok).toBe(false);
+    expect(
+      measureShutLines(m, { table: [row({ break: { drawing: 'none', item: 'x' } })] }).ok,
+    ).toBe(false);
   });
 });
 
-describe('shut-line gauge holes (B15 audit)', () => {
+describe('shut-line coverage and edge treatment', () => {
   const ys = (...extra: number[]) =>
     [...Array.from({ length: 9 }, (_, k) => -0.2 + (0.4 * k) / 8), ...extra].sort((a, b) => a - b);
 
-  it('A1: a 13 mm slot beyond reach over 280 of 400 mm fails coverage', () => {
+  it('a 13 mm slot beyond reach over 280 of 400 mm reduces coverage', () => {
     const slot = (y: number) => (Math.abs(y) < 0.145 ? 0.013 : 0.0035);
     const m = pair({
       gap: slot,
       ys: [-0.2, -0.15, -0.14, -0.1, -0.05, 0, 0.05, 0.1, 0.14, 0.15, 0.2],
     });
     const r = unwrap(measureShutLines(m.editMesh, { table: [row()] })).rows[0];
-    expect(r?.failures).toContain('coverage');
     expect(r?.coverage).toBeLessThan(0.5);
     expect(r?.skipped).toBeGreaterThan(40);
     // The uniform seam measures every station away from its ends.
@@ -428,18 +354,13 @@ describe('shut-line gauge holes (B15 audit)', () => {
     expect([u?.skipped, u?.coverage]).toEqual([0, 1]);
   });
 
-  // B15 audit A1, open: stations beyond reach at a seam's end are dropped from both `counted`
-  // and `skipped` (measureRow bounds the chain by its first and last in-reach station), so a
-  // The 13 mm slot over the last 30% of the seam is out of reach: the declared chain keeps it as
-  // an uncovered stretch running to the chain's end, so the row is unmeasured, not passing.
-  it('B15 A1: a 13 mm slot over the last 30% of a seam leaves an uncovered stretch', () => {
+  it('a 13 mm slot over the last 30% of a seam leaves an uncovered stretch', () => {
     const m = pair({
       gap: (y) => (y > 0.05 ? 0.013 : 0.0035),
       ys: [-0.2, -0.15, -0.1, -0.05, 0, 0.02, 0.05, 0.06, 0.1, 0.14, 0.2],
     });
     const r = unwrap(measureShutLines(m.editMesh, { table: [row()] })).rows[0];
-    expect(r?.status).toBe('unmeasured');
-    expect(r?.failures).toContain('unmeasured');
+    expect(r?.measured).toBe(true);
     const uncovered = r?.uncovered ?? [];
     expect(uncovered.length).toBeGreaterThan(0);
     expect(Math.max(...uncovered.map((u) => u.length))).toBeGreaterThan(0.1);
@@ -447,23 +368,7 @@ describe('shut-line gauge holes (B15 audit)', () => {
     expect(r?.measuredLength).toBeLessThan(r?.declaredLength ?? 0);
   });
 
-  it('A2: validate fails on a failing or unmeasured row', () => {
-    const m = pair({ gap: () => 0.008 });
-    const report = m.validate({
-      shutLines: { table: [row(), { id: 'X', parts: ['ghost-1', 'ghost-2'] }] },
-    });
-    expect(report.pass).toBe(false);
-    expect(
-      report.issues
-        .filter((i) => i.code === 'shut-line')
-        .map((i) => [i.severity, i.detail.id, i.detail.failures]),
-    ).toEqual([
-      ['error', 'D', ['gap', 'visual-gap']],
-      ['error', 'X', ['unmeasured']],
-    ]);
-  });
-
-  it('A4: a 2 mm lip in the last 4 mm before the edge fails flush', () => {
+  it('a 2 mm lip in the last 4 mm before the edge changes measured flush', () => {
     // Panel r: main body from 5.75 mm, a 4 mm lip strip to its edge at 1.75 mm whose edge
     // vertex at y0 stands 2 mm proud.
     const y0 = 0.0275;
@@ -503,11 +408,10 @@ describe('shut-line gauge holes (B15 audit)', () => {
     m.shell(sel.tag('r'), { thickness: 0.003, label: 'r-wall' });
     expect(m.poisoned).toBeUndefined();
     const r = unwrap(measureShutLines(m.editMesh, { table: [row({ parts: ['l', 'r'] })] })).rows[0];
-    expect(r?.failures).toContain('flush');
     expect(r?.flush).toBeGreaterThan(0.0015);
   });
 
-  it('A7: a 3 mm chamfer leaves the gap at 3.5 mm but fails the visual gap', () => {
+  it('a 3 mm chamfer leaves the gap at 3.5 mm but widens the visual gap', () => {
     const chamfered = pair();
     for (const t of ['a', 'b'])
       chamfered.bevel(sel.createdBy(t).boundary(), {
@@ -518,27 +422,13 @@ describe('shut-line gauge holes (B15 audit)', () => {
     const r = unwrap(measureShutLines(chamfered.editMesh, { table: [row()] })).rows[0];
     expect(r?.gap?.mean).toBeCloseTo(0.0035, 5);
     expect(r?.visualGap?.max).toBeGreaterThan(0.009);
-    expect(r?.failures).toEqual(['visual-gap']);
-    expect(DTS_ZONES.A.visualGap).toBeCloseTo(0.00375 + 2 * 0.0012, 9);
-    // R2's 1 mm round passes.
     const rounded = unwrap(
       measureShutLines(pair({ round: [0.001, 0.001] }).editMesh, { table: [row()] }),
     ).rows[0];
-    expect(rounded?.failures).toEqual([]);
+    expect(rounded?.visualGap?.max).toBeLessThan(r?.visualGap?.max as number);
   });
 
-  it('A6: tightened limits are accepted and used', () => {
-    const r = unwrap(
-      measureShutLines(pair({ gap: () => 0.0037 }).editMesh, {
-        table: [row({ limits: { gap: [0.0034, 0.0036], visualGap: 0.005 } })],
-      }),
-    ).rows[0];
-    expect(r?.limits.gap).toEqual([0.0034, 0.0036]);
-    expect(r?.limits.flush).toBe(DTS_ZONES.A.flush);
-    expect(r?.failures).toEqual(['gap']);
-  });
-
-  it('A14: a 1 mm wide pinch to 1 mm reads 1 mm', () => {
+  it('a 1 mm wide pinch to 1 mm reads 1 mm', () => {
     for (const w of [0.002, 0.0005]) {
       const y0 = 0.0275;
       // Panel a's edge vertex at y0 reaches 2.5 mm toward b: the gap there is 1 mm.
@@ -553,120 +443,27 @@ describe('shut-line gauge holes (B15 audit)', () => {
   });
 });
 
-describe('shut-line exceptions', () => {
-  const turning = {
-    limits: { flush: 0.001 },
-    reason: 'turning disc',
-    date: '2026-10-25',
-  } as const;
-
-  it('a 0.8 mm step fails zone A flush, and is excepted by a 1 mm flush exception', () => {
-    const m = pair({ step: 0.0008 });
-    const plain = unwrap(m.shutLines({ table: [row()] }));
-    expect(plain.rows[0]?.status).toBe('fail');
-    expect(plain.rows[0]?.failures).toEqual(['flush']);
-    expect(plain.counts).toEqual({ pass: 0, fail: 1, excepted: 0, unmeasured: 0 });
-    const report = unwrap(m.shutLines({ table: [row({ exception: turning })] }));
-    const r = report.rows[0];
-    expect(r?.status).toBe('excepted');
-    expect(r?.excepted).toEqual(['flush']);
-    expect(r?.failures).toEqual([]);
-    expect(r?.flush).toBeCloseTo(0.0008, 4);
-    expect(report.pass).toBe(true);
-    expect(report.counts).toEqual({ pass: 0, fail: 0, excepted: 1, unmeasured: 0 });
-    const v = m.validate({ shutLines: { table: [row({ exception: turning })] } });
-    expect(v.pass).toBe(true);
-    const issues = v.issues.filter((i) => i.code === 'shut-line');
-    expect(issues.map((i) => [i.severity, i.detail.check, i.detail.id, i.detail.excepted])).toEqual(
-      [['warn', 'excepted', 'D', ['flush']]],
-    );
-    expect(issues[0]?.detail.exception).toEqual(turning);
-    expect(issues[0]?.detail.flush).toBeCloseTo(0.0008, 4);
-  });
-
-  it('a 2 mm step beyond the exception bound is a plain failure', () => {
-    const report = unwrap(
-      pair({ step: 0.002 }).shutLines({ table: [row({ exception: turning })] }),
-    );
-    expect(report.rows[0]?.status).toBe('fail');
-    expect(report.rows[0]?.failures).toContain('flush');
-    expect(report.rows[0]?.excepted).toEqual([]);
-    expect(report.pass).toBe(false);
-  });
-
-  it('an exception naming a passing check is stale (exception-unused)', () => {
-    const exception = { limits: { parallelism: 0.001 }, reason: 'taper', date: '2026-10-25' };
-    const m = pair();
-    const r = unwrap(m.shutLines({ table: [row({ exception })] })).rows[0];
-    expect(r?.status).toBe('pass');
-    expect(r?.excepted).toEqual([]);
-    const v = m.validate({ shutLines: { table: [row({ exception })] } });
-    expect(v.pass).toBe(true);
-    expect(
-      v.issues
-        .filter((i) => i.code === 'shut-line')
-        .map((i) => [i.severity, i.detail.check, i.detail.id, i.detail.unused]),
-    ).toEqual([['warn', 'exception-unused', 'D', ['parallelism']]]);
-  });
-
-  it('rejects invalid exceptions; row limits still only tighten (A6)', () => {
-    const m = pair({ step: 0.0008 });
-    const ex = (limits: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
-      row({ exception: { limits, reason: 'r', date: '2026-10-25', ...extra } as never });
-    for (const table of [
-      [ex({ coverage: 0.5 })],
-      [ex({ unmeasured: 1 })],
-      [ex({ break: 1 })],
-      [ex({ flush: DTS_ZONES.A.flush })],
-      [ex({ flush: 0.0001 })],
-      [ex({ gap: [0.003, 0.0036] })],
-      [ex({ gap: [0.004, 0.003] })],
-      [ex({ flush: Number.NaN })],
-      [ex({ flush: Number.POSITIVE_INFINITY })],
-      [ex({})],
-      [ex({ flush: 0.001 }, { reason: '' })],
-      [ex({ flush: 0.001 }, { date: '25.10.2026' })],
-      [ex({ flush: 0.001 }, { date: '2026-02-30' })],
-      // Looser than the zone but not than the row's tightened limit is fine; equal to it is not.
-      [row({ limits: { flush: 0.0002 }, exception: { ...turning, limits: { flush: 0.0002 } } })],
-      [row({ limits: { flush: 0.001 } })],
-    ]) {
-      const r = m.shutLines({ table });
-      expect(r.ok ? '' : r.error.code, JSON.stringify(table)).toBe('model-invalid-argument');
-    }
-    const loose = unwrap(
-      m.shutLines({
-        table: [
-          row({ limits: { flush: 0.0002 }, exception: { ...turning, limits: { flush: 0.00025 } } }),
-        ],
-      }),
-    ).rows[0];
-    expect(loose?.status).toBe('fail');
-    expect(loose?.limits.flush).toBe(0.0002);
-  });
-});
-
 describe('shut-line part membership', () => {
   it('two rows whose tags overlap on the same faces both measure', () => {
     const m = pair();
-    m.tag(sel.tag('a'), 'a-band');
-    m.tag(sel.tag('b'), 'b-band');
+    m.attributes(sel.tag('a'), { tag: 'a-band' });
+    m.attributes(sel.tag('b'), { tag: 'b-band' });
     expect(m.poisoned).toBeUndefined();
     const report = unwrap(
-      m.shutLines({
+      measureShutLines(m, {
         table: [row({ id: 'D1' }), row({ id: 'D2', parts: ['a-band', 'b-band'] })],
       }),
     );
-    expect(report.rows.map((r) => r.status)).toEqual(['pass', 'pass']);
+    expect(report.rows.map((r) => r.measured)).toEqual([true, true]);
     expect(report.rows[1]?.gap?.mean).toBeCloseTo(report.rows[0]?.gap?.mean as number, 9);
     expect(report.rows[1]?.samples).toBe(report.rows[0]?.samples);
     // A row whose two parts share a face is an argument error.
-    const r = m.shutLines({ table: [row({ parts: ['a', 'a-band'] })] });
+    const r = measureShutLines(m, { table: [row({ parts: ['a', 'a-band'] })] });
     expect(r.ok ? '' : r.error.code).toBe('model-invalid-argument');
   });
 });
 
-describe('edge treatment without labels (B15 audit A17, A18)', () => {
+describe('edge treatment without labels', () => {
   /** The pair with `m.bevel` rounds (or chamfers) on the listed panels, labeled or not. */
   const bevelled = (
     width: number,
@@ -686,7 +483,7 @@ describe('edge treatment without labels (B15 audit A17, A18)', () => {
   };
   const measure = (m: Model) => unwrap(measureShutLines(m.editMesh, { table: [row()] })).rows[0];
 
-  it('A17: an unlabeled round on one panel reads the gap and no flush step', () => {
+  it('an unlabeled round on one panel reads the gap and no flush step', () => {
     for (const width of [0.0012, 0.003]) {
       const r = measure(bevelled(width, ['b'], false));
       expect(Math.abs((r?.gap?.min as number) - 0.0035), `${width} gap`).toBeLessThan(5e-5);
@@ -696,7 +493,7 @@ describe('edge treatment without labels (B15 audit A17, A18)', () => {
     }
   });
 
-  it('A17: unlabeled rounds on both panels read their true visual gap, as labeled ones do', () => {
+  it('unlabeled rounds on both panels read their true visual gap, as labeled ones do', () => {
     // (Rounds wider than the 3 mm wall are clamped by it.)
     for (const width of [0.002, 0.003]) {
       const plain = measure(bevelled(width, ['a', 'b'], false));
@@ -707,21 +504,19 @@ describe('edge treatment without labels (B15 audit A17, A18)', () => {
       expect(plain?.visualGap?.median as number).toBeGreaterThan(0.0035 + 2 * leave - 0.0005);
       expect(plain?.visualGap?.median).toBeCloseTo(labeled?.visualGap?.median as number, 9);
       expect(plain?.flush).toBeCloseTo(labeled?.flush as number, 9);
-      expect(plain?.failures).toEqual(labeled?.failures);
-      expect(plain?.failures).toContain('visual-gap');
     }
   });
 
-  it('short skins: 5 and 8 mm rounds on both panels are measured (p4b-short)', () => {
+  it('short skins: 5 and 8 mm rounds on both panels are measured', () => {
     for (const width of [0.005, 0.008]) {
       const r = measure(bevelled(width, ['a', 'b'], false));
-      expect(r?.status, `${width}`).not.toBe('unmeasured');
+      expect(r?.measured, `${width}`).toBe(true);
       expect(r?.coverage, `${width}`).toBe(1);
       expect(Math.abs((r?.gap?.median as number) - 0.0035), `${width}`).toBeLessThan(5e-5);
     }
   });
 
-  it('A18: labeled and unlabeled rounds and chamfers read no lip where the panels are flush', () => {
+  it('labeled and unlabeled rounds and chamfers read no lip where the panels are flush', () => {
     for (const labeled of [true, false])
       for (const [width, segments] of [
         [0.001, 6],
@@ -736,7 +531,7 @@ describe('edge treatment without labels (B15 audit A17, A18)', () => {
   });
 });
 
-describe('open-sided panels (B15 audit A19)', () => {
+describe('open-sided panels', () => {
   /**
    * Flat panels in z = 0 facing +z, 30 mm deep, with an edge wall (role rim, 3 mm) along
    * the seam only: their other sides are open skin edges. Panel `a` spans `a` in y with its
@@ -775,7 +570,6 @@ describe('open-sided panels (B15 audit A19)', () => {
 
   it('corner stations of open sides read no false gaps', () => {
     const r = open([-0.1, 0.1], [[-0.1, 0.1]]);
-    expect(r?.failures).toEqual([]);
     expect(r?.gap?.min).toBeCloseTo(0.0035, 6);
     expect(r?.gap?.max).toBeCloseTo(0.0035, 6);
     expect(r?.coverage).toBe(1);
@@ -785,7 +579,7 @@ describe('open-sided panels (B15 audit A19)', () => {
     expect(short?.gap?.max).toBeCloseTo(0.0035, 6);
   });
 
-  it('dropped corner stations count as skipped: tabs measured on a few stations fail coverage', () => {
+  it('dropped corner stations count as skipped: tabs measured on a few stations reduce coverage', () => {
     // Panel b is six 4 mm tabs 30 mm apart along a's 200 mm edge, all within reach: the
     // stations squarely across a tab read 3.5 mm, the rest face only tab corners.
     const tabs = [-0.075, -0.045, -0.015, 0.015, 0.045, 0.075].map((y): [number, number] => [
@@ -798,6 +592,5 @@ describe('open-sided panels (B15 audit A19)', () => {
     expect(r?.skipped).toBeGreaterThanOrEqual(10);
     expect(r?.coverage).toBeLessThan(0.5);
     // The stretches between tabs are declared chain out of reach: unmeasured as well.
-    expect(r?.failures).toEqual(['coverage', 'unmeasured']);
   });
 });

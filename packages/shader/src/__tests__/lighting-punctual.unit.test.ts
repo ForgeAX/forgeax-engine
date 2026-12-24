@@ -89,7 +89,7 @@ describe('direct punctual lighting shader contract', () => {
     expect(brdf).toContain('let fresnel = u2 * u2 * u;');
     expect(brdf).toContain('fn directMultiScatter(');
     expect(brdf).toContain('return F0 * max(1.0 / ess - 1.0, 0.0);');
-    expect(brdf).not.toContain('0.55 * clamp(roughness');
+    expect(brdf).not.toMatch(/0\.55 \* (?:clamp|saturate)\(roughness/);
     expect(source).toContain(
       'standardOpaqueSpecularFromView(directAlpha, surface.fresnelBase, surface.ms, specularNDotL, nDotH, vDotH,',
     );
@@ -210,7 +210,7 @@ describe('exact-zero light reach gates', () => {
     ]);
     // The gate must use the same floored distance as the window it predicts.
     expect(attenuation).toContain(
-      'let window = clamp(1.0 - (safeDistance * invRangeSquared) * (safeDistance * invRangeSquared), 0.0, 1.0);',
+      'let window = saturate(1.0 - (safeDistance * invRangeSquared) * (safeDistance * invRangeSquared));',
     );
     const range = source.slice(source.indexOf('fn punctualRangeReaches('));
     const rangeBody = range.slice(0, range.indexOf('\n}'));

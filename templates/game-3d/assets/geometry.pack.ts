@@ -3,6 +3,7 @@ import { definePack } from '@forgeax/engine/pack/source';
 import type { AssetGuid, MeshAsset } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
 import { assetGuid, guidText, PACKAGE_IDS, RUSTED_IRON_MATERIAL_GUID } from './shared/asset-refs.ts';
+import { ironSphereRadius } from './shared/iron-sphere.ts';
 
 function withMaterial(mesh: MeshAsset, material: AssetGuid, sourceKey: string): MeshAsset {
   return {
@@ -12,7 +13,7 @@ function withMaterial(mesh: MeshAsset, material: AssetGuid, sourceKey: string): 
 }
 
 export function generateIronSphere() {
-  const sphere = createSphereGeometry(1, 48, 32);
+  const sphere = createSphereGeometry(ironSphereRadius, 48, 32);
   if (!sphere.ok) return sphere;
   return ok({
     'mesh/iron-sphere': withMaterial(sphere.value, RUSTED_IRON_MATERIAL_GUID, 'game-3d:iron-sphere'),

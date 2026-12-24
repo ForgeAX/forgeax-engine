@@ -9,7 +9,6 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
-import { BREP_KERNEL_DIGEST } from './brep/kernel-digest';
 import { captureActive } from './capture';
 import { TS_BACKEND_IDENTITY } from './compute/boolean-ts';
 import { sha256 } from './compute/sha256';
@@ -26,9 +25,6 @@ export type JsonValue =
   | string
   | readonly JsonValue[]
   | { readonly [key: string]: JsonValue };
-
-/** The exact stage's identity in every cook key; a Shape-using job changes with `src/brep/` while `TS_BACKEND_IDENTITY` stays. */
-const BREP_BACKEND_IDENTITY = `forgeax-modeling-brep@${BREP_KERNEL_DIGEST}`;
 
 /**
  * A rig program as a deferred job: the rig and its finish options (key and packageId
@@ -572,7 +568,7 @@ export function createMeshJobCooker(
     concurrency: 'parallel',
     timeoutMs,
     cacheIdentity: () =>
-      `${TS_BACKEND_IDENTITY};${BREP_BACKEND_IDENTITY};jobs=${[...registry.values()]
+      `${TS_BACKEND_IDENTITY};jobs=${[...registry.values()]
         .map((job) => `${job.name}:${sourceOf(job)}`)
         .sort()
         .join(',')}`,
@@ -592,7 +588,6 @@ export function createMeshJobCooker(
           new TextEncoder().encode(
             JSON.stringify([
               TS_BACKEND_IDENTITY,
-              BREP_BACKEND_IDENTITY,
               source.job,
               sourceOf(job),
               source.key,

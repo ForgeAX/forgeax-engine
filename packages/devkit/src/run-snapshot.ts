@@ -103,7 +103,10 @@ interface PnpmLockfile {
   readonly lockfileVersion?: unknown;
   readonly overrides?: unknown;
   readonly importers?: Record<string, PnpmImporter>;
-  readonly packages?: Record<string, { readonly resolution?: Record<string, unknown> }>;
+  readonly packages?: Record<
+    string,
+    { readonly resolution?: Record<string, unknown>; readonly version?: unknown }
+  >;
   readonly snapshots?: Record<string, unknown>;
 }
 
@@ -143,12 +146,305 @@ class SnapshotChangedError extends Error {}
 
 const SNAPSHOT_ATTEMPTS = 3;
 
+const DEFAULT_NPM_IGNORE_DIRS = new Set(['.git', '.svn', '.hg', 'CVS', 'node_modules']);
+const BUNDLED_IGNORE_DIRS = new Set(['.git', '.svn', '.hg', 'CVS', '.bin']);
+const DEFAULT_NPM_IGNORE_FILES = new Set([
+  '.DS_Store',
+  '.npmrc',
+  'npm-debug.log',
+  'package-lock.json',
+  '.lock-wscript',
+  '.npmignore',
+  '.gitignore',
+]);
+const ALWAYS_INCLUDED_ROOT_FILE =
+  /^(?:package\.json|readme|license|licence|changelog|history|notice)(?:\.|$)/i;
+const SIMPLE_NEG_EXT_RULE =
+  /^!(?:([^*?[\]{}()]+?)\/)?\*\*\/\*(\.[a-z0-9._-]+)$|^!\*(\.[a-z0-9._-]+)$/i;
+const COMPLEX_GLOB_CHAR = /[*?[\]{}()!]/;
+
+function isDefaultNpmIgnoredFile(name: string): boolean {
+  return (
+    DEFAULT_NPM_IGNORE_FILES.has(name) ||
+    name.startsWith('._') ||
+    name.endsWith('.orig') ||
+    name.endsWith('.tsbuildinfo') ||
+    name.startsWith('.wafpickle-')
+  );
+}
+
+interface NegatedExtRule {
+  readonly prefix: string | undefined;
+  readonly ext: string;
+}
+
+function parseBundledDepNames(pkg: Record<string, unknown>): string[] | undefined {
+  const rawBundled = pkg.bundleDependencies ?? pkg.bundledDependencies;
+  if (rawBundled === true) return undefined;
+  if (rawBundled === undefined || rawBundled === false) return [];
+  if (!Array.isArray(rawBundled)) return undefined;
+  const names: string[] = [];
+  for (const item of rawBundled) {
+    if (typeof item !== 'string' || item.length === 0) return undefined;
+    names.push(item);
+  }
+  return names;
+}
+
+function normalizePackageRelTarget(raw: string): string | undefined {
+  const normalized = raw
+    .trim()
+    .replaceAll('\\', '/')
+    .replace(/^(?:\.\/|\/)+/, '')
+    .replace(/\/+/g, '/')
+    .replace(/\/+$/, '');
+  if (normalized.length === 0 || normalized === '.') return '';
+  if (normalized.split('/').some((part) => part === '.' || part === '..')) return undefined;
+  return normalized;
+}
+
+function addSafeRelativeTarget(targets: Set<string>, raw: unknown): void {
+  if (typeof raw !== 'string' || raw.length === 0) return;
+  const rel = normalizePackageRelTarget(raw);
+  if (rel !== undefined && rel.length > 0 && !COMPLEX_GLOB_CHAR.test(rel)) targets.add(rel);
+}
+
+function parsePackageFileRule(
+  rawRule: unknown,
+  targets: Set<string>,
+  negRules: NegatedExtRule[],
+): 'ok' | 'include-all' | 'unsupported' {
+  if (typeof rawRule !== 'string') return 'unsupported';
+  const trimmed = rawRule.trim();
+  if (trimmed.length === 0) return 'ok';
+  if (trimmed.startsWith('!')) {
+    const m = SIMPLE_NEG_EXT_RULE.exec(trimmed.replace(/^!\.\//, '!').replace(/\/+$/, ''));
+    if (!m) return 'unsupported';
+    const prefix = m[1] ? `${m[1].replace(/\/+$/, '')}/` : undefined;
+    negRules.push({ prefix, ext: (m[2] ?? m[3] ?? '').toLowerCase() });
+    return 'ok';
+  }
+  if (COMPLEX_GLOB_CHAR.test(trimmed)) return 'unsupported';
+  const rule = normalizePackageRelTarget(trimmed);
+  if (rule === undefined) return 'unsupported';
+  if (rule.length === 0) return 'include-all';
+  targets.add(rule);
+  return 'ok';
+}
+
+function parseFastPackageTargets(
+  pkg: Record<string, unknown>,
+  rootEntries: readonly import('node:fs').Dirent[],
+):
+  | { readonly includeTargets: string[] | undefined; readonly negRules: NegatedExtRule[] }
+  | undefined {
+  const negRules: NegatedExtRule[] = [];
+  if (pkg.files === undefined) return { includeTargets: undefined, negRules };
+  if (!Array.isArray(pkg.files)) return undefined;
+  const targets = new Set<string>();
+  let includeAllRoot = false;
+  for (const rawRule of pkg.files) {
+    const parsed = parsePackageFileRule(rawRule, targets, negRules);
+    if (parsed === 'unsupported') return undefined;
+    if (parsed === 'include-all') includeAllRoot = true;
+  }
+  if (includeAllRoot) return { includeTargets: undefined, negRules };
+  for (const entry of rootEntries) {
+    if (entry.isFile() && ALWAYS_INCLUDED_ROOT_FILE.test(entry.name)) targets.add(entry.name);
+  }
+  addSafeRelativeTarget(targets, pkg.main);
+  if (typeof pkg.bin === 'string') {
+    addSafeRelativeTarget(targets, pkg.bin);
+  } else if (isRecord(pkg.bin)) {
+    for (const val of Object.values(pkg.bin)) addSafeRelativeTarget(targets, val);
+  }
+  return { includeTargets: [...targets], negRules };
+}
+
+function matchesNegatedRule(rel: string, negRules: readonly NegatedExtRule[]): boolean {
+  if (negRules.length === 0) return false;
+  const lower = rel.toLowerCase();
+  for (const rule of negRules) {
+    if (lower.endsWith(rule.ext) && (rule.prefix === undefined || rel.startsWith(rule.prefix)))
+      return true;
+  }
+  return false;
+}
+
+interface FastWalkContext {
+  readonly bundledNames: readonly string[];
+  readonly negRules: readonly NegatedExtRule[];
+  readonly results: Set<string>;
+  bailToPacklist: boolean;
+}
+
+async function handleLocalIgnoreDir(
+  ctx: FastWalkContext,
+  dir: string,
+  relPrefix: string,
+): Promise<void> {
+  if (ctx.bundledNames.length === 0) {
+    ctx.bailToPacklist = true;
+    return;
+  }
+  const subFiles = (await packlist(dir)).filter((file) => !file.startsWith('../'));
+  for (const sub of subFiles) {
+    const rel = relPrefix.length > 0 ? `${relPrefix}/${sub}` : sub;
+    if (!matchesNegatedRule(rel, ctx.negRules)) ctx.results.add(rel);
+  }
+}
+
+async function walkFastPackageDir(
+  ctx: FastWalkContext,
+  dir: string,
+  relPrefix: string,
+  insideBundle: boolean,
+): Promise<void> {
+  if (ctx.bailToPacklist) return;
+  let entries: import('node:fs').Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw cause;
+  }
+  if (!insideBundle && entries.some((e) => e.name === '.npmignore' || e.name === '.gitignore')) {
+    await handleLocalIgnoreDir(ctx, dir, relPrefix);
+    return;
+  }
+  const subdirs: Array<readonly [string, string]> = [];
+  const ignoredDirs = insideBundle ? BUNDLED_IGNORE_DIRS : DEFAULT_NPM_IGNORE_DIRS;
+  for (const entry of entries) {
+    const name = entry.name;
+    const rel = relPrefix.length > 0 ? `${relPrefix}/${name}` : name;
+    if (entry.isDirectory()) {
+      if (!ignoredDirs.has(name)) subdirs.push([join(dir, name), rel] as const);
+    } else if (entry.isFile()) {
+      if (
+        !isDefaultNpmIgnoredFile(name) &&
+        (insideBundle || !matchesNegatedRule(rel, ctx.negRules))
+      )
+        ctx.results.add(rel);
+    } else if (entry.isSymbolicLink() && (!insideBundle || name !== '.bin')) {
+      ctx.bailToPacklist = true;
+      return;
+    }
+  }
+  for (let i = 0; i < subdirs.length && !ctx.bailToPacklist; i += 16) {
+    await Promise.all(
+      subdirs
+        .slice(i, i + 16)
+        .map(([subDir, subRel]) => walkFastPackageDir(ctx, subDir, subRel, insideBundle)),
+    );
+  }
+}
+
+async function walkFastIncludeTargets(
+  ctx: FastWalkContext,
+  root: string,
+  includeTargets: readonly string[],
+): Promise<void> {
+  for (const target of includeTargets) {
+    if (ctx.bailToPacklist) return;
+    const full = join(root, target);
+    let info: import('node:fs').Stats;
+    try {
+      info = await lstat(full);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw cause;
+    }
+    if (info.isSymbolicLink()) {
+      ctx.bailToPacklist = true;
+      return;
+    }
+    if (info.isDirectory()) {
+      await walkFastPackageDir(ctx, full, target, false);
+    } else if (
+      info.isFile() &&
+      !isDefaultNpmIgnoredFile(basename(target)) &&
+      !matchesNegatedRule(target, ctx.negRules)
+    ) {
+      ctx.results.add(target);
+    }
+  }
+}
+
+async function walkFastBundledDeps(ctx: FastWalkContext, root: string): Promise<void> {
+  if (ctx.bundledNames.length === 0) return;
+  const nmRoot = join(root, 'node_modules');
+  const seen = new Set<string>();
+  const queue = [...ctx.bundledNames];
+  while (queue.length > 0 && !ctx.bailToPacklist) {
+    const batch = queue.splice(0, 16);
+    await Promise.all(
+      batch.map(async (depName) => {
+        if (seen.has(depName) || ctx.bailToPacklist) return;
+        seen.add(depName);
+        const depDir = join(nmRoot, depName);
+        let info: import('node:fs').Stats;
+        try {
+          info = await lstat(depDir);
+        } catch (cause) {
+          if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return;
+          throw cause;
+        }
+        if (info.isSymbolicLink()) {
+          ctx.bailToPacklist = true;
+          return;
+        }
+        if (info.isDirectory())
+          await walkFastPackageDir(ctx, depDir, `node_modules/${depName}`, true);
+      }),
+    );
+  }
+}
+
+async function fastPackageFiles(root: string): Promise<string[] | undefined> {
+  let rootEntries: import('node:fs').Dirent[];
+  let pkg: Record<string, unknown>;
+  try {
+    const [entries, raw] = await Promise.all([
+      readdir(root, { withFileTypes: true }),
+      readFile(join(root, 'package.json'), 'utf8'),
+    ]);
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return undefined;
+    rootEntries = entries;
+    pkg = parsed;
+  } catch {
+    return undefined;
+  }
+  if (rootEntries.some((e) => e.name === '.npmignore' || e.name === '.gitignore')) return undefined;
+  const bundledNames = parseBundledDepNames(pkg);
+  if (bundledNames === undefined) return undefined;
+  const parsedTargets = parseFastPackageTargets(pkg, rootEntries);
+  if (parsedTargets === undefined) return undefined;
+
+  const ctx: FastWalkContext = {
+    bundledNames,
+    negRules: parsedTargets.negRules,
+    results: new Set<string>(),
+    bailToPacklist: false,
+  };
+  if (parsedTargets.includeTargets === undefined) {
+    await walkFastPackageDir(ctx, root, '', false);
+  } else {
+    await walkFastIncludeTargets(ctx, root, parsedTargets.includeTargets);
+  }
+  if (ctx.bailToPacklist) return undefined;
+  await walkFastBundledDeps(ctx, root);
+  return ctx.bailToPacklist ? undefined : [...ctx.results].sort();
+}
+
 /**
  * A package's published payload. npm-packlist also lists dependencies that
  * declared bundles reach outside the package (pnpm siblings, as `../`); those
  * are separate installed packages that the dependency traversal copies itself.
  */
 async function packageFiles(root: string): Promise<string[]> {
+  const fast = await fastPackageFiles(root);
+  if (fast !== undefined) return fast;
   return (await packlist(root)).filter((file) => !file.startsWith('../')).sort();
 }
 
@@ -464,6 +760,11 @@ export function localDependencyProtocol(specifier: string): LocalDependencyProto
   if (specifier.startsWith('workspace:')) return 'workspace:';
   if (specifier.startsWith('file:')) return 'file:';
   return specifier.startsWith('link:') ? 'link:' : undefined;
+}
+
+/** Local packaged tarball (e.g. `file:../../forgeax-engine-0.8.0.tgz`), not a mutable source checkout. */
+export function isFileArchiveSpecifier(specifier: string): boolean {
+  return specifier.startsWith('file:') && /\.(?:tgz|tar\.gz)$/i.test(specifier);
 }
 
 /** Require an Engine binding even when pnpm supplies the local specifier via an override. */
@@ -1048,7 +1349,114 @@ function filePlacement(
     : { installed: boundPackage ?? actual.root };
 }
 
-async function verifyFileDependency(placement: DependencyPlacement): Promise<VerifiedPlacement> {
+async function verifyLockedArchiveIntegrity(
+  placement: DependencyPlacement,
+  declaredTarget: string,
+): Promise<{ readonly version?: unknown }> {
+  const { source, name, actual, context, locator } = placement;
+  const packageKey = `${name}@${locator.split('(')[0]}`;
+  const lockedPackage = context.lock.packages?.[packageKey];
+  const resolution = lockedPackage?.resolution;
+  if (
+    typeof resolution?.tarball !== 'string' ||
+    typeof resolution?.integrity !== 'string' ||
+    !resolution.integrity.startsWith('sha512-')
+  )
+    fail(
+      'project-file-dependency-unsupported',
+      'Only file: directory dependencies or integrity-locked local archive dependencies are supported.',
+      { dependency: name, from: source, target: declaredTarget, resolution: resolution ?? null },
+    );
+  if (!resolution.tarball.startsWith('file:'))
+    fail(
+      'project-file-locator-mismatch',
+      'The pnpm lockfile tarball resolution is not a local file: path.',
+      { ...dependencyDeclaration(placement), tarball: resolution.tarball },
+    );
+  let lockedTarget: string;
+  try {
+    lockedTarget = await realpath(resolve(context.root, resolution.tarball.slice('file:'.length)));
+  } catch (cause) {
+    fail('project-file-locator-mismatch', 'The pnpm lockfile archive path is unavailable.', {
+      ...dependencyDeclaration(placement),
+      tarball: resolution.tarball,
+      cause: reasonOf(cause),
+    });
+  }
+  if (lockedTarget !== declaredTarget)
+    fail(
+      'project-file-locator-mismatch',
+      'The file archive dependency source differs from its pnpm lock locator.',
+      { ...dependencyDeclaration(placement), lockedTarget, declaredTarget },
+    );
+  const archiveBytes = await readProvenFile(context.proofs, declaredTarget);
+  const actualIntegrity = `sha512-${createHash('sha512').update(archiveBytes).digest('base64')}`;
+  if (actualIntegrity !== resolution.integrity)
+    fileDependencyUnverified(
+      name,
+      declaredTarget,
+      actual.root,
+      'The local archive file digest does not match its pnpm lockfile integrity.',
+    );
+  return { version: lockedPackage?.version };
+}
+
+async function verifyFileArchiveDependency(
+  placement: DependencyPlacement,
+  declaredTarget: string,
+): Promise<VerifiedPlacement> {
+  const { name, specifier, actual, actualManifest, context, boundPackage, locator } = placement;
+  const locked = await verifyLockedArchiveIntegrity(placement, declaredTarget);
+  if (actualManifest.name !== name)
+    fail(
+      'project-dependency-identity-mismatch',
+      'The installed archive package name does not match its requested name.',
+      {
+        dependency: name,
+        declaredTarget,
+        actualName: actualManifest.name ?? null,
+      },
+    );
+  if (
+    typeof locked.version === 'string' &&
+    (typeof actualManifest.version !== 'string' || actualManifest.version !== locked.version)
+  )
+    fail(
+      'project-engine-version-mismatch',
+      'The installed local archive package version does not match the version recorded by pnpm.',
+      {
+        dependency: name,
+        specifier,
+        locator,
+        expectedVersion: locked.version,
+        installedVersion: actualManifest.version ?? null,
+      },
+    );
+  await verifyFileDependencyPlacement(context, name, locator, declaredTarget, actual);
+  if (boundPackage !== undefined) {
+    const boundManifest = await readPackageManifest(boundPackage);
+    if (boundManifest.name !== name || typeof boundManifest.version !== 'string')
+      fail(
+        'project-dependency-identity-mismatch',
+        'The selected local Engine package does not match its public package identity.',
+        {
+          dependency: name,
+          boundName: boundManifest.name ?? null,
+          boundVersion: boundManifest.version ?? null,
+        },
+      );
+  }
+  if (isEngineDependency(name)) {
+    await assertPublicPackageExports(actual.root, actualManifest);
+    await rememberEngineRuntimeProof(context.proofs, actual.root);
+  }
+  return { installed: boundPackage ?? actual.root };
+}
+
+async function verifyFileDependency(
+  placement: DependencyPlacement,
+  hasEngineBinding: boolean,
+): Promise<VerifiedPlacement> {
   const { source, name, specifier, actual, actualManifest, context, boundPackage, locator } =
     placement;
   if (!locator.startsWith('file:'))
@@ -1058,11 +1466,19 @@ async function verifyFileDependency(placement: DependencyPlacement): Promise<Ver
       dependencyDeclaration(placement),
     );
   const declaredTarget = await resolveDeclaredDependency(context, specifier, 'file:');
-  if (!(await stat(declaredTarget)).isDirectory())
+  const targetInfo = await stat(declaredTarget);
+  if (targetInfo.isFile()) return verifyFileArchiveDependency(placement, declaredTarget);
+  if (!targetInfo.isDirectory())
     fail(
       'project-file-dependency-unsupported',
-      'Only file: directory dependencies are supported; archive inputs are not proven by this doctor leaf.',
+      'Only file: directory dependencies or integrity-locked local archive dependencies are supported.',
       { dependency: name, from: source, target: declaredTarget },
+    );
+  if (!hasEngineBinding && isEngineDependency(name))
+    fail(
+      'project-local-dependency',
+      'Local Engine packages require an explicit healthy Engine source binding.',
+      { dependencies: [name] },
     );
   const resolution = context.lock.packages?.[`${name}@${locator.split('(')[0]}`]?.resolution;
   if (resolution?.type !== 'directory' || typeof resolution.directory !== 'string')
@@ -1155,6 +1571,7 @@ async function verifyRegistryDependency({
 
 async function verifyLocalDependency(
   dependency: Omit<DependencyPlacement, 'locator'>,
+  hasEngineBinding: boolean,
 ): Promise<VerifiedPlacement> {
   const { context, name, specifier, boundPackage } = dependency;
   const locator = lockEntry(context, name, specifier);
@@ -1169,7 +1586,7 @@ async function verifyLocalDependency(
     return { installed };
   }
   if (protocol === 'workspace:') return { installed: await verifyWorkspaceDependency(placement) };
-  if (protocol === 'file:') return verifyFileDependency(placement);
+  if (protocol === 'file:') return verifyFileDependency(placement, hasEngineBinding);
   return { installed: await verifyRegistryDependency(placement) };
 }
 
@@ -1409,15 +1826,18 @@ async function planSnapshot(
       context ??= await contextFor(source);
       const sourceManifest = await readPackageManifest(context.packageRoot);
       assertWorkspaceProject(context, context.packageRoot, sourceManifest, name);
-      const placement = await verifyLocalDependency({
-        source: context.packageRoot,
-        name,
-        specifier,
-        actual,
-        actualManifest,
-        context,
-        boundPackage,
-      });
+      const placement = await verifyLocalDependency(
+        {
+          source: context.packageRoot,
+          name,
+          specifier,
+          actual,
+          actualManifest,
+          context,
+          boundPackage,
+        },
+        binding !== null,
+      );
       installed = placement.installed;
       if (placement.fileCopy !== undefined)
         contexts.set(installed, {
@@ -1430,11 +1850,16 @@ async function planSnapshot(
     }
     return { installed, context };
   }
-  function requireLocalEngineBinding(name: string, protocol: LocalDependencyProtocol | undefined) {
+  function requireLocalEngineBinding(
+    name: string,
+    specifier: string,
+    protocol: LocalDependencyProtocol | undefined,
+  ) {
     if (
       proofRequest !== undefined &&
       binding === null &&
       protocol !== undefined &&
+      !isFileArchiveSpecifier(specifier) &&
       isEngineDependency(name)
     )
       fail(
@@ -1442,6 +1867,58 @@ async function planSnapshot(
         'Local Engine packages require an explicit healthy Engine source binding.',
         { dependencies: [name] },
       );
+  }
+
+  async function collectInstalledPackagePayload(
+    installed: string,
+    destination: string,
+  ): Promise<void> {
+    // The package's published payload owns dependency inputs, not its checkout.
+    const pkgFiles = (await packageFiles(installed)).filter(
+      (file) => !file.split('/').some((part) => part !== 'node_modules' && omitted.has(part)),
+    );
+    // packlist includes declared npm bundles. Keep their physical layout:
+    // bundled modules can resolve platform leaves provided by the root.
+    const bundledPkgJsons = pkgFiles.filter(
+      (file) => file.startsWith('node_modules/') && file.endsWith('/package.json'),
+    );
+    for (let i = 0; i < bundledPkgJsons.length; i += 32) {
+      const rows = await Promise.all(
+        bundledPkgJsons
+          .slice(i, i + 32)
+          .map(
+            async (file) =>
+              [
+                await realpath(dirname(join(installed, file))),
+                dirname(join(destination, file)),
+              ] as const,
+          ),
+      );
+      for (const [realDir, destDir] of rows) packages.set(realDir, destDir);
+    }
+    // Batch lstat/realpath checks across the published payload while preserving deterministic order.
+    for (let i = 0; i < pkgFiles.length; i += 64) {
+      const batch = pkgFiles.slice(i, i + 64);
+      const batchEntries: Array<SnapshotFile[] | undefined> = Array.from({
+        length: batch.length,
+      });
+      await Promise.all(
+        batch.map(async (file, idx) => {
+          const sourcePath = join(installed, file);
+          const targetPath = join(destination, file);
+          const info = await lstat(sourcePath, { bigint: true });
+          if (info.isFile()) {
+            const canonical = await realpath(sourcePath);
+            batchEntries[idx] = [{ source: canonical, target: targetPath, ...stamp(info) }];
+          } else {
+            await tree(sourcePath, targetPath);
+          }
+        }),
+      );
+      for (const row of batchEntries) {
+        if (row !== undefined) files.push(...row);
+      }
+    }
   }
 
   async function dependencies(
@@ -1494,7 +1971,7 @@ async function planSnapshot(
           ? peerFromLink(linkConsumer, name, specifier)
           : undefined;
       const protocol = localDependencyProtocol(specifier);
-      requireLocalEngineBinding(name, protocol);
+      requireLocalEngineBinding(name, specifier, protocol);
       const boundPackage = boundPackages.get(name);
       const actual = await installedPackage(source, name);
       let installed = boundPackage ?? actual?.root;
@@ -1544,19 +2021,7 @@ async function planSnapshot(
       const dependencyTarget = join(target, 'node_modules', name);
       if (dependencyTarget !== destination) links.push({ target: dependencyTarget, destination });
       if (!existing) {
-        // The package's published payload owns dependency inputs, not its checkout.
-        for (const file of await packageFiles(installed)) {
-          if (file.split('/').some((part) => part !== 'node_modules' && omitted.has(part)))
-            continue;
-          // packlist includes declared npm bundles. Keep their physical layout:
-          // bundled modules can resolve platform leaves provided by the root.
-          if (file.startsWith('node_modules/') && file.endsWith('/package.json'))
-            packages.set(
-              await realpath(dirname(join(installed, file))),
-              dirname(join(destination, file)),
-            );
-          await tree(join(installed, file), join(destination, file));
-        }
+        await collectInstalledPackagePayload(installed, destination);
       }
       if (!expandedPackages.has(installed)) {
         expandedPackages.add(installed);

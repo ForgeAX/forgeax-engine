@@ -8,6 +8,7 @@ import {
   type AdaptedRenderFeatureRuntime,
   adaptRenderFeatureToKernel,
 } from '@forgeax/engine-render/kernel';
+import type { RenderFeatureGpuProgramDescriptor } from '@forgeax/engine-render-kernel';
 import {
   type BindingSetId,
   type BufferId,
@@ -19,7 +20,6 @@ import {
   type Result,
   type ShaderProgramId,
 } from '@forgeax/engine-render-kernel';
-import type { RenderFeatureGpuProgramDescriptor } from '../../../../render/src/features/prepared-gpu-work';
 import { gpuParticleRenderFeature } from '../feature/gpu-particle-feature.js';
 import type { GpuParticleFeatureOptions } from '../feature/gpu-particle-publication.js';
 

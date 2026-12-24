@@ -7,6 +7,32 @@ import { AssetRecords, type MeshPresentation } from '../internal/asset-records';
 const material = (roughness = 1): MaterialAsset => ({ kind: 'material', values: { roughness } });
 
 describe('owned runtime asset content', () => {
+  test('copies only the requested record with its private projection and independent bytes', () => {
+    const copied = vi.fn();
+    const records = new AssetRecords({ maxBytes: 4096 }, copied);
+    const texture = records.create('texture', new Uint8Array(3072)).unwrap();
+    const root = records.create('material', material(), [texture]).unwrap();
+    copied.mockClear();
+    expect(records.snapshot(root)).toMatchObject({
+      ok: false,
+      error: { code: 'asset-budget-exceeded' },
+    });
+    const detached = records.read(root).unwrap();
+    expect(copied).not.toHaveBeenCalled();
+    const accepted = records.read(root, 'copy').unwrap();
+    expect(copied).toHaveBeenCalledTimes(1);
+    expect(copied.mock.calls[0]?.[1]).toBe(accepted);
+    expect(accepted).not.toBe(detached);
+    const bytes = records.read<Uint8Array>(texture, 'copy').unwrap();
+    bytes[0] = 255;
+    expect(records.read<Uint8Array>(texture).unwrap()[0]).toBe(0);
+    expect(records.inspect()).toMatchObject({ snapshots: 0, snapshotBytes: 0 });
+    expect(records.create('texture', new Uint8Array(2048))).toMatchObject({
+      ok: false,
+      error: { code: 'asset-budget-exceeded' },
+    });
+  });
+
   test('captures changed fields once and refuses oversized binary storage before copying it', () => {
     const records = new AssetRecords({ maxBytes: 512 });
     const handle = records.create('material', material()).unwrap();

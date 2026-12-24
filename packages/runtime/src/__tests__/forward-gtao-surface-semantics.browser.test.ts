@@ -14,7 +14,7 @@ import {
 import type {
   RendererHostAssembly,
   RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
+} from '@forgeax/engine-render/internal/host-contract';
 import {
   buildFrameModel,
   decodeTape,
@@ -27,7 +27,6 @@ import { commands } from 'vitest/browser';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { reverseZDeviceDepth } from '../../../render/src/__tests__/gtao-reference';
-import { GPU_BUFFER_USAGE_COPY_SRC, GPU_BUFFER_USAGE_STORAGE } from '../../../render/src/gpu-usage';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
   base64Bytes,
@@ -52,6 +51,7 @@ import {
   createForwardGtaoSkinSubject,
 } from './helpers/forward-gtao-scene';
 import { createForwardGtaoSceneDataConsumer } from './helpers/forward-gtao-scene-data';
+import { GPU_BUFFER_USAGE_COPY_SRC, GPU_BUFFER_USAGE_STORAGE } from './helpers/gpu-usage';
 import { testAssets } from './helpers/runtime-assets';
 
 type SurfaceCaptureHost = RendererHostAssembly['debugDrawHost'] &

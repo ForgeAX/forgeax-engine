@@ -130,6 +130,10 @@ type SoftBodyBuilderDesc = {
   restitution?: number;
   collisionGroups?: number;
   solverGroups?: number;
+  oriented?: boolean;
+  surfaceRadius?: number;
+  contactSkin?: number;
+  additionalIterations?: number;
 };
 
 function applySoftBodyMaterialChoice(
@@ -234,10 +238,20 @@ function applySoftBodySurfaceCollider(
     desc.friction === undefined &&
     desc.restitution === undefined &&
     desc.collisionGroups === undefined &&
-    desc.solverGroups === undefined
+    desc.solverGroups === undefined &&
+    desc.surfaceRadius === undefined &&
+    desc.contactSkin === undefined
   )
     return;
-  const template = nativeModule(rapierModule).ColliderDesc.ball(0.05);
+  const radius =
+    desc.surfaceRadius !== undefined &&
+    Number.isFinite(desc.surfaceRadius) &&
+    desc.surfaceRadius > 0
+      ? desc.surfaceRadius
+      : 0.05;
+  const template = nativeModule(rapierModule).ColliderDesc.ball(radius);
+  if (desc.contactSkin !== undefined && Number.isFinite(desc.contactSkin) && desc.contactSkin >= 0)
+    template.setContactSkin(desc.contactSkin);
   if (desc.friction !== undefined && Number.isFinite(desc.friction))
     template.setFriction(desc.friction);
   if (desc.restitution !== undefined && Number.isFinite(desc.restitution))
@@ -253,6 +267,13 @@ export function applyCommonSoftBodyBuilderOptions(
   desc: SoftBodyBuilderDesc,
 ): void {
   applySoftBodyMaterialChoice(rapierModule, builder, desc);
+  if (desc.oriented === false) builder.setOriented?.(false);
+  if (
+    desc.additionalIterations !== undefined &&
+    Number.isInteger(desc.additionalIterations) &&
+    desc.additionalIterations >= 0
+  )
+    builder.setAdditionalPgsIterations?.(desc.additionalIterations);
   applySoftBodyParticleScalars(builder, desc);
   applySoftBodyVolume(builder, desc);
   applySoftBodyCellModel(rapierModule, builder, desc);

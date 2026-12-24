@@ -1,9 +1,5 @@
-// C-406 surfaces formed by ropes: 3-strand laid rope (true 3D bake onto a cylinder band), cable
-// coiled on a drum and friction tape wound on a pipe (bakes in the unwrapped flat domain, then the
-// high source is wrapped exactly onto the cylinder for rendering). Low = cylinders with tiling uv
-// along the length (u = full circumference, v = period along the axis).
-// usage (cwd packages/modeling): tsx examples/tg-cases/c406.mts <outRoot> [spp=4]
 import { join } from 'node:path';
+import { rotateMatrix } from '@forgeax/engine-modeling/recipes';
 import { model, path, sel } from '@forgeax/engine-modeling';
 import { bake, crop, type Dump, fromModel, grid, History, merge, meshBytes, type Pbr, compose, rotY, save, type Scene, seam, transform, translate, tris, wrapCylinder, writeMaps, writeMesh, grey } from './lib.mts';
 
@@ -69,9 +65,9 @@ const diag = (len: number, r: number, segs: number, slot: string, x0: number, y0
   const m = model();
   const a = Math.atan2(CP, CC) * (180 / Math.PI);
   m.cylinder({ radiusTop: r, radiusBottom: r, height: len, radialSegments: radial, heightSegments: segs, openEnded: true, material: slot, tag: 'c' });
-  m.rotate(sel.tag('c'), 'z', -(90 - a), [0, 0, 0]);
+  m.transform(sel.tag('c'), rotateMatrix('z', -(90 - a), [0, 0, 0]), { pivot: [0, 0, 0] });
   const dir: [number, number] = [Math.cos((a * Math.PI) / 180), Math.sin((a * Math.PI) / 180)];
-  m.translate(sel.tag('c'), [x0 + (dir[0] * len) / 2, y0 + (dir[1] * len) / 2, z]);
+  m.transform(sel.tag('c'), [1, 0, 0, x0 + (dir[0] * len) / 2, 0, 1, 0, y0 + (dir[1] * len) / 2, 0, 0, 1, z]);
   return m;
 };
 t0 = performance.now();
@@ -92,10 +88,10 @@ const tapeStrip = (len: number, x0: number, y0: number) => {
   const m = model();
   const a = Math.atan2(TP, PC) * (180 / Math.PI);
   m.plane({ width: len, height: TW, widthSegments: Math.ceil(len / 0.006), material: 'tape', tag: 't' });
-  m.rotate(sel.tag('t'), 'x', -Math.atan2(TT, TW) * (180 / Math.PI), [0, 0, 0]);
-  m.rotate(sel.tag('t'), 'z', a, [0, 0, 0]);
+  m.transform(sel.tag('t'), rotateMatrix('x', -Math.atan2(TT, TW) * (180 / Math.PI), [0, 0, 0]), { pivot: [0, 0, 0] });
+  m.transform(sel.tag('t'), rotateMatrix('z', a, [0, 0, 0]), { pivot: [0, 0, 0] });
   const dir: [number, number] = [Math.cos((a * Math.PI) / 180), Math.sin((a * Math.PI) / 180)];
-  m.translate(sel.tag('t'), [x0 + (dir[0] * len) / 2, y0 + (dir[1] * len) / 2, TT]);
+  m.transform(sel.tag('t'), [1, 0, 0, x0 + (dir[0] * len) / 2, 0, 1, 0, y0 + (dir[1] * len) / 2, 0, 0, 1, TT]);
   return m;
 };
 t0 = performance.now();

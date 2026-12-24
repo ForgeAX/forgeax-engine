@@ -211,7 +211,7 @@ fn fs_main(in : FullscreenOutput) -> @location(0) vec4<f32> {
     colorDimensions - vec2<i32>(1),
   );
   let packed = temporalAt(pixel, colorDimensions, temporalDimensions);
-  let shutter = clamp(params.shutterAngle / 360.0, 0.0, 1.0);
+  let shutter = saturate(params.shutterAngle / 360.0);
   let invalidDepth = !packed.validDepth;
   let invalidMotion = !packed.motionValid;
   let invalidInterval =
@@ -323,7 +323,7 @@ fn fs_main(in : FullscreenOutput) -> @location(0) vec4<f32> {
   // Preserve the color target's authored alpha as the output floor. It is
   // separate from the RGB test below, which identifies an empty background
   // receiver without treating alpha as a scene-coverage attachment.
-  let missingForeground = 1.0 - clamp(centerColor.a, 0.0, 1.0);
+  let missingForeground = 1.0 - saturate(centerColor.a);
   let edgeCoverage = select(missingForeground, 1.0, centerMoving);
   let edgeFill = acceptedColor * edgeCoverage * EDGE_FILL_FACTOR;
   let movingFallback = select(centerColor.rgb, edgeFill, weight > 0.0);
@@ -334,7 +334,7 @@ fn fs_main(in : FullscreenOutput) -> @location(0) vec4<f32> {
   let acceptedAlpha = select(0.0, accum.a / max(weight, 1.0), weight > 0.0);
   let acceptedCoverage = weight + missingForeground * uncovered;
   let reconstructedAlpha = acceptedAlpha * acceptedCoverage / max(f32(count), 1.0);
-  let outputAlpha = clamp(max(centerColor.a, reconstructedAlpha), 0.0, 1.0);
+  let outputAlpha = saturate(max(centerColor.a, reconstructedAlpha));
   let emptyReceiver =
     !centerMoving &&
     weight > 0.0 &&

@@ -21,9 +21,9 @@ export default definePack({
     if (!tall.ok) return tall;
     const m = model();
     m.lift(lamp.value, { label: 'desk', tag: 'lamp' });
-    m.translate(sel.createdBy('desk'), [-0.2, 0, 0]);
+    m.transform(sel.createdBy('desk'), [1, 0, 0, -0.2, 0, 1, 0, 0, 0, 0, 1, 0]);
     m.lift(tall.value, { label: 'tall', tag: 'lamp' });
-    m.translate(sel.createdBy('tall'), [0.2, 0, 0]);
+    m.transform(sel.createdBy('tall'), [1, 0, 0, 0.2, 0, 1, 0, 0, 0, 0, 1, 0]);
     return m.finish({ key: 'pair', normals: { mode: 'weighted' } });
   },
 });

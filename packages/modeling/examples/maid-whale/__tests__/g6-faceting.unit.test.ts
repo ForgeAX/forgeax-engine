@@ -9,7 +9,7 @@ import { frillCurves, ruffleToothAxes } from '../garments.ts';
 import { facetRegions } from '../facet-metrics.ts';
 import { buildFaceted, facetedContacts, triangles } from '../faceting.ts';
 import { surfaceArea } from '../lowpoly.ts';
-import { PLAN_UNITS, planDensities, planTiling, planUnitFlow } from '../plan-units.ts';
+import { PLAN_TILING_LIMITS, PLAN_UNITS, planDensities, planTiling, planUnitFlow } from '../plan-units.ts';
 import PLAN from '../facet-plan.json' with { type: 'json' };
 
 /**
@@ -36,10 +36,10 @@ describe('C-200 G6 faceting', () => {
     for (const [tag, seat] of SEATS) expect(seatGap(m, sel.tag(tag), seat), tag).toBeLessThanOrEqual(0.0005);
   });
 
-  // mesh-quality on every triangle (kernel meshQuality, MESH_QUALITY_LIMITS) but the plan's spikes.
+  // mesh-quality on every triangle (kernel meshQuality with the project's PLAN_TILING_LIMITS) but the plan's spikes.
   const spikes = sel.tag(PLAN.tipTags[0] as string);
   const quality = Object.entries(facetRegions(m)).map(([name, faces]) => {
-    const q = m.meshQuality(faces.minus(spikes));
+    const q = m.meshQuality(faces.minus(spikes), PLAN_TILING_LIMITS);
     if (!q.ok) throw q.error;
     return { name, ...q.value };
   });
@@ -127,7 +127,7 @@ describe('C-200 G6 faceting', () => {
     });
     old.try((t) => t.triangulate(sel.all()));
     const failed = Object.entries(facetRegions(old)).filter(([, faces]) => {
-      const q = old.meshQuality(faces);
+      const q = old.meshQuality(faces, PLAN_TILING_LIMITS);
       return q.ok && q.value.failed.length > 0;
     });
     expect(failed.map(([name]) => name)).toEqual(expect.arrayContaining(['back-hair', 'dress']));

@@ -44,22 +44,31 @@ export async function seedTemplateBuildCache(template, build) {
   }
 }
 
-export async function stageEngineBuildCache(cache, destination, excludedGuids = new Set()) {
-  const selected = await Promise.all(
-    (await buildCacheEntries(cache)).map(async (entry) => {
-      const [store, key] = entry.split('/');
-      const path = join(store, 'entries', key);
-      if (excludedGuids.size > 0) {
-        const receipt = JSON.parse(await readFile(join(cache, path, 'entry.json'), 'utf8')).receipt;
-        if (excludedGuids.has(receipt.guid)) return undefined;
-      }
-      return { entry, path };
-    }),
-  );
-  const entries = selected.filter((row) => row !== undefined);
+export async function stageEngineBuildCache(caches, destination, excludedGuids = new Set()) {
+  const roots = Array.isArray(caches) ? caches : [caches];
+  const byEntry = new Map();
+  for (const cache of roots) {
+    const selected = await Promise.all(
+      (await buildCacheEntries(cache)).map(async (entry) => {
+        const [store, key] = entry.split('/');
+        const path = join(store, 'entries', key);
+        if (excludedGuids.size > 0) {
+          const receipt = JSON.parse(
+            await readFile(join(cache, path, 'entry.json'), 'utf8'),
+          ).receipt;
+          if (excludedGuids.has(receipt.guid)) return undefined;
+        }
+        return { entry, path, cache };
+      }),
+    );
+    for (const row of selected) {
+      if (row !== undefined && !byEntry.has(row.entry)) byEntry.set(row.entry, row);
+    }
+  }
+  const entries = [...byEntry.values()].sort((a, b) => a.entry.localeCompare(b.entry));
   if (!entries.some(({ entry }) => entry.startsWith('scriptable-pack-products/')))
     throw new Error('engine-build-cache-empty');
-  for (const { path } of entries)
+  for (const { cache, path } of entries)
     await cp(join(cache, path), join(destination, path), { recursive: true });
   return entries.map(({ entry }) => entry);
 }

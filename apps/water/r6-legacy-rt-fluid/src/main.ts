@@ -325,7 +325,7 @@ async function main() {
     node('roles').textContent = values
       .map(
         (value, index) =>
-          `${index === 0 ? 'L' : 'R'} ${value?.kind ?? '--'}${value?.kind === 'active' ? ` · ${value.virtualTimeSeconds.toFixed(3)} s\n  H ${value.roles.current}/${value.roles.previous}/${value.roles.freeTarget} · V ${value.roles.velocityReadSide} · F ${value.roles.foamReadSide}` : ''}`,
+          `${index === 0 ? 'L' : 'R'} ${value?.kind ?? '--'}${value?.kind === 'active' ? ` · step ${value.fixedStep} · gen ${value.simulationGeneration}` : ''}`,
       )
       .join('\n');
     const cpu = basins.map((basin) => {

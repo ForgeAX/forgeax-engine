@@ -2,10 +2,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  brepClosure,
   closureViolations,
   DIGEST_FILE,
-  diffVerdict,
   KERNEL_ENTRIES,
   kernelClosure,
   recordedClosure,
@@ -23,7 +21,7 @@ function seeded(file: string, edit: (text: string) => string): Map<string, strin
   return out;
 }
 
-describe('exact-stage guard (plan 1.5, P2-A7)', () => {
+describe('TypeScript kernel import closure', () => {
   it('the real TS kernel closure reaches neither brep/ nor model.ts and hides no import', () => {
     expect(closureViolations(real)).toEqual([]);
   });
@@ -75,12 +73,10 @@ describe('exact-stage guard (plan 1.5, P2-A7)', () => {
     }
   });
 
-  it('digests only this package src/ files, so the Engine checkout cannot move either closure (falsifier)', () => {
-    for (const closure of [real, brepClosure()]) {
-      expect(closure.size).toBeGreaterThan(1);
-      for (const file of closure.keys()) {
-        expect(file.startsWith(SRC), file).toBe(true);
-      }
+  it('digests only this package src/ files, so the Engine checkout cannot move the closure (falsifier)', () => {
+    expect(real.size).toBeGreaterThan(1);
+    for (const file of real.keys()) {
+      expect(file.startsWith(SRC), file).toBe(true);
     }
   });
 
@@ -112,60 +108,5 @@ describe('exact-stage guard (plan 1.5, P2-A7)', () => {
     const text = (t: string) =>
       `${t}\n// an import (of sorts)\n * import('x') in a doc block\nconst a = obj.import(1);\n`;
     expect(closureViolations(seeded('geom.ts', text))).toEqual([]);
-  });
-
-  it('an exact-stage diff may not touch the closure or the digest file (falsifier)', () => {
-    const names = new Set([...real.keys()].map(rel));
-    const clean = diffVerdict(
-      ['src/brep/types.ts', 'src/brep/__tests__/types.unit.test.ts', 'package.json', 'README.md'],
-      names,
-    );
-    expect(clean).toEqual({ exactStage: true, touched: [] });
-
-    const closureEdit = diffVerdict(['src/brep/types.ts', 'src/mesh.ts'], names);
-    expect(closureEdit.touched).toEqual(['src/mesh.ts']);
-
-    const digestEdit = diffVerdict(['src/brep/types.ts', 'src/compute/kernel-digest.ts'], names);
-    expect(digestEdit.touched).toEqual(['src/compute/kernel-digest.ts']);
-
-    const declared = diffVerdict(['src/geom.ts'], names, true);
-    expect(declared).toEqual({ exactStage: true, touched: ['src/geom.ts'] });
-  });
-
-  it('a brep digest regen alone does not make a PR exact-stage', () => {
-    const names = new Set([...real.keys()].map(rel));
-    const regen = ['src/mesh.ts', 'src/compute/kernel-digest.ts', 'src/brep/kernel-digest.ts'];
-    expect(diffVerdict(regen, names)).toEqual({ exactStage: false, touched: [] });
-    expect(diffVerdict(['src/brep/types.ts', ...regen], names).touched).toEqual([
-      'src/mesh.ts',
-      'src/compute/kernel-digest.ts',
-    ]);
-    expect(diffVerdict(regen, names, true).exactStage).toBe(true);
-  });
-
-  it('a change to the brep digest test alone does not make a PR exact-stage', () => {
-    const names = new Set([...real.keys()].map(rel));
-    const edit = ['src/mesh.ts', 'src/brep/__tests__/brep-digest.unit.test.ts'];
-    expect(diffVerdict(edit, names)).toEqual({ exactStage: false, touched: [] });
-    expect(diffVerdict(['src/brep/__tests__/other.unit.test.ts', 'src/mesh.ts'], names)).toEqual({
-      exactStage: true,
-      touched: ['src/mesh.ts'],
-    });
-  });
-
-  it('a digest-changing diff outside brep/ is not judged', () => {
-    const names = new Set([...real.keys()].map(rel));
-    expect(diffVerdict(['src/geom.ts', 'src/compute/kernel-digest.ts'], names)).toEqual({
-      exactStage: false,
-      touched: [],
-    });
-  });
-
-  it('counts a closure file deleted by the PR through the recorded base manifest', () => {
-    const base = "export const TS_KERNEL_FILES = {\n  'old-kernel.ts': 'deadbeef',\n};\n";
-    const names = new Set(recordedClosure(base));
-    expect(diffVerdict(['src/brep/types.ts', 'src/old-kernel.ts'], names).touched).toEqual([
-      'src/old-kernel.ts',
-    ]);
   });
 });

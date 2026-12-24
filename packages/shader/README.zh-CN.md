@@ -1,53 +1,67 @@
-# @forgeax/engine-shader
+# `@forgeax/engine-shader`
 
 [English](README.md) · **简体中文**
 
-Shader 提供运行时着色器发布、模块目录、材质程序契约和共享着色器输入。编译与反射由构建期编译器负责；运行时消费内容寻址的已编译产物。
+内置 WGSL PBR/大气/反射/阴影/后处理着色器库、`forgeax_material::surface_v1` 表面扩展接口与 kernel-SRP 共享着色契约。
 
-> [!NOTE]
-> 本文是中文阅读入口，不是逐段译文。完整 WGSL 接口、代码示例、ABI 与恢复要求见[英文契约](README.md)。
+## 特性文档与契约
 
-## 材质主路径
+- 特性说明：[Custom WGSL Surface & Material Shaders](features/custom-surface-shaders.md)（`rendering.shaders`）
+- 包级门面与核心契约：[Standard surface contract](README.md#standard-surface-contract)、[Fragment color output](README.md#fragment-color-output)、[Geometric optical interface](README.md#geometric-optical-interface)
+- 消费者指南：[Shader Skill](features/custom-surface-shaders.md)
 
-材质沿 `paramSchema -> derive -> compile/reflect -> cook/load -> extract/record` 传递。坐标集、变换、物理 UV 尺度和绑定接口是公开 schema 与数据事实，不是应用自行补丁的字节偏移。
+## 时序超分辨率
 
-| 创作任务 | 完整契约 |
-|:--|:--|
-| 初次接入 | [规范材质路径](README.md#canonical-materialasset-path)与[材质、着色器路由](README.md#materialasset-and-shader-route) |
-| Standard 表面 | [Surface 契约](README.md#standard-surface-contract)、[最小示例](README.md#minimal-authoring-shape)、[创作清单](README.md#surface-authoring-checklist) |
-| 直接绘制程序 | [Direct 程序](README.md#direct-material-program-contract) |
-| 场景索引程序 | [Scene-index 程序](README.md#scene-index-material-program-contract) |
-| 内置光照 | [Standard 光照](README.md#standard-lit-shader-contract)、[PBR](README.md#built-in-pbr-contract) |
-| 模块与派生 | [模块目录](README.md#shader-module-catalog)、[契约派生](README.md#contract-derivation) |
+TSR 按对齐后的场景尺寸做分析。重建根据绑定的颜色纹理推导采样网格，因此分离透明也按同一尺寸合成。光栅路径的历史拒绝和闪烁误差保留输出尺寸，以匹配同一通道中的历史附件。历史倍率作用于颜色和稳定性，半分辨率输出以显示尺寸为基准。
 
-每个实际程序入口保留自己的反射读取依赖与 ABI 回执。元数据未知不能视为空依赖；不能用着色器名称白名单或手工维护的修订代替入口依赖。
+未绑定覆盖率或次级响应纹理时，计算路径按对齐后的输入尺寸保存膨胀运动与深度以及摩尔纹历史。着色引导保留输出尺寸，以维持原有滤波采样网格。输入尺寸变化时，TSR 仍按上一帧尺寸读取已提交的纹理，并为每组历史分配新的一对纹理。提交失败会丢弃新分配的纹理。
 
-## 按功能查 ABI
+`inspectHistoryBudget().transientGraphBytes` 汇总渲染图复用前的临时纹理描述符，包含可选的半分辨率输出和解析图。显存驻留与 DRAM 读写量需用设备计数器测量。
 
-| 功能 | 完整契约 |
-|:--|:--|
-| 参数和资源 | [公开输入边界](README.md#public-shader-input-boundary)、[直接参数区域](README.md#direct-material-parameter-regions) |
-| 标量纹理 | [Standard 标量贴图 ABI](README.md#standard-scalar-map-abi) |
-| 位移 | [Standard 位移](README.md#standard-displacement-contract) |
-| 裁剪与随机覆盖 | [共享裁剪](README.md#shared-clipping-coverage)、[Alpha Hash](README.md#hashed-alpha-coverage)、[LOD 覆盖](README.md#lod-coverage-abi) |
-| 颜色输出 | [片元颜色输出](README.md#fragment-color-output) |
-| 点与线 | [点线着色器](README.md#points-and-lines-shader-contract) |
-| 光照通道 | [Surface 通道传输](README.md#surface-lighting-channel-transport) |
-| 阴影 | [投射者投影](README.md#shadow-caster-projection) |
-| 延迟光照 | [Standard 延迟光照](README.md#standard-deferred-lighting-contract) |
-| 时域与运动模糊 | [Temporal-v1](README.md#temporal-v1-accessor)、[可移植运动模糊](README.md#portable-motion-blur) |
-| 水面和单层介质 | [水体终端连续性](README.md#water-terminal-continuity)、[平面反射](README.md#single-layer-medium-planar-reflection) |
-| 大气 | [物理大气表](README.md#physical-atmosphere-tables)、[大气传输](README.md#atmospheric-transport) |
-| 环境辐照 | [恒定环境项](README.md#constant-environment-irradiance) |
-| 光线表面 | [Ray Surface 上下文](README.md#ray-surface-reference-context) |
-| 多阶段工具程序 | [可移植多阶段程序](README.md#portable-multi-stage-utility-programs) |
+## 前向渲染和材质选择
 
-## 发布与恢复
+不透明材质的着色模型、启用的材质层和静态特性共同决定着色器变体。深度偏移只改变光栅化状态。显式启用车漆层后，动画把权重调到零也能复用同一程序。
 
-发布元数据在同一次接纳中共享不可变事实；后续发布重新读取自己的源与事实。宿主显式提供编译器，Registry 按请求从 `7.0.0` 模板准备变体，也可从 `8.0.0` 清单读入项目已 Cook 的材质。编译后的 CPU 程序和 GPU 模块分别受 Registry 与设备生命周期管理。
+内置 Uniform 不透明绘制沿用相同的材质判断。普通 Standard 的直接光和间接光都省去附加物理层。主方向光阴影过滤由视图决定。支持该特化的场景索引绘制在创建管线时选定过滤方式。Uniform 绘制在同一个母材质下按需选择单次比较、五次采样或两种 PCSS 采样预算。偏移、级联选择和阴影可见性仍然动态计算。
 
-构建端为共享聚簇布局探针发布可选的 `preparedReflection`，绑定确切的程序配方、功能选择和源码摘要。Render 启动时直接校验反射中的字节布局。实际读取探针源码时，Registry 核对编译所得的摘要。旧清单仍可通过实际选择的程序读取反射。
+内置场景索引版 Standard 不透明材质在上传时把介质 F0 的 RGB 和 F90 写入第 68 至 71 号浮点值，和体积透射参数互斥。折射率 1.5、高光权重 1 对应 F0 为 0.04。基础色和金属度仍按像素混合。GBuffer 和多层材质保留原始输入。Uniform 路径沿用原有高光权重量化，把介质反射率写入 physical3.w。直接光在循环外共享能量项，解析路径跳过菲涅耳偏置拟合，显式查找表仍按原样读取。环境光在光照遍历后共享基础反射层的 DFG，清漆层独立计算。环境贴图和额外的半球光同时存在时，局部探针只替代一次天光。
 
-错误按 `code`、结构化 `detail` 和 `hint` 恢复。修复 WGSL、schema 或生产者，再重新编译和构建；不要编辑缓存中的反射或在运行时猜测 ABI。具体流程见[错误恢复](README.md#error-recovery)。
+移动 3×3 的管线键 48、49、50、52 保留屏幕空间反射追踪。只有在没有历史纹理槽且未启用延迟 SSR 时，才用相同光源组合的 56、57、58、60 省去这段追踪。切换相机导致历史内容失效时不改变管线键。此时，只有绑定方确认场景没有平面反射和局部反射探针，且当前视图的平面反射纹理和缓冲区均为空，才分别选用 63、62、61、59 跳过两类采样。天光和环境贴图保留。资源生效或状态未知时保留完整的局部反射路径。
 
-相关包：[Shader Compiler](../shader-compiler/README.zh-CN.md)、[Vite 插件](../vite-plugin-shader/README.zh-CN.md)、[Types](../types/README.zh-CN.md)、[Render](../render/README.zh-CN.md)。
+移动 3×3 原始深度采样路径由视图上传端按实际第一级联和单层宽度计算过渡系数，复用阴影缓存时也使用匹配的矩阵。`shadow_pcss_params.x` 在此配置下存储过渡宽度的倒数，在 PCSS 下存储角半径的正切。
+
+Standard 前向渲染按主方向光在前的顺序处理方向光。场景索引路径只生成一份方向光计算代码。点光、聚光灯和区域光只遍历当前分簇或未分簇的局部光列表。各条路径把光照方向和辐亮度交给材质的直接光求值逻辑。五槽材质和扩展着色模型共用场景索引遍历，不透明和加权透明材质共用 Uniform 遍历。
+
+首盏强度为正且投射阴影的方向光排在最前面。没有这样的灯时沿用首盏方向光。阴影图集、光照通道和光源调制仍按原始索引关联。直接 Uniform 表在 32 盏灯的容量内优先给方向光留位，局部光连同通道和阴影信息一起写入。未启用分簇时也遵守局部光数量上限。
+
+支持特化的前向不透明绘制根据视图已接纳的光源分组选择管线。局部光为空时去掉局部光路径。有局部光且方向光至多一盏时，省去后续方向光的遍历。仅当原始列表里只有一盏方向光时，才直接读取第零行。视图没有局部光时，Uniform 不透明程序省去局部光循环。灯光列表未知时保留局部光能力。灯数、亮度和纹理标识不会逐个产生变体。独立的屏幕空间阴影接收布局只有光源树绑定，仍按树遍历。
+
+内置 Standard 前向五槽路径在每个渲染器内按声明的贴图用途选择共享的运行时母材质。母材质定义绑定布局，并按需生成程序变体。两个只用 Base Color 的实例可以分别绑定不同的图片、设置不同的粗糙度，在相同绘制条件下共享母材质和程序。蒙皮、绘制工序和光栅化状态可能选择同一母材质的不同变体。各实例独立保存参数缓冲、资源引用和绑定。图片尚未加载时，槽位使用默认纹理。创作接口 `Materials.standard()` 继续生成扁平资产，无需保存母材质 ID。
+
+内置 Standard 前向绘制根据材质实际使用的纹理槽生成着色器，无需另设开关。增删贴图、把切线空间法线图改为高度图，或把遮蔽图改为透明度图，都会按需选择对应的程序。同一用途换图可复用程序。未用到的采样及其相关计算会被裁掉，包括高度差分和法线解码。各向异性等功能仍可能需要 UV 导数。
+
+Uniform 路径也会省去未使用的基础纹理绑定。场景索引路径保留共享的四组绑定布局。顺序无关透明等为混合队列统一指定程序的工序仍可使用通用着色器。自定义 Surface 沿用自己的契约。
+
+延迟渲染时，能写入 GBuffer 的表面由延迟光照统一着色。ForgeAX 当前的 Standard GBuffer 没有编码清漆层的权重和粗糙度，因此延迟路径在光照后沿用已有颜色和深度，直接为这些表面着色。前向路径在不透明绘制阶段就完成清漆着色。`needsForwardInDeferred` 只回答这一项绘制分配问题。阴影、深度等辅助工序可以共用队列，GBuffer 和后续着色共用同一套队列划分，避免漏画或重复着色。透明材质另有规则。详见[不透明着色器与绘制分配](features/custom-surface-shaders.md#opaque-shader-selection-and-pass-ownership)。
+
+### Standard 材质输入
+
+雾、大气单位、mip 偏移、遮蔽权重、高光颜色和折射率的输入边界由共用的材质与视图写入函数负责。贴图乘积、向量归一化和计算后分母的保护留在使用处。非负 HDR 分量可以超过 1。
+
+纹理布局、片元覆盖和输出标志能证明条件成立时，Standard 母材质选择普通不透明程序。其他标志组合共用通用程序。普通路径分别保留场景和精简绘制的 Alpha 语义。只有灯光列表非空且物体光照通道掩码非零时才需要直接光照，天光和自发光独立计算。参见[前向输入测试](src/__tests__/forward-surface-inputs.unit.test.ts)。
+
+## 移动前向
+
+固定场景分辨率低于屏幕且使用空间 FXAA 时，调色和 FXAA 在场景尺寸执行，最后上采样并抖动，原生 UI 按显示尺寸合成。时序重建、镜头光晕和直接输出保留各自的路径。
+
+标准材质的 `staticSwitches.specularAa` 在平滑表面默认开启。只有确认法线变化无需过滤时才设为 `false`。`staticSwitches.mobileBrdf` 显式选用近似联合可见性和单次散射环境反射拟合。显式指定的 BRDF 或直接光 DFG 查找表优先。仅拟合部分允许使用半精度，且需要当前设备已经启用对应能力。两个开关都参与材质程序键。
+
+`atmosphere.diffuseIrradiance` 默认取 `'sh'`，物理天空提交的二阶球谐系数与当前版本一致时自动生效。选择 `'cube'`、等待异步读取期间或无计算着色器后端时，回退到 GGX 预滤波天空立方体贴图的余弦半球辐照度 mip。外部传入的天光系数优先。简化 BRDF 只用常数项与一次项。
+
+显式设置 `forwardDirectionalShadowReceiver` 为 `'screen'` 后，符合条件的蒙皮物体可以接收屏幕空间阴影。单独的方向光遮蔽可以复用常规材质与光照绑定。多通道投影、显式传入的二维预过滤贴图或自定义接收器保留专用路径。覆盖不足时继续直接计算阴影。含蒙皮场景的自动策略保持保守。
+
+## 大气查找表
+
+移动端 Low、Medium、High 默认都用快速大气透视。相机体积表尺寸为 32 × 32 × 4，四层分别积分 1、2、3、4 次。快速路径将三通道透射率的均值写入 Alpha，一次绘制完成合成。RGB 路径保留三通道透射率，分两次绘制。项目显式指定的模式和采样系数优先。桌面快速路径保留 16 层。
+
+整数纹理末尾的体积表占用与层数相同的行数。生成端把层数左移 8 位后写入视图参数，低 8 位保留给原有标志。三维纹理与打包纹理共用二次深度分布、近端淡入与三线性插值规则。高度雾的大气光照独立于大气透视精度。对比同一视角的 RGB 与快速路径时，重点检查地平线、起始距离附近和透明表面。

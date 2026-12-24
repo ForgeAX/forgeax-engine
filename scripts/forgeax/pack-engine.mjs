@@ -4,11 +4,18 @@ import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parseAllDocuments, parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import {
+  consumerFeatureDocFilename,
+  filterFeatureTreeByAudience,
+  flattenFeatureTree,
+  loadFeatureTree,
+  renderFeatureTreeMarkdown,
+} from '../lib/feature-tree.mjs';
 import { writeApiReference } from './engine-api-index.mjs';
 import { packEngineAuthoring } from './engine-authoring-package.mjs';
 import { bundleEngineArchive } from './engine-bundle.mjs';
@@ -50,6 +57,46 @@ const args = process.argv.slice(2);
 function value(name) {
   const index = args.indexOf(name);
   return index < 0 ? undefined : args[index + 1];
+}
+
+function selectTemplates(rawValue) {
+  if (rawValue === undefined) return ENGINE_TEMPLATES;
+  const requested = rawValue
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (requested.length === 0) throw new Error('engine-templates-empty: specify one or more ids');
+  const byId = new Map(ENGINE_TEMPLATES.map((entry) => [entry.id, entry]));
+  const selected = [];
+  const seen = new Set();
+  for (const id of requested) {
+    const entry = byId.get(id);
+    if (entry === undefined)
+      throw new Error(
+        `engine-template-unknown: ${id} (available: ${ENGINE_TEMPLATES.map((item) => item.id).join(', ')})`,
+      );
+    if (!seen.has(id)) {
+      seen.add(id);
+      selected.push(entry);
+    }
+  }
+  return selected;
+}
+
+async function mapConcurrent(items, limit, worker) {
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  const results = new Array(items.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
 }
 
 function processInvocation(file, commandArgs) {
@@ -143,6 +190,8 @@ if (packageManagerMatch === null) throw new Error('engine-package-manager-invali
 const pnpmVersion = packageManagerMatch.slice(1).join('.');
 const version = value('--version') ?? `0.0.0-dev.${await git(['rev-parse', '--short=12', 'HEAD'])}`;
 const outputRoot = resolve(root, value('--output') ?? 'artifacts/engine');
+const selectedTemplates = selectTemplates(value('--templates'));
+const skipBuild = args.includes('--skip-build');
 const stagingRoot = await mkdtemp(resolve(tmpdir(), 'forgeax-engine-package-'));
 const stage = resolve(stagingRoot, 'authoring');
 const pnpmMetadataCache = resolve(stagingRoot, '.pnpm-metadata-cache');
@@ -198,29 +247,6 @@ try {
   await mkdir(resolve(stage, 'licenses'), { recursive: true });
   await mkdir(packageArchives, { recursive: true });
 
-  await run('node', ['scripts/clean-build-outputs.mjs']);
-  await run('pnpm', ['build:engine'], {
-    streamOutput: true,
-    env: {
-      ...engineBuildEnvironment(),
-      FORGEAX_SDK_BUILD: '0',
-      FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitRoot,
-    },
-  });
-  await run(process.execPath, ['packages/modeling-kernel/scripts/ensure-dist-wasm.mjs']);
-  await run(process.execPath, ['packages/render-wasm/scripts/verify-current.mjs']);
-  await run('node', [
-    'scripts/ci/run-vitest-projects.mjs',
-    'run',
-    '--project',
-    '@forgeax/engine-fbx',
-    'packages/fbx/src/__tests__/animation-fidelity.integration.test.ts',
-    '--maxWorkers=1',
-  ]);
-  await run('node', ['packages/devkit/scripts/build-canonical-kit.mjs'], {
-    env: { ...process.env, FORGEAX_SDK_BUILD: '1', FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitRoot },
-  });
-
   const publicPackages = [];
   for (const entry of await readdir(resolve(root, 'packages'), { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -245,7 +271,70 @@ try {
       root: dirname(packagePath),
     });
   }
-  await run('pnpm', ['build:tools']);
+
+  if (skipBuild) {
+    const missingDist = [];
+    for (const entry of publicPackages) {
+      const distDir = resolve(entry.root, 'dist');
+      if (!existsSync(distDir) || (await readdir(distDir)).length === 0)
+        missingDist.push(entry.name);
+    }
+    if (missingDist.length > 0) {
+      throw new Error(
+        `engine-skip-build-missing-dist: run pnpm build:engine before --skip-build (${missingDist.join(', ')})`,
+      );
+    }
+    if (!existsSync(resolve(viewRoot, 'dist/native-build.json'))) {
+      throw new Error(
+        'engine-skip-build-missing-view-dist: run pnpm build:tools before --skip-build',
+      );
+    }
+    await run(process.execPath, ['packages/modeling-kernel/scripts/ensure-dist-wasm.mjs']);
+    await run(process.execPath, ['packages/render-wasm/scripts/verify-current.mjs']);
+    await run(process.execPath, ['packages/physics-rapier3d/scripts/build-wasm.mjs', '--verify']);
+    await run('node', ['packages/devkit/scripts/build-canonical-kit.mjs'], {
+      env: {
+        ...process.env,
+        FORGEAX_SDK_BUILD: '1',
+        FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitRoot,
+      },
+    });
+  } else {
+    // Preserve verified modeling-kernel WASM in pkg/ before cleaning dist/ so clean builds
+    // do not cold-recompile unchanged Rust WASM.
+    await run(process.execPath, [
+      'packages/modeling-kernel/scripts/ensure-dist-wasm.mjs',
+      '--preserve-pkg',
+    ]);
+    await run('node', ['scripts/clean-build-outputs.mjs']);
+    await run('pnpm', ['build:engine'], {
+      streamOutput: true,
+      env: {
+        ...engineBuildEnvironment(),
+        FORGEAX_SDK_BUILD: '0',
+        FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitRoot,
+      },
+    });
+    await run(process.execPath, ['packages/modeling-kernel/scripts/ensure-dist-wasm.mjs']);
+    await run(process.execPath, ['packages/render-wasm/scripts/verify-current.mjs']);
+    await run('node', [
+      'scripts/ci/run-vitest-projects.mjs',
+      'run',
+      '--project',
+      '@forgeax/engine-fbx',
+      'packages/fbx/src/__tests__/animation-fidelity.integration.test.ts',
+      '--maxWorkers=1',
+    ]);
+    await run('node', ['packages/devkit/scripts/build-canonical-kit.mjs'], {
+      env: {
+        ...process.env,
+        FORGEAX_SDK_BUILD: '1',
+        FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitRoot,
+      },
+    });
+    await run('pnpm', ['build:tools']);
+  }
+
   publicPackages.push({
     name: '@forgeax/view',
     version,
@@ -283,9 +372,10 @@ try {
     const ordinaryPackages = publicPackages.filter(
       (entry) => entry.role === 'runtime' && !wasmPackageConfig.has(entry.name),
     );
+    const packConcurrency = Math.min(4, Math.max(1, availableParallelism()));
     await run('pnpm', [
       '--recursive',
-      '--workspace-concurrency=1',
+      `--workspace-concurrency=${packConcurrency}`,
       ...ordinaryPackages.flatMap((entry) => ['--filter', entry.name]),
       'pack',
       '--pack-destination',
@@ -317,9 +407,9 @@ try {
   await stageViewToolPackage(viewRoot, resolve(stage, 'tools/view'), version, engineGuideRoot);
   await pinViewRegistryDependencies(viewRoot, resolve(stage, 'tools/view'));
 
-  for (const path of (await filesUnder(packageArchives)).filter((entry) =>
-    entry.endsWith('.tgz'),
-  )) {
+  const rawArchives = (await filesUnder(packageArchives)).filter((entry) => entry.endsWith('.tgz'));
+  const archiveConcurrency = Math.min(8, Math.max(2, availableParallelism()));
+  const normalizedEntries = await mapConcurrent(rawArchives, archiveConcurrency, async (path) => {
     const { stdout } = await run('tar', ['-xOf', path, 'package/package.json']);
     const manifest = JSON.parse(stdout);
     const { stdout: archiveList } = await run('tar', ['-tzf', path]);
@@ -328,24 +418,21 @@ try {
       normalizePackageArchive(path, execFileAsync, { releaseVersion: version }),
     );
     const releaseName = `${manifest.name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`;
-    await rename(path, resolve(packageArchives, releaseName));
-  }
-
-  const tarballs = new Map();
-  for (const path of (await filesUnder(packageArchives)).filter((entry) =>
-    entry.endsWith('.tgz'),
-  )) {
-    const { stdout } = await run('tar', ['-xOf', path, 'package/package.json']);
-    const manifest = JSON.parse(stdout);
-    const bytes = await readFile(path);
-    tarballs.set(manifest.name, {
-      path,
-      name: manifest.name,
-      version: manifest.version,
-      integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`,
-      shasum: createHash('sha1').update(bytes).digest('hex'),
-    });
-  }
+    const releasePath = resolve(packageArchives, releaseName);
+    await rename(path, releasePath);
+    const bytes = await readFile(releasePath);
+    return [
+      manifest.name,
+      {
+        path: releasePath,
+        name: manifest.name,
+        version,
+        integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`,
+        shasum: createHash('sha1').update(bytes).digest('hex'),
+      },
+    ];
+  });
+  const tarballs = new Map(normalizedEntries.sort(([a], [b]) => a.localeCompare(b)));
 
   await engineStage('bundle complete npm Engine', () =>
     bundleEngineArchive({
@@ -431,7 +518,7 @@ try {
 
   const dependencies = { '@forgeax/engine': version };
   try {
-    for (const engineTemplate of ENGINE_TEMPLATES) {
+    for (const engineTemplate of selectedTemplates) {
       const sourceTemplate = resolve(root, engineTemplate.sourceRoot);
       const template = resolve(stage, engineTemplate.sourceRoot);
       await cp(sourceTemplate, template, {
@@ -527,36 +614,41 @@ try {
   const seedBuildCache = await mkdtemp(resolve(tmpdir(), 'forgeax-engine-build-cache-'));
   try {
     const excludedEnginePacks = new Set(['019fb7ce-3700-7000-8000-000000000000']);
-    for (const engineTemplate of ENGINE_TEMPLATES) {
-      const template = resolve(stage, engineTemplate.sourceRoot);
-      await seedTemplateBuildCache(template, () =>
-        engineStage(`seed ${engineTemplate.id} template build cache`, () =>
-          execFileAsync(
-            process.execPath,
-            [
-              resolve(template, 'node_modules/@forgeax/engine/dist/bin/forgeax.mjs'),
-              'project',
-              'build',
-              '--json',
-            ],
-            {
-              cwd: template,
-              maxBuffer: 64 * 1024 * 1024,
-              env: {
-                ...process.env,
-                CI: 'true',
-                FORGEAX_DISABLE_UPDATE_CHECK: '1',
-                FORGEAX_BUILD_CACHE_DIR: seedBuildCache,
+    const templateCacheDirs = await Promise.all(
+      selectedTemplates.map(async (engineTemplate) => {
+        const template = resolve(stage, engineTemplate.sourceRoot);
+        const templateCache = resolve(seedBuildCache, engineTemplate.id);
+        await mkdir(templateCache, { recursive: true });
+        await seedTemplateBuildCache(template, () =>
+          engineStage(`seed ${engineTemplate.id} template build cache`, () =>
+            execFileAsync(
+              process.execPath,
+              [
+                resolve(template, 'node_modules/@forgeax/engine/dist/bin/forgeax.mjs'),
+                'project',
+                'build',
+                '--json',
+              ],
+              {
+                cwd: template,
+                maxBuffer: 64 * 1024 * 1024,
+                env: {
+                  ...process.env,
+                  CI: 'true',
+                  FORGEAX_DISABLE_UPDATE_CHECK: '1',
+                  FORGEAX_BUILD_CACHE_DIR: templateCache,
+                },
               },
-            },
+            ),
           ),
-        ),
-      );
-      await rm(resolve(template, 'node_modules'), { recursive: true, force: true });
-      await rm(resolve(template, 'pnpm-lock.yaml'));
-    }
+        );
+        await rm(resolve(template, 'node_modules'), { recursive: true, force: true });
+        await rm(resolve(template, 'pnpm-lock.yaml'));
+        return templateCache;
+      }),
+    );
     await stageEngineBuildCache(
-      seedBuildCache,
+      templateCacheDirs,
       resolve(stage, ENGINE_BUILD_CACHE_SEED),
       excludedEnginePacks,
     );
@@ -586,24 +678,31 @@ try {
   const capabilityFacts = JSON.parse(
     await readFile(resolve(root, 'schemas/engine-capabilities.json'), 'utf8'),
   );
+  const featureTree = loadFeatureTree(root);
   const authoringSkill = resolve(stage, 'skills', 'forgeax-engine-authoring');
   const references = resolve(authoringSkill, 'references');
-  await mkdir(references, { recursive: true });
+  const featureDocsDir = resolve(references, 'features');
+  await mkdir(featureDocsDir, { recursive: true });
   writeApiReference(references);
+  const consumerTreeNodes = filterFeatureTreeByAudience(featureTree.features, true);
+  for (const { node } of flattenFeatureTree(consumerTreeNodes)) {
+    if (!node.doc) continue;
+    await cp(resolve(root, node.doc), resolve(featureDocsDir, consumerFeatureDocFilename(node.id)));
+  }
+  const featureTreeMarkdown = renderFeatureTreeMarkdown(featureTree, {
+    consumerOnly: true,
+    docHref: (node) => `features/${consumerFeatureDocFilename(node.id)}`,
+  });
   const consumerCapabilities = filterConsumerCapabilities(capabilityFacts.capabilities);
   await writeFile(
     resolve(references, 'feature-catalog.md'),
-    '# Engine capabilities\n\nGeneration baseline commit: `' +
-      capabilityFacts.generationBaselineCommit +
-      '`\n\n| Name | Form |\n| --- | --- |\n' +
-      consumerCapabilities.map(({ name, form }) => `| ${name} | ${form} |`).join('\n') +
-      '\n',
+    `${featureTreeMarkdown}\n## Capability checklist\n\nGeneration baseline commit: \`${capabilityFacts.generationBaselineCommit}\`\n\n| Name | Form |\n| --- | --- |\n${consumerCapabilities.map(({ name, form }) => `| ${name} | ${form} |`).join('\n')}\n`,
   );
   for (const name of ['SKILL.md', 'SKILL.zh-CN.md']) {
     const path = resolve(authoringSkill, name);
     await writeFile(path, localEngineDiscoveryLinks(await readFile(path, 'utf8'), 'references/'));
   }
-  for (const { sourceRoot } of ENGINE_TEMPLATES) {
+  for (const { sourceRoot } of selectedTemplates) {
     for (const name of ['AGENTS.md', 'AGENTS.zh-CN.md']) {
       const path = resolve(stage, sourceRoot, name);
       await writeFile(
@@ -615,14 +714,7 @@ try {
       );
     }
   }
-  for (const relativePath of [
-    'skills/forgeax-engine-cli/scripts/remote-live.mjs',
-    'skills/forgeax-engine-cli/scripts/remote-cli-common.mjs',
-    'skills/forgeax-engine-cli/scripts/remote-bridge-server.mjs',
-    'scripts/dev-live.mjs',
-  ]) {
-    await rm(resolve(stage, relativePath), { force: true });
-  }
+  await rm(resolve(stage, 'scripts/dev-live.mjs'), { force: true });
 
   await cp(resolve(root, 'LICENSE'), resolve(stage, 'licenses', 'ForgeAX-Apache-2.0.txt'));
   await writeFile(
@@ -647,7 +739,7 @@ try {
       engineCommit,
       pnpmVersion,
       pnpmSnapshots,
-      templates: ENGINE_TEMPLATES.map(({ id, sourceRoot }) => ({ id, root: sourceRoot })),
+      templates: selectedTemplates.map(({ id, sourceRoot }) => ({ id, root: sourceRoot })),
       skillIds,
     }),
   );

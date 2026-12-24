@@ -1,7 +1,7 @@
 import { projectConfiguration } from '../project-configuration.ts';
 import type {} from '@forgeax/engine/devkit/plugin-build';
 import type { Plugin } from '@forgeax/engine/plugin';
-import { createMeshJobCooker } from '@forgeax/engine/modeling';
+import { createMeshJobCooker } from '@forgeax/engine/modeling/tools';
 import { initModelingKernel } from '@forgeax/engine/modeling/tools';
 import { CONVOY_JOB } from './convoy-job.ts';
 import { definePack, definePackageId, AssetGuid } from '@forgeax/engine/pack/source';

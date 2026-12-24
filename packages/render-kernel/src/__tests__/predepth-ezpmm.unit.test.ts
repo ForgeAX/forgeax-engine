@@ -1,3 +1,17 @@
+import type {
+  KernelStandardMaterialInput,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addDeferredForwardOpaquePass,
+  addDeferredGBufferPass,
+  addForwardScreenShadowOpaquePass,
+  addOpaqueScenePass,
+  addTransparentScenePass,
+  addUnifiedDepthPrepass,
+  WGSL_FORWARD_DEPTH_PREPASS_MASKED,
+  WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   DRAW_FLAG_DYNAMIC_ONLY,
@@ -14,30 +28,16 @@ import { ok } from '../errors.js';
 import type { KernelGraphRasterPassDesc, KernelGraphTextureHandle } from '../graph/types.js';
 import type { ShaderProgramId } from '../handles.js';
 import {
-  WGSL_FORWARD_DEPTH_PREPASS_MASKED,
-  WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
-} from '../pipeline/forward-screen-shadow.js';
-import {
   WGSL_KERNEL_4BGL_PBR,
   WGSL_KERNEL_4BGL_PBR_OPAQUE,
   WGSL_KERNEL_4BGL_PBR_OPAQUE_SKINNED,
   WGSL_KERNEL_4BGL_PBR_SKINNED,
 } from '../pipeline/shaders.js';
 import {
-  addForwardScreenShadowOpaquePass,
-  addOpaqueScenePass,
-  addTransparentScenePass,
-  addUnifiedDepthPrepass,
-} from '../pipeline/standard-graph-passes.js';
-import {
   computeMaterialRenderStateBits,
   type MaterialPrograms,
   resolveMaterialShaderProgram,
 } from '../pipeline/standard-renderer-resources.js';
-import type {
-  KernelStandardMaterialInput,
-  KernelStandardPipelineFrame,
-} from '../pipeline/types.js';
 import {
   LAYOUT_FAMILY_SCENE_4BGL,
   PASS_TAG_DEPTH_PREPASS,
@@ -159,6 +159,68 @@ function makeBaseFrame(
     ...overrides,
   } as unknown as KernelStandardPipelineFrame;
 }
+
+describe('Deferred opaque material ownership', () => {
+  it('draws custom rigid and skinned surfaces exactly once across GBuffer and forward shading', () => {
+    const color = { id: 1, format: 'rgba16float' } as KernelGraphTextureHandle;
+    const depth = { id: 2, format: 'depth32float' } as KernelGraphTextureHandle;
+    const gbuffer = captureRasterPassEncode((b) =>
+      addDeferredGBufferPass(
+        b as unknown as Parameters<typeof addDeferredGBufferPass>[0],
+        color,
+        depth,
+        { normalPacked: color, specular: color, albedo: color } as Parameters<
+          typeof addDeferredGBufferPass
+        >[3],
+        false,
+        false,
+        true,
+      ),
+    );
+    const forward = captureRasterPassEncode((b) =>
+      addDeferredForwardOpaquePass(
+        b as unknown as Parameters<typeof addDeferredForwardOpaquePass>[0],
+        color,
+        depth,
+        undefined,
+        false,
+      ),
+    );
+    const shaderId = 401 as ShaderProgramId;
+    const frame = makeBaseFrame({
+      skinnedObjectCount: 2,
+      customScreenShadowQueues: [
+        { queue: 2351 },
+        { queue: 2471, skinned: true },
+        { queue: 2473, skinned: true },
+      ],
+      customShadowQueues: [
+        { queue: 2474, shaderId, skinned: true, forwardOnlyInDeferred: true },
+        { queue: 2475, shaderId },
+      ],
+      customGBufferQueues: [
+        { queue: 2472, shaderId, skinned: true },
+        { queue: 2473, shaderId, skinned: true },
+      ],
+      customDeferredGbufferQueues: [{ queue: 2472, shaderId, skinned: true }],
+    });
+    const gbufferDraws = runCapturedEncode(gbuffer, frame);
+    const forwardDraws = runCapturedEncode(forward, frame);
+    const covering = (queue: number) => (draw: RecordedDrawRenderers) =>
+      draw.queueMin <= queue && queue <= draw.queueMax;
+    for (const queue of [2351, 2471, 2473, 2474]) {
+      expect(gbufferDraws.filter(covering(queue)), String(queue)).toHaveLength(0);
+      const draws = forwardDraws.filter(covering(queue));
+      expect(draws, String(queue)).toHaveLength(1);
+      expect(draws[0]?.overrideShader).toBeUndefined();
+    }
+    for (const queue of [2460, 2472, 2475]) {
+      expect(gbufferDraws.filter(covering(queue)), String(queue)).toHaveLength(1);
+      expect(forwardDraws.filter(covering(queue)), String(queue)).toHaveLength(0);
+    }
+    expect(gbufferDraws.find(covering(2472))?.overrideShader).toBe(shaderId);
+  });
+});
 
 describe('Predepth render-state bits, DRAW_FLAG_SEEDED_DEPTH, and EZPMM shader selection (C-P0-3)', () => {
   it('encodes extended 3-bit depthCompare, blend modes, A2C, SeededEqual, FrontFaceCw, and stencilRef without bit collisions', () => {
@@ -433,6 +495,8 @@ describe('Predepth render-state bits, DRAW_FLAG_SEEDED_DEPTH, and EZPMM shader s
     const matPrograms = {
       pbr: 10 as ShaderProgramId,
       pbrOpaque: 11 as ShaderProgramId,
+      standardOnlyOpaque: 17 as ShaderProgramId,
+      skinnedStandardOnlyOpaque: 18 as ShaderProgramId,
       skinnedPbr: 12 as ShaderProgramId,
       skinnedPbrOpaque: 13 as ShaderProgramId,
       lineList: 14 as ShaderProgramId,
@@ -440,15 +504,63 @@ describe('Predepth render-state bits, DRAW_FLAG_SEEDED_DEPTH, and EZPMM shader s
       points: 16 as ShaderProgramId,
     } as unknown as MaterialPrograms;
     expect(resolveMaterialShaderProgram({ key: 'op' }, undefined, matPrograms, true)).toEqual({
-      shaderProgramId: 11,
+      shaderProgramId: 17,
       skinned: false,
     });
     expect(
       resolveMaterialShaderProgram({ key: 'sk', skinned: true }, undefined, matPrograms, true),
     ).toEqual({
-      shaderProgramId: 13,
+      shaderProgramId: 18,
       skinned: true,
     });
+    // Pass ownership does not add any material layers. Conversely, a surface
+    // might fit the GBuffer and still require a different lighting model.
+    expect(
+      resolveMaterialShaderProgram(
+        { key: 'forward-only', forwardOnlyInDeferred: true },
+        undefined,
+        matPrograms,
+        true,
+      ).shaderProgramId,
+    ).toBe(17);
+    expect(
+      resolveMaterialShaderProgram(
+        { key: 'skin', shadingModel: 'subsurface-profile' },
+        undefined,
+        matPrograms,
+        true,
+      ).shaderProgramId,
+    ).toBe(11);
+    for (const layer of [
+      { clearcoat: 0.4 },
+      { clearcoatEnabled: true, clearcoat: 0 },
+      { shadingModel: 'clear-coat' as const, clearcoat: 0 },
+      { anisotropyStrength: 0.5 },
+      { extendedMaps: { sheenColorTexture: { textureKey: 'sheen' } } },
+      { sheen: 0.2 },
+      { anisotropy: -0.5 },
+      { transmission: 0.5 },
+      { iridescence: 0.3 },
+      { clearcoatTextureKey: 'coat-map' },
+    ]) {
+      for (const skinned of [false, true]) {
+        const picked = resolveMaterialShaderProgram(
+          { key: 'layer', ...layer, skinned },
+          undefined,
+          matPrograms,
+          true,
+        );
+        expect(picked.shaderProgramId).toBe(skinned ? 13 : 11);
+      }
+    }
+    expect(
+      resolveMaterialShaderProgram(
+        { key: 'custom' },
+        { shaderId: 21 as ShaderProgramId, skinned: false },
+        matPrograms,
+        true,
+      ).shaderProgramId,
+    ).toBe(21);
     for (const ineligible of [
       { key: 'mask', alphaMode: 'mask' as const },
       { key: 'hash', alphaHash: true },

@@ -9,8 +9,8 @@ struct SsrRayHit {
 };
 
 fn ssrVignette(uv: vec2f) -> f32 {
-  let border = clamp(abs(uv * 2.0 - 1.0) * 5.0 - 4.0, vec2f(0.0), vec2f(1.0));
-  return clamp(1.0 - dot(border, border), 0.0, 1.0);
+  let border = saturate(abs(uv * 2.0 - 1.0) * 5.0 - 4.0);
+  return saturate(1.0 - dot(border, border));
 }
 
 fn ssrClipUv(clip: vec4f) -> vec2f {
@@ -67,7 +67,7 @@ fn ssrReflectionDirection(
 fn ssrCrossingFraction(previousGap: f32, currentGap: f32) -> f32 {
   let denominator = previousGap - currentGap;
   // A ray entering tolerance from behind selects the later sample.
-  return clamp(select(1.0, previousGap / denominator, abs(denominator) > 1e-8), 0.0, 1.0);
+  return saturate(select(1.0, previousGap / denominator, abs(denominator) > 1e-8));
 }
 
 // Binary-search halvings of the bracketing march step. Each halves the hit
@@ -111,10 +111,10 @@ fn ssrMarch(
   let span = to.xyz / to.w - start;
   let edge = (sign(span.xy) - start.xy) /
     select(vec2f(1.0), span.xy, abs(span.xy) > vec2f(1e-7));
-  let clip = clamp(min(
+  let clip = saturate(min(
     select(1.0, edge.x, abs(span.x) > 1e-7),
     select(1.0, edge.y, abs(span.y) > 1e-7),
-  ), 0.0, 1.0);
+  ));
   march.step = span * clip / f32(stepCount);
   if (length(march.step.xy * vec2f(size)) < 0.0625) { return march; }
   let toleranceDistance = min(distance, travel * endFactor);

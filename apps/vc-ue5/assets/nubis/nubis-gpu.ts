@@ -47,7 +47,7 @@ fn profile(shape: vec4f, height: f32, weak: f32, peak: f32) -> f32 {
   return 0.37*shoulder + (peak-0.37)*core;
 }
 fn field(p: vec3f) -> vec4f {
-  let coverage = clamp(p.y/${f(PROFILE_LAYOUT_MAX)}, 0.0, 1.0);
+  let coverage = saturate(p.y/${f(PROFILE_LAYOUT_MAX)});
   let activation = smoothstep(0.0, 0.14, coverage) * (1.0-smoothstep(${f(PROFILE_LAYOUT_MAX)}, ${f(1 - 1 / SIZE['height-profile'])}, p.y));
   let weak = pow(1.0-coverage, 1.5);
   let peak = mix(${look.profileGain.join(', ')}, sqrt(coverage));
@@ -79,7 +79,7 @@ fn aperture(p: vec2f) -> f32 {
   let end = ${v(end)};
   let span = end-start;
   let d = centered(p-(start+end)*0.5) + span*0.5;
-  let t = clamp(dot(d, span)/dot(span, span), 0.0, 1.0);
+  let t = saturate(dot(d, span)/dot(span, span));
   let distanceKm = length(d-t*span)*${f(NUBIS_LAYOUT_METERS / 1000)};
   ${boss ? `let lateral = d.x*span.y - d.y*span.x;
     let rim = ${fineU('vec3f(p,0.43)')} + 0.35*${rifts('vec3f(p,0.25)')};

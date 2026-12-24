@@ -24,7 +24,12 @@ const effect = {
         bounds: { kind: 'sphere', center: [0, 1, 0], radius: 4 },
         renderers: [
           { kind: 'billboard', material: 'material-guid', sorting: 'view-depth' },
-          { kind: 'beam', material: 'beam-material-guid', endpointField: 'velocity', capacity: 32 },
+          {
+            kind: 'ribbon',
+            material: 'ribbon-material-guid',
+            stripKey: 'alive-index',
+            capacity: 32,
+          },
         ],
         channels: [{ id: 'impact', payload: 'impact', capacity: 8, overflow: 'drop-newest' }],
         events: [
@@ -133,7 +138,7 @@ describe('VFX authoring descriptor', () => {
       expect.arrayContaining([
         expect.objectContaining({ kind: 'module', identity: 'sparks.vfx.wgsl' }),
         expect.objectContaining({ kind: 'asset', identity: 'material-guid' }),
-        expect.objectContaining({ kind: 'asset', identity: 'beam-material-guid' }),
+        expect.objectContaining({ kind: 'asset', identity: 'ribbon-material-guid' }),
         expect.objectContaining({ kind: 'module', identity: 'game::noise' }),
       ]),
     );

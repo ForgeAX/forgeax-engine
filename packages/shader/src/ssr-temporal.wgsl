@@ -57,7 +57,7 @@ fn isFinite(value : f32) -> bool {
 }
 
 fn finiteUnit(value : f32) -> f32 {
-  return select(0.0, clamp(value, 0.0, 1.0), isFinite(value));
+  return select(0.0, saturate(value), isFinite(value));
 }
 
 fn finitePositive(value : f32) -> f32 {
@@ -222,7 +222,7 @@ fn evaluateSsrReflectionMip(id : vec3<u32>, size : vec2<u32>) -> vec4<f32> {
   for (var y = first.y; y < end.y; y++) {
     for (var x = first.x; x < end.x; x++) {
       let sample = textureLoad(currentTrace, vec2<i32>(x, y), 0);
-      let coverage = clamp(sample.a, 0.0, 1.0);
+      let coverage = saturate(sample.a);
       // The presentation level stores premultiplied radiance. Keep that
       // representation through every pyramid level so a filtered miss does
       // not pull black/invalid color into a valid hit.
@@ -332,6 +332,8 @@ fn resolveSsrAt(uv : vec2<f32>, fullSize : vec2<u32>) -> SsrTemporalSample {
     previousDepth = viewDistance(priorClip.z / max(abs(priorClip.w), 1e-8));
   }
   let history = sampleSsrHistory(historyUv, fullSize, previousDepth, normal);
+  let preExpCorr = select(1.0, view.temporalProjection.w, view.temporalProjection.w > 0.0);
+  let historyColor = vec4<f32>(min(history.color.rgb * preExpCorr, vec3<f32>(65504.0)), history.color.a);
   let size = textureDimensions(currentTrace, 0);
   let pixel = clamp(vec2<i32>(floor(currentUv * vec2<f32>(size))), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
   // No current hit means the existing resolver deliberately accepts straight
@@ -345,7 +347,7 @@ fn resolveSsrAt(uv : vec2<f32>, fullSize : vec2<u32>) -> SsrTemporalSample {
     current.color.a <= 0.0 && !history.missing));
   let resolved = resolveSsrTemporal(
     current.color,
-    history.color,
+    historyColor,
     history.color.a,
     history.missing,
     bounds.lower,
@@ -446,7 +448,9 @@ fn waterHistoryBilinear(uv: vec2<f32>) -> vec4<f32> {
     textureLoad(previousHistory, clamp(first + vec2<i32>(1, 0), vec2<i32>(0), last), 0), fraction.x);
   let bottom = mix(textureLoad(previousHistory, clamp(first + vec2<i32>(0, 1), vec2<i32>(0), last), 0),
     textureLoad(previousHistory, clamp(first + vec2<i32>(1, 1), vec2<i32>(0), last), 0), fraction.x);
-  return mix(top, bottom, fraction.y);
+  let preExpCorr = select(1.0, view.temporalProjection.w, view.temporalProjection.w > 0.0);
+  let blended = mix(top, bottom, fraction.y);
+  return vec4<f32>(min(blended.rgb * preExpCorr, vec3<f32>(65504.0)), blended.a);
 }
 
 // Water's SSR TAA uses the five-sample plus filter and clamps all RGBA lanes.
@@ -496,7 +500,7 @@ fn resolveWaterSsr(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     let currentWeight = (1.0 - params.maxHistoryWeight) / (max(filtered.x, 0.0) + 4.0);
     resolved = (history * historyWeight + filtered * currentWeight) / max(historyWeight + currentWeight, 1e-8);
   }
-  resolved.a = select(clamp(resolved.a, 0.0, 1.0), 1.0, resolved.a > 0.995);
+  resolved.a = select(saturate(resolved.a), 1.0, resolved.a > 0.995);
   return waterLinearColor(resolved);
 }
 

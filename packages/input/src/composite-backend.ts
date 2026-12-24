@@ -23,12 +23,7 @@
 //   movementX/Y, wheelDelta            -> SUM; injected side reset to 0 here
 //   focused    gates up-edge suppress -> inner.focused || injectionActive
 //   pointerLocked                      -> inner (AI must not fabricate a lock)
-//   virtualAxes / virtualButtons       -> inner plus on-screen controls (see below)
 //   optional (pointers/gamepads/...)   -> pass through from inner untouched
-//
-// ON-SCREEN CONTROLS. `virtualControls` is human input written by presentation
-// UI, so the synthetic lease does not gate it. Held sticks and buttons survive
-// across frames; drag deltas and taps are delivered by exactly one sample.
 //
 // YIELD-TO-HUMAN (default on). A human-held key on `inner` suppresses only the
 // injected state for that SAME key in that frame. Other AI keys continue, so a
@@ -36,12 +31,7 @@
 // structural realization of "human wins" without a global takeover policy.
 
 import { ButtonLatch, KeyLatch } from './digital-input';
-import type {
-  InputBackend,
-  InputBackendSample,
-  VirtualAxisSample,
-  VirtualControls,
-} from './input-snapshot';
+import type { InputBackend, InputBackendSample } from './input-snapshot';
 
 function mergeKeyState(
   base: ReadonlySet<string> | undefined,
@@ -89,7 +79,6 @@ export interface CompositeBackendOptions {
  * human backend.
  */
 export interface CompositeInputBackend extends InputBackend {
-  readonly virtualControls: VirtualControls;
   /** Hold `key` down (mirrors a keydown). Idempotent. */
   press(key: string): void;
   /** Release `key` (mirrors a keyup); emits a one-frame up-edge on next sample. */
@@ -206,77 +195,6 @@ export function makeCompositeBackend(
   let mvy = 0;
   let wheel = 0;
 
-  // On-screen controls: held state plus one-sample deltas and taps.
-  const heldAxes = new Map<string, { x: number; y: number }>();
-  const axisDeltas = new Map<string, { x: number; y: number }>();
-  const heldVirtualButtons = new Set<string>();
-  const tappedVirtualButtons = new Set<string>();
-  const resetVirtualControls = (): void => {
-    heldAxes.clear();
-    axisDeltas.clear();
-    heldVirtualButtons.clear();
-    tappedVirtualButtons.clear();
-  };
-  const unit = (value: number) => Math.max(-1, Math.min(1, value));
-  const usable = (name: string, x: number, y: number) =>
-    inputAllowed && name.length > 0 && Number.isFinite(x) && Number.isFinite(y);
-  const virtualControls: VirtualControls = {
-    setAxis(name, x, y) {
-      if (!usable(name, x, y)) return;
-      if (x === 0 && y === 0) heldAxes.delete(name);
-      else heldAxes.set(name, { x: unit(x), y: unit(y) });
-    },
-    addAxis(name, dx, dy) {
-      if (!usable(name, dx, dy)) return;
-      const delta = axisDeltas.get(name);
-      if (delta === undefined) axisDeltas.set(name, { x: dx, y: dy });
-      else {
-        delta.x += dx;
-        delta.y += dy;
-      }
-    },
-    setButton(name, held) {
-      if (!usable(name, 0, 0)) return;
-      if (held) {
-        heldVirtualButtons.add(name);
-        tappedVirtualButtons.add(name);
-      } else heldVirtualButtons.delete(name);
-    },
-    reset: resetVirtualControls,
-  };
-  /** Merge and drain; returns nothing while no on-screen control is active. */
-  function sampleVirtualControls(
-    base: InputBackendSample,
-  ): Pick<InputBackendSample, 'virtualAxes' | 'virtualButtons'> | undefined {
-    const axesActive = heldAxes.size > 0 || axisDeltas.size > 0;
-    const buttonsActive = heldVirtualButtons.size > 0 || tappedVirtualButtons.size > 0;
-    if (!axesActive && !buttonsActive) return undefined;
-    const merged: { virtualAxes?: VirtualAxisSample[]; virtualButtons?: Set<string> } = {};
-    if (axesActive) {
-      const axes = new Map<string, { x: number; y: number }>();
-      const add = (name: string, x: number, y: number) => {
-        const sum = axes.get(name);
-        if (sum === undefined) axes.set(name, { x, y });
-        else {
-          sum.x += x;
-          sum.y += y;
-        }
-      };
-      for (const axis of base.virtualAxes ?? []) add(axis.name, axis.x, axis.y);
-      for (const [name, axis] of heldAxes) add(name, axis.x, axis.y);
-      for (const [name, delta] of axisDeltas) add(name, delta.x, delta.y);
-      merged.virtualAxes = Array.from(axes, ([name, axis]) => ({ name, x: axis.x, y: axis.y }));
-      axisDeltas.clear();
-    }
-    if (buttonsActive) {
-      merged.virtualButtons = new Set(base.virtualButtons);
-      for (const name of heldVirtualButtons) merged.virtualButtons.add(name);
-      for (const name of tappedVirtualButtons) merged.virtualButtons.add(name);
-      tappedVirtualButtons.clear();
-    }
-    return merged;
-  }
-
   function drainInjectedFrame(): void {
     keys.clearFrame();
     codes.clearFrame();
@@ -354,7 +272,6 @@ export function makeCompositeBackend(
       wheelDelta: base.wheelDelta + wheel,
       focused: base.focused || injectionActive(),
       pointerLocked: base.pointerLocked,
-      ...sampleVirtualControls(base),
     };
     drainInjectedFrame();
     return out;
@@ -368,7 +285,6 @@ export function makeCompositeBackend(
       inputAllowed = allowed;
       inner.setInputAllowed?.(allowed);
       clearInjected();
-      resetVirtualControls();
     },
   };
   const clearInjected = (): void => {
@@ -439,7 +355,6 @@ export function makeCompositeBackend(
     ...(inner.feedback ? { feedback: inner.feedback } : {}),
     ...(inner.dispatchFeedback ? { dispatchFeedback: inner.dispatchFeedback.bind(inner) } : {}),
     sample,
-    virtualControls,
     ...lockGate,
     ...inputGate,
     // Teardown belongs to the human backend -- revoke the synthetic lease
@@ -447,12 +362,10 @@ export function makeCompositeBackend(
     // exposed so an owner can revoke input without detaching the browser.
     clear: () => {
       clearInjected();
-      resetVirtualControls();
       inner.clear?.();
     },
     detach: () => {
       clearInjected();
-      resetVirtualControls();
       inner.detach();
     },
 

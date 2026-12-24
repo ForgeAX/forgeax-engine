@@ -83,12 +83,10 @@ const ALL_KINDS = [
   'sampler',
   'font',
   'render-pipeline',
-  'tileset',
   'video',
   'skeleton',
   'skin',
   'animation-clip',
-  'animation-graph',
   'audio',
   'particle-effect',
 ] as const;
@@ -126,7 +124,6 @@ import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { ok } from '@forgeax/engine-types';
 import type {
   AnimationClip,
-  AnimationGraph,
   AudioClipAsset,
   EquirectAsset,
   FontAsset,
@@ -139,7 +136,6 @@ import type {
   SkeletonAsset,
   SkinAsset,
   TextureAsset,
-  TilesetAsset,
   VideoAsset,
 } from '@forgeax/engine-types';
 
@@ -160,12 +156,10 @@ const ids = {
   sampler: assetGuid('sampler'),
   font: assetGuid('font'),
   'render-pipeline': assetGuid('render-pipeline'),
-  tileset: assetGuid('tileset'),
   video: assetGuid('video'),
   skeleton: assetGuid('skeleton'),
   skin: assetGuid('skin'),
   'animation-clip': assetGuid('animation-clip'),
-  'animation-graph': assetGuid('animation-graph'),
   audio: assetGuid('audio'),
   'particle-effect': assetGuid('particle-effect'),
 };
@@ -212,17 +206,10 @@ const build = async () => {
       common: { lineHeight: 1, base: 1, distanceRange: 4, pxRange: 4, atlasWidth: 1, atlasHeight: 1 },
     },
     'render-pipeline': { kind: 'render-pipeline', pipelineId: 'forgeax::standard' },
-    tileset: {
-      kind: 'tileset', atlases: [AssetGuid.format(ids.texture)], tileWidth: 1, tileHeight: 1,
-      columns: 1, rows: 1, regions: [{ x: 0, y: 0, width: 1, height: 1 }], tiles: [{ regionIndex: 0 }],
-    },
     video: { kind: 'video', url: 'https://example.test/video.webm' },
     skeleton: { kind: 'skeleton', inverseBindMatrices: new Float32Array(16), jointCount: 1 },
     skin: { kind: 'skin', skeletonGuid: AssetGuid.format(ids.skeleton), jointPaths: ['root'] },
     'animation-clip': { kind: 'animation-clip', duration: 1, channels: [] },
-    'animation-graph': {
-      kind: 'animation-graph', nodes: [{ type: 'clip', clip: AssetGuid.format(ids['animation-clip']), weight: 1 }], root: 0,
-    },
     audio: { kind: 'audio', sourceKey: 'external/audio', mediaType: 'audio/wav', bytes: new Uint8Array([82, 73, 70, 70]) },
     'particle-effect': {
       kind: 'particle-effect', schemaVersion: 3, programFingerprint: ${JSON.stringify(particleProgram.fingerprint)},
@@ -509,17 +496,6 @@ describe.sequential('ScriptablePack Vite publication', () => {
             'forgeax_vfx_spawn_main',
           );
         }
-        const graph = await loadPayload(ALL_KIND_GUIDS['animation-graph'], 'animation-graph');
-        expect(graph.nodes[0]).toMatchObject({
-          type: 'clip',
-          clip: (await registry.load(ALL_KIND_GUIDS['animation-clip'], 'animation-clip')).unwrap(),
-        });
-
-        const tileset = await loadPayload(ALL_KIND_GUIDS.tileset, 'tileset');
-        const atlas = tileset.atlases[0];
-        if (typeof atlas !== 'number') throw new Error('missing admitted Tileset atlas');
-        expect(registry.read(atlas)).toMatchObject({ ok: true, value: { kind: 'texture' } });
-
         const audio = await loadPayload(ALL_KIND_GUIDS.audio, 'audio');
         const audioEngine = new WebAudioEngine();
         const decode = vi.spyOn(audioEngine, 'decode').mockResolvedValue({} as AudioBuffer);
@@ -589,8 +565,6 @@ describe.sequential('ScriptablePack Vite publication', () => {
     async () => {
       const root = await mkdtemp(join(tmpdir(), 'forgeax-scriptable-vite-'));
       onTestFinished(() => rm(root, { recursive: true, force: true }));
-      const path = `assets/${GENERATED_PACKAGE_ID_TEXT}.runtime-pack.json`;
-      const receiptPath = `assets/${GENERATED_GUID}.receipt.json`;
       await writeFile(
         join(root, 'generated.pack.ts'),
         `export default {
@@ -605,14 +579,20 @@ describe.sequential('ScriptablePack Vite publication', () => {
       if (!row?.publication) throw new Error('missing emitted scene publication');
       expect(row).toMatchObject({
         guid: GENERATED_GUID,
-        packageUrl: `/${path}`,
-        cookReceiptUrl: `/${receiptPath}`,
+        packageUrl: expect.stringMatching(
+          new RegExp(`^/assets/${GENERATED_PACKAGE_ID_TEXT}\\.[0-9a-f]{16}\\.runtime-pack\\.json$`),
+        ),
+        cookReceiptUrl: expect.stringMatching(
+          new RegExp(`^/assets/${GENERATED_GUID}\\.[0-9a-f]{16}\\.receipt\\.json$`),
+        ),
         revision: {
           digest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
           rootId: row.sourcePath,
         },
         lifecycle: 'current',
       });
+      const path = row.packageUrl.replace(/^\//, '');
+      const receiptPath = (row.cookReceiptUrl ?? '').replace(/^\//, '');
       expect(assetPublicationReceiptMatches(row.publication)).toBe(true);
       expect(row.publication.outputs).toMatchObject([
         { guid: GENERATED_GUID, sourceKey: 'scene', kind: 'scene', refs: [] },

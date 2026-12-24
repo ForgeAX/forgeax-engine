@@ -6,7 +6,7 @@ import { ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugErrorFor } from './errors';
 import { textureReadbackLayout } from './internal/texture-copy-layout';
 import { unwrapGpuBuffer, unwrapGpuDevice } from './internal/unwrap-gpu-handle';
-import type { TextureLayout } from './texel-layout';
+import { type TextureLayout, textureBlockLayout } from './texel-layout';
 
 // GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ = 8 | 1 = 9.
 const COPY_DST_MAP_READ = 9;
@@ -69,6 +69,7 @@ export async function readbackSingleTextureSlice(
   return ok(new Uint8Array(bytes));
 }
 
+/** Read one tightly packed slice. Explicit copy layout fields override the format defaults. */
 export async function readbackTexturePixels(
   device: GPUDevice,
   texture: GPUTexture,
@@ -84,10 +85,15 @@ export async function readbackTexturePixels(
     aspect?: GPUTextureAspect;
   },
 ): Promise<Uint8Array> {
+  const block = textureBlockLayout(texture.format);
+  const bytesPerBlock = opts?.bytesPerBlock ?? opts?.bytesPerTexel ?? block?.bytesPerBlock;
+  if (bytesPerBlock === undefined) {
+    throw new Error(`Texture readback requires an explicit layout for ${texture.format}`);
+  }
   const result = await readbackSingleTextureSlice(device, 'texture', texture, texWidth, texHeight, {
-    bytesPerBlock: opts?.bytesPerBlock ?? opts?.bytesPerTexel ?? 4,
-    blockWidth: opts?.blockWidth,
-    blockHeight: opts?.blockHeight,
+    bytesPerBlock,
+    blockWidth: opts?.blockWidth ?? block?.blockWidth,
+    blockHeight: opts?.blockHeight ?? block?.blockHeight,
     mipLevel: opts?.mipLevel,
     baseArrayLayer: opts?.baseArrayLayer,
     aspect: opts?.aspect,

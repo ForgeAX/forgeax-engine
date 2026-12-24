@@ -763,7 +763,7 @@ it('reuses prebuilt products across project roots and writes misses only to each
   const packageId = definePackageId('01900000-0000-7000-8000-0000000000f2');
   let cooks = 0;
   const run = async (project: string, cache: string, text: string, seedRoot?: string) => {
-    const sourcePath = join(project, 'node_modules/@forgeax/engine-content/assets/scene.pack.ts');
+    const sourcePath = join(project, 'node_modules/@forgeax/engine/content/assets/scene.pack.ts');
     await mkdir(join(sourcePath, '..'), { recursive: true });
     await writeFile(sourcePath, text);
     return produceScriptablePackProducts({

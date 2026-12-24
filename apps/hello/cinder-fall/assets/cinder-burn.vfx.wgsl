@@ -64,7 +64,7 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>, custom:
 fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>, custom: ptr<function, VfxCustom>) {
   (*particle).color.w = max(0.0, (*particle).color.w - ctx.delta * select(0.045, 0.16, (*particle).id % 4u == 0u));
   vfx_integrate(ctx, particle);
-  let normalizedAge = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let normalizedAge = saturate((*particle).age / (*particle).lifetime);
   let swell = sin(normalizedAge * 3.1415926);
   let ember = (*particle).id % 4u == 0u;
   (*particle).sprite_size = select(

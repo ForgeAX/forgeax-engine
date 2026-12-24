@@ -20,7 +20,7 @@ const N = 200;
 /** Heightfield z = A cos(K x) as N x 4 planar quads over [-0.5, 0.5]^2, with its facet normals. */
 function ripple() {
   const m = model();
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot().clone();
   const xs = Array.from({ length: N + 1 }, (_, i) => -0.5 + i / N);
   const h = xs.map((x) => A * Math.cos(K * x));
   const rows = 4;
@@ -40,6 +40,7 @@ function ripple() {
       if (!face.ok) throw face.error;
     }
   }
+  m.importMesh(mesh).unwrap();
   const normalAt = (x: number): V3 => {
     const i = Math.min(N - 1, Math.max(0, Math.floor((x + 0.5) * N)));
     return norm([-((h[i + 1] as number) - (h[i] as number)) * N, 0, 1]);
@@ -51,7 +52,20 @@ function mirroredBase() {
   const base = model();
   base.plane({ width: 0.5, height: 1, widthSegments: SEGS, heightSegments: SEGS * 2 });
   const xs = base.editMesh.vertices().map((v) => base.editMesh.position(v)[0] as number);
-  base.translate(sel.all(), [-0.25 - (Math.min(...xs) + Math.max(...xs)) / 2, 0, 0]);
+  base.transform(sel.all(), [
+    1,
+    0,
+    0,
+    -0.25 - (Math.min(...xs) + Math.max(...xs)) / 2,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+  ]);
   expect(base.uv.auto({ resolution: RES, padding: 4 }).status).toBe('ok');
   expect(base.mirror({ axis: 'x', weldDistance: 1e-6 }).status).toBe('ok');
   return base;

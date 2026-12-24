@@ -156,8 +156,12 @@ export function createFixtureWorkspaceProvider(): EngineWorkspaceProvider {
           inspect({ entityId }: EntityInput) {
             const inspection = INSPECTIONS[entityId as keyof typeof INSPECTIONS];
             if (!inspection) throw new EngineWorkspaceError('engine-workspace-entity-not-found', 'A fixture scene entity');
+            const entity = entityNumber[entityId as keyof typeof entityNumber];
             return {
-              ...inspection, entity: entityNumber[entityId as keyof typeof entityNumber] as EntityHandle,
+              ...inspection,
+              entity: entity as EntityHandle,
+              entityIndex: entity,
+              entityGeneration: 0,
               targetId: target.targetId, worldId: target.worldId, sampledAt: Date.now(),
               components: inspection.components.map(component => ({
                 ...component, schema: {}, meta: {}, writable: false,

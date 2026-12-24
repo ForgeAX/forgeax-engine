@@ -10,9 +10,7 @@ import {
   AnimationTargetId,
   animationPlugin,
   bindAnimationTargets,
-  bindObjectProperty,
   createBlendSpace1D,
-  defineAnimationGraph,
   defineAnimationMask,
   deriveAnimationTargetId,
   subscribeAnimationDiagnostics,
@@ -152,35 +150,6 @@ describe('reusable target masks on the ordinary AnimationPlayer path', () => {
     }
   });
 
-  it('uses node masks in graph mode and preserves mask identity across repeated updates', async () => {
-    const { world, context, player, lower, target, mask } = await fixture();
-    try {
-      const graph = defineAnimationGraph((b) =>
-        b.blend(
-          Array.from(world.get(player, AnimationPlayer).unwrap().clips, (clip) => b.clip(clip)),
-        ),
-      ).unwrap();
-      world
-        .set(player, AnimationPlayer, {
-          graph: runtimeAssetRegistry(world.assets).create(graph).unwrap(),
-          nodeWeights: [0.25, 0.75, 1],
-          nodeSpeeds: [1, 1, 0],
-          nodeMasks: [toShared<'AnimationMask'>(0), mask],
-        })
-        .unwrap();
-      for (let i = 0; i < 60; i++) world.update(1 / 60).unwrap();
-      expect(world.get(lower, Transform).unwrap().pos[0]).toBe(0);
-      expect(world.get(target, Transform).unwrap().pos[0]).toBeCloseTo(7.5);
-      expect([...world.get(player, AnimationPlayer).unwrap().masks]).toEqual([0, mask]);
-      world.set(player, AnimationPlayer, { nodeMasks: [] }).unwrap();
-      world.update(0).unwrap();
-      expect(world.get(player, AnimationPlayer).unwrap().masks).toHaveLength(0);
-      expect(world.get(lower, Transform).unwrap().pos[0]).toBeCloseTo(7.5);
-    } finally {
-      await context.fiber.dispose();
-    }
-  });
-
   it('rejects malformed masks and column lengths before changing clocks or pose', async () => {
     for (const weights of [
       [{ targetId: upperId, weight: Number.NaN }],
@@ -270,12 +239,10 @@ describe('reusable target masks on the ordinary AnimationPlayer path', () => {
       await context.fiber.dispose();
     }
   });
-  it('applies the same mask influence to morph and native object property channels', async () => {
+  it('applies mask influence to morph weight channels', async () => {
     const { world, context, player, target } = await fixture();
     try {
       world.addComponent(target, { component: MorphWeights, data: { weights: [0, 0] } }).unwrap();
-      const object = { amount: 0 };
-      bindObjectProperty(world, player, upperId, 'amount', { object, path: ['amount'] }).unwrap();
       const curves = (value: number): AnimationClip => ({
         kind: 'animation-clip',
         duration: 2,
@@ -286,16 +253,6 @@ describe('reusable target masks on the ordinary AnimationPlayer path', () => {
             sampler: {
               input: new Float32Array([0]),
               output: new Float32Array([value, value * 2]),
-              interpolation: 'STEP',
-            },
-          },
-          {
-            targetId: upperId,
-            property: 'property',
-            binding: 'amount',
-            sampler: {
-              input: new Float32Array([0]),
-              output: new Float32Array([value]),
               interpolation: 'STEP',
             },
           },
@@ -316,42 +273,15 @@ describe('reusable target masks on the ordinary AnimationPlayer path', () => {
         .unwrap();
       world.update(0).unwrap();
       expect([...world.get(target, MorphWeights).unwrap().weights]).toEqual([6, 12]);
-      expect(object.amount).toBeCloseTo(6);
       const empty = world.allocSharedRef('AnimationMask', defineAnimationMask([]).unwrap());
       world.set(player, AnimationPlayer, { masks: [empty, empty] }).unwrap();
       world.update(0.1).unwrap();
       world.update(0.1).unwrap();
-      expect(object.amount).toBeCloseTo(6);
       expect([...world.get(target, MorphWeights).unwrap().weights]).toEqual([6, 12]);
       expect([...world.get(player, AnimationPlayer).unwrap().times]).toEqual([
         expect.closeTo(0.2),
         expect.closeTo(0.2),
       ]);
-    } finally {
-      await context.fiber.dispose();
-    }
-  });
-
-  it('rejects a mask attached to a composition node before graph clocks or derived slots change', async () => {
-    const { world, context, player, target, mask } = await fixture();
-    try {
-      const graph = defineAnimationGraph((b) =>
-        b.blend(
-          Array.from(world.get(player, AnimationPlayer).unwrap().clips, (clip) => b.clip(clip)),
-        ),
-      ).unwrap();
-      world
-        .set(player, AnimationPlayer, {
-          graph: runtimeAssetRegistry(world.assets).create(graph).unwrap(),
-          nodeTimes: [0, 0, 0],
-          nodeSpeeds: [1, 1, 0],
-          nodeMasks: [toShared<'AnimationMask'>(0), toShared<'AnimationMask'>(0), mask],
-        })
-        .unwrap();
-      expect(world.update(0.2).ok).toBe(false);
-      expect([...world.get(player, AnimationPlayer).unwrap().nodeTimes]).toEqual([0, 0, 0]);
-      expect([...world.get(player, AnimationPlayer).unwrap().times]).toEqual([0, 0]);
-      expect(world.get(target, Transform).unwrap().pos[0]).toBe(0);
     } finally {
       await context.fiber.dispose();
     }

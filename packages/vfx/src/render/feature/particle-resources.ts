@@ -6,7 +6,11 @@ import type {
   RenderFeatureMaterialShaderBindingContract,
   RenderFeaturePlanContext,
 } from '@forgeax/engine-render';
-import { meshAttributeChannels } from '@forgeax/engine-render/internal';
+import {
+  meshAttributeChannels,
+  PARTICLE_MESH_DEFAULTS,
+  PARTICLE_MESH_GEOMETRY,
+} from '@forgeax/engine-render/internal';
 import {
   err,
   type MaterialAsset,
@@ -16,10 +20,6 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
-import {
-  PARTICLE_MESH_DEFAULTS,
-  PARTICLE_MESH_GEOMETRY,
-} from '../../../../render/src/features/particle-mesh-layout';
 import {
   isParticleTopologyRenderer,
   type ParticleRendererSourceV3,
@@ -35,7 +35,6 @@ export const PARTICLE_SHADER_IDENTIFIERS = Object.freeze({
   mesh: 'forgeax::vfx-render.particles.mesh',
   ribbon: 'forgeax::vfx-render.particles.ribbon',
   trail: 'forgeax::vfx-render.particles.trail',
-  beam: 'forgeax::vfx-render.particles.beam',
 });
 
 /** Built-in shader variants with one explicit vec4 material-input lane block. */
@@ -44,7 +43,6 @@ export const PARTICLE_INPUT_SHADER_IDENTIFIERS = Object.freeze({
   mesh: 'forgeax::vfx-render.particles.mesh-inputs',
   ribbon: 'forgeax::vfx-render.particles.ribbon-inputs',
   trail: 'forgeax::vfx-render.particles.trail-inputs',
-  beam: 'forgeax::vfx-render.particles.beam-inputs',
 });
 export const PARTICLE_WATER_SPHERE_SHADER_IDENTIFIER =
   'forgeax::vfx-render.particles.billboard-water-sphere';
@@ -63,7 +61,6 @@ export interface TopologyResourcePlan {
   readonly resourceKey: string;
   readonly historyLength?: number;
   readonly stripKey?: 'alive-index';
-  readonly endpointField?: 'velocity';
 }
 
 export interface TopologyResourceError {
@@ -88,13 +85,13 @@ export function createTopologyResourcePlan(
     return topologyError(
       'renderer',
       'a topology renderer object',
-      'declare a ribbon, trail, or beam renderer',
+      'declare a ribbon or trail renderer',
     );
   const value = renderer as ParticleRendererSourceV3;
   if (!isParticleTopologyRenderer(value))
     return topologyError(
       'renderer.kind',
-      'ribbon, trail, or beam',
+      'ribbon or trail',
       'do not alias topology output to billboard or mesh',
     );
   if (
@@ -127,12 +124,6 @@ export function createTopologyResourcePlan(
       'historyLength in the range 1..256',
       'bound trail history storage',
     );
-  if (value.kind === 'beam' && value.endpointField !== 'velocity')
-    return topologyError(
-      'renderer.endpointField',
-      "endpointField 'velocity'",
-      'use the managed velocity endpoint until a custom WGSL topology stage owns endpoints',
-    );
   const vertexStride = 12 * 4;
   const segments =
     value.kind === 'trail' ? capacity * Math.max(1, value.historyLength - 1) : capacity;
@@ -145,7 +136,6 @@ export function createTopologyResourcePlan(
     resourceKey: `vfx-topology-${value.kind}`,
     ...(value.kind === 'ribbon' ? { stripKey: 'alive-index' as const } : {}),
     ...(value.kind === 'trail' ? { historyLength: value.historyLength } : {}),
-    ...(value.kind === 'beam' ? { endpointField: 'velocity' as const } : {}),
   });
 }
 

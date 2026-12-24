@@ -1,4 +1,5 @@
-import { type DesignedContact, type FaceSelector, type MeshJob, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type DesignedContact, type FaceSelector, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import type { MeshJob } from '@forgeax/engine-modeling/tools';
 import { attachmentContacts, buildAttached, flukeContacts } from './attachments.ts';
 import { facetRegions } from './facet-metrics.ts';
 import { rebuildHead } from './head.ts';
@@ -143,7 +144,8 @@ const facetArea = (e: number) => (Math.sqrt(3) / 4) * e * e;
 
 /** Triangles of the faces of a selector (n-gons count as n - 2). */
 export function triangles(m: Model, faces: FaceSelector): number {
-  return faces.evaluate(m.editMesh).reduce((n, f) => n + m.editMesh.faceVertices(f).length - 2, 0);
+  const mesh = m.readSnapshot();
+  return faces.evaluate(mesh).reduce((n, f) => n + mesh.faceVertices(f).length - 2, 0);
 }
 
 /** The spikes (facet-plan.json `tipTags`): the last `SPIKE` of each back-hair tip (the lobes and the bangs tag theirs as they are built). */
@@ -155,7 +157,7 @@ function tagSpikes(m: Model): void {
     const b = m.bounds(sel.createdBy(label));
     if (!b.ok) continue;
     // Whole faces inside the tip's last SPIKE, so no spike reaches past it.
-    m.tag(sel.createdBy(label).and(sel.inBox([-1, -1, -1], [1, b.value.min[1] + SPIKE, 1])), 'hair-spike');
+    m.attributes(sel.createdBy(label).and(sel.inBox([-1, -1, -1], [1, b.value.min[1] + SPIKE, 1])), { tag: 'hair-spike' });
   }
 }
 
@@ -183,9 +185,10 @@ export function facetGroup(m: Model, g: FacetGroup): void {
  * moved onto the other and the coincident pair welded.
  */
 function collapseNeedles(m: Model, faces: FaceSelector, minAngle: number): void {
+  const skipped = new Set<string>();
   for (let pass = 0; pass < 60; pass++) {
-    const mesh = m.editMesh;
-    let worst: { a: Tuple3; b: Tuple3; angle: number } | undefined;
+    const mesh = m.readSnapshot();
+    let worst: { key: string; a: Tuple3; b: Tuple3; angle: number } | undefined;
     for (const f of faces.evaluate(mesh)) {
       const vs = mesh.faceVertices(f);
       if (vs.length !== 3) continue;
@@ -194,13 +197,35 @@ function collapseNeedles(m: Model, faces: FaceSelector, minAngle: number): void 
       const angle = Math.min(...[0, 1, 2].map((i) => (Math.acos(Math.max(-1, Math.min(1, ((len[i] as number) ** 2 + (len[(i + 1) % 3] as number) ** 2 - (len[(i + 2) % 3] as number) ** 2) / (2 * (len[i] as number) * (len[(i + 1) % 3] as number))))) * 180) / Math.PI));
       if (angle >= minAngle || (worst !== undefined && angle >= worst.angle)) continue;
       const short = len.indexOf(Math.min(...len));
-      worst = { a: p[short] as Tuple3, b: p[(short + 1) % 3] as Tuple3, angle };
+      const a = p[short] as Tuple3;
+      const b = p[(short + 1) % 3] as Tuple3;
+      const key = `${a.map((x) => x.toFixed(6)).join(',')}|${b.map((x) => x.toFixed(6)).join(',')}`;
+      if (skipped.has(key)) continue;
+      worst = { key, a, b, angle };
     }
     if (worst === undefined) return;
     const e = 1e-5;
     const at = sel.inBox([worst.a[0] - e, worst.a[1] - e, worst.a[2] - e], [worst.a[0] + e, worst.a[1] + e, worst.a[2] + e], { by: 'any' }).toVerts('contained');
-    m.translate(at, [worst.b[0] - worst.a[0], worst.b[1] - worst.a[1], worst.b[2] - worst.a[2]]);
-    m.weld({ distance: 1e-6 });
+    let failedAtWeld = false;
+    const collapsed = m.try((t) => {
+      const moved = t.transform(at, [1, 0, 0, worst.b[0] - worst.a[0], 0, 1, 0, worst.b[1] - worst.a[1], 0, 0, 1, worst.b[2] - worst.a[2]]);
+      if (moved.status !== 'ok') return;
+      const welded = t.weld({ distance: 1e-6 });
+      if (welded.status === 'failed') failedAtWeld = true;
+    });
+    if (!collapsed.ok) {
+      const siteOp = (collapsed.error.detail?.site as { readonly op?: unknown } | undefined)?.op;
+      if (
+        failedAtWeld &&
+        siteOp === 'weld' &&
+        collapsed.error.code === 'model-precondition' &&
+        collapsed.error.expected.includes('each directed edge is used by at most one face')
+      ) {
+        skipped.add(worst.key);
+        continue;
+      }
+      throw collapsed.error;
+    }
   }
 }
 
@@ -236,7 +261,7 @@ export function buildFaceted(): Model {
   m.triangulate(sel.all());
   // Every facet reads flat (the sheet's style), the head included: sharp intent on every edge, so
   // any export or view shades each triangle with its own normal.
-  m.markSharp(sel.edges.all());
+  m.attributes(sel.edges.all(), { sharp: true });
   return m;
 }
 

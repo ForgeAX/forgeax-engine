@@ -1,4 +1,4 @@
-//! Comprehensive unit & C-ABI integration tests for `FXP1` 3D + 2D Native Physics.
+//! Comprehensive unit & C-ABI integration tests for `FXP1` 3D Native Physics.
 
 use super::wire::*;
 use super::*;
@@ -30,12 +30,6 @@ impl CmdStreamBuilder {
             self.buf.push(0);
         }
         self.count += 1;
-    }
-
-    fn clone_buf(&self) -> Vec<u8> {
-        let mut c = self.buf.clone();
-        c[8..12].copy_from_slice(&self.count.to_le_bytes());
-        c
     }
 
     fn finish(mut self) -> Vec<u8> {
@@ -284,7 +278,7 @@ fn test_3d_cabi_lifecycle_ccd_events_queries_and_snapshot_determinism() {
 }
 
 #[test]
-fn test_voxel_live_dig_fill_kcc_joints_softbody_and_2d() {
+fn test_voxel_live_dig_fill_kcc_joints_softbody_and_nonfinite_rejection() {
     // 1. 3D Voxel live dig/fill + KCC + Hinge Drive + Cloth SoftBody SIMD OFF vs ON
     let w3 = create_world(3, r#"{"parallelThreads":1,"softSimdQuads":true}"#).unwrap();
     let mut b = CmdStreamBuilder::new(FXP1_FLAG_EMIT_SOFT_VERTICES);
@@ -448,34 +442,18 @@ fn test_voxel_live_dig_fill_kcc_joints_softbody_and_2d() {
         }
     }
     assert!(box_y < -0.3, "box did not fall through dug voxel hole! y={box_y}");
-    dispose_world(w3).unwrap();
-
-    // 2. 2D World test + Non-finite float error rejection
-    let w2 = create_world(2, r#"{"gravity":[0,-9.81,0]}"#).unwrap();
-    let mut b2 = CmdStreamBuilder::new(0);
-    b2.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(1, 0, [0.0, 0.0, 0.0], [0.0; 3], false));
-    b2.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(1, 1, 10.0, 0.5, 0.5, false));
-    b2.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(2, 1, [0.0, 3.0, 0.0], [0.0; 3], false));
-    b2.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(2, 2, 0.5, 0.5, 0.5, false));
-    b2.push_rec(OP_STEP, 0, &[0, 0, 0, 0, 20, 0, 0, 0]);
-    let r2 = exec_batch_fxp1(w2, &b2.finish()).unwrap();
-    let mut rr2 = ByteReader::new(&r2);
-    assert_eq!(rr2.read_u32().unwrap(), FXPR_MAGIC);
-    assert_eq!(rr2.read_u16().unwrap(), 1);
-    assert_eq!(rr2.read_u16().unwrap(), 0);
-
     // Send NaN position -> must return clean FXPR errorCode == NonFiniteFloat (6), zero panic!
     let mut bad_payload = encode_body(99, 1, [0.0, 1.0, 0.0], [0.0; 3], false);
     bad_payload[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
     let mut bad = CmdStreamBuilder::new(0);
     bad.push_rec(OP_UPSERT_RIGID_BODY, 0, &bad_payload);
-    let err_resp = exec_batch_fxp1(w2, &bad.finish()).unwrap();
+    let err_resp = exec_batch_fxp1(w3, &bad.finish()).unwrap();
     let mut er = ByteReader::new(&err_resp);
     assert_eq!(er.read_u32().unwrap(), FXPR_MAGIC);
     assert_eq!(er.read_u16().unwrap(), 1);
     assert_eq!(er.read_u16().unwrap(), PhysicsErrorCode::NonFiniteFloat as u16);
 
-    dispose_world(w2).unwrap();
+    dispose_world(w3).unwrap();
 }
 
 
@@ -805,104 +783,27 @@ fn test_parallel_threshold_gate_scalar_vs_simd4_and_zero_capacity_growth() {
 }
 
 #[test]
-fn test_2d_full_queries_kcc_joints_voxel_and_snapshot_determinism() {
-    let w2 = create_world(2, r#"{"gravity":[0,-9.81,0],"parallelThreads":1}"#).unwrap();
-    let mut b = CmdStreamBuilder::new(FXP1_FLAG_EMIT_COUNTERS | FXP1_FLAG_EMIT_ACTIVE_VELOCITIES);
-    // 2D Voxel floor [-4..5, -1..0]
-    let mut sg = Vec::new();
-    let mut sw = ByteWriter::new(&mut sg);
-    sw.write_u32(1);
-    sw.write_u32(0);
-    sw.buf.extend_from_slice(&[SHAPE_VOXELS_REGIONS, 0, 0, 0]);
-    sw.write_vec3([1.0, 1.0, 1.0]);
-    sw.write_u32(1);
-    for v in [-4i32, -1, 0, 5, 0, 1] {
-        sw.buf.extend_from_slice(&v.to_le_bytes());
-    }
-    b.push_rec(OP_UPSERT_SHARED_GEOMETRY, 0, &sg);
-
-    let mut vc = Vec::new();
-    vc.extend_from_slice(&1u32.to_le_bytes());
-    vc.extend_from_slice(&u32::MAX.to_le_bytes());
-    vc.extend_from_slice(&[1 | 4, 0, 0, 0]);
-    vc.extend_from_slice(&[0u8; 8]);
-    let mut vw = ByteWriter { buf: &mut vc };
-    vw.write_vec3([0.0, 0.0, 0.0]);
-    vw.write_quat([0.0, 0.0, 0.0, 1.0]);
-    vw.write_vec3([1.0, 1.0, 1.0]);
-    vw.write_f32(0.5);
-    vw.write_f32(0.0);
-    vw.write_f32(1.0);
-    vw.write_f32(0.0);
-    vw.write_f32(0.0);
-    vw.write_u32(0xFFFF_FFFF);
-    vw.write_u32(0xFFFF_FFFF);
-    vw.write_u32(1);
-    b.push_rec(OP_UPSERT_COLLIDER, 0, &vc);
-
-    // Dynamic box 2 + Revolute pendulum (anchor 3, bob 4) + 2D KCC character 5
-    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(2, 1, [0.5, 2.0, 0.0], [0.0; 3], false));
-    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(2, 2, 0.4, 0.4, 0.4, false));
-    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(3, 0, [4.0, 5.0, 0.0], [0.0; 3], false));
-    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(4, 1, [5.5, 5.0, 0.0], [0.0; 3], false));
-    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(4, 4, 0.25, 0.25, 0.25, false));
-    b.push_rec(
-        OP_UPSERT_JOINT,
-        0,
-        &encode_joint_full(
-            10,
-            3,
-            4,
-            JOINT_HINGE,
-            0,
-            1,
-            [0.0; 3],
-            [-1.5, 0.0, 0.0],
-            [0.0, 0.0, 1.0],
-            -1.0,
-            1.0,
-            0.0,
-            10.0,
-            2.0,
-        ),
+fn test_dim2_world_and_2d_snapshot_explicitly_rejected() {
+    let err = create_world(2, r#"{"gravity":[0,-9.81,0]}"#).unwrap_err();
+    assert!(
+        err.contains("invalid-dimension"),
+        "expected invalid-dimension error for dim=2, got: {err}"
     );
-    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(5, 2, [-2.0, 0.6, 0.0], [0.0; 3], false));
-    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(5, 5, 0.3, 0.5, 0.3, false));
-    b.push_rec(OP_STEP, 0, &[0, 0, 0, 0, 10, 0, 0, 0]);
-    let _ = exec_batch_fxp1(w2, &b.finish()).unwrap();
+    let err_zero = create_world(0, "{}").unwrap_err();
+    assert!(err_zero.contains("invalid-dimension"));
 
-    let snap2 = snapshot(w2).unwrap();
-    let mut s = CmdStreamBuilder::new(0);
-    s.push_rec(OP_STEP, 0, &[0, 0, 0, 0, 15, 0, 0, 0]);
-    let r_a = exec_batch_fxp1(w2, &s.clone_buf()).unwrap();
-    assert!(restore(w2, &snap2).unwrap());
-    let r_b = exec_batch_fxp1(w2, &s.finish()).unwrap();
-    assert_eq!(r_a, r_b, "2D snapshot/restore was not bit-exact!");
+    let w3 = create_world(3, r#"{"parallelThreads":1}"#).unwrap();
+    let snap3 = snapshot(w3).unwrap();
+    assert!(snap3.len() >= 8);
+    assert_eq!(&snap3[0..4], &FXSN_MAGIC);
+    assert_eq!(u16::from_le_bytes([snap3[6], snap3[7]]), 3);
 
-    // 2D Raycast + KCC moveAndSlide + DebugLines
-    let mut qb = QueryStreamBuilder::new();
-    let mut pr = Vec::new();
-    let mut wr = ByteWriter::new(&mut pr);
-    wr.write_vec3([0.5, 6.0, 0.0]);
-    wr.write_vec3([0.0, -1.0, 0.0]);
-    wr.write_f32(15.0);
-    wr.write_u32(1);
-    wr.buf.extend_from_slice(&[0u8; 16]);
-    qb.push_q(QOP_RAYCAST, &pr);
-
-    let mut pk = Vec::new();
-    let mut wk = ByteWriter::new(&mut pk);
-    wk.write_u32(5);
-    wk.write_f32(1.0 / 60.0);
-    wk.write_vec3([0.5, -0.2, 0.0]);
-    wk.write_u32(1);
-    qb.push_q(QOP_KCC_MOVE_AND_SLIDE, &pk);
-    qb.push_q(QOP_DEBUG_LINES, &0u32.to_le_bytes());
-
-    let qr = query_fxp1(w2, &qb.finish()).unwrap();
-    assert_eq!(u16::from_le_bytes([qr[6], qr[7]]), 0);
-
-    dispose_world(w2).unwrap();
+    // Legacy 2D snapshot header (dim = 2) must be rejected and never interpreted as 3D.
+    let mut legacy_2d_snap = snap3.clone();
+    legacy_2d_snap[6..8].copy_from_slice(&2u16.to_le_bytes());
+    assert!(!restore(w3, &legacy_2d_snap).unwrap());
+    assert!(restore(w3, &snap3).unwrap());
+    dispose_world(w3).unwrap();
 }
 
 
@@ -1015,4 +916,136 @@ fn test_resolve_pool_threads_mobile_vs_desktop_defaults() {
     assert_eq!(resolve_pool_threads(1, false), 1);
     assert_eq!(resolve_pool_threads(4, false), 4);
     assert_eq!(resolve_pool_threads(4, true), 1);
+}
+
+#[test]
+fn test_kcc_dual_custom_up_y_to_x_to_y_and_invalid_up_rejection() {
+    let w = create_world(3, r#"{"parallelThreads":1,"deterministic":true}"#).unwrap();
+
+    let encode_kcc = |ek: u32, up: Option<[f32; 3]>| -> Vec<u8> {
+        let mut kp = Vec::new();
+        let mut kw = ByteWriter::new(&mut kp);
+        kw.write_u32(ek);
+        kw.write_u32(1 | 2); // slide | applyImpulses
+        kw.write_f32(0.02);
+        kw.write_f32(45.0_f32.to_radians());
+        kw.write_f32(30.0_f32.to_radians());
+        kw.write_f32(0.35); // autostep max height
+        kw.write_f32(0.2); // autostep min width
+        kw.write_f32(0.3); // snap to ground
+        kw.write_f32(0.0);
+        if let Some(u) = up {
+            // Write raw IEEE-754 bytes so non-finite test payloads reach the wire decoder intact.
+            for c in u {
+                kw.buf.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        kp
+    };
+
+    let encode_kcc_move = |ek: u32, delta: [f32; 3]| -> Vec<u8> {
+        let mut kp = Vec::new();
+        let mut kw = ByteWriter::new(&mut kp);
+        kw.write_u32(ek);
+        kw.write_f32(1.0 / 60.0);
+        kw.write_vec3(delta);
+        kw.write_u32(1); // autoCommit
+        kp
+    };
+
+    // Scene:
+    // 1: Y-up floor (top at y = 0)
+    // 2: X-up wall (+X face at x = 10.5)
+    // 3: X-up stair protruding +0.2m in +X at y in [0.5, 2.5]
+    // 4: X-up moving platform (+X face at x = -10.0 + 0.25 = -9.75, moving in +Y at 3 m/s)
+    let mut b = CmdStreamBuilder::new(0);
+    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(1, 0, [0.0, -0.5, 0.0], [0.0; 3], false));
+    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(1, 1, 5.0, 0.5, 5.0, false));
+    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(2, 0, [10.0, 0.0, 0.0], [0.0; 3], false));
+    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(2, 2, 0.5, 5.0, 5.0, false));
+    // 3: X-up stair protruding +0.25m in +X at y in [1.4, 2.6]
+    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(3, 0, [10.625, 2.0, 0.0], [0.0; 3], false));
+    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(3, 3, 0.125, 0.6, 2.0, false));
+    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(4, 3, [-10.0, 0.0, 0.0], [0.0, 3.0, 0.0], false));
+    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(4, 4, 0.25, 3.0, 3.0, false));
+
+    // Character 10 (Y-up on floor 1, using legacy payload without trailing up -> defaults to +Y)
+    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(10, 2, [0.0, 0.55, 0.0], [0.0; 3], false));
+    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(10, 10, 0.25, 0.5, 0.25, false));
+    b.push_rec(OP_UPSERT_KCC, 0, &encode_kcc(10, None));
+
+    // Character 11 (X-up on wall 2 with unnormalized up = [4, 0, 0], walking +Y onto stair 3)
+    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(11, 2, [11.05, 0.8, 0.0], [0.0; 3], false));
+    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(11, 11, 0.5, 0.25, 0.25, false));
+    b.push_rec(OP_UPSERT_KCC, 0, &encode_kcc(11, Some([4.0, 0.0, 0.0])));
+
+    // Character 12 (X-up on moving platform 4)
+    b.push_rec(OP_UPSERT_RIGID_BODY, 0, &encode_body(12, 2, [-9.23, 0.0, 0.0], [0.0; 3], false));
+    b.push_rec(OP_UPSERT_COLLIDER, 0, &encode_cuboid_collider(12, 12, 0.5, 0.25, 0.25, false));
+    b.push_rec(OP_UPSERT_KCC, 0, &encode_kcc(12, Some([1.0, 0.0, 0.0])));
+
+    b.push_rec(OP_STEP, 0, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    let resp = exec_batch_fxp1(w, &b.finish()).unwrap();
+    assert_eq!(u16::from_le_bytes([resp[6], resp[7]]), 0);
+
+    // Move all three characters in one query batch (one fixed tick).
+    let mut qb = QueryStreamBuilder::new();
+    qb.push_q(QOP_KCC_MOVE_AND_SLIDE, &encode_kcc_move(10, [0.1, -0.05, 0.0]));
+    qb.push_q(QOP_KCC_MOVE_AND_SLIDE, &encode_kcc_move(11, [-0.1, 0.9, 0.0]));
+    qb.push_q(QOP_KCC_MOVE_AND_SLIDE, &encode_kcc_move(12, [-0.05, 0.0, 0.0]));
+    let qresp = query_fxp1(w, &qb.finish()).unwrap();
+    assert_eq!(u16::from_le_bytes([qresp[6], qresp[7]]), 0);
+
+    let mut qr = ByteReader::new(&qresp[16..]);
+    let (_, _, r10) = qr.read_aligned_record().unwrap();
+    let (_, _, r11) = qr.read_aligned_record().unwrap();
+    let (_, _, r12) = qr.read_aligned_record().unwrap();
+
+    // Char 10 (Y-up floor): grounded = 1
+    assert_eq!(u32::from_le_bytes(r10[12..16].try_into().unwrap()), 1);
+    // Char 11 (X-up wall + stair): grounded = 1 and stepped up in +X (> 0.15m)
+    let app11 = [
+        f32::from_le_bytes(r11[0..4].try_into().unwrap()),
+        f32::from_le_bytes(r11[4..8].try_into().unwrap()),
+        f32::from_le_bytes(r11[8..12].try_into().unwrap()),
+    ];
+    assert_eq!(u32::from_le_bytes(r11[12..16].try_into().unwrap()), 1);
+    assert!(app11[0] > 0.15, "X-up autostep failed to step onto +X stair: applied={app11:?}");
+    // Char 12 (X-up moving platform): grounded = 1, platform = 4, platformVel.y == 3.0
+    assert_eq!(u32::from_le_bytes(r12[12..16].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(r12[20..24].try_into().unwrap()), 4);
+    let plat_vy = f32::from_le_bytes(r12[28..32].try_into().unwrap());
+    assert!((plat_vy - 3.0).abs() < 1e-3, "X-up platform vel.y expected 3.0, got {plat_vy}");
+
+    // Reject zero-length and non-finite kccUp BEFORE mutating existing kcc_configs[11].
+    for bad_up in [[0.0, 0.0, 0.0], [f32::NAN, 1.0, 0.0], [f32::INFINITY, 0.0, 0.0]] {
+        let mut bad = CmdStreamBuilder::new(0);
+        bad.push_rec(OP_UPSERT_KCC, 0, &encode_kcc(11, Some(bad_up)));
+        let bresp = exec_batch_fxp1(w, &bad.finish()).unwrap();
+        let status = u16::from_le_bytes([bresp[6], bresp[7]]);
+        assert_ne!(status, 0, "expected invalid kccUp {bad_up:?} to fail");
+    }
+
+    // Because invalid up failed before mutation, Char 11 STILL has X-up and remains grounded on wall 2.
+    let mut qb_after_bad = QueryStreamBuilder::new();
+    qb_after_bad.push_q(QOP_KCC_MOVE_AND_SLIDE, &encode_kcc_move(11, [-0.05, 0.0, 0.0]));
+    let qresp_bad = query_fxp1(w, &qb_after_bad.finish()).unwrap();
+    let mut qr_bad = ByteReader::new(&qresp_bad[16..]);
+    let (_, _, r11_still_x) = qr_bad.read_aligned_record().unwrap();
+    assert_eq!(u32::from_le_bytes(r11_still_x[12..16].try_into().unwrap()), 1);
+
+    // Restore Char 11 back to default Y-up via OP_UPSERT_KCC: wall 2 is no longer ground!
+    let mut restore_y = CmdStreamBuilder::new(0);
+    restore_y.push_rec(OP_UPSERT_KCC, 0, &encode_kcc(11, Some([0.0, 1.0, 0.0])));
+    let rresp = exec_batch_fxp1(w, &restore_y.finish()).unwrap();
+    assert_eq!(u16::from_le_bytes([rresp[6], rresp[7]]), 0);
+
+    let mut qb_y = QueryStreamBuilder::new();
+    qb_y.push_q(QOP_KCC_MOVE_AND_SLIDE, &encode_kcc_move(11, [-0.05, 0.0, 0.0]));
+    let qresp_y = query_fxp1(w, &qb_y.finish()).unwrap();
+    let mut qr_y = ByteReader::new(&qresp_y[16..]);
+    let (_, _, r11_y) = qr_y.read_aligned_record().unwrap();
+    assert_eq!(u32::from_le_bytes(r11_y[12..16].try_into().unwrap()), 0);
+
+    dispose_world(w).unwrap();
 }

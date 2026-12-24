@@ -12,7 +12,15 @@ For Light Function Atlas, IES, or Cookie regressions on KernelRenderHost, run
 `pnpm ci:focus --kind dawn --select light-function-atlas`. The group observes
 linear HDR, split-screen display output, and the low-limit device fallback.
 
-For a TSR renderer browser timeout, run `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts`. Check the Forward and Deferred 60-frame receipts and replay in the dedicated browser process. Reproduce a feedback motion-sign timeout with the sibling Render test `packages/render/src/__tests__/tsr-feedback.browser.test.ts` in its exclusive GPU slot.
+### TSR checks
+
+| Path | Reproduce | Inspect |
+|:--|:--|:--|
+| Browser renderer | `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts` | Check 60 completed frames and replay for both Forward and Deferred. |
+| Render Worker | `pnpm ci:focus --kind browser --select packages/app/__tests__/render-worker-tsr.browser.test.ts` | Compare five local and Worker HDR frames in a fresh process. Check submitted frames, completions and returned buffers before diagnosing shutdown. |
+| Motion direction and disocclusion | `FORGEAX_CI_CORE_VALIDATION=1 node scripts/ci/local-gpu-lease.mjs --timeout-ms 230000 -- pnpm exec vitest run --config config/vitest.dawn.config.ts --project dawn --maxWorkers=1 packages/render/src/__tests__/tsr-feedback.dawn.test.ts` | Check compute and raster frame counts, completed readbacks and the CI product SHA in `[tsr-feedback-ci-ledger]`. |
+
+### Other recovery paths
 
 When an upload loses final confirmation, compare the submitted archive digest and size with the current run inventory before replacing its canonical artifact. Native release hits use local verification. Inspect the nested recovery action on a cache or source build.
 
@@ -598,9 +606,9 @@ and independently apply the variant offset. Verify every sampled height and the
 complete Pack output digest, then execute the complete Water coverage child.
 Do not round coordinates, coarsen the Terrain or raise the case deadline.
 
-Water's registered CPU Node projects derive unit and coverage Focus package-only
-preparation from the existing project roster. R4–R5 boat regressions belong to
-`@forgeax/water-r5-gpu-mesh-async-pontoons`, the sole combined boat application.
+Water's registered CPU Node projects (`@forgeax/water-mesh-demo` and
+`@forgeax/water-r8-integration-acceptance`) derive unit and coverage Focus
+package-only preparation from the existing project roster.
 Do not build an unused Engine
 shader fleet before that complete instrumented child; preserve the original
 preparation failure and keep runtime consumers' Engine prerequisite. Common
@@ -2228,10 +2236,6 @@ If that parser exceeds the complexity gate, separate conditional branch
 aggregation from scalar/matrix classification and rerun both policy tests and
 the complete function-complexity gate; keep its fail-closed assertions.
 
-For cookbook missing-export diagnostics, repair the independently owned Harness
-recipes and compile the full cookbook against the current Engine. Then update
-the explicit Preflight documentation pin through the [input contract](../../scripts/ci/README.md).
-
 For a Pack draft that retains a source-declaration error after repair, compare
 the source digest with the draft revision. Explicit reopen uses Pack's serialized
 source refresh and preserves edits; verify the native authoring recovery gate
@@ -2586,7 +2590,7 @@ The isolated owner uses the existing bounded software GPU worker policy.
 Keep the thin-wall case deadline and all support controls.
 
 For Screen Probe motion, noise or receiver-sequence failures, follow
-[RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) and inspect actual probe and pixel
+[RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) and inspect actual probe and pixel
 work before changing history budgets. Keep whole-scene quality and physical
 timing separate from kernel controls. Download current-source motion tapes,
 pixel bytes and typed replay reads while CI artifacts remain available; metadata
@@ -2734,7 +2738,7 @@ capture assertions to absorb competing graphics work.
 ## Rendering: RHI Debug first
 
 For difficult or unexplained rendering failures, use
-[forgeax-engine-rhi-debug](../forgeax-engine-rhi-debug/SKILL.md) before speculative
+[forgeax-engine-rhi-debug](../../packages/rhi-debug/features/rhi-frame-debug.md) before speculative
 shader or material changes. Capture the real failing frame and inspect its work,
 bindings, resources and pixels. This covers missing output, wrong lighting or
 shadows, flicker, post-processing artifacts and backend divergence. A concrete
@@ -3097,7 +3101,7 @@ Its upload must succeed before fanout. The shared `prepare-ci-inputs` Action
 verifies restored bytes before provisioning wgpu/Rapier for a genuine source miss.
 Keep native preparation off the successful restoration path. A filtered pnpm
 install still runs root lifecycle hooks unless `--ignore-scripts` is set; inspect
-Harness-clone postinstall costs before blaming Rust or the package cache.
+root postinstall hook costs before blaming Rust or the package cache.
 Distinguish action-download stalls from actual artifact transfer using the last
 executed producer log entry.
 If `Getting action download info` stalls before a composite starts, its unused
@@ -3393,39 +3397,39 @@ change. Localized ordinary README files remain permitted.
 
 | Symptom | Likely cause | Reference |
 |:--|:--|:--|
-| CPU profiling needed on a Linux/CI host without a GPU; `requestAdapter()` returns null or only a software adapter | No usable GPU; software WebGPU would spend the measured CPU on emulation. | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
-| Textured demo shows a white square without texture or lighting gradient | Texture paramValues contain unresolved GUID strings instead of Handles. | White textures |
-| spawn-data-unknown-field or invisible/gray entities | Misspelled/stale data field, such as MeshRenderer.material instead of materials. | Spawn fields |
-| register MaterialAsset reports shader not registered | Stale shader identifier in pack.json. | Shader identifiers |
-| CI fails despite all assertions passing | Unhandled rejection during teardown sets exit 1. | Exit status |
-| Fresh worktree alone fails with ENOENT/unresolved package | Submodule initialization or build missing. | Worktree setup |
-| Texture disappears after warm HMR | vite-plugin-pack DDC loses sourcePath or writes to source tree. | Pack HMR |
-| Windows-only failures or CRLF diffs | Missing LF attributes or path-separator handling. | Windows |
-| Upside-down cubemap | Redundant V-flip in skybox.wgsl. | Skybox V-flip |
-| All CSM shadows fully lit despite valid matrices and running cascades | Negative viewZ compared to positive splitPlanes selects the near cascade; distant projections leave the tile and return 1.0. | CSM depth sign |
-| Meshes do not cast shadows although castShadow is enabled | Hand-authored materials omit ShadowCaster and never enter the shadow depth pass. | ShadowCaster |
-| Standard material black during cold startup or without IBL | Asynchronous Skylight cubemap is the only ambient source. | Ambient readiness |
-| Multi-mesh glTF nodes bind every mesh's materials | Bridge fails to filter by meshIndex. | glTF materials |
+| CPU profiling needed on a Linux/CI host without a GPU; `requestAdapter()` returns null or only a software adapter | No usable GPU; software WebGPU would spend the measured CPU on emulation. | [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| Textured demo shows a white square without texture or lighting gradient | Texture paramValues contain unresolved GUID strings instead of Handles. | [Material skill](../../packages/render/features/pbr-materials.md), [Assets Runtime](../../packages/assets-runtime/README.md) |
+| spawn-data-unknown-field or invisible/gray entities | Misspelled/stale data field, such as MeshRenderer.material instead of materials. | [Scene contract](../../packages/scene/README.md) |
+| register MaterialAsset reports shader not registered | Stale shader identifier in pack.json. | [Shader skill](../../packages/shader/features/custom-surface-shaders.md), [Pack](../../packages/pack/README.md) |
+| CI fails despite all assertions passing | Unhandled rejection during teardown sets exit 1. | [CI operations](../../scripts/ci/README.md) |
+| Fresh worktree alone fails with ENOENT/unresolved package | Submodule initialization or build missing. | [Source setup](../../README.md#get-started), [CI operations](../../scripts/ci/README.md) |
+| Texture disappears after warm HMR | vite-plugin-pack DDC loses sourcePath or writes to source tree. | [vite-plugin-pack](../../packages/vite-plugin-pack/README.md) |
+| Windows-only failures or CRLF diffs | Missing LF attributes or path-separator handling. | [CI operations](../../scripts/ci/README.md) |
+| Upside-down cubemap | Redundant V-flip in skybox.wgsl. | [Render Pipeline skill](../../packages/render/features/standard-pipeline.md), [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| All CSM shadows fully lit despite valid matrices and running cascades | Negative viewZ compared to positive splitPlanes selects the near cascade; distant projections leave the tile and return 1.0. | [Render contract](../../packages/render/README.md), [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| Meshes do not cast shadows although castShadow is enabled | Hand-authored materials omit ShadowCaster and never enter the shadow depth pass. | [Material skill](../../packages/render/features/pbr-materials.md), [Render contract](../../packages/render/README.md) |
+| Standard material black during cold startup or without IBL | Asynchronous Skylight cubemap is the only ambient source. | [Material skill](../../packages/render/features/pbr-materials.md), [Render contract](../../packages/render/README.md) |
+| Multi-mesh glTF nodes bind every mesh's materials | Bridge fails to filter by meshIndex. | [Import contract](../../packages/import/README.md), [Assets skill](../../packages/pack/features/pack-pipeline.md) |
 | One mesh missing while the rest of the frame renders; onError `rhi-descriptor-invalid` names a missing `@location(N)` | The material's vertex stage reads an attribute the mesh layout lacks; the renderer skips that draw instead of creating an invalid pipeline. Author the attribute (MeshBuilder completes normal/uv/tangent for triangle lists) or use a material that does not read it. | `packages/render/src/vertex-input-guard.ts` |
-| pbr-skin pipeline fails with missing binding/vertex slot 5 | Skin shader reuses standard PBR layout; JOINTS_0/WEIGHTS_0 are not uploaded. | Skin pipeline |
-| Browser skin black but Dawn passes; VBO 768 instead of 1152 bytes | Break in parser, bridge, mesh-loader, render-data, pipeline context, or extraction. | Attribute chain |
-| hello-skin dev Fox black with asset-not-imported while smoke passes | Missing build/submodule or sibling using the port. | Fox dev loading |
-| Skin remains in bind pose while clip/world matrices advance | Palette allocator/dynamic-offset/extract wiring, MAX_JOINTS overflow, or async instantiation before SkinAsset registration. Skin.joints.length=0 and JointCountMismatchError identify the latter; e5e68b35 added SceneAsset.skinGuids and fail-fast skin-asset-unresolved. | Static skin |
-| Distorted/flipped FBX skin animation in historical SDK implementation | Removed binding.cc misread Euler degrees as quaternions and sampled one axis; ufbx bridge.c uses ufbx_evaluate_transform. | Historical FBX deformation |
-| FBX parity snapshot fails | bridge.c drift in axis conversion, material classification, node filtering, or animation extraction. | FBX parity |
-| FBX WASM ENOENT | Contributor checkout lacks generated pkg payloads. | FBX WASM |
-| FBX WASM initializes in browser but fails in Node | ENVIRONMENT flags or Node version mismatch. | Node WASM |
-| SkinPaletteOverflowError needs=16384 cap=16320 at first frame | MAX_JOINTS=256 exceeds the pbr-skin group-2 binding-1 capacity established by PR #361. | Palette overflow |
-| Edge adapter-unavailable and black output | Browser settings disable hardware GL. | Edge configuration |
-| Startup/release reports only WebGPU, adapter-unavailable, or object Object | Flattened diagnostics or only one backend channel observed; insufficient to declare the machine unsupported. | Capability diagnosis |
-| WebGL2 fallback validation panic: storage/uniform mismatch or VIEW_FORMATS | Missing capability gates in variant keys, graph viewFormats, or texture reinterpretation. | Fallback gates |
-| WebKit reports mesh SSBO ceiling 0 B and black scene | Downlevel defaults report maxStorageBufferBindingSize=0, incorrectly consumed as a real ceiling. | SSBO ceiling |
-| WebKit black/GPU loss after submit without onError | wgpu error-sink failures never reach JS. | Submit errors |
-| WebKit probe panics Surface does not exist while hello-triangle works | Probe main returns after a finite loop without retaining Renderer; GC finalizes the WASM Surface. | Probe lifetime |
+| pbr-skin pipeline fails with missing binding/vertex slot 5 | Skin shader reuses standard PBR layout; JOINTS_0/WEIGHTS_0 are not uploaded. | [Skinning contract](../../packages/geometry/src/skinning/README.md), [Shader skill](../../packages/shader/features/custom-surface-shaders.md) |
+| Browser skin black but Dawn passes; VBO 768 instead of 1152 bytes | Break in parser, bridge, mesh-loader, render-data, pipeline context, or extraction. | [Skinning contract](../../packages/geometry/src/skinning/README.md), [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| hello-skin dev Fox black with asset-not-imported while smoke passes | Missing build/submodule or sibling using the port. | [Assets skill](../../packages/pack/features/pack-pipeline.md), [Source setup](../../README.md#get-started) |
+| Skin remains in bind pose while clip/world matrices advance | Palette allocator/dynamic-offset/extract wiring, MAX_JOINTS overflow, or async instantiation before SkinAsset registration. Skin.joints.length=0 and JointCountMismatchError identify the latter; SceneAsset.skinGuids and fail-fast skin-asset-unresolved guard registration order. | [Skinning contract](../../packages/geometry/src/skinning/README.md), [Skin palettes](../../packages/render/README.md#skin-palettes) |
+| Distorted/flipped FBX skin animation in historical SDK implementation | Removed binding.cc misread Euler degrees as quaternions and sampled one axis; ufbx bridge.c uses ufbx_evaluate_transform. | [FBX package](../../packages/fbx/README.md) |
+| FBX parity snapshot fails | bridge.c drift in axis conversion, material classification, node filtering, or animation extraction. | [FBX package](../../packages/fbx/README.md) |
+| FBX WASM ENOENT | Contributor checkout lacks generated pkg payloads. | [FBX package](../../packages/fbx/README.md) |
+| FBX WASM initializes in browser but fails in Node | ENVIRONMENT flags or Node version mismatch. | [FBX package](../../packages/fbx/README.md) |
+| SkinPaletteOverflowError needs=16384 cap=16320 at first frame | MAX_JOINTS=256 exceeds the pbr-skin group-2 binding-1 capacity. | [Skin palettes](../../packages/render/README.md#skin-palettes) |
+| Edge adapter-unavailable and black output | Browser settings disable hardware GL. | [Runtime contract](../../packages/runtime/README.md), [App skill](../../packages/app/features/app-runtime.md) |
+| Startup/release reports only WebGPU, adapter-unavailable, or object Object | Flattened diagnostics or only one backend channel observed; insufficient to declare the machine unsupported. | [Runtime contract](../../packages/runtime/README.md), [DevKit startup diagnostics](../../packages/devkit/README.md#startup-diagnostics) |
+| WebGL2 fallback validation panic: storage/uniform mismatch or VIEW_FORMATS | Missing capability gates in variant keys, graph viewFormats, or texture reinterpretation. | [Render WASM](../../packages/render-wasm/README.md), [RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| WebKit reports mesh SSBO ceiling 0 B and black scene | Downlevel defaults report maxStorageBufferBindingSize=0, incorrectly consumed as a real ceiling. | [Render WASM](../../packages/render-wasm/README.md), [Render Kernel](../../packages/render-kernel/README.md) |
+| WebKit black/GPU loss after submit without onError | wgpu error-sink failures never reach JS. | [Render WASM](../../packages/render-wasm/README.md), [Runtime contract](../../packages/runtime/README.md) |
+| WebKit probe panics Surface does not exist while hello-triangle works | Probe main returns after a finite loop without retaining Renderer; GC finalizes the WASM Surface. | [Render WASM](../../packages/render-wasm/README.md), [Runtime contract](../../packages/runtime/README.md) |
 | CI job, cache or skip behavior differs from old troubleshooting notes | Workflow layout has changed; verify the failing commit before applying historical advice | [CI operating guide](../../scripts/ci/README.md) |
-| GPU buffer/texture/cubemap counts grow throughout long sessions | Missing symmetric release in store eviction, instance buffers, transient resize, or handle-keyed WeakMaps. | Resource growth |
+| GPU buffer/texture/cubemap counts grow throughout long sessions | Missing symmetric release in store eviction, instance buffers, transient resize, or handle-keyed WeakMaps. | [Performance skill](../forgeax-engine-performance/SKILL.md#numeric-allocation-ownership), [Render WASM](../../packages/render-wasm/README.md) |
 
-Open the relevant linked recipe; verify its hypothesis against the current
+Open the owning contract or skill; verify the hypothesis against the current
 failing frame or process. Package contracts remain the design authority.
 
 For a PR SDK seed timeout, separate checkout fetch time from assembly and consumer

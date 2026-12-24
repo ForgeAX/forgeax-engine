@@ -11,30 +11,31 @@ import {
 } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
+import {
+  EcsGpuTextureSync,
+  type GpuTextureBakeHostAdapter,
+  Materials,
+} from '@forgeax/engine-render-kernel';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Terrain } from '@forgeax/engine-terrain';
 import {
   type AssetHandle,
   type GpuTextureAsset,
-  type MaterialAsset,
   ok,
-  standardSurfaceParameters,
-  type TerrainAsset,
   type TextureAsset,
   type TextureGeneratorAsset,
 } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { cloudMaterialKind } from '../../cloud/authoring/assets';
 import type { CloudMaterialAsset } from '../../cloud/contracts';
-import { Camera, perspective } from '../../components/camera';
-import { DirectionalLight } from '../../components/directional-light';
-import { MeshFilter } from '../../components/mesh-filter';
-import { MeshRenderer } from '../../components/mesh-renderer';
-import { Skylight } from '../../components/skylight';
+import {
+  Camera,
+  DirectionalLight,
+  MeshFilter,
+  MeshRenderer,
+  perspective,
+  Skylight,
+} from '../../components/index';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
-import { samplerContribution } from '../../index';
-import { Materials } from '../../materials';
-import { EcsGpuTextureSync } from '../ecs-gpu-texture-sync';
 import { KernelRenderHost } from '../kernel-render-host';
 import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 
@@ -46,26 +47,6 @@ async function createDawnKernel() {
     },
   });
   return { kernel, uncapturedErrors };
-}
-
-function solidMaterial(
-  assets: AssetRegistry,
-  baseColor: readonly [number, number, number, number],
-  emissive: readonly [number, number, number] = [0, 0, 0],
-) {
-  const asset: MaterialAsset = {
-    kind: 'material',
-    parameters: standardSurfaceParameters([]),
-    values: {
-      baseColor: [...baseColor],
-      emissive: [...emissive],
-      emissiveIntensity: 1,
-      metallic: 0,
-      roughness: 0.9,
-    },
-    passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
-  };
-  return assets.create(asset).unwrap();
 }
 
 function avgRgb(pixels: Uint8Array, width: number, x0: number, y0: number, x1: number, y1: number) {
@@ -122,7 +103,7 @@ describe('Restored Cloud Shadow/3D LUT/Reconstruction, >4-Layer Terrain Bake, & 
 fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> CloudMediumSample {
   let uvw = fract(ctx.positionMeters * 0.0002);
   let lut = textureSampleLevel(densityLut, cloudSampler, uvw, 0.0).r;
-  let ext = clamp(lut * params.densityScale, 0.0, 1.0) * 0.02;
+  let ext = saturate(lut * params.densityScale) * 0.02;
   return CloudMediumSample(ext, vec3f(0.95, 0.95, 0.98), vec3f(0.0), 1.0);
 }
 `;
@@ -262,135 +243,15 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
     }
   });
 
-  it('bakes >4 terrain layers (layers 4 & 5) via GPU 2d-array baking with weightDetail on multi-section terrain', async () => {
-    const { kernel, uncapturedErrors } = await createDawnKernel();
-    const host = KernelRenderHost.create(kernel, { width: 96, height: 96 }).unwrap();
-    try {
-      const assets = new AssetRegistry();
-      assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
-      const world = new World({ assets });
-      world.components.register(Transform).unwrap();
-      world.components.register(Camera).unwrap();
-      world.components.register(Terrain).unwrap();
-
-      // 6 distinct emissive layers so we directly read back exact baked layer colors without shadow variance:
-      // layers 0..3: dim red/gray; layer 4: bright green; layer 5: bright blue.
-      const mat0 = solidMaterial(assets, [0.2, 0.02, 0.02, 1], [0.2, 0.02, 0.02]);
-      const mat1 = solidMaterial(assets, [0.2, 0.05, 0.02, 1], [0.2, 0.05, 0.02]);
-      const mat2 = solidMaterial(assets, [0.2, 0.08, 0.02, 1], [0.2, 0.08, 0.02]);
-      const mat3 = solidMaterial(assets, [0.2, 0.1, 0.02, 1], [0.2, 0.1, 0.02]);
-      const mat4 = solidMaterial(assets, [0.02, 0.95, 0.02, 1], [0.02, 0.95, 0.02]);
-      const mat5 = solidMaterial(assets, [0.02, 0.02, 0.95, 1], [0.02, 0.02, 0.95]);
-
-      const detailTex: TextureAsset = {
-        kind: 'texture',
-        shape: { viewDimension: '2d', extent: { width: 4, height: 4 } },
-        format: 'rgba8unorm',
-        colorSpace: 'linear',
-        mips: { kind: 'none' },
-        data: new Uint8Array(4 * 4 * 4).fill(128),
-      };
-      assets.create(detailTex).unwrap();
-
-      // 3 columns x 2 rows = 2 sections side-by-side (subsectionVertices = 2, spacing = 2):
-      // section 0: x=0..2 (uses activeLayers [0, 1, 2, 3])
-      // section 1: x=2..4 (uses activeLayers [4, 5], strictly > 4 layers!)
-      const cols = 3;
-      const rows = 2;
-      const layerCount = 6;
-      const weights = new Float32Array(cols * rows * layerCount);
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const base = (r * cols + c) * layerCount;
-          if (c === 0) {
-            weights[base + 0] = 1;
-          } else {
-            // Section 1 vertices: pure layer 4 on row 0, pure layer 5 on row 1.
-            weights[base + 4] = r === 0 ? 1 : 0;
-            weights[base + 5] = r === 1 ? 1 : 0;
-          }
-        }
-      }
-
-      const terrainAsset: TerrainAsset = {
-        kind: 'terrain',
-        columns: cols,
-        rows,
-        subsectionVertices: 2,
-        spacing: 2,
-        heights: new Float32Array(cols * rows),
-        weights,
-        layers: [
-          { material: mat0, blend: 'weight' },
-          { material: mat1, blend: 'weight' },
-          { material: mat2, blend: 'weight' },
-          { material: mat3, blend: 'weight' },
-          { material: mat4, blend: 'weight' },
-          { material: mat5, blend: 'weight' },
-        ],
-        sections: [
-          { x: 0, z: 0, activeLayers: [0, 1, 2, 3] },
-          { x: 2, z: 0, activeLayers: [4, 5] },
-        ],
-        materialEncoding: { kind: 'weights' },
-      };
-      const terrainHandle = assets.create(terrainAsset).unwrap();
-
-      world
-        .spawn(
-          { component: Transform, data: { pos: new Float32Array([-2, 0, -1]) } },
-          { component: Terrain, data: { asset: terrainHandle, forcedLod: 0 } },
-        )
-        .unwrap();
-      world
-        .spawn(
-          {
-            component: Transform,
-            data: {
-              pos: new Float32Array([0, 2.2, 0]),
-              quat: new Float32Array([-Math.SQRT1_2, 0, 0, Math.SQRT1_2]),
-            },
-          },
-          {
-            component: Camera,
-            data: {
-              ...perspective({ fov: 1.0, aspect: 1, near: 0.1, far: 20 }),
-              tonemap: 0,
-              antialias: 0,
-              bloom: 0,
-            },
-          },
-        )
-        .unwrap();
-
-      propagateTransforms(world);
-      host.renderWorld(world, { width: 96, height: 96, readbackTicketId: 6201 }).unwrap();
-      const rb = (await host.readbackTicket(6201)).unwrap();
-
-      expect(uncapturedErrors).toEqual([]);
-      // Right half (section 1) has top-right (layer 4 -> green) and bottom-right (layer 5 -> blue).
-      const topRight = avgRgb(rb.pixels, 96, 60, 14, 76, 24);
-      const botRight = avgRgb(rb.pixels, 96, 60, 72, 76, 82);
-      const ctx = JSON.stringify({ topRight, botRight });
-      expect(topRight[1], ctx).toBeGreaterThan(140);
-      expect(topRight[1], ctx).toBeGreaterThan(topRight[0] * 2);
-      expect(botRight[2], ctx).toBeGreaterThan(140);
-      expect(botRight[2], ctx).toBeGreaterThan(botRight[0] * 2);
-    } finally {
-      host.dispose();
-      kernel.dispose();
-    }
-  });
-
   it('executes compute-volume pass and 3D mip generation in EcsGpuTextureSync on real GPU', async () => {
     const { kernel, uncapturedErrors } = await createDawnKernel();
     const host = KernelRenderHost.create(kernel, { width: 64, height: 64 }).unwrap();
     try {
       const assets = new AssetRegistry();
-      assets.installDecoder(
-        textureGeneratorContribution.kind,
-        textureGeneratorContribution.decoder,
-      );
+      assets.installDecoder(textureGeneratorContribution.kind, {
+        decode: async ({ envelope }) => ok(envelope.payload as TextureGeneratorAsset),
+        prepare: (value) => ok(value),
+      });
       assets.installDecoder(gpuTextureContribution.kind, gpuTextureContribution.decoder);
       const world = new World({ assets });
       world.components.register(Transform).unwrap();
@@ -432,24 +293,20 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
 @group(0) @binding(0) var<storage, read_write> generatorVolume: array<u32>;
 @group(0) @binding(1) var<uniform> generatorExtent: vec4<u32>;
 
-fn volumeValue(coord: vec3<u32>, extent: vec3<u32>) -> f32 {
-  return f32(coord.x + coord.y + coord.z + 1u) / f32(extent.x + extent.y + extent.z);
+fn volumeValue(coord: vec3<u32>, extent: vec3<u32>) -> vec4<f32> {
+  let uvw = (vec3<f32>(coord) + vec3<f32>(0.5)) / vec3<f32>(extent);
+  return vec4<f32>(uvw, 1.0);
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
   let extent = generatorExtent.xyz;
   let wordsPerRow = generatorExtent.w;
-  if (gid.x >= wordsPerRow || gid.y >= extent.y || gid.z >= extent.z) { return; }
-  var word = 0u;
-  for (var lane = 0u; lane < 4u; lane = lane + 1u) {
-    let x = gid.x * 4u + lane;
-    if (x < extent.x) {
-      let v = clamp(volumeValue(vec3<u32>(x, gid.y, gid.z), extent), 0.0, 1.0);
-      word = word | (u32(round(v * 255.0)) << (lane * 8u));
-    }
-  }
-  generatorVolume[(gid.z * extent.y + gid.y) * wordsPerRow + gid.x] = word;
+  if (gid.x >= extent.x || gid.y >= extent.y || gid.z >= extent.z) { return; }
+  let v = saturate(volumeValue(gid, extent));
+  let q = vec4<u32>(round(v * 255.0));
+  generatorVolume[(gid.z * extent.y + gid.y) * wordsPerRow + gid.x] =
+    q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
 }
 `,
             },
@@ -494,17 +351,13 @@ fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
         host as unknown as {
           renderer: {
             kernel: {
-              assets: Parameters<typeof EcsGpuTextureSync>[0]['assets'];
+              assets: GpuTextureBakeHostAdapter['assets'];
               capabilities: { compute: boolean };
             };
-            registerFeature: Parameters<typeof EcsGpuTextureSync>[0]['installKernelFeature'];
-            unregisterFeature: Parameters<typeof EcsGpuTextureSync>[0]['uninstallKernelFeature'];
-            registerExternalTexture: Parameters<
-              typeof EcsGpuTextureSync
-            >[0]['registerExternalTexture'];
-            unregisterExternalTexture: Parameters<
-              typeof EcsGpuTextureSync
-            >[0]['unregisterExternalTexture'];
+            registerFeature: GpuTextureBakeHostAdapter['installKernelFeature'];
+            unregisterFeature: GpuTextureBakeHostAdapter['uninstallKernelFeature'];
+            registerExternalTexture: GpuTextureBakeHostAdapter['registerExternalTexture'];
+            unregisterExternalTexture: GpuTextureBakeHostAdapter['unregisterExternalTexture'];
           };
         }
       ).renderer;
@@ -547,6 +400,224 @@ fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
       );
 
       sync.dispose();
+    } finally {
+      host.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('bakes 3D rgba8unorm GpuTextureAsset and renders VolumetricCloudLayer with mixed GpuTextureAsset + TextureAsset on frame 1', async () => {
+    const { kernel, uncapturedErrors } = await createDawnKernel();
+    const host = KernelRenderHost.create(kernel, { width: 96, height: 96 }).unwrap();
+    try {
+      const assets = new AssetRegistry();
+      assets.installDecoder(cloudMaterialKind, {
+        decode: async ({ envelope }) => ok(envelope.payload as CloudMaterialAsset),
+        prepare: (value) => ok(value),
+      });
+      assets.installDecoder(textureGeneratorContribution.kind, {
+        decode: async ({ envelope }) => ok(envelope.payload as TextureGeneratorAsset),
+        prepare: (value) => ok(value),
+      });
+      assets.installDecoder(gpuTextureContribution.kind, {
+        decode: async ({ envelope }) => ok(envelope.payload as GpuTextureAsset),
+        prepare: (value) => ok(value),
+      });
+      const world = new World({ assets });
+      world.components.register(Transform).unwrap();
+      world.components.register(Camera).unwrap();
+      world.components.register(DirectionalLight).unwrap();
+      world.components.register(Skylight).unwrap();
+      world.components.register(VolumetricCloudLayer).unwrap();
+
+      const genGuid = '44444444-4444-4444-8444-444444444444';
+      const generatorAsset: TextureGeneratorAsset = {
+        kind: 'texture-generator',
+        parameters: [],
+        values: {},
+        inputs: {},
+        transient: {},
+        outputs: {
+          bodyRgba: {
+            shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
+            format: 'rgba8unorm',
+            colorSpace: 'linear',
+            mips: { kind: 'none' },
+          },
+        },
+        passes: [
+          {
+            name: 'fill-body-rgba8',
+            kind: 'compute-volume',
+            program: { module: 'test::cloud_body_rgba8' },
+            reads: [],
+            writes: ['bodyRgba'],
+          },
+        ],
+        programs: {
+          schemaVersion: 1,
+          entries: [
+            {
+              identifier: 'test::cloud_body_rgba8',
+              hash: 'cloud-body-rgba8-v1',
+              wgsl: `
+@group(0) @binding(0) var<storage, read_write> generatorVolume: array<u32>;
+@group(0) @binding(1) var<uniform> generatorExtent: vec4<u32>;
+
+fn volumeValue(_coord: vec3<u32>, _extent: vec3<u32>) -> vec4<f32> {
+  return vec4<f32>(1.0, 0.15, 0.85, 1.0);
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_generator_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let extent = generatorExtent.xyz;
+  let wordsPerRow = generatorExtent.w;
+  if (gid.x >= extent.x || gid.y >= extent.y || gid.z >= extent.z) { return; }
+  let v = saturate(volumeValue(gid, extent));
+  let q = vec4<u32>(round(v * 255.0));
+  generatorVolume[(gid.z * extent.y + gid.y) * wordsPerRow + gid.x] =
+    q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
+}
+`,
+            },
+          ],
+        },
+      };
+      const genHandle = assets.create(textureGeneratorContribution.kind, generatorAsset).unwrap();
+      // Associate generator GUID so EcsGpuTextureSync resolves `gpuTex.source.generator`.
+      (assets as unknown as { findByGuid?: (guid: string) => AssetHandle | undefined }).findByGuid =
+        (guid: string) => (guid === genGuid ? (genHandle as AssetHandle) : undefined);
+
+      const gpuVolumeHandle = assets
+        .create(gpuTextureContribution.kind, {
+          kind: 'gpu-texture',
+          shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
+          format: 'rgba8unorm',
+          colorSpace: 'linear',
+          mips: { kind: 'none' },
+          source: { kind: 'generated', generator: genGuid, output: 'bodyRgba' },
+        })
+        .unwrap();
+
+      // Ordinary 2D TextureAsset mixed alongside the 3D GpuTextureAsset.
+      const maskHandle = assets
+        .create({
+          kind: 'texture',
+          shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+          format: 'rgba8unorm',
+          colorSpace: 'linear',
+          mips: { kind: 'none' },
+          data: new Uint8Array(2 * 2 * 4).fill(255),
+        } satisfies TextureAsset)
+        .unwrap();
+
+      const customCloudSource = /* wgsl */ `
+@group(0) @binding(1) var cloudSampler: sampler;
+@group(0) @binding(2) var bodyRgba: texture_3d<f32>;
+@group(0) @binding(3) var maskTex: texture_2d<f32>;
+fn evaluateCloudMedium(ctx: CloudMediumContext, _params: CloudParameters) -> CloudMediumSample {
+  let uvw = fract(ctx.positionMeters * 0.0002);
+  let body = textureSampleLevel(bodyRgba, cloudSampler, uvw, 0.0);
+  let mask = textureSampleLevel(maskTex, cloudSampler, uvw.xz, 0.0).r;
+  let ext = body.a * mask * 0.025;
+  return CloudMediumSample(ext, body.rgb, body.rgb * 0.015, 1.0);
+}
+`;
+      const cloudMat: CloudMaterialAsset = {
+        kind: 'cloud-material',
+        version: 2,
+        model: 'program',
+        parameters: {
+          bodyRgba: {
+            kind: 'texture',
+            dimension: '3d',
+            default: gpuVolumeHandle as unknown as string,
+          },
+          maskTex: {
+            kind: 'texture',
+            dimension: '2d',
+            default: maskHandle as unknown as string,
+          },
+        },
+        variants: [
+          {
+            staticValues: {},
+            programIdentity: 'default',
+            artifact: customCloudSource,
+            compilerIdentity: 'test',
+            programDigest: 'par-gap-cloud-gpu-tex-mixed',
+            bindings: [],
+          },
+        ],
+        rendererPrograms: {
+          default: customCloudSource,
+        },
+        cookIdentity: 'par-gap-cloud-gpu-tex-mixed',
+      };
+      const cloudMatHandle = assets.create(cloudMaterialKind, cloudMat).unwrap();
+
+      world
+        .spawn({
+          component: DirectionalLight,
+          data: {
+            direction: new Float32Array([0, -1, 0]),
+            color: new Float32Array([1, 1, 1]),
+            intensity: 3.0,
+          },
+        })
+        .unwrap();
+      world
+        .spawn({
+          component: Skylight,
+          data: { color: new Float32Array([0.1, 0.1, 0.1]), intensity: 0.1 },
+        })
+        .unwrap();
+      // Camera looking straight up into the cloud layer so frame 1 directly shows the baked 3D RGBA8 tint.
+      world
+        .spawn(
+          {
+            component: Transform,
+            data: {
+              pos: new Float32Array([0, 10, 0]),
+              quat: new Float32Array([Math.SQRT1_2, 0, 0, Math.SQRT1_2]),
+            },
+          },
+          {
+            component: Camera,
+            data: {
+              ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.5, far: 50_000 }),
+              tonemap: 0,
+              antialias: 0,
+              bloom: 0,
+            },
+          },
+        )
+        .unwrap();
+      world
+        .spawn({
+          component: VolumetricCloudLayer,
+          data: {
+            material: cloudMatHandle as AssetHandle<'cloud-material'>,
+            enabled: true,
+            bottomMeters: 500,
+            thicknessMeters: 800,
+            shadowMode: 0,
+          },
+        })
+        .unwrap();
+
+      propagateTransforms(world);
+      // Frame 1 MUST already reflect the GPU-baked 3D rgba8unorm volume (magenta: R high, B high, G low).
+      host.renderWorld(world, { width: 96, height: 96, readbackTicketId: 6401 }).unwrap();
+      const frame1 = (await host.readbackTicket(6401)).unwrap();
+      const center = avgRgb(frame1.pixels, 96, 32, 32, 64, 64);
+
+      expect(uncapturedErrors).toEqual([]);
+      const diag = JSON.stringify({ center });
+      expect(center[0], diag).toBeGreaterThan(80);
+      expect(center[2], diag).toBeGreaterThan(60);
+      expect(center[0], diag).toBeGreaterThan(center[1] * 2);
+      expect(center[2], diag).toBeGreaterThan(center[1] * 1.5);
     } finally {
       host.dispose();
       kernel.dispose();

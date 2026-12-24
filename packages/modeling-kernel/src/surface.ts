@@ -882,7 +882,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     px = px * 2;
     py = py * 2;
   }
-  out_buf[gid.y * params.width + gid.x] = clamp((sum / norm) * 0.7 + 0.5, 0.0, 1.0);
+  out_buf[gid.y * params.width + gid.x] = saturate((sum / norm) * 0.7 + 0.5);
 }
 `;
 
@@ -907,7 +907,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= params.count) { return; }
   let span = max(params.in_max - params.in_min, 1e-6);
-  let t = pow(clamp((src_buf[i] - params.in_min) / span, 0.0, 1.0), params.inv_gamma);
+  let t = pow(saturate((src_buf[i] - params.in_min) / span), params.inv_gamma);
   out_buf[i] = params.out_min + t * (params.out_max - params.out_min);
 }
 `;
@@ -1010,7 +1010,7 @@ ${packed ? '' : '@group(0) @binding(1) var<storage, read> src_rgba: array<vec4<f
 @group(0) @binding(5) var<storage, read_write> packed_out: array<u32>;
 
 ${packed ? `${DECODE_MIP_RGBA8}\n\n` : ''}fn encode_srgb(v: f32) -> f32 {
-  let c = clamp(v, 0.0, 1.0);
+  let c = saturate(v);
   if (c <= 0.0031308) { return 12.92 * c; }
   return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
@@ -1024,10 +1024,10 @@ fn toksvig(r: f32, norm_len: f32) -> f32 {
 }
 
 fn pack_u8x4(c: vec4<f32>) -> u32 {
-  let r = u32(round(clamp(c.x, 0.0, 1.0) * 255.0));
-  let g = u32(round(clamp(c.y, 0.0, 1.0) * 255.0));
-  let b = u32(round(clamp(c.z, 0.0, 1.0) * 255.0));
-  let a = u32(round(clamp(c.w, 0.0, 1.0) * 255.0));
+  let r = u32(round(saturate(c.x) * 255.0));
+  let g = u32(round(saturate(c.y) * 255.0));
+  let b = u32(round(saturate(c.z) * 255.0));
+  let a = u32(round(saturate(c.w) * 255.0));
   return r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 

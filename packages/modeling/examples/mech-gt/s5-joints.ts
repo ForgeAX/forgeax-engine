@@ -1,5 +1,7 @@
-import { type Model, model, type RecipePart, recipes, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
+import { localBallBearing, localHexBolt, localHexNut, localHydraulicCylinder } from '../local-hardware.ts';
 import { align, axisOf, support } from './mechanics.ts';
 import { carFormFrames, carTable, type Frame, type JointHardware, TRANSFORM } from './pose.ts';
 import { bone, MECH } from './proportions.ts';
@@ -23,11 +25,6 @@ const CLEVIS = { size: [0.16, 0.14, 0.14] as [number, number, number], slot: [0.
 const ROOT_MARKER = 0.05;
 /** An actuator spans the middle of its parent bone and stands this far off its axis. */
 const ACTUATOR = { bore: 0.04, rod: 0.022, offset: 0.12, span: 0.5, minBone: 0.5 };
-
-function part(r: ReturnType<typeof recipes.gear>): RecipePart {
-  if (!r.ok) throw r.error;
-  return r.value;
-}
 
 function extent(hardware: JointHardware | undefined, ring: Axis): Tuple3 {
   if (hardware === undefined) return [ROOT_MARKER, ROOT_MARKER, ROOT_MARKER];
@@ -55,14 +52,14 @@ export function hardwareRadius(joint: string): number {
 function pointAlong(m: Model, tag: string, d: Tuple3): void {
   const pitch = (Math.atan2(d[0], Math.hypot(d[1], d[2])) * 180) / Math.PI;
   const turn = (Math.atan2(d[2], d[1]) * 180) / Math.PI;
-  m.rotate(sel.tag(tag), 'z', -pitch);
-  m.rotate(sel.tag(tag), 'x', turn);
+  m.transform(sel.tag(tag), rotateMatrix('z', -pitch));
+  m.transform(sel.tag(tag), rotateMatrix('x', turn));
 }
 
 function jointBlock(session: SessionFactory, name: string, hardware: JointHardware, ring: Axis, at: Tuple3): Model {
   const p = session(`joint-${name}`);
   if (hardware.kind === 'spherical') {
-    const b = part(recipes.ballBearing({ ...BEARING, name: `${name}-bearing` }));
+    const b = localBallBearing({ ...BEARING, name: `${name}-bearing` });
     p.append(b.model, { tag: `${name}-mechanism` });
     align(p, sel.all(), ring);
   } else if (hardware.kind === 'universal') {
@@ -70,36 +67,36 @@ function jointBlock(session: SessionFactory, name: string, hardware: JointHardwa
     align(p, sel.createdBy(`${name}-pin-x`), 'x');
     p.cylinder({ radiusTop: CROSS.radius, radiusBottom: CROSS.radius, height: CROSS.length, radialSegments: 12, label: `${name}-pin-z`, tag: `${name}-mechanism`, material: 'steel' });
     align(p, sel.createdBy(`${name}-pin-z`), 'z');
-    p.union(sel.createdBy(`${name}-pin-z`), { label: `${name}-cross`, material: 'steel' });
+    p.boolean('union', sel.createdBy(`${name}-pin-z`), { label: `${name}-cross`, material: 'steel' });
     for (const [axis, sign] of [['x', 1], ['x', -1]] as const) {
       const tag = `${name}-cup-${axis}${sign > 0 ? '+' : '-'}`;
-      const b = part(recipes.ballBearing({ ...CROSS.bearing, name: tag }));
+      const b = localBallBearing({ ...CROSS.bearing, name: tag });
       p.append(b.model, { tag: `${name}-mechanism` });
       align(p, sel.tag(tag), axis);
-      p.translate(sel.tag(tag), axis === 'x' ? [sign * CROSS.at, 0, 0] : [0, 0, sign * CROSS.at]);
+      p.transform(sel.tag(tag), translateMatrix(axis === 'x' ? [sign * CROSS.at, 0, 0] : [0, 0, sign * CROSS.at]));
     }
   } else {
     p.box({ size: [...CLEVIS.size], label: `${name}-clevis`, tag: `${name}-mechanism`, material: 'steel' });
     p.box({ size: [...CLEVIS.slot], center: [0, -CLEVIS.size[1] / 2 + CLEVIS.slot[1] / 2 - 0.01, 0], label: `${name}-slot` });
     // Cut faces take their corner values from the cutter, so cutters carry uv0 too.
     p.uv.project({ mode: 'box', scale: 0.25 });
-    p.difference(sel.createdBy(`${name}-slot`), { label: `${name}-fork`, material: 'steel' });
+    p.boolean('difference', sel.createdBy(`${name}-slot`), { label: `${name}-fork`, material: 'steel' });
     p.cylinder({ radiusTop: CLEVIS.bore, radiusBottom: CLEVIS.bore, height: CLEVIS.size[0] * 1.5, radialSegments: 16, center: [0, CLEVIS.boreY, 0], label: `${name}-bore` });
     p.uv.project({ mode: 'box', scale: 0.25, faces: sel.createdBy(`${name}-bore`) });
-    p.rotate(sel.createdBy(`${name}-bore`), 'z', 90, [0, CLEVIS.boreY, 0]);
-    p.difference(sel.createdBy(`${name}-bore`), { label: `${name}-bored`, material: 'steel' });
+    p.transform(sel.createdBy(`${name}-bore`), rotateMatrix('z', 90, [0, CLEVIS.boreY, 0]), { pivot: [0, CLEVIS.boreY, 0] });
+    p.boolean('difference', sel.createdBy(`${name}-bore`), { label: `${name}-bored`, material: 'steel' });
     // Pin: an M16 bolt through the bore, head and nut standing 2 mm off the cheeks.
     const half = CLEVIS.size[0] / 2;
-    const bolt = part(recipes.hexBolt({ size: 'M16', length: CLEVIS.size[0] + 0.03, name: `${name}-pin` }));
+    const bolt = localHexBolt({ size: 'M16', length: CLEVIS.size[0] + 0.03, name: `${name}-pin` });
     p.append(bolt.model, { tag: `${name}-mechanism` });
-    p.rotate(sel.tag(`${name}-pin`), 'z', -90);
-    p.translate(sel.tag(`${name}-pin`), [half + 0.002, CLEVIS.boreY, 0]);
-    const nut = part(recipes.hexNut({ size: 'M16', name: `${name}-nut` }));
+    p.transform(sel.tag(`${name}-pin`), rotateMatrix('z', -90));
+    p.transform(sel.tag(`${name}-pin`), [1, 0, 0, half + 0.002, 0, 1, 0, CLEVIS.boreY, 0, 0, 1, 0]);
+    const nut = localHexNut({ size: 'M16', name: `${name}-nut` });
     p.append(nut.model, { tag: `${name}-mechanism` });
-    p.rotate(sel.tag(`${name}-nut`), 'z', 90);
-    p.translate(sel.tag(`${name}-nut`), [-half - 0.002, CLEVIS.boreY, 0]);
+    p.transform(sel.tag(`${name}-nut`), rotateMatrix('z', 90));
+    p.transform(sel.tag(`${name}-nut`), [1, 0, 0, -half - 0.002, 0, 1, 0, CLEVIS.boreY, 0, 0, 1, 0]);
   }
-  p.translate(sel.all(), [...at]);
+  p.transform(sel.all(), translateMatrix([...at]));
   return p;
 }
 
@@ -109,11 +106,11 @@ function actuator(session: SessionFactory, name: string, from: Tuple3, to: Tuple
   const length = Math.hypot(...d);
   if (length < ACTUATOR.minBone) return undefined;
   const u = d.map((c) => c / length) as unknown as Tuple3;
-  const probe = part(recipes.hydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore, extension: 0.5, name: 'probe' }));
-  const longer = part(recipes.hydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore * 2, extension: 0.5, name: 'probe' }));
+  const probe = localHydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore, extension: 0.5, name: 'probe' });
+  const longer = localHydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore * 2, extension: 0.5, name: 'probe' });
   const perStroke = ((longer.dimensions.pinToPin as number) - (probe.dimensions.pinToPin as number)) / ACTUATOR.bore;
   const stroke = Math.max(ACTUATOR.bore, ACTUATOR.bore + (ACTUATOR.span * length - (probe.dimensions.pinToPin as number)) / perStroke);
-  const c = part(recipes.hydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke, extension: 0.5, name: `${name}-actuator` }));
+  const c = localHydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke, extension: 0.5, name: `${name}-actuator` });
   // Mirror-symmetric: a bone and its mirror image get mirrored sides.
   const side = Math.abs(u[0]) < 0.8 ? [0, u[2], -u[1]] : [-u[1] * Math.sign(u[0]), Math.abs(u[0]), 0];
   const sl = Math.hypot(...side);
@@ -121,9 +118,9 @@ function actuator(session: SessionFactory, name: string, from: Tuple3, to: Tuple
   const mid = (c.dimensions.pinToPin as number) / 2 + (c.anchors.baseEye?.[1] ?? 0);
   const p = session(`actuator-${name}`);
   p.append(c.model, { tag: `${name}-actuator` });
-  p.translate(sel.all(), [0, -mid, 0]);
+  p.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, -mid, 0, 0, 1, 0]);
   pointAlong(p, `${name}-actuator`, u);
-  p.translate(sel.all(), [0, 1, 2].map((k) => ((from[k] as number) + (to[k] as number)) / 2 + (off[k] as number)) as unknown as [number, number, number]);
+  p.transform(sel.all(), translateMatrix([0, 1, 2].map((k) => ((from[k] as number) + (to[k] as number)) / 2 + (off[k] as number)) as unknown as [number, number, number]));
   return p;
 }
 
@@ -169,7 +166,7 @@ export function buildS5Joints(session: SessionFactory = () => model()): Model {
     if (a !== undefined) m.append(a);
   }
   m.checkpoint('actuators');
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 0.25 });
   return m;
 }
@@ -190,12 +187,12 @@ export function buildS5JointsStowed(frames: ReadonlyMap<string, Frame> = carForm
       const p = MECH.joints.find((x) => x.name === rider)?.position as Tuple3;
       const f = frames.get(rider);
       if (f === undefined) throw new Error(rider);
-      out.translate(faces, [-p[0], -p[1], -p[2]]);
-      out.rotate(faces, 'x', f.rotation.x ?? 0, [0, 0, 0]);
-      out.rotate(faces, 'y', f.rotation.y ?? 0, [0, 0, 0]);
-      out.rotate(faces, 'z', f.rotation.z ?? 0, [0, 0, 0]);
-      out.translate(faces, [...f.position]);
-      out.tag(faces, `part:hw-${tag}`);
+      out.transform(faces, [1, 0, 0, -p[0], 0, 1, 0, -p[1], 0, 0, 1, -p[2]]);
+      out.transform(faces, rotateMatrix('x', f.rotation.x ?? 0, [0, 0, 0]), { pivot: [0, 0, 0] });
+      out.transform(faces, rotateMatrix('y', f.rotation.y ?? 0, [0, 0, 0]), { pivot: [0, 0, 0] });
+      out.transform(faces, rotateMatrix('z', f.rotation.z ?? 0, [0, 0, 0]), { pivot: [0, 0, 0] });
+      out.transform(faces, translateMatrix([...f.position]));
+      out.attributes(faces, { tag: `part:hw-${tag}` });
       kept = kept.or(faces);
     }
   }

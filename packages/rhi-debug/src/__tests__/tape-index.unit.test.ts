@@ -3,7 +3,7 @@ import { buildTapeIndex } from '../protocol/tape-index';
 import type { Tape } from '../protocol/types';
 
 const tape: Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 5, blobCount: 0 },
+  header: { rhiCaps: {}, eventCount: 5, blobCount: 0 },
   bootstrap: [],
   events: [
     {

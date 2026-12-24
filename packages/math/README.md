@@ -185,37 +185,6 @@ const res = ray.worldToScreen(pixelOut, worldPos, viewProj, canvasW, canvasH);
 if (!res.behind) { /* pixelOut holds screen-space (x,y) */ }
 ```
 
-## 2D bounding volumes (`box2` / `circle2` / `ray2`)
-
-The P12 `bounding_2d` surface maps Bevy's `Aabb2d` and `BoundingCircle` to the
-same branded `Float32Array` + out-param idiom as the existing 3D `box3` and
-`sphere` namespaces. `box2` stores `[minX, minY, maxX, maxY]`; `circle2` stores
-`[centerX, centerY, radius]`; empty point clouds use the same inverted-box or
-negative-radius sentinels as their 3D counterparts.
-
-```ts
-import { box2, circle2, ray2, vec2 } from '@forgeax/engine-math';
-
-const aabb = box2.fromCenter(box2.create(), [0, 0], [20, 20]);
-const circle = circle2.create(35, 0, 12);
-const ray = ray2.create(new Float32Array(5), [-80, 0], [1, 0], 200);
-
-const aabbHit = ray2.rayAabbIntersects(ray, aabb);       // { hit, t }
-const circleHit = ray2.rayCircleIntersects(ray, circle); // { hit, t }
-const moving = box2.create();
-box2.fromCenter(moving, [0, 0], [8, 8]);
-const sweepHit = ray2.aabbCastIntersects(ray, moving, aabb);
-
-const center = vec2.create();
-box2.center(center, aabb);
-```
-
-`ray2.create` normalizes its direction and carries a finite `maxDistance` (the
-default is `Infinity`). `ray2.aabbCastIntersects` and
-`ray2.circleCastIntersects` use the Minkowski-sum reduction, so a moving volume
-is tested without allocating a temporary volume. All boundary contacts are
-inclusive; a ray that starts inside a volume returns `{ hit: true, t: 0 }`.
-
 ### Four Cross-Type Transform Functions (M1, mat4 / quat Surface After K-1/K-2)
 
 | Function | Signature | Semantics | Degenerate behavior |
@@ -339,11 +308,7 @@ const projReverseZ = mat4.perspectiveReverseZ(mat4.create(), Math.PI / 4, 16 / 9
 
 > **`orthographicReverseZ` is a library-specific extension.** None of the three comparison libraries provides it. It supports reversed-Z 2D / large-world orthographic projection (plan-strategy D-P3). Use this library's signature when needed; there is no mainstream direct equivalent (charter proposition 2).
 
-## Knowledge References
-
-Cross-vendor conceptual mappings for developers and contributor LLMs:
-
-### Reverse-Z camera consumers
+## Reverse-Z camera consumers
 
 `frustum.fromViewProjection` extracts the WebGPU `0 <= z <= w` volume for
 forward and Reverse-Z matrices. Plane slots 4/5 are the lower/upper Z clip

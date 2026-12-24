@@ -1,16 +1,13 @@
+import { type Model, model, type OpReport, type Point2, path, region2d, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { textRegion } from '@forgeax/engine-modeling/recipes';
+import { arrayGeometry, cutPanelLine, rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import {
+  localGear,
+  localHexBolt,
+  localHinge,
+  localHydraulicCylinder,
   type MetricSize,
-  type Model,
-  model,
-  type OpReport,
-  type Point2,
-  path,
-  recipes,
-  region2d,
-  sel,
-  textRegion,
-  type Tuple3,
-} from '@forgeax/engine-modeling';
+} from '../local-hardware.ts';
 
 /**
  * Hard-surface kit of case C-410 (sci-fi mech, high-to-low bake). Every part is described
@@ -117,11 +114,11 @@ export function eulerFor(n0: Tuple3, up0?: Tuple3): readonly [number, number, nu
 export function place(m: Model, p: Place): void {
   if (p.n) {
     const [a, b, c] = eulerFor(p.n, p.up);
-    if (Math.abs(c) > 1e-9) check(m, m.rotate(sel.all(), 'z', c), 'place.rz');
-    if (Math.abs(b) > 1e-9) check(m, m.rotate(sel.all(), 'x', b), 'place.rx');
-    if (Math.abs(a) > 1e-9) check(m, m.rotate(sel.all(), 'y', a), 'place.ry');
+    if (Math.abs(c) > 1e-9) check(m, m.transform(sel.all(), rotateMatrix('z', c)), 'place.rz');
+    if (Math.abs(b) > 1e-9) check(m, m.transform(sel.all(), rotateMatrix('x', b)), 'place.rx');
+    if (Math.abs(a) > 1e-9) check(m, m.transform(sel.all(), rotateMatrix('y', a)), 'place.ry');
   }
-  if (p.at.some((v) => v !== 0)) check(m, m.translate(sel.all(), p.at), 'place.translate');
+  if (p.at.some((v) => v !== 0)) check(m, m.transform(sel.all(), translateMatrix(p.at)), 'place.translate');
 }
 
 type Rect = readonly [number, number, number, number];
@@ -176,15 +173,14 @@ function scaleLayer<T extends Layer>(l: T, k: number): T {
 }
 
 const snapCache = new Map<string, Uint8Array>();
-/** A hex bolt head standing on z = 0 along +Z (recipe `hexBolt`, shank sunk into the plate). */
+/** A hex bolt head standing on z = 0 along +Z (local hex bolt, shank sunk into the plate). */
 export function boltSnapshot(size: MetricSize): Uint8Array {
   const hit = snapCache.get(size);
   if (hit) return hit;
   const d = Number(size.slice(1)) / 1000;
-  const r = recipes.hexBolt({ size, length: 2 * d, segments: 24, name: 'bolt' });
-  if (!r.ok) throw new Error(`hexBolt ${size}: ${r.error.code}`);
-  const b = r.value.model;
-  check(b, b.rotate(sel.all(), 'x', 90));
+  const r = localHexBolt({ size, length: 2 * d, segments: 24, name: 'bolt' });
+  const b = r.model;
+  check(b, b.transform(sel.all(), rotateMatrix('x', 90)));
   const snap = b.snapshot();
   snapCache.set(size, snap);
   return snap;
@@ -240,7 +236,7 @@ function decalShapes(m: Model, shapes: readonly { outer: readonly Point2[]; hole
   const d = session();
   // Tagged `floater` too: the bake keeps them out of height and AO (S1a floaters).
   for (const s of shapes) check(d, d.extrudePolygon({ points: s.outer, ...(s.holes && s.holes.length > 0 ? { holes: s.holes } : {}), depth: 0.0006, material, tag: 'floater' }), 'decal');
-  check(d, d.translate(sel.all(), [0, 0, z + 0.0004]));
+  check(d, d.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, z + 0.0004]));
   check(m, m.append(d, { tag }));
 }
 
@@ -253,7 +249,7 @@ function perforated(m: Model, r: Rect, cols: number, rows: number, z: number) {
   for (let yy = 0; yy < rows; yy++) for (let xx = 0; xx < cols; xx++) holes.push(ring(rad, 6, Math.PI / 6, [x0 + (xx + 0.5 + (yy % 2) * 0.5) * pw, y0 + (yy + 0.5) * ph]));
   const gp = session();
   check(gp, gp.extrudePolygon({ points: rectRing(r), holes, depth: 0.003, material: 'frame', tag: 'grille' }), 'perforated');
-  check(gp, gp.translate(sel.all(), [0, 0, z]));
+  check(gp, gp.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, z]));
   check(m, m.append(gp, { tag: 'grille' }));
   count('perforationHoles', holes.length);
 }
@@ -274,15 +270,15 @@ function slab(m: Model, s: PlateSpec | Layer, l: Level, z0: number, chamfer: num
   check(p, p.extrudePolygon({ points: s.outline, ...(plateOpenings.length > 0 ? { holes: plateOpenings.map((o) => rectRing(o.rect)) } : {}), depth: t, material: s.material ?? 'armor', tag: 'plate', label: 'slab' }), 'plate');
   if (chamfer > 0) check(p, p.bevel(sel.tag('plate').and(sel.facing('+z', 3)).boundary().and(sel.edges.dihedral('>', 25)), { width: chamfer, segments: 1 }), 'plate.chamfer');
   if (has(l, 'bevel')) check(p, p.bevel(sel.edges.dihedral('>', 20), { width: Math.min(0.004, t * 0.12), segments: 2 }), 'plate.bevel');
-  if (plateOpenings.length > 0) check(p, p.assign(sel.createdBy('slab', 'hole'), 'dark'));
+  if (plateOpenings.length > 0) check(p, p.attributes(sel.createdBy('slab', 'hole'), { material: 'dark' }));
   const zTop = (q: Point2) => z0 + t + (raisedInner && contains(raisedInner, q) ? (raised?.height ?? 0) : 0);
   if (raised && raisedInner) {
     const rh = openings.filter((o) => inside(raisedInner, o.rect));
     const r = session();
     check(r, r.extrudePolygon({ points: raisedInner, ...(rh.length > 0 ? { holes: rh.map((o) => rectRing(o.rect)) } : {}), depth: raised.height, material: raised.material ?? s.material ?? 'armor', tag: 'raised', label: 'rp' }), 'raised');
     check(r, r.bevel(sel.tag('raised').and(sel.facing('+z', 3)).boundary(), { width: raised.height * 0.75, segments: 1 }), 'raised.chamfer');
-    if (rh.length > 0) check(r, r.assign(sel.createdBy('rp', 'hole'), 'dark'));
-    check(r, r.translate(sel.all(), [0, 0, t]));
+    if (rh.length > 0) check(r, r.attributes(sel.createdBy('rp', 'hole'), { material: 'dark' }));
+    check(r, r.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, t]));
     check(p, p.append(r, { tag: 'raised' }));
   }
   if (has(l, 'panels') && 'place' in s) {
@@ -299,7 +295,7 @@ function slab(m: Model, s: PlateSpec | Layer, l: Level, z0: number, chamfer: num
       const normal: Tuple3 = axis === 'x' ? [1, 0, 0] : [0, 1, 0];
       const point: Tuple3 = axis === 'x' ? [c, 0, 0] : [0, c, 0];
       // A seam that would fold a face (it grazes a chamfer or a stacked rim) is skipped, not forced.
-      const r = p.try((q) => q.panelLine({ faces: sel.tag('plate').or(sel.tag('raised')).and(sel.facing('+z', 20)), point, normal }, { width: 0.007, depth: 0.004, profile: 'v', material: 'dark' }));
+      const r = p.try((q) => cutPanelLine(q, { faces: sel.tag('plate').or(sel.tag('raised')).and(sel.facing('+z', 20)), point, normal }, { width: 0.007, depth: 0.004, profile: 'v', material: 'dark' }));
       count(r.ok ? 'seams' : 'seamsSkipped');
     }
   }
@@ -318,8 +314,8 @@ function slab(m: Model, s: PlateSpec | Layer, l: Level, z0: number, chamfer: num
       const sl = session();
       check(sl, sl.box({ size: [x1 - x0 - 0.004, 0.0045, sd], center: [(x0 + x1) / 2, y0 + pitch / 2, cz], tag: 'slat', material: 'frame' }));
       check(sl, sl.bevel(sel.edges.dihedral('>', 60), { width: 0.0012, segments: 1 }), 'slat.bevel');
-      check(sl, sl.rotate(sel.all(), 'x', -40, [(x0 + x1) / 2, y0 + pitch / 2, cz]));
-      if (slats > 1) check(sl, sl.array(sel.tag('slat'), { linear: { count: slats, offset: [0, pitch, 0] } }), 'slats');
+      check(sl, sl.transform(sel.all(), rotateMatrix('x', -40, [(x0 + x1) / 2, y0 + pitch / 2, cz]), { pivot: [(x0 + x1) / 2, y0 + pitch / 2, cz] }));
+      if (slats > 1) check(sl, arrayGeometry(sl, sel.tag('slat'), { linear: { count: slats, offset: [0, pitch, 0] } }), 'slats');
       check(p, p.append(sl, { tag: 'slat' }));
       count('louvres', slats);
       perforated(p, [x0 + 0.001, y0 + 0.001, x1 - 0.001, y1 - 0.001], Math.max(4, Math.round((x1 - x0) / 0.012)), Math.max(3, Math.round((y1 - y0) / 0.011)), floor + 0.002);
@@ -371,7 +367,7 @@ function slab(m: Model, s: PlateSpec | Layer, l: Level, z0: number, chamfer: num
       count('chevrons');
     }
   }
-  if (z0 !== 0) check(p, p.translate(sel.all(), [0, 0, z0]));
+  if (z0 !== 0) check(p, p.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, z0]));
   check(m, m.append(p, { tag: 'armor' }), 'slab.append');
   count('plates');
 }
@@ -398,15 +394,14 @@ export function hub(target: Model, o: { radius: number; width: number; axis: 'x'
   check(m, m.cylinder({ radiusTop: o.radius, radiusBottom: o.radius, height: o.width, radialSegments: l.high ? 64 : 12, tag: 'hub', material: o.material ?? 'frame' }));
   check(m, m.bevel(sel.edges.dihedral('>', 60), { width: Math.min(0.02, o.width * 0.12), segments: l.high ? 3 : 1 }), 'hub.chamfer');
   if (has(l, 'panels')) {
-    for (const f of [-0.25, 0.25]) check(m, m.panelLine({ faces: sel.tag('hub'), point: [0, f * o.width, 0], normal: [0, 1, 0] }, { width: 0.008, depth: 0.004, profile: 'u' }), 'hub.groove');
+    for (const f of [-0.25, 0.25]) check(m, cutPanelLine(m, { faces: sel.tag('hub'), point: [0, f * o.width, 0], normal: [0, 1, 0] }, { width: 0.008, depth: 0.004, profile: 'u' }), 'hub.groove');
   }
   if (has(l, 'fasteners') && o.gear !== false) {
     const teeth = Math.max(16, Math.round((o.radius * 0.62 * 2) / 0.008));
-    const g = recipes.gear({ module: (o.radius * 0.62 * 2) / teeth, teeth, width: 0.018, webHoles: o.radius >= 0.12 ? 5 : 0, name: 'gear' });
-    if (!g.ok) throw new Error(`gear: ${g.error.code} ${JSON.stringify(g.error.detail)}`);
-    const gm = g.value.model;
-    check(gm, gm.rotate(sel.all(), 'x', -90));
-    check(gm, gm.translate(sel.all(), [0, o.width / 2 + 0.009 - 0.002, 0]));
+    const g = localGear({ module: (o.radius * 0.62 * 2) / teeth, teeth, width: 0.018, webHoles: o.radius >= 0.12 ? 5 : 0, name: 'gear' });
+    const gm = g.model;
+    check(gm, gm.transform(sel.all(), rotateMatrix('x', -90)));
+    check(gm, gm.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, o.width / 2 + 0.009 - 0.002, 0, 0, 1, 0]));
     check(m, m.append(gm, { tag: 'gear' }));
     count('gears');
   }
@@ -419,16 +414,16 @@ export function hub(target: Model, o: { radius: number; width: number; axis: 'x'
         check(bs, bs.append(boltSnapshot('M10'), { translate: [o.radius * 0.84 * Math.cos(a), o.radius * 0.84 * Math.sin(a), side > 0 ? 0 : 0], tag: `bolt${side}` }));
       }
     }
-    check(bs, bs.rotate(sel.tag('bolt-1'), 'x', 180));
-    check(bs, bs.rotate(sel.all(), 'x', -90));
-    check(bs, bs.translate(sel.tag('bolt1'), [0, o.width / 2, 0]));
-    check(bs, bs.translate(sel.tag('bolt-1'), [0, -o.width / 2, 0]));
+    check(bs, bs.transform(sel.tag('bolt-1'), rotateMatrix('x', 180)));
+    check(bs, bs.transform(sel.all(), rotateMatrix('x', -90)));
+    check(bs, bs.transform(sel.tag('bolt1'), [1, 0, 0, 0, 0, 1, 0, o.width / 2, 0, 0, 1, 0]));
+    check(bs, bs.transform(sel.tag('bolt-1'), [1, 0, 0, 0, 0, 1, 0, -o.width / 2, 0, 0, 1, 0]));
     check(m, m.append(bs, { tag: 'bolt' }));
     count('bolts', 2 * n);
   }
-  if (o.axis === 'x') check(m, m.rotate(sel.all(), 'z', -90));
-  else if (o.axis === 'z') check(m, m.rotate(sel.all(), 'x', 90));
-  check(m, m.translate(sel.all(), o.at));
+  if (o.axis === 'x') check(m, m.transform(sel.all(), rotateMatrix('z', -90)));
+  else if (o.axis === 'z') check(m, m.transform(sel.all(), rotateMatrix('x', 90)));
+  check(m, m.transform(sel.all(), translateMatrix(o.at)));
   check(target, target.append(m, { tag: 'hub' }), 'hub.append');
   count('hubs');
 }
@@ -446,7 +441,7 @@ export function strut(target: Model, o: { size: Tuple3; place: Place; material?:
     for (let i = 1; i <= o.ribs; i++) {
       const p: Tuple3 = [0, 0, 0];
       p[long] = -o.size[long]! / 2 + (o.size[long]! * i) / (o.ribs + 1);
-      check(m, m.panelLine({ faces: sel.tag('strut').and(sel.facing('+x', 10).or(sel.facing('-x', 10)).or(sel.facing('+z', 10)).or(sel.facing('-z', 10)).or(sel.facing('+y', 10)).or(sel.facing('-y', 10))), point: p, normal: n }, { width: 0.008, depth: 0.004, profile: 'square' }), 'strut.rib');
+      check(m, cutPanelLine(m, { faces: sel.tag('strut').and(sel.facing('+x', 10).or(sel.facing('-x', 10)).or(sel.facing('+z', 10)).or(sel.facing('-z', 10)).or(sel.facing('+y', 10)).or(sel.facing('-y', 10))), point: p, normal: n }, { width: 0.008, depth: 0.004, profile: 'square' }), 'strut.rib');
     }
   }
   place(m, o.place);
@@ -454,24 +449,22 @@ export function strut(target: Model, o: { size: Tuple3; place: Place; material?:
   count('struts');
 }
 
-/** A hydraulic ram (recipe) between two points; high 48 segments, low 12 (silhouette kept). */
+/** A hydraulic ram between two points; high 48 segments, low 12 (silhouette kept). */
 export function ram(target: Model, o: { from: Tuple3; to: Tuple3; bore: number }, l: Level): void {
   const len = Math.hypot(o.to[0] - o.from[0], o.to[1] - o.from[1], o.to[2] - o.from[2]);
-  const probe = recipes.hydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke: len * 0.45, extension: 0.5, segments: 16, name: 'ram' });
-  if (!probe.ok) throw new Error(`ram: ${probe.error.code} ${JSON.stringify(probe.error.detail)}`);
-  const pin = probe.value.dimensions.pinToPin as number;
+  const probe = localHydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke: len * 0.45, extension: 0.5, segments: 16, name: 'ram' });
+  const pin = probe.dimensions.pinToPin as number;
   const stroke = (len * 0.45 * len) / pin;
-  const r = recipes.hydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke, extension: 0.5, segments: l.high ? 48 : 12, name: 'ram' });
-  if (!r.ok) throw new Error(`ram: ${r.error.code}`);
-  const m = r.value.model;
-  const base = r.value.anchors.baseEye as Tuple3;
-  check(m, m.translate(sel.all(), [-base[0], -base[1], -base[2]]));
+  const r = localHydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke, extension: 0.5, segments: l.high ? 48 : 12, name: 'ram' });
+  const m = r.model;
+  const base = r.anchors.baseEye as Tuple3;
+  check(m, m.transform(sel.all(), [1, 0, 0, -base[0], 0, 1, 0, -base[1], 0, 0, 1, -base[2]]));
   const d: Tuple3 = [(o.to[0] - o.from[0]) / len, (o.to[1] - o.from[1]) / len, (o.to[2] - o.from[2]) / len];
   const tilt = Math.acos(Math.max(-1, Math.min(1, d[1]))) / DEG;
   const yaw = Math.atan2(d[0], d[2]) / DEG;
-  check(m, m.rotate(sel.all(), 'x', tilt));
-  check(m, m.rotate(sel.all(), 'y', yaw));
-  check(m, m.translate(sel.all(), o.from));
+  check(m, m.transform(sel.all(), rotateMatrix('x', tilt)));
+  check(m, m.transform(sel.all(), rotateMatrix('y', yaw)));
+  check(m, m.transform(sel.all(), translateMatrix(o.from)));
   check(target, target.append(m, { tag: 'ram' }), 'ram.append');
   count('pistons');
 }
@@ -494,8 +487,8 @@ export function hose(target: Model, o: { points: readonly Tuple3[]; radius: numb
     check(m, m.sweep({ profile, path: path.catmullRom(o.points, 40), twist: (turns * 360) / lobes, segments: 2, sharpAngle: 89, material: o.material ?? 'rubber', tag: 'hose' }), 'hose.sweep');
     const fit = session();
     check(fit, fit.cylinder({ radiusTop: o.radius * 1.35, radiusBottom: o.radius * 1.35, height: o.radius * 2.2, radialSegments: 6, material: 'steel', tag: 'fitting' }));
-    check(fit, fit.rotate(sel.all(), 'x', 90));
-    check(m, m.array(fit, { onCurve: { count: 2 + (o.rings ?? 0), path: path.catmullRom(o.points, 10) } }), 'hose.fittings');
+    check(fit, fit.transform(sel.all(), rotateMatrix('x', 90)));
+    check(m, arrayGeometry(m, fit, { onCurve: { count: 2 + (o.rings ?? 0), path: path.catmullRom(o.points, 10) } }), 'hose.fittings');
   } else {
     check(m, m.sweep({ profile: ring(o.radius, l.high ? 16 : 6), path: path.catmullRom(o.points, l.high ? 10 : 3), material: o.material ?? 'rubber', tag: 'hose' }), 'hose.sweep');
   }
@@ -532,18 +525,17 @@ export function greebles(target: Model, o: { rect: Rect; z: number; n: number; s
       check(m, m.box({ size: [w, h, 0.012 + 0.012 * k], center: [cx, cy, o.z + 0.006], material: k < 0.2 ? 'accent' : 'frame', tag: 'greeble' }));
     } else if (k < 0.75) {
       check(m, m.cylinder({ radiusTop: 0.012, radiusBottom: 0.014, height: 0.014, radialSegments: 16, center: [cx, cy, o.z + 0.007], material: 'steel', tag: `cap${i}` }));
-      check(m, m.rotate(sel.tag(`cap${i}`), 'x', 90, [cx, cy, o.z + 0.007]));
+      check(m, m.transform(sel.tag(`cap${i}`), rotateMatrix('x', 90, [cx, cy, o.z + 0.007]), { pivot: [cx, cy, o.z + 0.007] }));
     } else {
-      const h = recipes.hinge({ length: 0.05, leafWidth: 0.014, thickness: 0.002, pin: 0.004, name: 'hatch' });
-      if (!h.ok) throw new Error(`hinge ${h.error.code} ${JSON.stringify(h.error.detail)}`);
+      const h = localHinge({ length: 0.05, leafWidth: 0.014, thickness: 0.002, pin: 0.004, name: 'hatch' });
       const hatch = session();
       check(hatch, hatch.box({ size: [0.07, 0.05, 0.008], center: [0, -0.03, 0.004], material: 'accent', tag: 'hatch' }));
       check(hatch, hatch.bevel(sel.edges.dihedral('>', 60), { width: 0.002, segments: 1 }));
-      const hm = h.value.model;
-      check(hm, hm.rotate(sel.all(), 'z', 90));
-      check(hm, hm.translate(sel.all(), [0, 0.002, 0.004]));
+      const hm = h.model;
+      check(hm, hm.transform(sel.all(), rotateMatrix('z', 90)));
+      check(hm, hm.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0.002, 0, 0, 1, 0.004]));
       check(hatch, hatch.append(hm, { tag: 'hinge' }));
-      check(hatch, hatch.translate(sel.all(), [cx, cy, o.z]));
+      check(hatch, hatch.transform(sel.all(), [1, 0, 0, cx, 0, 1, 0, cy, 0, 0, 1, o.z]));
       check(m, m.append(hatch, { tag: 'hatch' }));
       count('hatches');
     }

@@ -75,23 +75,15 @@ export const DAWN_ISOLATED_GROUPS = [
   },
   {
     id: 'surface-pipelines',
-    nativeProcessSlots: 2,
+    nativeProcessSlots: 1,
     placementReserveSeconds: 300,
-    files: [
-      'packages/runtime/src/__tests__/cooked-transmission-low-limit.dawn.test.ts',
-      'packages/render/src/__tests__/standard-lean-inputs.dawn.test.ts',
-    ],
+    files: ['packages/runtime/src/__tests__/cooked-transmission-low-limit.dawn.test.ts'],
   },
   {
     id: 'nested-discard',
     nativeProcessSlots: 1,
     // Complete multi-scene pixel coverage needs an independent native lifetime.
     files: ['packages/runtime/src/__tests__/dawn/nested-discard-pixels.dawn.test.ts'],
-  },
-  {
-    id: 'light-function-atlas',
-    nativeProcessSlots: 1,
-    files: ['packages/render/src/pipeline/__tests__/light-function-pass.dawn.test.ts'],
   },
   ...DAWN_HEAVY_TEST_PARTITIONS.map((files, index) => ({
     id: `heavy-${index + 1}`,
@@ -129,9 +121,11 @@ export const DAWN_GATE_SHARDS = Object.freeze([
     'modeling-s6',
     'surface-pipelines',
   ]),
-  Object.freeze(['ordinary-2', 'compact-2', 'direct-light', 'heavy-3', 'light-function-atlas']),
-  Object.freeze(['ordinary-3', 'compact-3', 'heavy-1', 'modeling-show', 's6c-capture']),
-  Object.freeze(['ordinary-4', 'renderer', 'heavy-2']),
+  Object.freeze(['ordinary-2', 'compact-2', 'direct-light', 'heavy-3']),
+  Object.freeze(['ordinary-3', 's6c-capture']),
+  Object.freeze(['ordinary-4', 'compact-3', 'renderer']),
+  Object.freeze(['ordinary-5', 'modeling-show', 'heavy-1']),
+  Object.freeze(['ordinary-6', 'heavy-2']),
 ]);
 
 export function dawnGateShards(_environment = process.env) {
@@ -141,10 +135,9 @@ export function dawnGateShards(_environment = process.env) {
 // Keep heavy first-device journeys and the owners present in the failed
 // two-worker receipts out of the shared phase.
 export const DAWN_ORDINARY_EXCLUSIVE_FILES = new Set([
-  'apps/learn-render/1.getting-started/4.textures/src/__tests__/textures-pixel.dawn.test.ts',
   'packages/devkit/src/tools/__tests__/model-surface-views.dawn.test.ts',
   'packages/modeling/examples/mech-gt/__tests__/s6a.case.dawn.test.ts',
-  'packages/water/src/render/__tests__/advanced-shallow-history.dawn.test.ts',
+  'packages/water/src/render/__tests__/water-fluid.dawn.test.ts',
   'packages/runtime/src/__tests__/shadow-receiver-plane.dawn.test.ts',
   'packages/runtime/src/__tests__/ssr-held-edge.dawn.test.ts',
   'packages/three/src/__tests__/webgl-pipeline.dawn.test.ts',

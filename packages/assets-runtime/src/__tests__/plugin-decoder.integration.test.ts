@@ -1,4 +1,4 @@
-import { Context } from '@forgeax/engine-plugin';
+import { Context } from '@forgeax/engine-plugin/core';
 import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { defineAssetKind } from '../asset-kind';

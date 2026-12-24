@@ -33,7 +33,7 @@ describe('animation target source boundary', () => {
       'utf8',
     );
     const membership = readFileSync(
-      new URL('../../../render/src/render-system-extract-tail.ts', import.meta.url),
+      new URL('../../../render/src/bridge/ecs-scene-bridge.ts', import.meta.url),
       'utf8',
     );
     const jointWiring = readFileSync(
@@ -43,7 +43,7 @@ describe('animation target source boundary', () => {
 
     expect(evaluator).not.toMatch(/\bSkin\.joints\b|world\.get\([^)]*,\s*Skin\b/);
     expect(membership).toContain(
-      "const skinJoints = readRenderArrayView(scope.world, entity, read.source.skin, 'joints');",
+      "const skinJoints = readRenderArrayView(world, entity, skinComp, 'joints');",
     );
     expect(membership).not.toMatch(/row\.get\(skinComponent\)|world\.get\([^)]*,\s*Skin\b/);
     expect(membership).toContain('joints: Object.freeze(Array.from(skinJoints, Number))');

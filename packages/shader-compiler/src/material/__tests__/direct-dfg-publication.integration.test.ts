@@ -1,10 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { STANDARD_DIRECT_DFG_LUT_BINDING } from '@forgeax/engine-shader';
-import {
-  type AssetGuid,
-  type MaterialAsset,
-  standardSurfaceParameters,
-} from '@forgeax/engine-types';
+import { type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { cookMaterialAsset } from '../cook.js';
 import { collectMaterialSources } from '../pack-cooker.js';
@@ -76,8 +72,7 @@ describe('Direct DFG production shader publication', { timeout: 30_000 }, () => 
         table: {
           ...table,
           child: {
-            kind: 'material',
-            parent: 'lut' as unknown as AssetGuid,
+            ...material(module, true),
             values: { directMultiscatteringLut: 0 },
           },
         },

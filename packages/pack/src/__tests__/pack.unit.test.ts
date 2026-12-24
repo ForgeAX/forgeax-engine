@@ -3,8 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PackErrorCode, PackErrorDetail } from '@forgeax/engine-types';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { AtlasImageInput } from '../atlas/shelf-pack.js';
-import { shelfPack } from '../atlas/shelf-pack.js';
 import { PackError } from '../errors.js';
 import { AssetGuid, PackageId } from '../guid.js';
 import { createFileSystemPackAuthoringGateway } from '../pack-authoring-node.js';
@@ -183,68 +181,6 @@ describe('material inventory and deferred cook validation', () => {
     expect(entries).toEqual(expect.arrayContaining(paths));
     expect(entries).toHaveLength(paths.length);
     expect((await verifyInventory(root)).summary?.materialCount).toBe(materialCount);
-  });
-});
-
-describe('shelfPack', () => {
-  function image(name: string, width: number, height: number): AtlasImageInput {
-    return { name, width, height, pixels: new Uint8Array(width * height * 4) };
-  }
-
-  it.each([
-    [
-      '100 uniform sprites',
-      Array.from({ length: 100 }, (_, i) => image(`s${String(i).padStart(3, '0')}`, 32, 32)),
-    ],
-    [
-      'mixed sprite sizes',
-      [
-        image('big-128', 128, 128),
-        image('mid-64', 64, 64),
-        image('mid-64-b', 64, 64),
-        image('small-32', 32, 32),
-        image('small-32-b', 32, 32),
-        image('tall-32x96', 32, 96),
-      ],
-    ],
-  ] as const)('places %s completely inside a nonoverlapping atlas', (_name, inputs) => {
-    const result = shelfPack(inputs, { maxAtlasSize: 4096 });
-    if (!result.ok) throw new Error(JSON.stringify(result.error));
-    const { atlasWidth, atlasHeight, regions } = result.value;
-    expect(regions).toHaveLength(inputs.length);
-    expect(atlasWidth).toBeLessThanOrEqual(4096);
-    expect(atlasHeight).toBeLessThanOrEqual(4096);
-    expect(atlasWidth * atlasHeight).toBeGreaterThanOrEqual(
-      inputs.reduce((area, item) => area + item.width * item.height, 0),
-    );
-    const expected = new Map(inputs.map(({ name, width, height }) => [name, [width, height]]));
-    for (const [index, region] of regions.entries()) {
-      const { name, x, y, w, h } = region;
-      expect([w, h]).toEqual(expected.get(name));
-      expected.delete(name);
-      expect(x).toBeGreaterThanOrEqual(0);
-      expect(y).toBeGreaterThanOrEqual(0);
-      expect(x + w).toBeLessThanOrEqual(atlasWidth);
-      expect(y + h).toBeLessThanOrEqual(atlasHeight);
-      for (const other of regions.slice(index + 1))
-        expect(
-          x < other.x + other.w && other.x < x + w && y < other.y + other.h && other.y < y + h,
-        ).toBe(false);
-    }
-  });
-
-  it('returns structured errors for empty and oversized inputs', () => {
-    expect(shelfPack([], { maxAtlasSize: 4096 })).toMatchObject({
-      ok: false,
-      error: { code: 'atlas-empty-input', detail: { receivedCount: 0 } },
-    });
-    expect(shelfPack([image('giant', 5000, 5000)], { maxAtlasSize: 4096 })).toMatchObject({
-      ok: false,
-      error: {
-        code: 'atlas-size-exceeded',
-        detail: { name: 'giant', width: 5000, height: 5000, maxAtlasSize: 4096 },
-      },
-    });
   });
 });
 

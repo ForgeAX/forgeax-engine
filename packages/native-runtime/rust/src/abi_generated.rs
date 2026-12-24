@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x4d4a8effa05d276a
+// ABI_HASH: 0xdf21935e1a283569
 
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 
@@ -9,7 +9,7 @@ use crate::abi_types::{clear_last_error, set_last_error, ForgeaxByteSlice, Forge
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub const FORGEAX_NATIVE_ABI_VERSION: u32 = 2;
-pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0x4d4a8effa05d276a;
+pub const FORGEAX_NATIVE_ABI_HASH: u64 = 0xdf21935e1a283569;
 
 pub const HANDLE_TAG_KERNEL: u8 = 1;
 pub const HANDLE_TAG_UIDOC: u8 = 2;
@@ -454,6 +454,20 @@ pub unsafe extern "C" fn forgeax_kernel_create_mesh(kernel: u64, desc_json: Forg
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn forgeax_kernel_set_mesh_external_vertex_buffer(kernel: u64, id: u32, buffer_id: u32) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        abi_impl::kernel_set_mesh_external_vertex_buffer(kernel, id, buffer_id)?;
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn forgeax_kernel_update_mesh_vertices(kernel: u64, id: u32, bytes: ForgeaxByteSlice) -> i32 {
     clear_last_error();
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
@@ -848,6 +862,38 @@ pub unsafe extern "C" fn forgeax_kernel_submit_frame_sync_json(kernel: u64, cmd_
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn forgeax_kernel_enqueue_frame(kernel: u64, frame_id: u64, width: u32, height: u32, culls_bytes: ForgeaxByteSlice, cmd_bytes: ForgeaxByteSlice, uniform_bytes: ForgeaxByteSlice) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        abi_impl::kernel_enqueue_frame(kernel, frame_id, width, height, unsafe { culls_bytes.as_slice() }, unsafe { cmd_bytes.as_slice() }, unsafe { uniform_bytes.as_slice() })?;
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgeax_kernel_finish_frame_json(kernel: u64, wait: u8, out_value: *mut ForgeaxOwnedBytes) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if out_value.is_null() {
+            return Err("out_value pointer must not be null".to_owned());
+        }
+        let value = abi_impl::kernel_finish_frame_json(kernel, wait != 0)?;
+        unsafe { *out_value = ForgeaxOwnedBytes::from_string(value); }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn forgeax_kernel_submit_pipelined_frame_async(kernel: u64, frame_id: u64, width: u32, height: u32, delta_bytes: ForgeaxByteSlice, culls_bytes: ForgeaxByteSlice, cmd_bytes: ForgeaxByteSlice, uniform_bytes: ForgeaxByteSlice, out_value: *mut u64) -> i32 {
     clear_last_error();
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
@@ -891,6 +937,42 @@ pub unsafe extern "C" fn forgeax_kernel_readback_buffer(kernel: u64, buf_id: u32
             return Err("out_value pointer must not be null".to_owned());
         }
         let value = abi_impl::kernel_readback_buffer(kernel, buf_id, offset, size)?;
+        unsafe { *out_value = ForgeaxOwnedBytes::from_vec(value); }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgeax_kernel_begin_read_buffer(kernel: u64, buf_id: u32, size: u32, out_value: *mut u32) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if out_value.is_null() {
+            return Err("out_value pointer must not be null".to_owned());
+        }
+        let value = abi_impl::kernel_begin_read_buffer(kernel, buf_id, size)?;
+        unsafe { *out_value = value; }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgeax_kernel_poll_read_buffer(kernel: u64, ticket_id: u32, out_value: *mut ForgeaxOwnedBytes) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if out_value.is_null() {
+            return Err("out_value pointer must not be null".to_owned());
+        }
+        let value = abi_impl::kernel_poll_read_buffer(kernel, ticket_id)?;
         unsafe { *out_value = ForgeaxOwnedBytes::from_vec(value); }
         Ok(())
     }));
@@ -2447,6 +2529,24 @@ pub unsafe extern "C" fn forgeax_physics_capabilities_json(world: u64, out_value
             return Err("out_value pointer must not be null".to_owned());
         }
         let value = abi_impl::physics_capabilities_json(world)?;
+        unsafe { *out_value = ForgeaxOwnedBytes::from_string(value); }
+        Ok(())
+    }));
+    match result {
+        Ok(Ok(())) => FORGEAX_OK,
+        Ok(Err(msg)) => { set_last_error(msg); FORGEAX_ERR }
+        Err(_) => { set_last_error("Rust panic across C-ABI boundary".to_owned()); FORGEAX_ERR }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn forgeax_naga_call_json(request_json: ForgeaxByteSlice, out_value: *mut ForgeaxOwnedBytes) -> i32 {
+    clear_last_error();
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        if out_value.is_null() {
+            return Err("out_value pointer must not be null".to_owned());
+        }
+        let value = abi_impl::naga_call_json(unsafe { request_json.as_str()? })?;
         unsafe { *out_value = ForgeaxOwnedBytes::from_string(value); }
         Ok(())
     }));

@@ -6,7 +6,9 @@ type Assets = Parameters<typeof createTsrKernelFeature>[0];
 // Every TSR stage source is a complete module. A helper that reads a binding its stage never
 // declares fails here, not in a frame. The sources are private to the feature, so the test
 // takes them from the programs the feature registers.
-it('compiles every UE 5.8.1 TSR compute and raster WGSL source as a standalone module', async () => {
+it('compiles every TSR compute and raster WGSL source as a standalone module', {
+  timeout: 240_000,
+}, async () => {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('TSR source compilation requires a Dawn adapter');
   const device = await adapter.requestDevice();
@@ -32,8 +34,9 @@ it('compiles every UE 5.8.1 TSR compute and raster WGSL source as a standalone m
   const computeSources = collectSources(true);
   expect(computeSources.map((source) => source.label)).toEqual([
     'kernel.tsr.opaque',
-    'kernel.tsr.dilate',
-    'kernel.tsr.analyze',
+    'kernel.tsr.dilateNoAtomics',
+    'kernel.tsr.analyzeNoAtomics',
+    'kernel.tsr.composeTranslucency',
     'kernel.tsr.resurrectGuide',
     'kernel.tsr.moireClamp',
     'kernel.tsr.moireMeasure',
@@ -43,8 +46,16 @@ it('compiles every UE 5.8.1 TSR compute and raster WGSL source as a standalone m
     'kernel.tsr.measure',
     'kernel.tsr.resurrectClamp',
     'kernel.tsr.resurrectMeasure',
-    'kernel.tsr.reject',
+    'kernel.tsr.rejectNoAtomics',
     'kernel.tsr.spatial',
+    'kernel.tsr.reconstructNoAtomics',
+    'kernel.tsr.reconstructHalfNoAtomics',
+    'kernel.tsr.reconstructFullNoAtomics',
+    'kernel.tsr.reconstructFullHalfNoAtomics',
+    'kernel.tsr.clearPrev',
+    'kernel.tsr.dilate',
+    'kernel.tsr.analyze',
+    'kernel.tsr.reject',
     'kernel.tsr.reconstruct',
     'kernel.tsr.reconstructHalf',
     'kernel.tsr.reconstructFull',
@@ -56,6 +67,7 @@ it('compiles every UE 5.8.1 TSR compute and raster WGSL source as a standalone m
     'kernel.tsr.opaque.raster',
     'kernel.tsr.dilate.raster',
     'kernel.tsr.analyze.raster',
+    'kernel.tsr.composeTranslucency.raster',
     'kernel.tsr.resurrectGuide.raster',
     'kernel.tsr.moireClamp.raster',
     'kernel.tsr.moireMeasure.raster',

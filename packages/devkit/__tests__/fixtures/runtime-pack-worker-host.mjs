@@ -73,8 +73,8 @@ export function call(method, ...args) {
 export const report = () => app.execution.report();
 export const countReadyRenderFrames = () => readyRenderFrames;
 export async function pickViewport(u, v) {
-  if (!readyFrame?.barrelDistortion) throw new Error('Viewport picking requires a ready display mapping');
-  const { width, height } = readyFrame.barrelDistortion;
+  if (!readyFrame?.displayMapping) throw new Error('Viewport picking requires a ready display mapping');
+  const { width, height } = readyFrame.displayMapping;
   const request = {
     x: u * width, y: v * height, width, height, afterFrameId: readyFrame.frameId,
     worldIdentity: report().world.identity, deviceGeneration: readyFrame.deviceGeneration,

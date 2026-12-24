@@ -1,9 +1,18 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { nativeGameSource, nativeWasmPackages } from '../build/native-game-source.js';
-import { planMobileNativePackage, stageMobileNativeBundle } from '../native-package-mobile.js';
+import { runInNewContext } from 'node:vm';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  nativeGameSource,
+  nativeHostSource,
+  nativeWasmPackages,
+} from '../build/native-game-source.js';
+import {
+  planMobileNativePackage,
+  resolveDefaultMobileAddon,
+  stageMobileNativeBundle,
+} from '../native-package-mobile.js';
 import type { PackageOptions, ProjectFacts } from '../types.js';
 
 const sampleFacts: Pick<ProjectFacts, 'root' | 'id' | 'name' | 'packageJson'> = {
@@ -143,6 +152,64 @@ describe('mobile native package planning & Zero-WASM staging', () => {
       expect(source).not.toContain("wasmHost('rapier3d')");
       expect(source).toContain('initializeNativeRapier2D()');
       expect(source).toContain('initializeNativeRapier3D()');
+      expect(source).toContain('if (!hasNativeBasisTranscoder()) await initBasisTranscoder');
+    }
+  });
+
+  it('selects the retained Blitz recorder only for native mobile GPU players', () => {
+    const playerHost = nativeHostSource({}, { target: 'player' });
+    expect(playerHost.imports).not.toContain('gpuShaders');
+    const expression = /\bui: (.*?),\s*bundler:/s.exec(playerHost.graphics)?.[1];
+    if (!expression) throw new Error('Missing player UI paint source');
+    const ui = {
+      paintBackend: vi.fn(() => 'vello_gpu'),
+      paintIntoKernel: vi.fn(() => true),
+      isCompositorActive: vi.fn(() => true),
+      setCompositorEnabled: vi.fn(),
+      paint: vi.fn(),
+    };
+    const select = (backendName: string, isTouchDevice = true, useNativeUi = true) =>
+      runInNewContext(`(${expression})`, {
+        ui,
+        useNativeUi,
+        isTouchDevice,
+        initialStats: { backendName },
+      });
+    const source = select('Vulkan');
+    expect(source.kind).toBe('native');
+    expect(select('Metal').kind).toBe('native');
+    const target = {};
+    expect(source.paint(10, target, 3, 1, false)).toBe('compositor');
+    expect(ui.paintIntoKernel).toHaveBeenCalledWith(10, target, 3, 1);
+    ui.paintIntoKernel.mockReturnValueOnce(false);
+    expect(source.paint(11, target, 3, 2, false)).toBeNull();
+    ui.isCompositorActive.mockReturnValueOnce(false);
+    expect(source.paint(12, target, 4, 2, true)).toBe('texture');
+    expect(ui.setCompositorEnabled.mock.calls).toEqual([[false], [true]]);
+    expect(ui.paint).not.toHaveBeenCalled();
+    expect(select('Gl').kind).toBe('rgba');
+    expect(select('Metal', false).kind).toBe('rgba');
+    expect(select('Metal', true, false).kind).toBe('rgba');
+    ui.paintBackend.mockReturnValue('cpu');
+    const fallback = select('Vulkan');
+    expect(fallback.kind).toBe('rgba');
+    fallback.paint(13);
+    expect(ui.paint).toHaveBeenCalledWith(13);
+  });
+
+  it('resolves FORGEAX_MOBILE_RUNTIME_PATH override for workspace subprojects', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-mobile-addon-resolve-'));
+    const prev = process.env.FORGEAX_MOBILE_RUNTIME_PATH;
+    try {
+      const aar = join(root, 'forgeax-runtime.aar');
+      await writeFile(aar, 'PK-aar', 'utf8');
+      process.env.FORGEAX_MOBILE_RUNTIME_PATH = aar;
+      const found = await resolveDefaultMobileAddon(root, 'android', 'v8-host');
+      expect(found).toBe(aar);
+    } finally {
+      if (prev === undefined) delete process.env.FORGEAX_MOBILE_RUNTIME_PATH;
+      else process.env.FORGEAX_MOBILE_RUNTIME_PATH = prev;
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

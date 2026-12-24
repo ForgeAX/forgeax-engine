@@ -223,8 +223,11 @@ function smokeDeclaration(root, workspace) {
   };
 }
 
-export function buildSmokeRoster(appsRoot, learnRoot, frames = 60) {
-  const roots = [resolve(appsRoot), resolve(learnRoot)];
+export function buildSmokeRoster(appsRoot, learnRoot = null, frames = 60) {
+  const roots = [
+    resolve(appsRoot),
+    ...(learnRoot && existsSync(resolve(learnRoot)) ? [resolve(learnRoot)] : []),
+  ];
   const entries = [];
   const unavailable = [];
   for (const root of roots) {
@@ -349,7 +352,7 @@ function parseArgs(argv) {
   const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
   const args = {
     appsRoot: join(root, 'apps/hello'),
-    learnRoot: join(root, 'apps/learn-render'),
+    learnRoot: null,
     frames: 60,
     json: null,
     execute: false,

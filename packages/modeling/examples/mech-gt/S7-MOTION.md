@@ -11,7 +11,7 @@ eased path moves that rig from the car form to the mech form and back.
 | `s7-drives.ts` | linkage geometry: lever cylinders, slide cylinders, gear pairs |
 | `s7-motion.ts` | `buildS7()`: the rig (via `rigOver`) and the forward, reverse and round-trip paths |
 | `s7.pack.ts` | `scene/s7`, one mesh per part, `animation-clip/s7` (round trip, or `roundTrip` 0 for the run) |
-| `s7-evidence.mjs` | CLI scan of the assembly with each confirmed pair assigned to its owner, pose sheets, frame strip |
+| `__tests__/s7-scan.integration.test.ts` | Checks for collisions during the transformation |
 
 ## Assembly
 

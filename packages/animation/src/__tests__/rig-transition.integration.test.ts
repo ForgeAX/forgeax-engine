@@ -14,8 +14,8 @@ import {
 } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { AnimationPlayer } from '../animation-player';
-import { defineAnimationStates } from '../animation-states';
 import { bindRig, type Rig } from '../rig';
+import { sampleChannel } from '../sample-channel';
 import {
   angleBetween,
   axisAngle,
@@ -212,52 +212,100 @@ describe('action slots and priority (scope C)', () => {
   });
 });
 
-describe('optional state table (scope C)', () => {
-  it('moves idle -> walk -> jump -> idle by parameter, trigger and time remaining', async () => {
-    const { world, player } = await spawnChain(2);
-    const rig: Rig = bindRig(world, player).unwrap();
-    const pose = (degrees: number) =>
+describe('code-driven state transitions, layers, interruptions and save recovery (D13/D44)', () => {
+  it('drives idle -> walk -> jump -> idle with first-match order, interruptions, upper-layer release and save recovery', async () => {
+    const { world, player, joints } = await spawnChain(3);
+    const rig: Rig = bindRig(world, player, {
+      layers: [{ name: 'upper', mode: 'override', space: 'local' }],
+    }).unwrap();
+    const duration = 0.5;
+    const pose = (joint: number, degrees: number) =>
       createClip(
         world,
         [
           rotationChannel(
-            1,
+            joint,
             [0, 1],
             [axisAngle([1, 0, 0], degrees), axisAngle([1, 0, 0], degrees)],
           ),
         ],
-        0.5,
+        duration,
       );
-    const idle = pose(0);
-    const walk = pose(10);
-    const jump = pose(30);
-    const states = defineAnimationStates({
-      initial: 'idle',
-      states: { idle: { clip: idle }, walk: { clip: walk }, jump: { clip: jump, loop: false } },
-      transitions: [
-        { from: 'idle', to: 'walk', when: [{ parameter: 'speed', op: '>', value: 0.1 }] },
-        { from: 'walk', to: 'idle', when: [{ parameter: 'speed', op: '<', value: 0.1 }] },
-        { from: '*', to: 'jump', duration: 0.1, when: [{ trigger: 'jump' }] },
-        { from: 'jump', to: 'idle', when: [{ timeRemaining: 0.05 }] },
-      ],
-    }).unwrap();
-    let state = states.start(world, rig).unwrap();
+    const clips = {
+      idle: pose(1, 0),
+      walk: pose(1, 10),
+      jump: pose(1, 30),
+      wave: pose(2, 45),
+      block: pose(2, -45),
+    };
+    type BaseState = 'idle' | 'walk' | 'jump';
+    let state: BaseState = 'idle';
+    expect(rig.play('base', clips.idle, { duration: 0 }).unwrap()).toBe(true);
+    const baseClock = () => world.get(player, AnimationPlayer).unwrap().times[0]!;
+    const stepState = (speed: number, jump: boolean) => {
+      let target: BaseState = state;
+      if (state === 'idle' && speed > 0.1) target = 'walk';
+      else if (state === 'walk' && speed < 0.1) target = 'idle';
+      else if (state !== 'jump' && jump) target = 'jump';
+      else if (state === 'jump' && duration - baseClock() <= 0.05) target = 'idle';
+      if (target === state) return;
+      const options = target === 'jump' ? { duration: 0.1, loop: false } : { duration: 0.2 };
+      if (rig.play('base', clips[target], options).unwrap()) state = target;
+    };
+
+    // Threshold equality (speed === 0.1 stays idle), then walk, then jump interruption.
+    stepState(0.1, false);
     expect(state).toBe('idle');
-    state = states.step(world, rig, state, { parameters: { speed: 0 } }).unwrap();
-    expect(state).toBe('idle');
-    state = states.step(world, rig, state, { parameters: { speed: 1 } }).unwrap();
+    stepState(1, false);
     expect(state).toBe('walk');
-    state = states
-      .step(world, rig, state, { parameters: { speed: 1 }, triggers: ['jump'] })
-      .unwrap();
+    stepState(1, true);
     expect(state).toBe('jump');
     for (let i = 0; i < 12; i++) world.update(1 / 60);
-    state = states.step(world, rig, state, { parameters: { speed: 1 } }).unwrap();
+    // Repeated jump trigger while already jumping does not restart.
+    stepState(1, true);
     expect(state).toBe('jump');
+
+    // Upper-layer action with priority rejection, higher-priority interruption, and release.
+    expect(rig.play('upper', clips.wave, { duration: 0, priority: 2 }).unwrap()).toBe(true);
+    expect(rig.play('upper', clips.block, { duration: 0, priority: 1 }).unwrap()).toBe(false);
+    expect(rig.play('upper', clips.block, { duration: 0, priority: 3 }).unwrap()).toBe(true);
+    world.update(1 / 60);
+    expect(angleBetween(readLocal(world, joints[2]!).quat, axisAngle([1, 0, 0], -45))).toBeLessThan(
+      1e-3,
+    );
+
+    // Save state & player clock, stop upper layer, then restore saved state.
+    const savedState = state;
+    const savedTime = baseClock();
+    rig.stop('upper', { duration: 0 }).unwrap();
     for (let i = 0; i < 18; i++) world.update(1 / 60);
-    state = states.step(world, rig, state, { parameters: { speed: 1 } }).unwrap();
+    stepState(1, false);
     expect(state).toBe('idle');
-    expect(defineAnimationStates({ initial: 'x', states: {}, transitions: [] }).ok).toBe(false);
+    expect(world.get(player, AnimationPlayer).unwrap().clips.length).toBe(1);
+
+    // Restore saved jump state at savedTime and verify completion reaches idle cleanly.
+    state = savedState;
+    expect(
+      rig.play('base', clips[savedState], { duration: 0, loop: false, time: savedTime }).unwrap(),
+    ).toBe(true);
+    expect(baseClock()).toBeCloseTo(savedTime, 5);
+    for (let i = 0; i < 20; i++) world.update(1 / 60);
+    stepState(1, false);
+    expect(state).toBe('idle');
+  });
+
+  it('lets games sample imported tracks explicitly with sampleChannel and write owned state (D44)', () => {
+    const sampler = {
+      input: new Float32Array([0, 1]),
+      output: new Float32Array([0, 10]),
+      interpolation: 'LINEAR' as const,
+    };
+    const gameOwned = { intensity: 0 };
+    const out: number[] = [];
+    const sampled = sampleChannel(sampler, 0.25, 'weights', out);
+    expect(sampled).toBeDefined();
+    gameOwned.intensity = sampled![0]!;
+    expect(gameOwned.intensity).toBeCloseTo(2.5, 5);
   });
 });
 

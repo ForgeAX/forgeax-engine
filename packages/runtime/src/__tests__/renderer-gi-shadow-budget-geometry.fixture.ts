@@ -1,10 +1,6 @@
-import { createHash } from 'node:crypto';
 import {
   buildMeshCardLayout,
-  buildVisibilityDistanceField,
   createBoxGeometry,
-  encodeMeshDistanceField,
-  MESH_VISIBILITY_DISTANCE_FIELD_CODEC,
   meshFromInterleaved,
 } from '@forgeax/engine-geometry';
 import type { MeshAsset } from '@forgeax/engine-types';
@@ -42,32 +38,14 @@ export function shadowBudgetGeometry(): MeshAsset {
   return meshFromInterleaved(input, indices).unwrap();
 }
 
-/** Use the same real offline Field and Card producers as the original box. */
+/** Use the same real offline Card producer as the original box. */
 export async function shadowBudgetMesh(): Promise<MeshAsset> {
   const mesh = shadowBudgetGeometry();
   if (!mesh.indices) throw new Error('indexed shadow fixture required');
   const position = mesh.attributes.position as Float32Array;
-  const field = (
-    await buildVisibilityDistanceField(position, mesh.indices, {
-      voxelSize: 0.25,
-      triangleSidedness: new Uint8Array(mesh.indices.length / 3),
-    })
-  ).unwrap();
-  const bytes = (await encodeMeshDistanceField(field)).unwrap();
   return {
     ...mesh,
     cardLayout: (await buildMeshCardLayout(position, mesh.indices)).unwrap(),
-    distanceField: {
-      ...field,
-      sectionSidedness: mesh.submeshes.map(() => 0),
-      artifact: {
-        integrity: {
-          algorithm: 'sha256',
-          digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-        },
-        assetCodec: { ...MESH_VISIBILITY_DISTANCE_FIELD_CODEC },
-      },
-    },
   };
 }
 

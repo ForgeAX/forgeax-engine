@@ -26,8 +26,8 @@ import {
   type RecorderAttachment,
   requestReplayBackend,
   summarizePasses,
+  type Tape,
   tapeDigest,
-  type V7Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
@@ -60,7 +60,7 @@ function floats(bytes: Uint8Array, width: number, height: number, stride: number
     ),
   );
 }
-function verifyCapturedMeshBytes(tape: V7Tape, geometry: WorkEntry, mesh: MeshAsset) {
+function verifyCapturedMeshBytes(tape: Tape, geometry: WorkEntry, mesh: MeshAsset) {
   expect(geometry.vertexBuffers.length).toBeGreaterThan(0);
   expect(geometry.indexBuffer).not.toBeNull();
   const vertexBuffer = geometry.vertexBuffers[0];

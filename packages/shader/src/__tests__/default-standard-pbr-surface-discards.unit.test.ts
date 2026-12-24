@@ -41,7 +41,7 @@ describe('Standard surface discard override', () => {
   it('keeps the shared surface LOD coverage and view clipping calls inside the source macro', () => {
     const body = surfaceInputBody(shader);
     expect(body).toMatch(
-      /#if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true\s*#if LOD_DITHER == true\s*#if WATER_WAVES_AVAILABLE == true\s*applyLodCoverage\(in\.clip\.xy, bitcast<f32>\(in\.materialAddress\.y\)\);\s*#else\s*applyLodCoverage\(in\.clip\.xy, in\.lodFade\);\s*#endif\s*#endif\s*#endif/,
+      /#if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true\s*#if LOD_DITHER == true\s*applyLodCoverage\(in\.clip\.xy, in\.lodFade\);\s*#endif\s*#endif/,
     );
     expect(body).not.toContain('applyViewClipping(');
     expect(shader).toMatch(
@@ -66,32 +66,21 @@ describe('Standard surface discard override', () => {
     expect(shader).not.toContain('standardSurfaceDiscards');
   });
 
-  it('rejects uncovered Water geometry in every Standard raster entry after Surface evaluation', () => {
-    for (const entry of [
-      'fs_main',
-      'fs_opaque',
-      'fs_forward_screen',
-      'fs_oit',
-      'fs_oit_premultiplied',
-      'fs_gbuffer',
-      'fs_depth_masked',
-    ]) {
-      const start = shader.indexOf(`fn ${entry}(`);
-      expect(start, entry).toBeGreaterThanOrEqual(0);
-      const end = shader.indexOf('\n}', start);
-      const body = shader.slice(start, end);
-      expect(body, entry).toContain('if (!standardWaterCovered) { discard; }');
-      expect(body, entry).toMatch(
-        /(?:standardForward|standardGBuffer|evaluateStandardSurface|standardAoInput)[\s\S]*if \(!standardWaterCovered\)/,
-      );
+  it('keeps Standard PBR and ShadowCaster free of parasitic Water axes, imports and discards', () => {
+    const shadow = read('shadow_caster.wgsl');
+    for (const [name, source] of [
+      ['default-standard-pbr.wgsl', shader],
+      ['shadow_caster.wgsl', shadow],
+    ] as const) {
+      expect(source, name).not.toContain('WATER_WAVES_AVAILABLE');
+      expect(source, name).not.toContain('WATER_INFO_RGBA16');
+      expect(source, name).not.toContain('water_waves');
+      expect(source, name).not.toContain('water_deformation_input');
+      expect(source, name).not.toContain('deform_water_vertex');
+      expect(source, name).not.toContain('standardWaterCovered');
+      expect(source, name).not.toContain('shadowWaterCovered');
+      expect(source, name).not.toContain('waterTemporalRejected');
     }
-    expect(shader).toMatch(
-      /fn evaluateStandardSurface\([\s\S]*?let input = standardSurfaceInput\(/,
-    );
-    const evaluator = surfaceInputBody(shader);
-    expect(evaluator).toContain('!(in.worldNormal.w <= 0.0)');
-    expect(evaluator).toContain('waterMeshCoverageContains(');
-    expect(evaluator).toContain('waterDynamicBoundsContains(');
   });
 
   it('records declared numeric override ids on the material program', () => {

@@ -6,7 +6,7 @@ import { compileStubShaderModule, createStubGpuDevice } from './helpers/stub-gpu
 
 function makeWorkTape(): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 7, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 7, blobCount: 0 },
     bootstrap: [],
     events: [
       { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1', desc: {} },
@@ -197,7 +197,6 @@ describe('ReplaySession', () => {
     const result = await openReplay(
       {
         header: {
-          formatVersion: 7,
           rhiCaps: { firstInstanceIndirect: true },
           eventCount: events.length,
           blobCount: 0,
@@ -222,7 +221,6 @@ describe('ReplaySession', () => {
     const result = await openReplay(
       {
         header: {
-          formatVersion: 7,
           rhiCaps: { rg11b10ufloatRenderable: true },
           eventCount: 1,
           blobCount: 0,
@@ -257,7 +255,6 @@ describe('ReplaySession', () => {
     const result = await openReplay(
       {
         header: {
-          formatVersion: 7,
           rhiCaps: { [capability]: true },
           eventCount: 1,
           blobCount: 0,
@@ -284,7 +281,7 @@ describe('ReplaySession', () => {
 
   it('replays a depth-only render pipeline without requiring a fragment shader', async () => {
     const tape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 7, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 7, blobCount: 0 },
       bootstrap: [
         {
           handleId: 'shader:vertex',

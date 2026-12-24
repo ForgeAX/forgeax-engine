@@ -5,8 +5,6 @@ import {
 import {
   type AnimationChannel,
   type AnimationClip,
-  type AnimationGraph,
-  type AnimationGraphNode,
   type AssetDecoderContribution,
   type AssetKind,
   err,
@@ -24,40 +22,10 @@ const invalid = (guid: string, expected: string) =>
     detail: { guid, reason: 'animation owner validation failed' },
   });
 
-const isNonNegInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
-
 function toFloat32(raw: unknown): Float32Array | undefined {
   if (raw instanceof Float32Array) return raw;
   if (Array.isArray(raw) && raw.every((value) => typeof value === 'number'))
     return new Float32Array(raw);
-  return undefined;
-}
-
-function refGuid(value: unknown, refs: readonly string[]): string | undefined {
-  if (typeof value === 'string' && value.length > 0) return value;
-  return isNonNegInt(value) ? refs[value] : undefined;
-}
-
-function graphNode(value: unknown, refs: readonly string[]): AnimationGraphNode | undefined {
-  if (value === null || typeof value !== 'object') return undefined;
-  const source = value as Record<string, unknown>;
-  if (typeof source.weight !== 'number' || !Number.isFinite(source.weight)) return undefined;
-  if (source.type === 'clip') {
-    const clip = refGuid(source.clip, refs);
-    return clip === undefined ? undefined : { type: 'clip', clip, weight: source.weight };
-  }
-  if (source.type === 'blend') {
-    return Array.isArray(source.children) && source.children.every(isNonNegInt)
-      ? { type: 'blend', children: source.children, weight: source.weight }
-      : undefined;
-  }
-  if (source.type === 'add') {
-    return isNonNegInt(source.base) &&
-      Array.isArray(source.additive) &&
-      source.additive.every(isNonNegInt)
-      ? { type: 'add', base: source.base, additive: source.additive, weight: source.weight }
-      : undefined;
-  }
   return undefined;
 }
 
@@ -195,49 +163,3 @@ export const animationClipContribution: AssetDecoderContribution<AnimationClip, 
       },
     },
   };
-
-export const animationGraphContribution: AssetDecoderContribution<
-  AnimationGraph,
-  'animation-graph'
-> = {
-  kind: { kind: 'animation-graph' } as AssetKind<AnimationGraph, 'animation-graph'>,
-  consumer: 'evaluateAnimationGraph',
-  decoder: {
-    async decode({ envelope }) {
-      const payload = envelope.payload as unknown;
-      if (payload === null || typeof payload !== 'object') {
-        return invalid(envelope.guid, 'an animation graph with at least one node');
-      }
-      const source = payload as Record<string, unknown>;
-      if (
-        source.kind !== 'animation-graph' ||
-        !Array.isArray(source.nodes) ||
-        source.nodes.length === 0 ||
-        !Number.isSafeInteger(source.root) ||
-        (source.root as number) < 0
-      ) {
-        return invalid(envelope.guid, 'an animation graph with at least one node');
-      }
-      const nodes: AnimationGraphNode[] = [];
-      for (const value of source.nodes) {
-        const node = graphNode(value, envelope.refs);
-        if (node === undefined) {
-          return invalid(envelope.guid, 'an animation graph with resolvable node references');
-        }
-        nodes.push(node);
-      }
-      const isIndex = (index: number) => index >= 0 && index < nodes.length;
-      if (
-        !isIndex(source.root as number) ||
-        nodes.some((node) =>
-          node.type === 'blend'
-            ? node.children.some((index) => !isIndex(index))
-            : node.type === 'add' &&
-              (!isIndex(node.base) || node.additive.some((index) => !isIndex(index))),
-        )
-      )
-        return invalid(envelope.guid, 'animation graph references within the node table');
-      return ok({ kind: 'animation-graph', nodes, root: source.root as number });
-    },
-  },
-};

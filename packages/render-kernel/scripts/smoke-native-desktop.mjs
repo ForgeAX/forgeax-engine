@@ -259,7 +259,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let shadow_ndc = shadow_clip.xyz / shadow_clip.w;
   let shadow_uv = vec2<f32>(shadow_ndc.x * 0.5 + 0.5, 0.5 - shadow_ndc.y * 0.5);
   let in_bounds = shadow_uv.x >= 0.0 && shadow_uv.x <= 1.0 && shadow_uv.y >= 0.0 && shadow_uv.y <= 1.0 && shadow_ndc.z >= 0.0 && shadow_ndc.z <= 1.0;
-  let shadow_sample = textureSampleCompare(t_shadow, s_shadow, clamp(shadow_uv, vec2<f32>(0.0), vec2<f32>(1.0)), shadow_ndc.z - 0.002);
+  let shadow_sample = textureSampleCompare(t_shadow, s_shadow, saturate(shadow_uv), shadow_ndc.z - 0.002);
   let shadow = select(1.0, shadow_sample, in_bounds);
 
   let tex = textureSample(t_albedo, s_albedo, in.uv).rgb;
@@ -290,7 +290,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
   return o;
 }
 fn aces(x: vec3<f32>) -> vec3<f32> {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {

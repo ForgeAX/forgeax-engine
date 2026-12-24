@@ -19,6 +19,38 @@ describe('C-106 body panel set', () => {
   const recording = recordingSessions();
   const panels = buildPanels(recording.session);
 
+  it('exports the number decal coordinates from the first material assignment through the finished shell', () => {
+    const first = recording.steps.find((s) =>
+      s.entry.op === 'attributes' && (s.entry.args as { changes?: { material?: string } }).changes?.material === 'number-l',
+    );
+    if (first === undefined) throw new Error('missing number-l material assignment');
+    for (const snapshot of [first.snapshot, panels.snapshot()]) {
+      const view = model();
+      try {
+        view.append(snapshot);
+        const mesh = view.readSnapshot();
+        const faces = sel.material('number-l').evaluate(mesh);
+        expect(faces.length).toBeGreaterThan(0);
+        let compared = 0;
+        let maxError = 0;
+        for (const f of faces) {
+          for (const h of mesh.faceHalves(f)) {
+            const domain = mesh.corner('domain', h);
+            const uv = mesh.corner('uv1', h);
+            if (!domain || !uv) throw new Error('missing surface coordinates for number-l');
+            maxError = Math.max(maxError, Math.abs(uv[0]! - domain[1]!), Math.abs(uv[1]! - domain[2]!));
+            compared++;
+          }
+        }
+        expect(compared).toBeGreaterThan(0);
+        expect(maxError).toBeLessThan(1e-6);
+        expect(view.toMesh({}).unwrap().mesh.attributes.uv1).toBeDefined();
+      } finally {
+        view.dispose();
+      }
+    }
+  });
+
   it('builds every step and leaves closed, valid panels', () => {
     for (const step of recording.steps) expect(step.entry.status, step.entry.op).toBe('ok');
     const surfaces = recording.steps.filter((s) => s.entry.op === 'surface');

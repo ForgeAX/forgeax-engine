@@ -4,7 +4,6 @@ import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
   Camera,
   CameraView,
-  createRenderPublisher,
   type FramebufferSnapshotRegion,
   type FrameReceipt,
   type FrameReceiptObservation,
@@ -13,9 +12,7 @@ import {
   MeshRenderer,
   orthographic,
   type Renderer,
-  RenderPublicationTargetOwner,
   type RenderTarget,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import {
   buildFrameModel,
@@ -25,6 +22,11 @@ import {
   requestReplayBackend,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
+import {
+  createRenderPublisher,
+  RenderPublicationTargetOwner,
+  renderPublicationTransfers,
+} from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';

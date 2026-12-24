@@ -71,7 +71,7 @@ m.shrinkwrap(sel.createdBy('skirt', 'side').and(sel.inBox([-1, 0.42, -1], [1, 1,
 
 ## Artist editing: strands (hair cards)
 
-`strands(region, { count, path, comb, combFrame?, rootFaces?, scale?, vary?, seed? })` grows `count`
+`growStrands(m, region, { count, path, comb, combFrame?, rootFaces?, scale?, vary?, seed? })` grows `count`
 strands (hair clumps, cards, quills) from a face region such as a scalp. Roots spread
 evenly: farthest-point order over the face centroids, starting from the largest face. Each
 root grows a patch of `rootFaces` free faces over shared edges, nearest first and without
@@ -122,7 +122,7 @@ it separately). A straight path along the normal gives exactly a plain extrude w
 
 - **Garment over a body** (structure first): `layer(region, { offset })` as a single sheet
   (no thickness) → shape the sheet with `shrinkwrap` (with a falloff band) or soft
-  `translate`/`scale`, and `smooth` locally → `shell(sheet, { thickness, direction: 'in' })`.
+  `transform`, and `smooth` locally → `shell(sheet, { thickness, direction: 'in' })`.
   Thickening first (`layer` with `thickness`) and then wrapping or soft-moving one side
   folds the wall, because both sheets no longer move together.
 - **Openings** (collars, cuffs, apertures): `knife({ closed: true, faces, label })`, then
@@ -165,7 +165,7 @@ it separately). A straight path along the normal gives exactly a plain extrude w
     used), so `snap` never creates crossings.
   - **Open path ends**: an end inside a face is trimmed to that face's boundary (`info`).
   - **Closed paths**: the enclosed faces get role `inside` (with a label) and the placement
-    `tag`, ready for `delete`, `extrude` or `panelLine`. A projection takes the faces whose
+    `tag`, ready for `delete`, `extrude` or `cutPanelLine`. A projection takes the faces whose
     centroids project inside the outline, reached from the cut without crossing it; without
     `through` only faces turned to the viewer are cut or taken, so an outline that overhangs a
     panel edge leaves the faces beyond it alone. A surface loop takes its left side:
@@ -184,5 +184,5 @@ m.knife({ points: windowOutline, direction: [-1, 0, 0], closed: true, sharp: tru
 m.extrude(sel.createdBy('window', 'inside'), { distance: -0.004, region: 'merged' });
 // Collar seam on the dress surface, then a soft puff of the sleeve with x symmetry.
 m.knife({ points: collar, closed: true, seam: true, faces: sel.tag('dress'), label: 'collar' });
-m.scale(sel.createdBy('sleeve', 'layer'), [1.15, 1.1, 1.15], shoulder, { falloff: { radius: 0.05, distance: 'connected' }, symmetry: 'x' });
+m.transform(sel.createdBy('sleeve', 'layer'), scaleMatrix([1.15, 1.1, 1.15], shoulder), { falloff: { radius: 0.05, distance: 'connected' }, symmetry: 'x' });
 ```

@@ -31,7 +31,7 @@ struct VertexInput {
 
 @vertex
 fn vs_main(input: VertexInput) -> ParticleMeshOutput {
-  let color = input.geometry_color * input.particle_color * (0.35 + 0.65 * clamp(input.particle_inputs.x, 0.0, 1.0));
+  let color = input.geometry_color * input.particle_color * (0.35 + 0.65 * saturate(input.particle_inputs.x));
   return meshVertex(input.geometry_position, input.geometry_normal, input.geometry_uv,
     input.geometry_tangent, color, input.geometry_uv1, input.center,
     input.right, input.up, input.forward, input.render_controls);

@@ -12,7 +12,7 @@
 
 var<workgroup> rrmTileA: array<vec2<u32>, 400>;
 var<workgroup> rrmTileB: array<vec2<u32>, 400>;
-var<workgroup> rrmTileD: array<u32, 400>;
+var<workgroup> rrmTileD: array<vec2<u32>, 400>;
 var<workgroup> rrmAnyNeed: atomic<u32>;
 var<workgroup> rrmDoWork: u32;
 
@@ -23,7 +23,7 @@ fn rrmUnpack3(p: vec2<u32>) -> vec3<f32> {
   return vec3<f32>(unpack2x16float(p.x), unpack2x16float(p.y).x);
 }
 fn rrmPack111110(v: vec3<f32>) -> u32 {
-  let c = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+  let c = saturate(v);
   return u32(round(c.x * 2047.0)) | (u32(round(c.y * 2047.0)) << 11u) | (u32(round(c.z * 1023.0)) << 22u);
 }
 fn rrmUnpack111110(p: u32) -> vec3<f32> {
@@ -76,34 +76,34 @@ fn rrmStep1Core(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> RrmStep1C
 
   var j = u32(y0 + x0); var c = rrmUnpack3(rrmTileA[j]);
   var cLo = c; var cHi = c; var sumC = c; var cornerC = c;
-  var cornerH = rrmUnpack3(rrmTileB[j]); var sumD = rrmUnpack111110(rrmTileD[j]);
+  var cornerH = rrmUnpack3(rrmTileB[j]); var sumD = rrmUnpack3(rrmTileD[j]);
   j = u32(y0 + x2); c = rrmUnpack3(rrmTileA[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
-  cornerH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack111110(rrmTileD[j]);
+  cornerH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack3(rrmTileD[j]);
   j = u32(y2 + x0); c = rrmUnpack3(rrmTileA[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
-  cornerH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack111110(rrmTileD[j]);
+  cornerH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack3(rrmTileD[j]);
   j = u32(y2 + x2); c = rrmUnpack3(rrmTileA[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
-  cornerH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack111110(rrmTileD[j]);
+  cornerH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack3(rrmTileD[j]);
 
   j = u32(y0 + x1); c = rrmUnpack3(rrmTileA[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; var edgeC = c;
-  var edgeH = rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack111110(rrmTileD[j]);
+  var edgeH = rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack3(rrmTileD[j]);
   j = u32(y1 + x0); c = rrmUnpack3(rrmTileA[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
-  edgeH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack111110(rrmTileD[j]);
+  edgeH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack3(rrmTileD[j]);
   j = u32(y1 + x2); c = rrmUnpack3(rrmTileA[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
-  edgeH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack111110(rrmTileD[j]);
+  edgeH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack3(rrmTileD[j]);
   j = u32(y2 + x1); c = rrmUnpack3(rrmTileA[j]);
   cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
-  edgeH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack111110(rrmTileD[j]);
+  edgeH += rrmUnpack3(rrmTileB[j]); sumD += rrmUnpack3(rrmTileD[j]);
 
   j = u32(y1 + x1);
   let c11 = rrmUnpack3(rrmTileA[j]);
   let h11 = rrmUnpack3(rrmTileB[j]);
-  let d11 = rrmUnpack111110(rrmTileD[j]);
+  let d11 = rrmUnpack3(rrmTileD[j]);
   cLo = min(cLo, c11); cHi = max(cHi, c11); sumC += c11; sumD += d11;
 
   let blur = cornerC * 0.0625 + edgeC * 0.125 + c11 * 0.25;
@@ -121,18 +121,18 @@ fn rrmStep1Border(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> RrmPair
   let x2 = clamp(lx + 1, minL.x, maxL.x);
 
   var j = u32(y0 + x0); var c = rrmUnpack3(rrmTileA[j]);
-  var sumC = c; var cornerC = c; var sumD = rrmUnpack111110(rrmTileD[j]);
-  j = u32(y0 + x2); c = rrmUnpack3(rrmTileA[j]); sumC += c; cornerC += c; sumD += rrmUnpack111110(rrmTileD[j]);
-  j = u32(y2 + x0); c = rrmUnpack3(rrmTileA[j]); sumC += c; cornerC += c; sumD += rrmUnpack111110(rrmTileD[j]);
-  j = u32(y2 + x2); c = rrmUnpack3(rrmTileA[j]); sumC += c; cornerC += c; sumD += rrmUnpack111110(rrmTileD[j]);
+  var sumC = c; var cornerC = c; var sumD = rrmUnpack3(rrmTileD[j]);
+  j = u32(y0 + x2); c = rrmUnpack3(rrmTileA[j]); sumC += c; cornerC += c; sumD += rrmUnpack3(rrmTileD[j]);
+  j = u32(y2 + x0); c = rrmUnpack3(rrmTileA[j]); sumC += c; cornerC += c; sumD += rrmUnpack3(rrmTileD[j]);
+  j = u32(y2 + x2); c = rrmUnpack3(rrmTileA[j]); sumC += c; cornerC += c; sumD += rrmUnpack3(rrmTileD[j]);
 
-  j = u32(y0 + x1); c = rrmUnpack3(rrmTileA[j]); sumC += c; var edgeC = c; sumD += rrmUnpack111110(rrmTileD[j]);
-  j = u32(y1 + x0); c = rrmUnpack3(rrmTileA[j]); sumC += c; edgeC += c; sumD += rrmUnpack111110(rrmTileD[j]);
-  j = u32(y1 + x2); c = rrmUnpack3(rrmTileA[j]); sumC += c; edgeC += c; sumD += rrmUnpack111110(rrmTileD[j]);
-  j = u32(y2 + x1); c = rrmUnpack3(rrmTileA[j]); sumC += c; edgeC += c; sumD += rrmUnpack111110(rrmTileD[j]);
+  j = u32(y0 + x1); c = rrmUnpack3(rrmTileA[j]); sumC += c; var edgeC = c; sumD += rrmUnpack3(rrmTileD[j]);
+  j = u32(y1 + x0); c = rrmUnpack3(rrmTileA[j]); sumC += c; edgeC += c; sumD += rrmUnpack3(rrmTileD[j]);
+  j = u32(y1 + x2); c = rrmUnpack3(rrmTileA[j]); sumC += c; edgeC += c; sumD += rrmUnpack3(rrmTileD[j]);
+  j = u32(y2 + x1); c = rrmUnpack3(rrmTileA[j]); sumC += c; edgeC += c; sumD += rrmUnpack3(rrmTileD[j]);
 
   j = u32(y1 + x1);
-  let c11 = rrmUnpack3(rrmTileA[j]); let d11 = rrmUnpack111110(rrmTileD[j]);
+  let c11 = rrmUnpack3(rrmTileA[j]); let d11 = rrmUnpack3(rrmTileD[j]);
   sumC += c11; sumD += d11;
   let blur = cornerC * 0.0625 + edgeC * 0.125 + c11 * 0.25;
   let tv = min(abs(1.125 * d11 - 0.125 * sumD), abs(1.125 * c11 - 0.125 * sumC));
@@ -163,7 +163,7 @@ fn tsr_resurrect_measure(
   workgroupBarrier();
   if (lane == 0u) { rrmDoWork = atomicLoad(&rrmAnyNeed); }
   workgroupBarrier();
-  if (workgroupUniformLoad(&rrmDoWork) != 3u) { return; }
+  if ((params.resurrection.w & 8u) == 0u && workgroupUniformLoad(&rrmDoWork) != 3u) { return; }
 
   let tileOrigin = groupOrigin - vec2<i32>(2);
   let minL = max(vec2<i32>(0), -tileOrigin);
@@ -175,7 +175,7 @@ fn tsr_resurrect_measure(
   let own0 = tsrSmcs(tsrLoadIn(tsrInput, p0).rgb);
   rrmTileA[lane] = rrmPack3(c0);
   rrmTileB[lane] = rrmPack3(h0);
-  rrmTileD[lane] = rrmPack111110(abs(own0 - c0));
+  rrmTileD[lane] = rrmPack3(abs(own0 - c0));
   if (lane < 144u) {
     let n1 = lane + 256u;
     let p1 = tileOrigin + rrmDivMod20(n1);
@@ -184,7 +184,7 @@ fn tsr_resurrect_measure(
     let own1 = tsrSmcs(tsrLoadIn(tsrInput, p1).rgb);
     rrmTileA[n1] = rrmPack3(c1);
     rrmTileB[n1] = rrmPack3(h1);
-    rrmTileD[n1] = rrmPack111110(abs(own1 - c1));
+    rrmTileD[n1] = rrmPack3(abs(own1 - c1));
   }
   workgroupBarrier();
 

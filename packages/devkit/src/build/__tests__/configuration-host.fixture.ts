@@ -13,12 +13,20 @@ import { PHYSICS_STARTUP_OPTIONS } from '@forgeax/engine-physics';
 import { createWechatFileStore, createWechatRecordStore } from '@forgeax/engine-platform-wechat';
 import { err, ok } from '@forgeax/engine-types';
 
+// Startup and later quality changes both take ownership of the VM definition.
+// Clone only parameter data. Keep the startup plan and the host callbacks live.
+const createVmConfigurationControl: typeof createEngineConfigurationControl = (
+  definition,
+  plan,
+  target,
+) => createEngineConfigurationControl(structuredClone(definition), plan, target);
+
 /** VM harnesses clone parameters across their synthetic realm boundary, as Workers do. */
 export const configurationHostScope = {
   createRecordGameSaves,
   createWechatFileStore,
   createWechatRecordStore,
-  createEngineConfigurationControl,
+  createEngineConfigurationControl: createVmConfigurationControl,
   createEngineConfigurationStore,
   EngineConfigurationError,
   projectEngineStartup,

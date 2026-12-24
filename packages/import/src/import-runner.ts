@@ -502,15 +502,16 @@ function materialSourceForCook(asset: ImportedAsset<unknown>): MaterialAsset {
       ? (resolveRef(input) as unknown as MaterialValue)
       : (input as MaterialValue | null);
   };
-  const parent =
-    source.parent === undefined ? undefined : AssetGuid.parse(resolveRef(source.parent));
-  if (parent !== undefined && !parent.ok)
-    return materialCookError(asset.guid, 'invalid material parent GUID');
+  const legacyParent = (source as { readonly parent?: unknown }).parent;
+  if (legacyParent !== undefined)
+    return materialCookError(
+      asset.guid,
+      'material-parent-unsupported: material parent inheritance is not supported; compose a flat MaterialAsset instead',
+    );
   return {
     ...source,
     kind: 'material',
     ...defined({
-      parent: parent?.value,
       values:
         source.values &&
         Object.fromEntries(

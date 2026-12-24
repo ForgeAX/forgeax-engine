@@ -33,7 +33,7 @@ describe('engine startup configuration', () => {
   it('resolves the named project AO settings independently from quality', () => {
     const defaultPlan = resolveEngineStartup({}, ios).unwrap();
     expect(defaultPlan.rendering.profile.ambientOcclusion).toMatchObject({
-      enabled: true,
+      enabled: false,
       method: 'ssao',
     });
     const enabled = resolveEngineStartup(

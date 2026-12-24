@@ -7,9 +7,9 @@ use std::sync::mpsc;
 use forgeax_rhi_tape_recorder::texel_layout::texture_block_layout;
 use serde::{Deserialize, Serialize};
 
+use crate::decode::ReplayError;
 use crate::descriptors::{parse_texture_aspect, parse_texture_format};
 use crate::execute::{ReplayTable, TextureRecord};
-use crate::v7_decode::ReplayError;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

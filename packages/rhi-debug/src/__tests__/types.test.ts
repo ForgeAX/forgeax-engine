@@ -116,7 +116,6 @@ describe('Tape — constructibility', () => {
   it('minimal tape compiles', () => {
     const tape: Tape = {
       header: {
-        formatVersion: 7,
         blobCount: 0,
         eventCount: 1,
         rhiCaps: {
@@ -146,7 +145,6 @@ describe('Tape — constructibility', () => {
       blobs: [],
     };
     expectTypeOf(tape).toMatchTypeOf<Tape>();
-    expect(tape.header.formatVersion).toBe(7);
     expect(tape.events).toHaveLength(1);
   });
 
@@ -154,7 +152,6 @@ describe('Tape — constructibility', () => {
     const buf = new ArrayBuffer(16);
     const tape: Tape = {
       header: {
-        formatVersion: 7,
         blobCount: 1,
         eventCount: 3,
         rhiCaps: {
@@ -192,7 +189,6 @@ describe('Tape — constructibility', () => {
       ],
       blobs: [{ hash: 'a1b2c3', bytes: new Uint8Array(buf), compression: 'none' }],
     };
-    expect(tape.header.formatVersion).toBe(7);
     expect(tape.blobs[0]?.bytes.buffer).toBe(buf);
   });
 });

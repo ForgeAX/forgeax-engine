@@ -206,7 +206,7 @@ fn raycastBvh(
         let t = dot(tri.e2, q) * inv;
         let closer = t < res.t || (checkFacing && t == res.t && (!res.hit || tri.triId < res.triId));
         if (t >= 0.0 && closer) {
-          let cu = clamp(u, 0.0, 1.0);
+          let cu = saturate(u);
           let cv = clamp(v, 0.0, 1.0 - cu);
           res = HitResult(true, ti, tri.triId, t, cu, cv);
           if (anyHit) { return res; }
@@ -612,7 +612,7 @@ const ENCODE_FUNCTIONS_WGSL = /* wgsl */ `fn encKind(m: u32) -> u32 {
   return cfg.enc1[m - 4u];
 }
 fn srgbChannel(v: f32) -> f32 {
-  let c = clamp(v, 0.0, 1.0);
+  let c = saturate(v);
   if (c <= 0.0031308) { return 12.92 * c; }
   return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
@@ -639,7 +639,7 @@ ${ENCODE_FUNCTIONS_WGSL}
 
 fn smoothStepRange(a: f32, b: f32, x: f32) -> f32 {
   if (b <= a) { return select(0.0, 1.0, x >= b); }
-  let t = clamp((x - a) / (b - a), 0.0, 1.0);
+  let t = saturate((x - a) / (b - a));
   return t * t * (3.0 - 2.0 * t);
 }
 
@@ -651,17 +651,17 @@ fn encodePixel(v: vec4<f32>, kind: u32) -> vec4<f32> {
       let len = length(v.xyz);
       return vec4<f32>(select(vec3<f32>(0.0, 0.0, 1.0), v.xyz / len, len > 0.0) * 0.5 + 0.5, 1.0);
     }
-    case 1u: { return gray(clamp((v.x - cfg.heightMin) * cfg.invHeightSpan, 0.0, 1.0)); }
+    case 1u: { return gray(saturate((v.x - cfg.heightMin) * cfg.invHeightSpan)); }
     case 2u: {
       let p = select(vec3<f32>(0.5), (v.xyz - cfg.posMin.xyz) / cfg.posExt.xyz, cfg.posExt.xyz > vec3<f32>(0.0));
       return vec4<f32>(p, 1.0);
     }
-    case 3u: { return gray(clamp(0.5 + 0.5 * v.x * cfg.invCurvRange, 0.0, 1.0)); }
+    case 3u: { return gray(saturate(0.5 + 0.5 * v.x * cfg.invCurvRange)); }
     case 4u: { return gray(smoothStepRange(cfg.ew0, cfg.ew1, v.x * cfg.invCurvRange) * (1.0 - cfg.ewNoiseAmt * v.y)); }
     case 5u: { return gray(smoothStepRange(cfg.cav0, cfg.cav1, -v.x * cfg.invCurvRange)); }
     case 6u: { return gray(v.x); }
-    case 7u: { return vec4<f32>(v.xyz, clamp((v.w - cfg.heightMin) * cfg.invHeightSpan, 0.0, 1.0)); }
-    case 8u: { return vec4<f32>(srgbChannel(v.x), srgbChannel(v.y), srgbChannel(v.z), clamp(v.w, 0.0, 1.0)); }
+    case 7u: { return vec4<f32>(v.xyz, saturate((v.w - cfg.heightMin) * cfg.invHeightSpan)); }
+    case 8u: { return vec4<f32>(srgbChannel(v.x), srgbChannel(v.y), srgbChannel(v.z), saturate(v.w)); }
     case 9u: { return vec4<f32>(v.xyz, 1.0); }
     default: { return vec4<f32>(srgbChannel(v.x), srgbChannel(v.y), srgbChannel(v.z), 1.0); }
   }

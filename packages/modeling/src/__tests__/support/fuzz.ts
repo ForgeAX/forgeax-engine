@@ -112,7 +112,10 @@ export function scene(seed: number, options: SceneOptions): Scene {
         }
         const tool = model();
         place(tool, p, grid);
-        m[options.ops[(i - 1) % options.ops.length] as FuzzOp](tool);
+        {
+          const fop = options.ops[(i - 1) % options.ops.length] as FuzzOp;
+          m.boolean(fop, tool);
+        }
       }
     },
     describe() {

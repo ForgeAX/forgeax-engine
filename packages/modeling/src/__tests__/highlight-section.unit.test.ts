@@ -126,7 +126,8 @@ describe('plane-section highlight lines', () => {
   });
 
   it('uses section lines for the surface-quality fairness gate', () => {
-    const options = { highlights: section([1, 0, 0], 0.05), isoparms: 0 } as const;
+    const fairness = { maxInflections: 0, spike: 0.5, maxRateRatio: 15 } as const;
+    const options = { highlights: section([1, 0, 0], 0.05), isoparms: 0, fairness } as const;
     const smooth = checkSurfaceQuality(
       { surfaces: [{ name: 'crowned-panel', surface: crownedPanel(0) }] },
       options,
@@ -134,7 +135,11 @@ describe('plane-section highlight lines', () => {
     if (!smooth.ok) throw smooth.error;
     expect(smooth.value.issues.filter((issue) => issue.code === 'highlight')).toEqual([]);
 
-    const bumpOptions = { highlights: section([1, 0, 0], 0.05, 0.33), isoparms: 0 } as const;
+    const bumpOptions = {
+      highlights: section([1, 0, 0], 0.05, 0.33),
+      isoparms: 0,
+      fairness,
+    } as const;
     const bumped = checkSurfaceQuality(
       { surfaces: [{ name: 'crowned-panel', surface: crownedPanel(0.0003) }] },
       bumpOptions,

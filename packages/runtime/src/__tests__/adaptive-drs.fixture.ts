@@ -17,8 +17,8 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
+  type RhiCallEvent,
   requestReplayBackend,
-  type V7RhiCallEvent,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
@@ -140,8 +140,8 @@ export async function verifyAdaptiveDrs(
     const taa = kernelTaa;
     const isKernelTaa = legacyTaa === undefined && kernelTaa !== undefined;
     expect(taa, 'real TAAU resolve draw').toBeDefined();
-    const creates: readonly V7RhiCallEvent[] = [
-      ...tape.bootstrap.map((resource) => resource.create as unknown as V7RhiCallEvent),
+    const creates: readonly RhiCallEvent[] = [
+      ...tape.bootstrap.map((resource) => resource.create as unknown as RhiCallEvent),
       ...tape.events,
     ];
     const textureForView = (viewId: string | null) => {

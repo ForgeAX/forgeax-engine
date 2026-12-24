@@ -103,9 +103,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let c = textureSample(color_mip1, smp, in.uv);
   let m = textureSample(meta_tex, smp, in.uv);
   return vec4<f32>(
-    clamp(c.r * u_feat.tint.r + m.r * 0.2, 0.0, 1.0),
-    clamp(c.g * u_feat.tint.g + m.g * 0.2, 0.0, 1.0),
-    clamp(c.b * u_feat.tint.b, 0.0, 1.0),
+    saturate(c.r * u_feat.tint.r + m.r * 0.2),
+    saturate(c.g * u_feat.tint.g + m.g * 0.2),
+    saturate(c.b * u_feat.tint.b),
     1.0,
   );
 }
@@ -286,7 +286,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 }
 @fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let c = textureSample(t_in, s_in, in.uv);
-  return vec4<f32>(clamp(c.rgb * u_g.mul.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+  return vec4<f32>(saturate(c.rgb * u_g.mul.rgb), 1.0);
 }
 `;
 

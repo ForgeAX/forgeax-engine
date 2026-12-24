@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import * as brep from '../brep';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { EditMesh } from '../mesh';
 import * as rustStoreMod from '../mesh-store-rust';
 import { model } from '../model';
+import { attachDrawing, extrudeDrawingContour, intersectThreeView } from '../recipes/index';
 import { Selector, sel } from '../selectors';
 
 function withoutInvariants<T>(fn: () => T): T {
@@ -45,8 +45,8 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
 
         // Rollback path with newly interned tag/label/material
         const failed = m.try((inner) => {
-          inner.tag(sel.all(), 'temp-tag');
-          inner.assign(sel.all(), 'TempMat');
+          inner.attributes(sel.all(), { tag: 'temp-tag' });
+          inner.attributes(sel.all(), { material: 'TempMat' });
           inner.extrude(sel.facing('+y'), { distance: 0.5, region: 'merged', label: 'temp-ext' });
           inner.extrude(sel.tag('missing'), { distance: 0.1, region: 'merged' });
         });
@@ -119,7 +119,10 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
             label: 'up',
           });
           expect(ext.status).toBe('ok');
-          const moved = m.translate(sel.createdBy('up', 'top'), [0, 0.2, 0]);
+          const moved = m.transform(
+            sel.createdBy('up', 'top'),
+            [1, 0, 0, 0, 0, 1, 0, 0.2, 0, 0, 1, 0],
+          );
           expect(moved.status).toBe('ok');
           expect(syncSpy).not.toHaveBeenCalled();
           expect(resolveSpy).toHaveBeenCalledTimes(2);
@@ -174,9 +177,9 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
     }
   });
 
-  it('metadata-only ops (patchLayout, brep, featureLine, drawing, threeView error) stay on Rust authority', () => {
+  it('metadata-only ops (patchLayout, featureLine, drawing, threeView error) stay on Rust authority', () => {
     withoutInvariants(() => {
-      const m = model({ exact: brep });
+      const m = model();
       try {
         m.box({ size: [1, 1, 1], tag: 'body' });
         expect(m.store.backend).toBe('rust');
@@ -200,9 +203,6 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
             ],
           });
           expect(layoutReport.status).toBe('ok');
-
-          const brepReport = m.brep.box('exactBox', { size: [1, 1, 1] });
-          expect(brepReport.status).toBe('ok');
 
           const flReport = m.featureLine({
             name: 'belt',
@@ -234,11 +234,11 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
               },
             ],
           };
-          const drawReport = m.drawing(drawSpec);
+          const drawReport = attachDrawing(m, drawSpec);
           expect(drawReport.status).toBe('ok');
 
           // Invalid threeView fails via runMeta without syncing to TS
-          const badThree = m.threeView(drawSpec, ['profile']);
+          const badThree = intersectThreeView(m, drawSpec, ['profile']);
           expect(badThree.status).toBe('failed');
 
           expect(syncSpy).not.toHaveBeenCalled();
@@ -280,7 +280,10 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
             },
           ],
         };
-        const report = m.extrudeContour(drawing, 'rect', { depth: [-0.5, 0.5], label: 'prism' });
+        const report = extrudeDrawingContour(m, drawing, 'rect', {
+          depth: [-0.5, 0.5],
+          label: 'prism',
+        });
         expect(report.status).toBe('ok');
         expect(syncSpy).not.toHaveBeenCalled();
         expect(m.store.backend).toBe('rust');

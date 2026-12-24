@@ -1,9 +1,6 @@
 import { ensureReady } from '@forgeax/engine-render-wasm';
-import {
-  type KernelGpuDeviceObserver,
-  type WasmWgpuKernelModule,
-  WasmWgpuRenderKernel,
-} from '../wasm-wgpu-kernel.js';
+import type { KernelGpuDeviceObserver } from '../contract.js';
+import { type WasmWgpuKernelModule, WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 
 /** A headless kernel on a WebGPU device it requests itself. */
 export async function createOwnedHeadlessKernel(

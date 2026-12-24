@@ -15,7 +15,7 @@ it('bakes AO and chart-filtered textures on WebGPU with the CPU sampling and aud
     detail.plane({ width: 1, height: 1 });
     const obstacle = model();
     obstacle.box({ size: [0.2, 0.8, 0.18] });
-    obstacle.translate(sel.all(), [0, 0, 0.09]);
+    obstacle.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.09]);
     detail.append(obstacle);
     const options = {
       base,

@@ -93,3 +93,53 @@ test('Engine source contract keeps template discovery, resource allowlist and WA
   assert.ok(ENGINE_RESOURCE_ALLOWLIST.some(({ id }) => id === 'preview-canonical-kit'));
   assert.ok(ENGINE_SOURCE_WASM.some(({ package: name }) => name === '@forgeax/engine-render-wasm'));
 });
+
+test('game-3d waits for its own player body before consuming a saved checkpoint', async () => {
+  const source = await readFile(
+    new URL('../../templates/game-3d/assets/player/checkpoint.ts', import.meta.url),
+    'utf8',
+  );
+  const physicsKey = Symbol('physics');
+  const timeKey = Symbol('time');
+  const checkpoint = { x: 7, y: 8, z: 9, yaw: 1, pitch: 0.2 };
+  const install = runInNewContext(
+    stripTypeScriptTypes(source.replace(/^import .*;\n/gm, '').replace('export ', '')) +
+      '\ninstallCheckpoint',
+    {
+      AUDIO_ENGINE_RESOURCE_KEY: Symbol('audio'),
+      FixedTime: timeKey,
+      PhysicsWorldResource: physicsKey,
+      defineGameSaveFormat: () => ({ read: async () => ({ ok: true, value: checkpoint }) }),
+    },
+  );
+  const bodies = new Set([1]);
+  const resources = new Map([
+    [timeKey, { tick: 19 }],
+    [physicsKey, { hasBody: (entity) => bodies.has(entity) }],
+  ]);
+  const world = {
+    getResource: (key) => resources.get(key),
+    hasResource: (key) => resources.has(key),
+  };
+  const calls = [];
+  const player = {
+    entity: 2,
+    teleport: (position) => calls.push([...position]),
+    setLook: ({ yaw, pitch }) => calls.push([yaw, pitch]),
+  };
+  const setup = install(world, { saves: {} }, player, '', undefined, undefined, (s) =>
+    calls.push(s),
+  );
+  const cleanup = (await setup.next()).value;
+  const resume = (await setup.next()).value;
+  try {
+    resume();
+    assert.deepEqual(calls, []);
+    bodies.add(player.entity);
+    resume();
+    resume();
+    assert.deepEqual(calls, [[7, 8, 9], [1, 0.2], 'Checkpoint restored']);
+  } finally {
+    cleanup();
+  }
+});

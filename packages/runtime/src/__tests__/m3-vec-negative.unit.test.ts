@@ -14,7 +14,6 @@ import { World } from '@forgeax/engine-ecs';
 import { Camera } from '@forgeax/engine-render';
 import { describe, it } from 'vitest';
 import { GlyphText } from '../../../render/src/components/glyph-text';
-import { Tilemap } from '../../../render/src/components/tilemap';
 
 describe('w12 -- residual per-axis M3 keys are compile errors (AC-04)', () => {
   it('Camera rejects residual clearR at spawn call-site', () => {
@@ -32,15 +31,6 @@ describe('w12 -- residual per-axis M3 keys are compile errors (AC-04)', () => {
       component: GlyphText,
       // @ts-expect-error colorR/G/B/A were collapsed into the color array.
       data: { fontHandle: 0 as never, text: 'x', fontSize: 16, color: [1, 1, 1, 1], colorR: 1 },
-    });
-  });
-
-  it('Tilemap rejects residual tileSizeX at spawn call-site', () => {
-    const world = new World();
-    world.spawn({
-      component: Tilemap,
-      // @ts-expect-error tileSizeX/tileSizeY were collapsed into the tileSize array.
-      data: { cols: 4, rows: 4, tileSize: [1, 1], tileSizeX: 1 },
     });
   });
 });

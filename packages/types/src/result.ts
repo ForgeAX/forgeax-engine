@@ -94,8 +94,11 @@ const ERR_PROTO = {
 
 // `ok(undefined)` is the success of most mutations; one frozen instance keeps
 // those hot paths allocation-free. Results are immutable values either way.
-const OK_UNDEFINED: ResultOk<undefined> = Object.freeze(
-  Object.assign(Object.create(OK_PROTO) as object, { ok: true as const, value: undefined }),
+const OK_UNDEFINED: ResultOk<undefined> = /* @__PURE__ */ Object.freeze(
+  /* @__PURE__ */ Object.assign(/* @__PURE__ */ Object.create(OK_PROTO) as object, {
+    ok: true as const,
+    value: undefined,
+  }),
 ) as ResultOk<undefined>;
 
 // ────────────────────────────────────────────────────────────────────────────

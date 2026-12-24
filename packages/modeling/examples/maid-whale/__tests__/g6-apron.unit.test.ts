@@ -2,6 +2,7 @@ import { type FaceSelector, sel } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
 import { APRON_UNITS, buildFaceted } from '../faceting.ts';
 import { FRILL_UNITS, ruffleTeethCount } from '../garments.ts';
+import { PLAN_TILING_LIMITS } from '../plan-units.ts';
 import PLAN from '../facet-plan.json' with { type: 'json' };
 
 /**
@@ -24,7 +25,7 @@ describe('C-200 G6 remodel: apron', () => {
     frills: anyTag(['apron-frill-l', 'apron-frill-r']),
   };
   const quality = (faces: FaceSelector) => {
-    const q = m.meshQuality(faces.minus(spikes));
+    const q = m.meshQuality(faces.minus(spikes), PLAN_TILING_LIMITS);
     if (!q.ok) throw q.error;
     return q.value;
   };

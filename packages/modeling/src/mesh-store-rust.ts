@@ -9,11 +9,8 @@ import {
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
 import { encodeDenseSnapshotWithMaps } from './fxem';
 import { debugValidate, InvariantError, invariantChecksEnabled } from './invariants';
-import { type CornerChannelName, EditMesh, NONE, takeMeshState } from './mesh';
+import { type CornerChannelName, EditMesh, NONE, nextPatchId, takeMeshState } from './mesh';
 import type { Domain, Selector } from './selectors';
-
-/** Execution backend policy shared by modeling sessions and operators. */
-export type KernelPolicy = 'auto' | 'rust' | 'ts';
 
 /** Opaque handle to a point-in-time mesh snapshot owned by an EditMeshStore. */
 export interface MeshSnapshotToken {
@@ -449,10 +446,8 @@ function tryBulkSyncTsToRust(source: EditMesh): RustEditMeshStore | undefined {
   return decoded.ok ? decoded.value : undefined;
 }
 
-/** Create an `EditMeshStore` honoring `policy` (`'auto' | 'rust' | 'ts'`). */
-export function createEditMeshStore(
-  _policy: KernelPolicy = 'rust',
-): Result<EditMeshStore, ModelingError> {
+/** Create a Rust-backed `EditMeshStore`. */
+export function createEditMeshStore(): Result<EditMeshStore, ModelingError> {
   const mesh = createRustEditMesh();
   if (!mesh.ok) return err(kernelErrorToModelingError(mesh.error));
   return ok(new RustEditMeshStore(mesh.value));
@@ -625,9 +620,149 @@ export function syncRustToTs(
   return ok(undefined);
 }
 
+export interface SnapshotReadOptions {
+  /** Optional subset of per-corner channels to materialize (defaults to all active channels). */
+  readonly attributes?: readonly CornerChannelName[];
+}
+
+/**
+ * Independent, read-only `EditMesh` projection of a `Model` session at a fixed mutation version.
+ * Mutating methods on this snapshot throw `ModelingError('model-precondition')` and never write back
+ * to the originating `Model`. Calling `.clone()` produces an independent mutable `EditMesh`.
+ */
+export type ModelSnapshot = EditMesh & {
+  readonly modelId: number;
+  readonly version: number;
+  readonly requestedAttributes: readonly CornerChannelName[];
+};
+
+const SNAPSHOT_MUTATORS = [
+  'addVertex',
+  'removeVertex',
+  'setPosition',
+  'addFace',
+  'removeFace',
+  'addTag',
+  'setCorner',
+  'assign',
+  'ensureChannel',
+  'deleteChannel',
+] as const;
+
+export function freezeReadOnlySnapshot(
+  mesh: EditMesh,
+  meta: {
+    readonly modelId: number;
+    readonly version: number;
+    readonly requestedAttributes: readonly CornerChannelName[];
+  },
+): ModelSnapshot {
+  const rejectMutation = (): never => {
+    throw modelingError(
+      'model-precondition',
+      'read-only snapshot cannot mutate the modeling session',
+      { modelId: meta.modelId, version: meta.version },
+      'use model.editSnapshot(snapshot, fn) or model.importMesh(mesh)',
+    );
+  };
+  Object.defineProperties(mesh, {
+    modelId: { value: meta.modelId, enumerable: true, writable: false, configurable: false },
+    version: { value: meta.version, enumerable: true, writable: false, configurable: false },
+    requestedAttributes: {
+      value: Object.freeze([...meta.requestedAttributes]),
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    },
+  });
+  for (const methodName of SNAPSHOT_MUTATORS) {
+    Object.defineProperty(mesh, methodName, {
+      value: rejectMutation,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+  }
+  const origTagIndex = EditMesh.prototype.tagIndex;
+  Object.defineProperty(mesh, 'tagIndex', {
+    value(name: string, create = false): number {
+      if (create) return rejectMutation();
+      return origTagIndex.call(mesh, name, false);
+    },
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  Object.defineProperty(mesh, 'nameIndex', {
+    value(table: string[], name: string): number {
+      const existing = table.indexOf(name);
+      if (existing >= 0) return existing;
+      return rejectMutation();
+    },
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  return mesh as ModelSnapshot;
+}
+
+export function projectStoreSnapshot(
+  source: RustEditMeshStore | undefined,
+  meta: {
+    readonly modelId: number;
+    readonly version: number;
+    readonly attributes?: readonly CornerChannelName[];
+  },
+): ModelSnapshot {
+  const requested =
+    meta.attributes !== undefined
+      ? [...meta.attributes]
+      : source === undefined
+        ? []
+        : KERNEL_CORNER_CHANNELS.filter((name) => source.channelViews(name) !== undefined);
+  if (source === undefined) {
+    return freezeReadOnlySnapshot(new EditMesh(), {
+      modelId: meta.modelId,
+      version: meta.version,
+      requestedAttributes: requested,
+    });
+  }
+  const projected = projectRustMesh(source, undefined, meta.attributes);
+  if (!projected.ok) throw projected.error;
+  return freezeReadOnlySnapshot(projected.value, {
+    modelId: meta.modelId,
+    version: meta.version,
+    requestedAttributes: requested,
+  });
+}
+
+export function projectMutableMeshFromStore(
+  source: RustEditMeshStore,
+): Result<EditMesh, ModelingError> {
+  return projectRustMesh(source);
+}
+
+function projectedChannels(
+  source: RustEditMeshStore,
+  allowedChannels?: readonly CornerChannelName[],
+) {
+  const activeChannels: {
+    readonly name: CornerChannelName;
+    readonly view: CornerChannelView;
+  }[] = [];
+  const channelFilter = allowedChannels === undefined ? undefined : new Set(allowedChannels);
+  for (const name of KERNEL_CORNER_CHANNELS) {
+    if (channelFilter !== undefined && !channelFilter.has(name)) continue;
+    const chView = source.channelViews(name);
+    if (chView !== undefined) activeChannels.push({ name, view: chView });
+  }
+  return activeChannels;
+}
+
 function projectRustMesh(
   source: RustEditMeshStore,
   selection?: MeshSelectionMapping,
+  allowedChannels?: readonly CornerChannelName[],
 ): Result<EditMesh, ModelingError> {
   const next = new EditMesh();
   for (const name of source.tagNames) next.tagIndex(name, true);
@@ -642,6 +777,7 @@ function projectRustMesh(
   }
 
   const v = source.views();
+  next.patchCount = nextPatchId(source.channelViews('domain'), v.halfHighWater);
   const vMap = new Int32Array(v.vertexHighWater).fill(NONE);
   for (let i = 0; i < v.vertexHighWater; i++) {
     if (((v.vGen[i] ?? 0) & ALIVE) === 0) continue;
@@ -650,14 +786,7 @@ function projectRustMesh(
     if (selection?.domain === 'vert') selection.ids[dv] = i;
   }
 
-  const activeChannels: {
-    readonly name: CornerChannelName;
-    readonly view: CornerChannelView;
-  }[] = [];
-  for (const name of KERNEL_CORNER_CHANNELS) {
-    const chView = source.channelViews(name);
-    if (chView !== undefined) activeChannels.push({ name, view: chView });
-  }
+  const activeChannels = projectedChannels(source, allowedChannels);
 
   for (let f = 0; f < v.faceHighWater; f++) {
     if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;

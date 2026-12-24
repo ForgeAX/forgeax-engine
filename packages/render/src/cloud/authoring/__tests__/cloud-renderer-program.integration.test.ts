@@ -196,4 +196,35 @@ describe('generic cooked cloud renderer', () => {
     expect(stale.ok, 'self-consistent older renderer ABI must require cold Cook').toBe(false);
     if (!stale.ok) expect(stale.error.hint).toContain('cold-cook');
   }, 30000);
+
+  it('exposes deterministic DDC cacheIdentity for cloud instances and source-scoped cloud materials', async () => {
+    const baseOpts = {
+      loadSource: async () => ({ source, path: 'cloud-band.wgsl' }),
+      loadRendererModules: async () => ({ imports: { 'cloud::a': 'fn a() {}' }, sourcePaths: [] }),
+      compilerIdentity: async () => 'compiler-v1',
+      compile: (code: string, id: string, imports?: Readonly<Record<string, string>>) =>
+        compileShader(code, { id, ...(imports === undefined ? {} : { imports }) }),
+    };
+    const [unscopedMat, inst] = createCloudCookers(baseOpts);
+    expect(unscopedMat.cacheIdentity).toBeUndefined();
+    expect(await inst.cacheIdentity?.()).toBeTypeOf('string');
+
+    let wgslDigest = 'sha256:aaa';
+    const [scopedMatA] = createCloudCookers({
+      ...baseOpts,
+      sourceIdentity: () => wgslDigest,
+    });
+    const idA1 = await scopedMatA.cacheIdentity?.();
+    const idA2 = await scopedMatA.cacheIdentity?.();
+    expect(idA1).toBeTypeOf('string');
+    expect(idA2).toBe(idA1);
+
+    wgslDigest = 'sha256:bbb';
+    const [scopedMatB] = createCloudCookers({
+      ...baseOpts,
+      sourceIdentity: () => wgslDigest,
+    });
+    const idB = await scopedMatB.cacheIdentity?.();
+    expect(idB).not.toBe(idA1);
+  });
 });

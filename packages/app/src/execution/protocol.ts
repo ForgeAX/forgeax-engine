@@ -9,6 +9,7 @@ import type {
   ExecutionDiagnosticsOptions,
   ExecutionFault,
   ExecutionFrameInspection,
+  ExecutionRenderBackendSelection,
   ExecutionRenderCapabilities,
   ExecutionRenderLimits,
 } from './types';
@@ -45,7 +46,7 @@ export function withFrameReceiptEvidence<T extends object>(
   if (receipt.configurationRevision !== undefined)
     target.configurationRevision = receipt.configurationRevision;
   if (receipt.graphGeneration !== undefined) target.graphGeneration = receipt.graphGeneration;
-  if (receipt.barrelDistortion !== undefined) target.barrelDistortion = receipt.barrelDistortion;
+  if (receipt.displayMapping !== undefined) target.displayMapping = receipt.displayMapping;
   return target;
 }
 
@@ -150,8 +151,16 @@ export function rendererStartupFields<Options extends object, K extends keyof Op
 }
 
 export function renderPipelineCapacityOf(
-  capacity: ExecutionDiagnosticsOptions['renderPipelineCapacity'],
+  diagnostics: ExecutionDiagnosticsOptions['renderPipelineCapacity'],
+  plan?: import('../configuration').EngineStartupPlan,
+  phase: 'startup' | 'apply' = 'startup',
 ): 2 | 3 | 4 {
+  // Startup diagnostics carry the projected limit, including direct Worker
+  // overrides. A later plan supersedes that snapshot with its own quality.
+  const quality = plan?.rendering.profile.quality?.renderPipelineCapacity;
+  const capacity =
+    plan?.settings.execution?.renderPipelineCapacity ??
+    (phase === 'startup' ? (diagnostics ?? quality) : (quality ?? diagnostics));
   return capacity === 2 || capacity === 4 ? capacity : DEFAULT_RENDER_PIPELINE_CAPACITY;
 }
 
@@ -516,6 +525,7 @@ export interface RenderWorkerDiagnostics {
     'backendKind' | 'compute' | 'storageBuffer'
   >;
   readonly limits?: Readonly<Record<string, number>>;
+  readonly backend?: ExecutionRenderBackendSelection;
   readonly inspectionError?: string;
 }
 
@@ -547,6 +557,7 @@ export type EngineToHostMessage =
       readonly epoch: number;
       readonly capabilities?: ExecutionRenderCapabilities;
       readonly limits?: ExecutionRenderLimits;
+      readonly backend?: ExecutionRenderBackendSelection;
       /** Device texture bound for Host canvas sizing; not part of the report limits. */
       readonly maxTextureDimension2D?: number;
       readonly gi?: import('@forgeax/engine-render').GiDiagnostics;

@@ -65,13 +65,13 @@ pub struct FeatureLine {
 pub struct FairnessOptions {
     /// Curvature samples along each curve (default `256`, `16..=4096`).
     pub samples: Option<usize>,
-    /// Inflections allowed per curve (default `0`).
+    /// Inflections allowed per curve (`None` = measure without failing).
     pub max_inflections: Option<usize>,
-    /// Spike prominence multiplier over median curvature (default `0.5`).
+    /// Spike prominence multiplier over median curvature (measured at `0.5` when omitted; fails only when explicitly set).
     pub spike: Option<f64>,
-    /// Largest curvature rate `|dk/ds|` in `1/m^2` (default none / unbounded).
+    /// Largest curvature rate `|dk/ds|` in `1/m^2` (`None` = unbounded).
     pub max_curvature_rate: Option<f64>,
-    /// Largest dimensionless rate ratio `|dk/ds| * length / max_curvature` (default `15.0`).
+    /// Largest dimensionless rate ratio `|dk/ds| * length / max_curvature` (`None` = unbounded).
     pub max_rate_ratio: Option<f64>,
 }
 
@@ -108,7 +108,8 @@ pub struct CurveFairness {
     pub rate_ratio: f64,
     /// Where the largest curvature rate occurs.
     pub rate_at: CurvePlace,
-    pub pass: bool,
+    /// `Some(true | false)` when at least one explicit fairness limit was requested; `None` for measurement-only calls.
+    pub pass: Option<bool>,
 }
 
 /// Derivative along a patch boundary and toward the patch interior.
@@ -144,10 +145,11 @@ pub(crate) struct EdgeSample {
 /// Checked fairness limits.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FairnessLimits {
-    pub max_inflections: usize,
+    pub max_inflections: Option<usize>,
     pub spike_ratio: f64,
-    pub max_rate: f64,
-    pub max_ratio: f64,
+    pub enforce_spike: bool,
+    pub max_rate: Option<f64>,
+    pub max_ratio: Option<f64>,
 }
 
 struct CurvatureSamples<'a> {
@@ -681,29 +683,29 @@ pub fn inflection_ranges(line: &FeatureLine) -> Result<Vec<[f64; 2]>, BevelError
 }
 
 pub(crate) fn fairness_limits(options: &FairnessOptions) -> Result<FairnessLimits, BevelError> {
-    let max_inflections = options.max_inflections.unwrap_or(0);
     let spike_ratio = options.spike.unwrap_or(0.5);
-    let max_rate = options.max_curvature_rate.unwrap_or(f64::INFINITY);
-    let max_ratio = options.max_rate_ratio.unwrap_or(15.0);
+    let max_rate_check = options.max_curvature_rate.unwrap_or(f64::INFINITY);
+    let max_ratio_check = options.max_rate_ratio.unwrap_or(15.0);
     if !finite_positive(spike_ratio)
-        || !finite_positive(max_ratio)
-        || !(max_rate == f64::INFINITY || finite_positive(max_rate))
+        || !finite_positive(max_ratio_check)
+        || !(max_rate_check == f64::INFINITY || finite_positive(max_rate_check))
     {
         return Err(invalid_arg(
             "spike, maxCurvatureRate and maxRateRatio are positive",
             format!(
                 "{{\"spike\":{},\"maxCurvatureRate\":{},\"maxRateRatio\":{}}}",
                 fmt_json_f64(spike_ratio),
-                fmt_json_f64(max_rate),
-                fmt_json_f64(max_ratio)
+                fmt_json_f64(max_rate_check),
+                fmt_json_f64(max_ratio_check)
             ),
         ));
     }
     Ok(FairnessLimits {
-        max_inflections,
+        max_inflections: options.max_inflections,
         spike_ratio,
-        max_rate,
-        max_ratio,
+        enforce_spike: options.spike.is_some(),
+        max_rate: options.max_curvature_rate,
+        max_ratio: options.max_rate_ratio,
     })
 }
 
@@ -1012,10 +1014,21 @@ fn judge_fairness(
     } else {
         (curvature_rate * scale) / max_curvature
     };
-    let pass = inflections.len() <= limits.max_inflections
-        && spikes.is_empty()
-        && curvature_rate <= limits.max_rate
-        && rate_ratio <= limits.max_ratio;
+    let inflections_ok = limits
+        .max_inflections
+        .map_or(true, |max_inf| inflections.len() <= max_inf);
+    let spikes_ok = !limits.enforce_spike || spikes.is_empty();
+    let rate_ok = limits
+        .max_rate
+        .map_or(true, |max_rate| curvature_rate <= max_rate);
+    let ratio_ok = limits
+        .max_ratio
+        .map_or(true, |max_ratio| rate_ratio <= max_ratio);
+    let any_limit = limits.max_inflections.is_some()
+        || limits.enforce_spike
+        || limits.max_rate.is_some()
+        || limits.max_ratio.is_some();
+    let pass = any_limit.then_some(inflections_ok && spikes_ok && rate_ok && ratio_ok);
     Ok(CurveFairness {
         name: name.to_string(),
         length,
@@ -1209,12 +1222,13 @@ mod tests {
             inflections: None,
         };
         let r = curve_fairness(&fair_line, &FairnessOptions::default()).unwrap();
-        assert!(r.pass);
+        assert_eq!(r.pass, None);
         assert!(r.inflections.is_empty());
         assert!(r.spikes.is_empty());
         assert!(r.rate_ratio < 2.0);
 
-        // S-curve with one inflection: fails undeclared, passes when range declared.
+        // S-curve with one inflection: returns factual measurement (pass = None) when no limit is set,
+        // fails when max_inflections = 0 is explicitly requested, and passes when range declared.
         let s_pts: Vec<P3> = (0..9)
             .map(|i| {
                 let x = -1.0 + 2.0 * (i as f64) / 8.0;
@@ -1228,8 +1242,20 @@ mod tests {
             continuity: None,
             inflections: None,
         };
-        let rs = curve_fairness(&undeclared, &FairnessOptions::default()).unwrap();
-        assert!(!rs.pass);
+        let rs_unbounded = curve_fairness(&undeclared, &FairnessOptions::default()).unwrap();
+        assert_eq!(rs_unbounded.pass, None);
+        assert_eq!(rs_unbounded.inflections.len(), 1);
+        assert!(rs_unbounded.designed.is_empty());
+
+        let rs = curve_fairness(
+            &undeclared,
+            &FairnessOptions {
+                max_inflections: Some(0),
+                ..FairnessOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rs.pass, Some(false));
         assert_eq!(rs.inflections.len(), 1);
         assert!(rs.designed.is_empty());
 
@@ -1239,12 +1265,19 @@ mod tests {
             continuity: None,
             inflections: Some(vec![[0.35, 0.65]]),
         };
-        let rd = curve_fairness(&declared, &FairnessOptions::default()).unwrap();
-        assert!(rd.pass);
+        let rd = curve_fairness(
+            &declared,
+            &FairnessOptions {
+                max_inflections: Some(0),
+                ..FairnessOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rd.pass, Some(true));
         assert!(rd.inflections.is_empty());
         assert_eq!(rd.designed.len(), 1);
 
-        // Local bump produces a spike.
+        // Local bump produces a spike; returns pass = None when unbounded and fails only when caller requests spike checking.
         let dense_arc: Vec<P3> = (0..20)
             .map(|i| {
                 let a = (i as f64 / 19.0) * 1.2;
@@ -1253,6 +1286,18 @@ mod tests {
             .collect();
         let mut bumped = through(&dense_arc);
         bumped.points[10][2] -= 0.003;
+        let rb_measure = curve_fairness(
+            &FeatureLine {
+                name: "bumped".to_string(),
+                curve: bumped.clone(),
+                continuity: None,
+                inflections: None,
+            },
+            &FairnessOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rb_measure.pass, None);
+        assert!(!rb_measure.spikes.is_empty());
         let rb = curve_fairness(
             &FeatureLine {
                 name: "bumped".to_string(),
@@ -1260,10 +1305,13 @@ mod tests {
                 continuity: None,
                 inflections: None,
             },
-            &FairnessOptions::default(),
+            &FairnessOptions {
+                spike: Some(0.5),
+                ..FairnessOptions::default()
+            },
         )
         .unwrap();
-        assert!(!rb.pass);
+        assert_eq!(rb.pass, Some(false));
         assert!(!rb.spikes.is_empty());
 
         // Quarter ellipse with tight max_curvature_rate fails rate check.
@@ -1286,7 +1334,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!rq.pass);
+        assert_eq!(rq.pass, Some(false));
         assert!(rq.curvature_rate > 5.0);
     }
 }

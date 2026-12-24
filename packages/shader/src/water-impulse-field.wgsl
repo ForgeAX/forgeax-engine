@@ -11,7 +11,7 @@ struct ImpulseField {
 fn impulseField(@builtin(position) position: vec4<f32>) -> ImpulseField {
   let uv = floor(position.xy) / 256.0;
   let field = waterField(uv, 0.0, 13217u, 5u, 6u);
-  let source = clamp(0.5 + (field - 0.5) * 1.8, 0.0, 1.0) * 255.0;
+  let source = saturate(0.5 + (field - 0.5) * 1.8) * 255.0;
   // Moments of the original deterministic 256x256 field before byte quantization.
   let encoded = floor(clamp(120.89 + (source - 132.93755733184102) * (60.8 / 65.12800675176172), 0.0, 255.0) + 0.5);
   let linear = pow(pow(encoded / 255.0, 2.2), 1.2);

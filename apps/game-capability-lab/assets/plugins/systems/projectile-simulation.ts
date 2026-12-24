@@ -5,12 +5,12 @@ import { Collider, ColliderShapeValue, CollidingEntities, RigidBody, RigidBodyTy
 import { FixedTime, FixedUpdate, type CommandBuffer, type ComponentData, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { Layer, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { SpriteAnimation, SpriteRegionOverride, SpritePlayback } from '@forgeax/engine-render/authoring';
 import { quat } from '@forgeax/engine-runtime';
 import type { InputSnapshot } from '@forgeax/engine-input';
 import type { CustomProjectileMesh } from '../custom-projectile-mesh';
 import type { SpriteAtlasLoop } from '../sprite-atlas-loop';
 import { isPlaying } from '../gameplay-state';
+import { isGameActionPressed } from '../resources/input';
 import {
   ChargeShot,
   GameplayInput,
@@ -143,7 +143,7 @@ export function installProjectileSimulationSystem(ctx: ProjectileSimulationSyste
       let shootCd = playerMotion.value.shootCooldown - dt;
       const playerY = ctx.getMode() === 'fps' ? freeY : jumpY;
       const chargedFire = charge.value.release !== 0;
-      const normalFire = charge.value.active === 0 && (snap.action('shoot').isPressed() || gameplayInput.value.wantShoot !== 0);
+      const normalFire = charge.value.active === 0 && (isGameActionPressed(snap, 'shoot') || gameplayInput.value.wantShoot !== 0);
       const spawnDecision = resolveProjectileSpawn({
         normalFire,
         chargedFire,
@@ -178,7 +178,11 @@ export function installProjectileSimulationSystem(ctx: ProjectileSimulationSyste
         const visual = ctx.getProjectileVisual();
         const useSprite = visual !== 'mesh' && ctx.customProjectile !== undefined;
         const atlasActive = ctx.spriteAtlasLoop?.active === true;
-        const shotMesh = useSprite ? ctx.handleQuad : ctx.projectileMesh;
+        const shotMesh = atlasActive
+          ? ctx.spriteAtlasLoop!.meshHandle
+          : useSprite
+            ? ctx.handleQuad
+            : ctx.projectileMesh;
         const shotMaterial = atlasActive
           ? visual === 'sprite-lit'
             ? ctx.spriteAtlasLoop!.spriteLitMaterialHandle
@@ -188,12 +192,6 @@ export function installProjectileSimulationSystem(ctx: ProjectileSimulationSyste
             : visual === 'sprite'
               ? ctx.customProjectile!.spriteMaterialHandle
               : ctx.projectileMaterial;
-        const spriteAnimationComponents = atlasActive
-          ? [
-            { component: SpriteAnimation, data: { frameCount: ctx.spriteAtlasLoop!.frameCount, frameDuration: ctx.spriteAtlasLoop!.frameDuration, regions: new Float32Array(ctx.spriteAtlasLoop!.regions), playbackMode: SpritePlayback.loop } },
-            { component: SpriteRegionOverride, data: { region: new Float32Array(ctx.spriteAtlasLoop!.regions.slice(0, 4)) } },
-          ]
-          : [];
         const entity = spawnSharedProjectile(commands, {
           source: ctx.root,
           allegiance: 'player',
@@ -211,7 +209,6 @@ export function installProjectileSimulationSystem(ctx: ProjectileSimulationSyste
           layer: useSprite ? 100 : 0,
           presentation: [
             ...(ctx.attackPresentation?.projectilePresentation() ?? []),
-            ...spriteAnimationComponents,
           ],
         });
         if (spawnDecision.consumeOvercharge) ctx.rewardChoice?.consumeOvercharge();

@@ -9,29 +9,22 @@ export {
   unpackMeshBin,
 } from '@forgeax/engine-geometry';
 export type {
-  AnimationClip,
   AnimationGraph,
   AudioClipAsset,
   MaterialAsset,
   PackageFetcher,
-  PackageResponse,
   ParticleEffectAsset,
   SamplerAsset,
-  SceneAsset,
-  SkeletonAsset,
   TextureAsset,
-  TilesetAsset,
 } from '@forgeax/engine-types';
 export { defineAssetKind } from './asset-kind.js';
 // ─── AssetRegistry + Asset / MeshAsset type aliases ─────────────────────────
 export type {
-  Asset,
   AssetBatchLoadOptions,
   AssetRegistryOptions,
   AssetReloadOptions,
   CatalogReconcileError,
   CatalogReconcileResult,
-  MeshAsset,
   RuntimeAssetError,
   RuntimeEvidenceSource,
 } from './asset-registry.js';
@@ -99,8 +92,6 @@ export {
   sameMaterialContext,
   selectMaterialPassProgram,
 } from './material/runtime-shader.js';
-// ─── Register-time payload validation ───────────────────────────────────────
-export { type TilesetValidateOptions, validateTilesetPayload } from './payload-validate.js';
 export { assetDecoderPlugin, assetsPlugin } from './plugin.js';
 export { CatalogReplica, type CatalogReplicaSnapshot } from './registry/catalog-state.js';
 // ─── Scene instantiate collaboration contract types (D-1 injected hook) ─────
@@ -123,7 +114,7 @@ export {
 } from './registry/scene-publication-fence.js';
 export { retainAssetPublications } from './retain-publication.js';
 export type { MeshRange } from './runtime-mesh';
-export type { TerrainHeightRange } from './runtime-terrain';
+export type { TerrainHeightRange, TerrainOutputsBuilder } from './runtime-terrain';
 // Public scene-pack boundary: editor/play hosts reuse the engine's canonical
 // structural SceneAsset reconstruction; component references bind at instantiate.
 export { parseScenePayload } from './scene-payload.js';

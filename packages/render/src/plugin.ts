@@ -4,7 +4,6 @@ import { Terrain } from '@forgeax/engine-terrain';
 import {
   AmbientOcclusion,
   Atmosphere,
-  BarrelDistortion,
   Camera,
   CameraView,
   CapsuleShadow,
@@ -18,6 +17,7 @@ import {
   LensEffects,
   LightFunction,
   Lines,
+  LocalExposure,
   MeshFilter,
   MeshRenderer,
   MotionBlur,
@@ -35,36 +35,30 @@ import {
   Skylight,
   SortKey,
   SpotLight,
-  SpriteAnimation,
-  SpriteInstances,
-  SpriteRegionOverride,
-  StereoCamera,
-  Tilemap,
   Visibility,
 } from './components';
-import { ClippingPlanes } from './components/clipping-planes';
 import { GlyphText } from './components/glyph-text';
-import { GpuMeshVertexSource } from './components/gpu-mesh-vertex-source';
-import { LensFlare } from './components/lens-flare';
-import { LightShafts } from './components/light-shafts';
-import { MeshDrawParameters } from './components/mesh-draw-parameters';
-import { Outline } from './components/outline';
-import { RenderFeatureEnvironment } from './components/render-feature-environment';
-import { RenderTargetEnvironment } from './components/render-target-environment';
+import {
+  ClippingPlanes,
+  GpuMeshVertexSource,
+  LensFlare,
+  LightShafts,
+  MeshDrawParameters,
+  ProjectedDecal,
+  RenderFeatureEnvironment,
+  RenderTargetEnvironment,
+} from './components/index';
 import { VolumetricCloudLayer } from './components/volumetric-cloud-layer';
-import { ProjectedDecal } from './decals/component';
-import { Cloth, Flesh } from './deformation/component';
+import { Cloth, Flesh } from './deformation/feature';
 import { VolumetricFog } from './volume/component';
 
 const RENDER_COMPONENTS: readonly Component[] = [
   AmbientOcclusion,
   Atmosphere,
-  BarrelDistortion,
   LensEffects,
   LensFlare,
   LightShafts,
   ClippingPlanes,
-  Outline,
   ProjectedDecal,
   Camera,
   CameraView,
@@ -88,6 +82,7 @@ const RENDER_COMPONENTS: readonly Component[] = [
   MeshFilter,
   Terrain,
   MeshRenderer,
+  LocalExposure,
   MotionBlur,
   PointLight,
   PointLightShadow,
@@ -104,15 +99,9 @@ const RENDER_COMPONENTS: readonly Component[] = [
   Skylight,
   SortKey,
   SpotLight,
-  SpriteAnimation,
-  SpriteInstances,
-  SpriteRegionOverride,
-  StereoCamera,
-  Tilemap,
   Visibility,
   VolumetricFog,
 ];
-
 function registerRenderComponents(world: World): () => void {
   const leases = RENDER_COMPONENTS.map((component) =>
     world.components.register(component).unwrap(),
@@ -121,8 +110,6 @@ function registerRenderComponents(world: World): () => void {
     for (let index = leases.length - 1; index >= 0; index -= 1) leases[index]?.dispose();
   };
 }
-
-/** Install the built-in render ECS vocabulary in one World. */
 export function renderComponentsPlugin(): Plugin {
   return {
     name: 'render-components',

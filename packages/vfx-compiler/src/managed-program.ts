@@ -322,7 +322,7 @@ fn forgeax_vfx_event_main(@builtin(global_invocation_id) invocation: vec3<u32>) 
       0.0,
       0.0,
       vec4<f32>(0.0, 0.0, 0.0, 1.0),
-      vec3<f32>(0.06 + clamp(input.strength, 0.0, 1.0) * 0.04),
+      vec3<f32>(0.06 + saturate(input.strength) * 0.04),
       0.0,
       input.sequence + childIndex,
       1u,

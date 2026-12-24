@@ -305,7 +305,7 @@ describe('metric uv: revolve family', () => {
     });
     const tool = model();
     tool.box({ size: [0.3, 0.3, 2], center: [0, 0, 0.5] });
-    const op = m.difference(tool.snapshot(), { label: 'notch' });
+    const op = m.boolean('difference', tool.snapshot(), { label: 'notch' });
     expect(op.status).toBe('ok');
     const own = sel.createdBy('p');
     expect(own.evaluate(m.editMesh).length).toBeGreaterThan(48);
@@ -461,7 +461,7 @@ describe('metric uv: extrudePolygon', () => {
     });
     const tool = model();
     tool.box({ size: [0.4, 3, 0.2], center: [1, 0.5, 0.25] });
-    expect(m.difference(tool.snapshot(), { label: 'slot' }).status).toBe('ok');
+    expect(m.boolean('difference', tool.snapshot(), { label: 'slot' }).status).toBe('ok');
     const own = sel.createdBy('p');
     expect(hasUv(m, own)).toBe(true);
     expect(allUv(m, own.and(sel.createdBy('p', 'side'))).length).toBeGreaterThan(4);

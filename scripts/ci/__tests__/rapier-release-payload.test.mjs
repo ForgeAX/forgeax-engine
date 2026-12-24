@@ -13,7 +13,6 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
 import {
   hydrateRapierPayload,
@@ -33,8 +32,8 @@ test('Rapier verifies local/release bytes before optional cache and preserves so
   assert.ok(steps.findIndex((step) => step.id === 'fallback') < cache);
   // biome-ignore lint/suspicious/noTemplateCurlyInString: Assert the literal Actions token expression.
   assert.equal(steps[current].env.GITHUB_TOKEN, '${{ github.token }}');
-  assert.match(steps[current].run, /--hydrate/);
-  assert.match(steps[current].run, /2d 3d/);
+  assert.match(steps[current].run, /--hydrate\s+3d\b/);
+  assert.doesNotMatch(steps[current].run, /\b2d\b/);
   assert.equal(
     steps.find((step) => step.name === 'Build Rapier from pinned sources and patches').if,
     "steps.payload.outputs.needs_build == 'true'",
@@ -62,12 +61,10 @@ function fixture(t) {
   );
   cpSync(resolve('package.json'), join(root, 'package.json'));
   symlinkSync(resolve('node_modules'), join(root, 'node_modules'), 'dir');
-  for (const dim of ['2d', '3d']) {
-    const owner = `packages/physics-rapier${dim}`;
-    mkdirSync(join(root, owner), { recursive: true });
-    cpSync(resolve(owner, 'package.json'), join(root, owner, 'package.json'));
-    symlinkSync(resolve(owner, 'node_modules'), join(root, owner, 'node_modules'), 'dir');
-  }
+  const owner = 'packages/physics-rapier3d';
+  mkdirSync(join(root, owner), { recursive: true });
+  cpSync(resolve(owner, 'package.json'), join(root, owner, 'package.json'));
+  symlinkSync(resolve(owner, 'node_modules'), join(root, owner, 'node_modules'), 'dir');
   return root;
 }
 
@@ -93,32 +90,35 @@ async function seed(root, dimension, directory) {
   );
 }
 
-for (const dimension of ['2d', '3d']) {
-  test(`Rapier ${dimension} release roundtrip uses the actual unchanged producer`, async (t) => {
-    const root = fixture(t);
-    const input = join(root, 'input');
-    await seed(root, dimension, input);
-    const archive = await packRapierPayload(dimension, input, join(root, 'out'), root);
-    assert.equal(archive, join(root, 'out', await rapierAssetName(dimension, root)));
-    const members = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' })
-      .trim()
-      .split(/\r?\n/)
-      .filter((name) => !name.endsWith('/'))
-      .map((name) => name.replace(/^\.\//, ''))
-      .sort();
-    assert.deepEqual(members, ['provenance.json', 'rapier.mjs']);
+test('Rapier release payload rejects retired 2d dimension', async () => {
+  await assert.rejects(rapierAssetName('2d'), /Expected Rapier dimension: 3d/);
+});
 
-    const pkg = join(root, `packages/physics-rapier${dimension}/pkg`);
-    rmSync(pkg, { recursive: true });
-    await installRapierArchive(dimension, archive, root);
-    assert.equal(
-      readFileSync(join(pkg, 'rapier.mjs'), 'utf8'),
-      readFileSync(join(input, 'rapier.mjs'), 'utf8'),
-    );
-    // A current publication must finish before reaching any network lookup.
-    await hydrateRapierPayload(dimension, root);
-  });
-}
+test('Rapier 3d release roundtrip uses the actual unchanged producer', async (t) => {
+  const dimension = '3d';
+  const root = fixture(t);
+  const input = join(root, 'input');
+  await seed(root, dimension, input);
+  const archive = await packRapierPayload(dimension, input, join(root, 'out'), root);
+  assert.equal(archive, join(root, 'out', await rapierAssetName(dimension, root)));
+  const members = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' })
+    .trim()
+    .split(/\r?\n/)
+    .filter((name) => !name.endsWith('/'))
+    .map((name) => name.replace(/^\.\//, ''))
+    .sort();
+  assert.deepEqual(members, ['provenance.json', 'rapier.mjs']);
+
+  const pkg = join(root, 'packages/physics-rapier3d/pkg');
+  rmSync(pkg, { recursive: true });
+  await installRapierArchive(dimension, archive, root);
+  assert.equal(
+    readFileSync(join(pkg, 'rapier.mjs'), 'utf8'),
+    readFileSync(join(input, 'rapier.mjs'), 'utf8'),
+  );
+  // A current publication must finish before reaching any network lookup.
+  await hydrateRapierPayload(dimension, root);
+});
 
 for (const invalid of ['stale-source', 'corrupt-bytes', 'missing-file', 'extra-file']) {
   test(`Rapier admission rejects ${invalid} and restores the previous receiver bytes`, async (t) => {
@@ -152,33 +152,30 @@ test('Rapier archive rejects linked payloads before receiver installation', asyn
   await assert.rejects(installRapierArchive('3d', archive, root), /link or special file/);
 });
 
-test('Rapier release publication stays on main and preserves all runtime gates', () => {
+test('Rapier release publication stays on main, packs 3d only, and preserves all runtime gates', () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const job = workflow.jobs['publish-rapier-wasm-release'];
   assert.ok(job);
   assert.equal(job.if, "github.event_name == 'push' && github.ref == 'refs/heads/main'");
-  assert.deepEqual(job.needs, ['core-build', 'app-shard-2']);
+  assert.deepEqual(job.needs, ['core-build']);
   assert.equal(job['continue-on-error'], undefined);
   assert.equal(job.permissions.contents, 'write');
-  const core = workflow.jobs['core-build'].steps;
-  const stance = core.findIndex((step) => step.name === 'Workflow stance preflight');
-  const native = core.findIndex((step) => step.name === 'Prepare current render-wasm');
-  assert.ok(stance >= 0 && stance < native, 'reject source policy drift before native preparation');
-  assert.equal(core[stance].run, 'node apps/hello/triangle/scripts/ac-08-grep-gate.mjs');
 
   const script = job.steps.find(
-    (step) => step.name === 'Verify, pack and publish both Rapier payloads',
+    (step) => step.name === 'Install, verify, and publish Rapier payloads',
   ).run;
-  assert.match(script, /for dimension in 2d 3d/);
-  assert.match(script, /--pack/);
+  assert.match(script, /--pack\s+3d\b/);
+  assert.match(script, /--name\s+3d\b/);
   assert.match(script, /publish-wasm-release\.mjs/);
-  assert.match(script, /build-output\/packages\/physics-rapier/);
+  assert.match(script, /build-output\/packages\/physics-rapier3d\/pkg/);
+  assert.doesNotMatch(script, /physics-rapier2d|\b2d\b/);
   for (const gate of [
-    'coverage-pnpm',
+    'unit-tests',
     'vitest-browser',
-    'vitest-dawn',
-    'smoke-fleet',
-    'bevy-smoke-fleet',
+    'vitest-dawn-required',
+    'smoke-fleet-required-context',
+    'view-integration',
+    'shared-inputs-browser',
   ]) {
     assert.ok(!workflow.jobs[gate].needs.includes('publish-rapier-wasm-release'));
   }
@@ -187,63 +184,14 @@ test('Rapier release publication stays on main and preserves all runtime gates',
   );
 });
 
-// The CI action prepends exactly this owned import plus one separator space.
-// Retain all other options byte-for-byte; do not reinterpret quoted or middle tokens.
-function sourceGateEnvironment(environment = process.env) {
-  const options = environment.NODE_OPTIONS;
-  const owned = `--import=${resolve('scripts/ci/patch-dawn-device-limits.mjs')}`;
-  if (options === owned) return { ...environment, NODE_OPTIONS: '' };
-  if (options?.startsWith(`${owned} `))
-    return { ...environment, NODE_OPTIONS: options.slice(owned.length + 1) };
-  return environment;
-}
-
-test('native publication satisfies the unchanged engineering stance gate', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'forgeax-stance-work-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const observer = join(root, 'observe-source-reads.mjs');
-  const output = join(root, 'source-reads.json');
-  const subjects = [
-    resolve('packages/pack/src/ddc/canonical-json.ts'),
-    resolve('packages/runtime/src/index.ts'),
-  ];
-  writeFileSync(
-    observer,
-    `
-    import fs from 'node:fs';
-    import { syncBuiltinESMExports } from 'node:module';
-    const counts = Object.fromEntries(${JSON.stringify(subjects)}.map(path => [path, 0]));
-    const original = fs.readFileSync;
-    fs.readFileSync = function(path, ...args) {
-      if (Object.hasOwn(counts, String(path))) counts[String(path)]++;
-      return original.call(this, path, ...args);
-    };
-    syncBuiltinESMExports();
-    process.once('exit', () => fs.writeFileSync(${JSON.stringify(output)}, JSON.stringify(counts)));
-  `,
-  );
-  execFileSync(
-    process.execPath,
-    ['--import', pathToFileURL(observer).href, 'apps/hello/triangle/scripts/ac-08-grep-gate.mjs'],
-    {
-      encoding: 'utf8',
-      // The full source gate can overlap runner-owned cold disk activity.
-      timeout: 60_000,
-      env: sourceGateEnvironment(),
-    },
-  );
-  const counts = JSON.parse(readFileSync(output, 'utf8'));
-  for (const source of subjects)
-    assert.equal(counts[source], 1, 'shared source rules must read each ordinary source only once');
-});
-
-test('the full-tree stance owner runs outside parallel compiler contracts', () => {
+test('Rapier release payload contract runs inside primary-pnpm static contract gates', () => {
   const ci = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const step = ci.jobs['primary-pnpm'].steps.find(
-    (step) => step.name === 'CI execution and process lifecycle regression',
+    (step) => step.name === 'Parallel typecheck & static contract gates',
   );
-  const command = 'node --test scripts/ci/__tests__/rapier-release-payload.test.mjs';
-  assert.ok(step.run.split('\n').includes(command));
-  assert.equal(step.run.match(/rapier-release-payload\.test\.mjs/g)?.length, 1);
-  assert.ok(step.run.indexOf(command) < step.run.indexOf('node --test --test-concurrency=2'));
+  assert.ok(step, 'primary-pnpm must retain its Parallel typecheck & static contract gates step');
+  assert.equal(
+    step.run.match(/scripts\/ci\/__tests__\/rapier-release-payload\.test\.mjs/g)?.length,
+    1,
+  );
 });

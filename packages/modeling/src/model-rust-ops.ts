@@ -17,8 +17,6 @@ import type {
 import { applyRustOpPacket, execRustOpPacketWithExtra } from './model-rust';
 import type { Attribution, OpDiagnostic, RepairSink, RoleCounts } from './ops';
 import type { Point2 } from './primitives';
-import { toRegion } from './region2d';
-import type { SheetMetalSpec } from './sheet';
 import type { LimitKind, LimitOptions, LimitSurface } from './subd-limit';
 export const STRIP_TUNING = {
   snap: true,
@@ -61,7 +59,9 @@ function writePathSpec(w: PacketWriter, path: PathInput): Result<void, ModelingE
     w.u8(0);
     writeTuple3Array(w, spec.points);
     if (spec.bend !== undefined) {
-      w.bool(true).f64(spec.bend.radius).f64(spec.bend.segments);
+      w.bool(true)
+        .f64(spec.bend.radius)
+        .f64(spec.bend.segments ?? 8);
     } else {
       w.bool(false);
     }
@@ -70,14 +70,14 @@ function writePathSpec(w: PacketWriter, path: PathInput): Result<void, ModelingE
   if (spec.kind === 'catmullRom') {
     w.u8(1);
     writeTuple3Array(w, spec.points);
-    w.f64(spec.segments);
+    w.f64(spec.segments ?? 16);
     return ok(undefined);
   }
   if (spec.kind === 'arc') {
     w.u8(2)
       .f64(spec.radius)
       .f64(spec.angle)
-      .f64(spec.segments)
+      .f64(spec.segments ?? 16)
       .u8(axisCode(spec.axis))
       .vec3(spec.center ?? [0, 0, 0])
       .f64(spec.startAngle ?? 0);
@@ -334,6 +334,27 @@ function holeThreadGeometryCode(value: unknown): number {
   return 2;
 }
 
+function validateHoleThread(options: HoleCutOptions): Result<void, ModelingError> {
+  if (
+    options.kind === 'tapped' &&
+    (options.thread === null ||
+      typeof options.thread !== 'object' ||
+      typeof options.thread.major !== 'number' ||
+      typeof options.thread.pitch !== 'number' ||
+      typeof options.thread.tapDrill !== 'number')
+  ) {
+    return err(
+      modelingError(
+        'model-invalid-argument',
+        'thread is a numeric ThreadSpec { major, pitch, tapDrill, flankAngle? }',
+        { option: 'thread', value: (options as { thread?: unknown }).thread },
+        'pass numeric major, pitch and tapDrill diameters in meters',
+      ),
+    );
+  }
+  return ok(undefined);
+}
+
 /** Rust-backed `hole` over `RustEditMeshStore`. */
 export function rustHole(
   store: RustEditMeshStore,
@@ -352,7 +373,12 @@ export function rustHole(
   const csDiameter =
     options.kind === 'countersink' ? (options.countersink?.diameter ?? Number.NaN) : 0;
   const csAngle = options.kind === 'countersink' ? options.countersink?.angle : undefined;
-  const thread = options.kind === 'tapped' ? (options.thread ?? '') : '';
+  const thread = validateHoleThread(options);
+  if (!thread.ok) return thread;
+  const threadMajor = options.kind === 'tapped' ? options.thread.major : 0;
+  const threadPitch = options.kind === 'tapped' ? options.thread.pitch : 0;
+  const threadTapDrill = options.kind === 'tapped' ? options.thread.tapDrill : 0;
+  const threadFlankAngle = options.kind === 'tapped' ? options.thread.flankAngle : undefined;
   const threadGeometry =
     options.kind === 'tapped' ? holeThreadGeometryCode(options.threadGeometry) : 0;
   const depthThrough = options.depth === 'through';
@@ -360,7 +386,7 @@ export function rustHole(
   const segments = 'segments' in options ? options.segments : undefined;
   const chordTol = 'tolerance' in options ? options.tolerance : undefined;
 
-  const w = new PacketWriter(faces.length * 4 + centersFlat.value.length * 8 + 128);
+  const w = new PacketWriter(faces.length * 4 + centersFlat.value.length * 8 + 160);
   w.vecI32(faces)
     .string(String(options.kind))
     .f64(diameter)
@@ -368,7 +394,10 @@ export function rustHole(
     .f64(cbDepth)
     .f64(csDiameter)
     .optF64(csAngle)
-    .string(thread)
+    .f64(threadMajor)
+    .f64(threadPitch)
+    .f64(threadTapDrill)
+    .optF64(threadFlankAngle)
     .u8(threadGeometry)
     .bool(depthThrough)
     .f64(depthValue)
@@ -410,77 +439,6 @@ export function rustKnife(
     .i32(attribution.tag)
     .f64(tolerance);
   return applyRustOpPacket(store, RUST_MESH_OP_IDS.KNIFE, w.finish(), diagnostics);
-}
-
-/** Rust-backed `sheet` metal folding over `RustEditMeshStore`. */
-export function rustSheet(
-  store: RustEditMeshStore,
-  spec: SheetMetalSpec,
-  attribution: Attribution,
-  tolerance: number,
-): Result<RoleCounts, ModelingError> {
-  const region = toRegion(spec.outline);
-  if (region.length !== 1) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'outline is one shape (an outline with optional holes)',
-        { shapes: region.length },
-      ),
-    );
-  }
-  const shape = region[0];
-  if (shape === undefined || !Array.isArray(shape.outer)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'outline loops have at least 3 finite [x, y] points',
-        { points: 0 },
-      ),
-    );
-  }
-  const w = new PacketWriter(256);
-  w.f64(spec.thickness)
-    .optF64(spec.kFactor)
-    .f64(tolerance)
-    .i32(attribution.label)
-    .i32(attribution.material)
-    .i32(attribution.tag)
-    .u32(1)
-    .u32(shape.outer.length);
-  for (const p of shape.outer) {
-    w.vec2(
-      Array.isArray(p) && p.length === 2
-        ? [p[0] as number, p[1] as number]
-        : [Number.NaN, Number.NaN],
-    );
-  }
-  const holes = shape.holes ?? [];
-  w.u32(holes.length);
-  for (const hole of holes) {
-    const pts = Array.isArray(hole) ? hole : [];
-    w.u32(pts.length);
-    for (const p of pts) {
-      w.vec2(
-        Array.isArray(p) && p.length === 2
-          ? [p[0] as number, p[1] as number]
-          : [Number.NaN, Number.NaN],
-      );
-    }
-  }
-  w.u32(spec.bends.length);
-  for (const bend of spec.bends) {
-    const a =
-      Array.isArray(bend.line?.[0]) && bend.line[0].length === 2
-        ? bend.line[0]
-        : ([Number.NaN, Number.NaN] as Point2);
-    const b =
-      Array.isArray(bend.line?.[1]) && bend.line[1].length === 2
-        ? bend.line[1]
-        : ([Number.NaN, Number.NaN] as Point2);
-    w.vec2(a).vec2(b).f64(bend.angle).f64(bend.radius);
-  }
-  return applyRustOpPacket(store, RUST_MESH_OP_IDS.SHEET, w.finish());
 }
 
 function writePipeEdgeRadii(w: PacketWriter, edgeRadius: PipeNetworkOptions['edgeRadius']): void {

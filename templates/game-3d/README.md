@@ -24,7 +24,7 @@ details, deletion steps, packs, UI realms, lighting, materials and coordinates a
 | `assets/player/` | Movement, transform and walk animation, `game-3d.player` read projection, HUD state; `convoy-*.ts` and `modeling-build.pack.ts` author the robot. |
 | `assets/camera/` | Pointer-lock third-person camera. |
 | `assets/player/character.pack.ts`, `assets/shared/player-rig.ts` | Placeholder robot character (asset job sources, joint hierarchy); reshape it into your game's hero. See "Procedural character" in the guide. |
-| `assets/materials.pack.ts`, `assets/shaders/` | Materials and one import-first Surface shader. |
+| `assets/materials.pack.ts`, `assets/shaders/` | Standard materials and GPU texture generators for paving and rusted iron. |
 | `assets/geometry.pack.ts` | Primitive meshes for the level. |
 | `assets/ui/` | HUD and touch controls (frontend realm). |
 | `assets/shared/` | Ids, port messages and tuning shared by features. |
@@ -54,7 +54,7 @@ While iterating, `project play` takes `--from <step>` for a top-level step with 
 `--time-scale` runs game time in lockstep (faster), so tune difficulty and pass/fail in
 real time; final acceptance runs without either.
 
-Use **Save checkpoint** after moving. The same game restores position and view on its next launch. Music starts when the Host has an audio output; jumping, landing and a committed save play sound cues from the Engine Content starter set (`assets/player/player-sounds.ts`).
+Use **Save checkpoint** after moving. On the next launch, the game restores position and view once the player’s physics body is ready. Music starts when the Host has an audio output; jumping, landing and a committed save play sound cues from the Engine Content starter set (`assets/player/player-sounds.ts`).
 
 ## Optional View
 

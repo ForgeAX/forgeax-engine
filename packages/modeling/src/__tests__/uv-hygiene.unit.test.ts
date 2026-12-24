@@ -20,7 +20,7 @@ function bandedSphere(): Model {
   m.sphere({ radius: 1, widthSegments: 24, heightSegments: rows });
   const top = Math.cos((4 * Math.PI) / rows) + 0.01;
   const bottom = Math.cos((5 * Math.PI) / rows) - 0.01;
-  m.tag(sel.inBox([-2, bottom, -2], [2, top, 2]), 'band');
+  m.attributes(sel.inBox([-2, bottom, -2], [2, top, 2]), { tag: 'band' });
   return m;
 }
 
@@ -129,8 +129,8 @@ describe('uvMeasure per-face facts', () => {
   it('faceDensity ratios follow the island scale; faceStretch is at least 1', () => {
     const m = model();
     m.plane({ width: 2, height: 1, widthSegments: 2, heightSegments: 1 });
-    m.tag(sel.inBox([-2, -1, -1], [0, 1, 1]), 'a');
-    m.tag(sel.inBox([0, -1, -1], [2, 1, 1]), 'b');
+    m.attributes(sel.inBox([-2, -1, -1], [0, 1, 1]), { tag: 'a' });
+    m.attributes(sel.inBox([0, -1, -1], [2, 1, 1]), { tag: 'b' });
     m.uv.project({ mode: 'planar', axis: 'z', scale: 1, faces: sel.tag('a') });
     m.uv.project({ mode: 'planar', axis: 'z', scale: 0.25, faces: sel.tag('b') });
     const measured = measureUv(m.editMesh);
@@ -145,8 +145,8 @@ describe('uvHeatmapTexture', () => {
   function projectedPlane(scaleB: number): Model {
     const m = model();
     m.plane({ width: 2, height: 1, widthSegments: 2, heightSegments: 1 });
-    m.tag(sel.inBox([-2, -1, -1], [0, 1, 1]), 'a');
-    m.tag(sel.inBox([0, -1, -1], [2, 1, 1]), 'b');
+    m.attributes(sel.inBox([-2, -1, -1], [0, 1, 1]), { tag: 'a' });
+    m.attributes(sel.inBox([0, -1, -1], [2, 1, 1]), { tag: 'b' });
     m.uv.project({ mode: 'planar', axis: 'z', scale: 1, faces: sel.tag('a') });
     m.uv.project({ mode: 'planar', axis: 'z', scale: scaleB, faces: sel.tag('b') });
     m.uv.pack({ resolution: 64, padding: 2, method: 'raster', normalize: false });
@@ -248,15 +248,16 @@ function twoQuads(): Model {
 }
 
 function place(m: Model, face: number, u0: number, v0: number, su: number, sv: number): void {
-  const mesh = m.editMesh;
-  const x0 = face === 0 ? -1 : 0;
-  for (const h of mesh.faceHalves(face)) {
-    const p = mesh.position(mesh.hVert[h] as number);
-    mesh.setCorner('uv0', h, [
-      u0 + ((p[0] as number) - x0) * su,
-      v0 + ((p[1] as number) + 0.5) * sv,
-    ]);
-  }
+  m.editSnapshot(m.readSnapshot(), (mesh) => {
+    const x0 = face === 0 ? -1 : 0;
+    for (const h of mesh.faceHalves(face)) {
+      const p = mesh.position(mesh.hVert[h] as number);
+      mesh.setCorner('uv0', h, [
+        u0 + ((p[0] as number) - x0) * su,
+        v0 + ((p[1] as number) + 0.5) * sv,
+      ]);
+    }
+  });
 }
 
 describe('uvHeatmapTexture exact colors', () => {
@@ -321,8 +322,10 @@ describe('uvHeatmapTexture exact colors', () => {
     const nan = twoQuads();
     place(nan, 0, 0.1, 0.1, 0.2, 0.2);
     place(nan, 1, 0.5, 0.1, 0.4, 0.4);
-    const mesh = nan.editMesh;
-    mesh.setCorner('uv0', mesh.faceHalves(0)[0] as number, [Number.NaN, 0]);
+    nan.editSnapshot(nan.readSnapshot(), (mesh) => {
+      mesh.setCorner('uv0', mesh.faceHalves(0)[0] as number, [Number.NaN, 0]);
+    });
+    const mesh = nan.readSnapshot();
     const bad = uvHeatmapTexture(mesh, { metric: 'density' });
     expect(bad.ok).toBe(false);
     if (!bad.ok) expect(bad.error.code).toBe('model-degenerate');
@@ -379,17 +382,19 @@ describe('per-face measures and overlap finder internals', () => {
     const m = model();
     m.plane({ width: 1, height: 1 });
     m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
-    const mesh = m.editMesh;
-    const halves = mesh.faceHalves(0);
-    const uv = [
-      [0, 0],
-      [1, 0],
-      [1, 1],
-      [1, 0.2],
-    ];
-    halves.forEach((h, i) => {
-      mesh.setCorner('uv0', h, uv[i] as number[]);
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      const halves = mesh.faceHalves(0);
+      const uv = [
+        [0, 0],
+        [1, 0],
+        [1, 1],
+        [1, 0.2],
+      ];
+      halves.forEach((h, i) => {
+        mesh.setCorner('uv0', h, uv[i] as number[]);
+      });
     });
+    const mesh = m.readSnapshot();
     expect(uvOverlapPairs(mesh, mesh.faces())).toEqual([]);
   });
 });

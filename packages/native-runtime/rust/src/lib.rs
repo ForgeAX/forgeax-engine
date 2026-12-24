@@ -17,6 +17,8 @@ pub mod events;
 pub mod ext_registry;
 pub mod handle_table;
 pub mod io_vfs;
+#[cfg(feature = "render")]
+pub mod naga_cabi;
 #[cfg(feature = "physics")]
 pub mod physics;
 pub mod registry;

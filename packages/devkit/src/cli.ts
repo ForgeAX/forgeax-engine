@@ -119,6 +119,9 @@ if (rawArgs[0] === '--__forgeax-backend') {
       process.stdout.write(
         isTimingOutput(value) ? formatTimingTable(value) : `${JSON.stringify(value)}\n`,
       );
+    } else if (result.command === 'api' && value !== undefined) {
+      const { formatApiInspectOutput } = await import('./api-inspect.js');
+      process.stdout.write(`${formatApiInspectOutput(value)}\n`);
     } else if (value !== undefined) {
       process.stdout.write(`${JSON.stringify(value)}\n`);
       if (result.omitted !== undefined)

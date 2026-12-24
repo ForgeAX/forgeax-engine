@@ -1,8 +1,20 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type LookDriver, lookAtLive } from '../live-look.js';
+
+vi.mock('../browser-capture.js', () => ({
+  captureBrowserExecutionSurface: (
+    execution: {
+      readonly realm: { screenshot(opts: { readonly timeout: number }): Promise<Uint8Array> };
+    },
+    deadline: number,
+  ) =>
+    execution.realm.screenshot({
+      timeout: Math.max(1, deadline - Date.now()),
+    }),
+}));
 
 /** A driver whose page never leaves its startup overlay; nothing past the overlay wait is reachable. */
 function startingDriver(
@@ -166,5 +178,101 @@ describe('look waits for first reflection probe captures', () => {
 
   it('captures after its budget instead of holding the look on a probe that never completes', async () => {
     expect(await run([1, 1, 1], 0)).toEqual(['pending:1', 'capture']);
+  });
+});
+
+describe('look awaits temporalSettleFrames before capturing a view', () => {
+  it('waits 2 + temporalSettleFrames fresh frames after camera cut', async () => {
+    const settleReached = new Error('settle reached');
+    let frames = 0;
+    const uiToggles: boolean[] = [];
+    const outputDir = await mkdtemp(join(tmpdir(), 'look-settle-'));
+    const driver = {
+      execution: {
+        kind: 'page',
+        realm: {
+          waitForFunction: () => Promise.resolve(),
+          evaluate: (_fn: unknown, arg?: { readonly value?: boolean }) => {
+            if (typeof arg?.value === 'boolean') uiToggles.push(arg.value);
+            return Promise.resolve();
+          },
+        },
+        ownerPage: { viewportSize: () => ({ width: 320, height: 200 }) },
+      },
+      outputDir,
+      nextFrame: () => {
+        frames += 1;
+        if (frames === 18) return Promise.reject(settleReached);
+        return Promise.resolve();
+      },
+      cameraControl: () => Promise.resolve('game'),
+      setCamera: () => Promise.resolve(),
+      releaseCamera: () => Promise.resolve(),
+      temporalSettleFrames: () => Promise.resolve(16),
+    } as unknown as LookDriver;
+    const outcome = await lookAtLive(driver, { hideUi: true }, 60_000, 90_000).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(outcome).toBe(settleReached);
+    expect(frames).toBe(18);
+    expect(uiToggles).toEqual([true, false]);
+  });
+
+  it('hoists UI hiding and temporalSettleFrames query once across a 4-camera batch', async () => {
+    const uiToggles: boolean[] = [];
+    let settleQueries = 0;
+    const cameraTargets: number[][] = [];
+    const screenshotTimeouts: number[] = [];
+    // Minimal valid 1x1 PNG header + bytes so pngExtent passes.
+    const fakePng = new Uint8Array(24);
+    fakePng.set([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82], 0);
+    new DataView(fakePng.buffer).setUint32(16, 1280);
+    new DataView(fakePng.buffer).setUint32(20, 720);
+    const outputDir = await mkdtemp(join(tmpdir(), 'look-batch-'));
+    const driver = {
+      execution: {
+        kind: 'page',
+        realm: {
+          waitForFunction: () => Promise.resolve(),
+          evaluate: (_fn: unknown, arg?: { readonly value?: boolean }) => {
+            if (typeof arg?.value === 'boolean') uiToggles.push(arg.value);
+            return Promise.resolve();
+          },
+          screenshot: (opts: { readonly timeout: number }) => {
+            screenshotTimeouts.push(opts.timeout);
+            return Promise.resolve(Buffer.from(fakePng));
+          },
+        },
+        ownerPage: {
+          viewportSize: () => ({ width: 1280, height: 720 }),
+          setViewportSize: () => Promise.resolve(),
+        },
+      },
+      outputDir,
+      nextFrame: () => Promise.resolve(),
+      cameraControl: () => Promise.resolve('game'),
+      setCamera: (pose: { readonly target: number[] }) => {
+        cameraTargets.push(pose.target);
+        return Promise.resolve();
+      },
+      releaseCamera: () => Promise.resolve(),
+      temporalSettleFrames: () => {
+        settleQueries += 1;
+        return Promise.resolve(2);
+      },
+    } as unknown as LookDriver;
+    const cameras = [0, 1, 2, 3].map((i) => ({
+      name: `shot-${i + 1}`,
+      position: [0, 2, 5 + i] as [number, number, number],
+      target: [0, 1, -i] as [number, number, number],
+    }));
+    const result = await lookAtLive(driver, { cameras, hideUi: true }, 60_000, 90_000);
+    expect(result.views).toHaveLength(4);
+    expect(cameraTargets).toHaveLength(4);
+    expect(settleQueries).toBe(1);
+    expect(uiToggles).toEqual([true, false]);
+    // 4 views x 30s per view = 120s budget (> 60s default single-view cap).
+    expect(screenshotTimeouts[0]).toBeGreaterThan(90_000);
   });
 });

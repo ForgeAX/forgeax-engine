@@ -482,6 +482,18 @@ export function loadImport(specifier) {
       const appManifest = require.resolve('@forgeax/engine-app/package.json', {
         paths: [dirname(manifest)],
       });
+      const extraManifests: string[] = [];
+      // Generated dev/workspace hosts dynamically import `@forgeax/engine/ui` for
+      // inspection after decoupling `@forgeax/engine-ui` from `@forgeax/engine-assets-runtime`.
+      // Scan its browser entry upfront so Vite pre-bundles its third-party deps
+      // instead of triggering a mid-session `full-reload`.
+      if (exclude.includes('@forgeax/engine-ui')) {
+        try {
+          extraManifests.push(
+            require.resolve('@forgeax/engine-ui/package.json', { paths: [dirname(manifest)] }),
+          );
+        } catch {}
+      }
       // Independent runs snapshot dependencies outside the project. Worker
       // constructor URLs do not receive Vite's imported-module file admission.
       // Admit their App-owned output directory, not the surrounding snapshot.
@@ -490,7 +502,7 @@ export function loadImport(specifier) {
           exclude,
           // Excluded Engine modules keep their identity, but their dependencies
           // still need discovery before the first page starts using them.
-          entries: await browserDependencyScanEntries(appManifest),
+          entries: await browserDependencyScanEntries(appManifest, extraManifests),
         },
         server: {
           fs: {

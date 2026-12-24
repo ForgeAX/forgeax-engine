@@ -25,6 +25,11 @@ const ARTIFACT_SPECS = {
   },
 };
 
+export const MODELING_KERNEL_WASM_FILES = Object.freeze([
+  ...Object.values(ARTIFACT_SPECS).flatMap(({ wasmFile, gzipFile }) => [wasmFile, gzipFile]),
+  'provenance.json',
+]);
+
 function sha256Hex(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
@@ -172,8 +177,17 @@ export function verifyCurrent(dirName = 'pkg') {
   }
   verifySingleArtifact(dir, ARTIFACT_SPECS.full, provenance.artifacts.full);
   verifySingleArtifact(dir, ARTIFACT_SPECS.poly, provenance.artifacts.poly);
-  if (readFileSync(resolve(PKG_ROOT, 'src/generated/modeling-kernel-abi.d.ts'), 'utf8') !== abiDeclaration()) {
+  const expectedAbi = abiDeclaration();
+  if (readFileSync(resolve(PKG_ROOT, 'src/generated/modeling-kernel-abi.d.ts'), 'utf8') !== expectedAbi) {
     throw new Error('Modeling kernel ABI declaration is stale. Run pnpm build:wasm.');
+  }
+  if (dir === resolve(PKG_ROOT, 'dist')) {
+    const distAbiPath = resolve(PKG_ROOT, 'dist/generated/modeling-kernel-abi.d.ts');
+    if (!existsSync(distAbiPath) || readFileSync(distAbiPath, 'utf8') !== expectedAbi) {
+      throw new Error(
+        'Modeling kernel dist ABI declaration is missing or stale. Run pnpm --filter @forgeax/modeling-kernel build.',
+      );
+    }
   }
   return provenance;
 }

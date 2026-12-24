@@ -18,7 +18,6 @@ import { kernelErrorToModelingError, type RustEditMeshStore } from './mesh-store
 import { encodeRustStoreFxem } from './model-rust-queries';
 import type { OpDiagnostic, RoleCounts } from './ops';
 import type { QuadOptions } from './planar';
-import type { Issue } from './report';
 import type { AutoUvOptions } from './uv';
 import { type PerspectiveView, perspectiveFrame } from './views';
 
@@ -81,14 +80,7 @@ export interface LowpolyLost {
   >;
 }
 
-export type LowpolyIssueCode =
-  | 'not-closed'
-  | 'deviation'
-  | 'silhouette'
-  | 'quad-ratio'
-  | 'valence'
-  | 'planarity'
-  | 'over-budget';
+export type LowpolyIssueCode = 'not-closed' | 'over-budget';
 
 /** What the sliver pass did: found before, removed, left, the largest move and the volume change. */
 export interface LowpolySlivers {
@@ -100,7 +92,6 @@ export interface LowpolySlivers {
   readonly volumeChange: number;
 }
 
-const MIN_IOU = 0.97;
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
 
 function domainErrorToModelingError(payload: RustAnalysisErrorPayload): ModelingError {
@@ -219,25 +210,15 @@ export function lowpolyOnRustStore(
   }
 
   let silhouetteViews: number[] | undefined;
-  let silhouetteIssues: Issue<LowpolyIssueCode>[] | undefined;
   if (options.silhouette !== undefined && referenceBytes !== undefined) {
     const subjectBytes = encodeRustStoreFxem(store);
     const views: number[] = [];
-    const extra: Issue<LowpolyIssueCode>[] = [];
-    for (const [k, view] of options.silhouette.views.entries()) {
+    for (const view of options.silhouette.views) {
       const iou = silhouetteIoU(subjectBytes, view, referenceBytes);
       if (!iou.ok) return iou;
       views.push(iou.value.iou);
-      if (iou.value.iou < MIN_IOU) {
-        extra.push({
-          code: 'silhouette',
-          severity: 'warn',
-          detail: { view: k, iou: iou.value.iou, limit: MIN_IOU },
-        });
-      }
     }
     silhouetteViews = views;
-    silhouetteIssues = extra;
   }
 
   for (let i = 0; i < report.diagnostics.length; i++) {
@@ -246,18 +227,13 @@ export function lowpolyOnRustStore(
       i === report.diagnostics.length - 1 &&
       d.severity === 'info' &&
       d.message.startsWith('lowpoly:');
-    if (isFinalSummary && silhouetteViews !== undefined && silhouetteIssues !== undefined) {
-      const baseIssues = (d.detail.issues as Issue<LowpolyIssueCode>[] | undefined) ?? [];
-      const mergedIssues =
-        silhouetteIssues.length > 0 ? [...baseIssues, ...silhouetteIssues] : baseIssues;
+    if (isFinalSummary && silhouetteViews !== undefined && silhouetteViews.length > 0) {
       diagnostics.push({
         severity: d.severity,
         message: d.message,
         detail: {
           ...d.detail,
-          pass: mergedIssues.length === 0,
-          issues: mergedIssues,
-          ...(silhouetteViews.length === 0 ? {} : { iou: silhouetteViews }),
+          iou: silhouetteViews,
         },
       });
     } else {

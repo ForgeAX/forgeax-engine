@@ -124,7 +124,7 @@ function contextData(projection: MaterialRenderProjection): boolean {
 }
 
 const particlePasses = new Set(
-  'particle-billboard particle-mesh particle-ribbon particle-trail particle-beam'.split(' '),
+  'particle-billboard particle-mesh particle-ribbon particle-trail'.split(' '),
 );
 
 export function hasModernMaterialPass(rows: MaterialRenderProjection['passes']): boolean {

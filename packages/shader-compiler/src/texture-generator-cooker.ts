@@ -5,6 +5,7 @@ import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import {
   TEXTURE_GENERATOR_VERTEX_ENTRY,
   TEXTURE_GENERATOR_VERTEX_SOURCE,
+  TEXTURE_GENERATOR_VOLUME_RGBA8_SOURCE,
   TEXTURE_GENERATOR_VOLUME_SOURCE,
 } from '@forgeax/engine-shader';
 import {
@@ -53,8 +54,9 @@ export function createTextureGeneratorPackCooker(
     return `sha256:${sha256(
       canonicalJson({
         implementation,
-        format: 'texture-generator-programs/3',
+        format: 'texture-generator-programs/4',
         volume: TEXTURE_GENERATOR_VOLUME_SOURCE,
+        volumeRgba8: TEXTURE_GENERATOR_VOLUME_RGBA8_SOURCE,
         native,
         vertex: TEXTURE_GENERATOR_VERTEX_SOURCE,
         ...(scoped ? { scoped: true } : {}),
@@ -112,9 +114,13 @@ export function createTextureGeneratorPackCooker(
             catalog.get(module).unwrap().source,
           ]),
         );
+        const volumeWrapper =
+          pass.kind === 'compute-volume' && colorFormats(pass.writes)[0] === 'rgba8unorm'
+            ? TEXTURE_GENERATOR_VOLUME_RGBA8_SOURCE
+            : TEXTURE_GENERATOR_VOLUME_SOURCE;
         const compiled = (
           await compileShader(
-            `${source.source}\n${pass.kind === 'raster' ? TEXTURE_GENERATOR_VERTEX_SOURCE : TEXTURE_GENERATOR_VOLUME_SOURCE}`,
+            `${source.source}\n${pass.kind === 'raster' ? TEXTURE_GENERATOR_VERTEX_SOURCE : volumeWrapper}`,
             {
               id: source.moduleId,
               imports,

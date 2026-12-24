@@ -11,13 +11,46 @@ export interface PlayerHudState {
   readonly checkpoint: string;
 }
 
-/** UI -> World: what the HUD can ask for. */
-export type PlayerHudCommand = { readonly kind: 'save-checkpoint' };
+/** UI -> World: checkpoint save and touch-overlay inputs. */
+export type PlayerHudCommand =
+  | { readonly kind: 'save-checkpoint' }
+  | {
+      readonly kind: 'touch-axis';
+      readonly name: 'move' | 'look';
+      readonly x: number;
+      readonly y: number;
+      readonly delta?: boolean;
+    }
+  | {
+      readonly kind: 'touch-button';
+      readonly name: 'jump' | 'run' | 'transform';
+      readonly pressed: boolean;
+    }
+  | { readonly kind: 'touch-reset' };
+
+function isPlayerHudCommand(value: unknown): value is PlayerHudCommand {
+  if (typeof value !== 'object' || value === null) return false;
+  const cmd = value as Record<string, unknown>;
+  if (cmd.kind === 'save-checkpoint' || cmd.kind === 'touch-reset') return true;
+  if (cmd.kind === 'touch-axis') {
+    return (
+      (cmd.name === 'move' || cmd.name === 'look') &&
+      typeof cmd.x === 'number' &&
+      typeof cmd.y === 'number'
+    );
+  }
+  if (cmd.kind === 'touch-button') {
+    return (
+      (cmd.name === 'jump' || cmd.name === 'run' || cmd.name === 'transform') &&
+      typeof cmd.pressed === 'boolean'
+    );
+  }
+  return false;
+}
 
 /** The one channel between the player plugin (World) and the guide UI (presentation). */
 export const PlayerHud = defineGameChannel<PlayerHudState, PlayerHudCommand>('game-3d/hud', {
-  command: (value): value is PlayerHudCommand =>
-    typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'save-checkpoint',
+  command: isPlayerHudCommand,
 });
 
 /** One frame of combined keyboard, mouse, gamepad and touch intent. */

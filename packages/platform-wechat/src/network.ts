@@ -1,10 +1,3 @@
-import {
-  EndpointError,
-  type EndpointEvent,
-  type NetEndpoint,
-  type NetEndpointConnector,
-  type PeerId,
-} from '@forgeax/engine-net';
 import { err, ok, type Result } from '@forgeax/engine-types';
 
 /** Task-local API: global wx.onSocket* callbacks cannot isolate attachments. */
@@ -30,6 +23,61 @@ export interface WechatSocketSource {
   }): WechatSocketTask;
 }
 
+export type WechatSocketErrorCode =
+  | 'connection-failed'
+  | 'send-failed'
+  | 'connection-closed'
+  | 'already-closed';
+
+export type WechatSocketErrorDetail =
+  | { readonly code: 'connection-failed'; readonly address: string; readonly cause: string }
+  | { readonly code: 'send-failed'; readonly attachmentId: number; readonly cause: string }
+  | { readonly code: 'connection-closed'; readonly attachmentId: number }
+  | { readonly code: 'already-closed'; readonly cause: string };
+
+export class WechatSocketError extends Error {
+  readonly code: WechatSocketErrorCode;
+  readonly detail: WechatSocketErrorDetail;
+  readonly expected: string;
+  readonly hint: string;
+
+  constructor(options: {
+    readonly code: WechatSocketErrorCode;
+    readonly detail: WechatSocketErrorDetail;
+    readonly expected: string;
+    readonly hint: string;
+  }) {
+    super(`${options.code}: ${options.hint}`);
+    this.name = 'WechatSocketError';
+    this.code = options.code;
+    this.detail = options.detail;
+    this.expected = options.expected;
+    this.hint = options.hint;
+  }
+}
+
+export function isWechatSocketError(value: unknown): value is WechatSocketError {
+  return value instanceof WechatSocketError;
+}
+
+export interface WechatSocketCloseEvent {
+  readonly attachmentId: number;
+  readonly code: number;
+  readonly reason: string;
+  readonly error?: WechatSocketError;
+}
+
+export type WechatSocketEvent =
+  | { readonly kind: 'open'; readonly attachmentId: number }
+  | { readonly kind: 'message'; readonly attachmentId: number; readonly data: Uint8Array }
+  | {
+      readonly kind: 'close';
+      readonly attachmentId: number;
+      readonly code: number;
+      readonly reason: string;
+      readonly error?: WechatSocketError;
+    };
+
 export interface WechatSocketOptions {
   readonly header?: Readonly<Record<string, string>>;
   readonly protocols?: readonly string[];
@@ -39,15 +87,35 @@ export interface WechatSocketOptions {
   readonly maxQueuedBytes?: number;
   /** Bytes awaiting native send success/failure. Default 8 MiB. */
   readonly maxBufferedBytes?: number;
+  /** Fired once when an opened attachment closes or fails, allowing callers to trigger reconnect. */
+  readonly onClose?: (event: WechatSocketCloseEvent) => void;
 }
 
-/** Each connect creates one attachment. NetSession owns reconnect and replication. */
+export interface WechatSocket {
+  readonly attachmentId: number;
+  readonly state: 'open' | 'closed';
+  readonly bufferedBytes: number;
+  readonly pendingSends: number;
+  readonly queuedBytes: number;
+  poll(): WechatSocketEvent[];
+  send(data: Uint8Array): Result<void, WechatSocketError>;
+  close(code?: number): Result<void, WechatSocketError>;
+}
+
+export interface WechatSocketConnector {
+  connect(signal: AbortSignal): Promise<Result<WechatSocket, WechatSocketError>>;
+}
+
+/**
+ * Each connect creates one isolated SocketTask attachment with bounded queues
+ * and late-callback fencing. Callers own reconnect policy and protocol framing.
+ */
 export function createWechatSocketConnector(
   wx: WechatSocketSource,
   url: string,
   options: WechatSocketOptions = {},
-): NetEndpointConnector {
-  let nextPeerId = 1;
+): WechatSocketConnector {
+  let nextAttachmentId = 1;
   return {
     connect(signal) {
       const maxQueuedEvents = options.maxQueuedEvents ?? 1024;
@@ -68,12 +136,12 @@ export function createWechatSocketConnector(
       if (typeof wx?.connectSocket !== 'function')
         return Promise.resolve(err(connectionFailure(url, 'wx.connectSocket is unavailable')));
 
-      const peerId = nextPeerId++ as PeerId;
-      return new Promise<Result<NetEndpoint, EndpointError>>((resolve) => {
+      const attachmentId = nextAttachmentId++;
+      return new Promise<Result<WechatSocket, WechatSocketError>>((resolve) => {
         let state: 'connecting' | 'open' | 'remote-closed' | 'locally-closed' = 'connecting';
         let socket: WechatSocketTask | undefined;
-        let terminalError: EndpointError | undefined;
-        const events: EndpointEvent[] = [];
+        let terminalError: WechatSocketError | undefined;
+        const events: WechatSocketEvent[] = [];
         let queuedBytes = 0;
         let pendingBytes = 0;
         let pendingSends = 0;
@@ -81,10 +149,10 @@ export function createWechatSocketConnector(
         let opened = false;
 
         const closed = () => state === 'remote-closed' || state === 'locally-closed';
-        const closeTask = () => {
+        const closeTask = (code = 1000) => {
           try {
             socket?.close({
-              code: 1000,
+              code,
               fail: (cause) => {
                 if (state === 'locally-closed') terminalError = alreadyClosed(cause);
               },
@@ -93,36 +161,66 @@ export function createWechatSocketConnector(
             if (state === 'locally-closed') terminalError = alreadyClosed(cause);
           }
         };
-        const retire = (failure: EndpointError, closeNative = true) => {
+        const retire = (
+          failure: WechatSocketError,
+          closeNative = true,
+          closeInfo: { readonly code: number; readonly reason: string } = {
+            code: 1000,
+            reason: '',
+          },
+          notifyClose = true,
+        ) => {
           if (closed()) return;
           const connecting = state === 'connecting';
           state = 'remote-closed';
           terminalError = failure;
           signal.removeEventListener('abort', abort);
           pendingBytes = pendingSends = 0;
-          if (connecting) resolve(err(failure));
-          else events.push({ kind: 'peer-disconnected', peerId });
-          if (closeNative) closeTask();
+          if (connecting) {
+            resolve(err(failure));
+          } else {
+            const closeEvent: WechatSocketCloseEvent = {
+              attachmentId,
+              code: closeInfo.code,
+              reason: closeInfo.reason,
+              error: failure,
+            };
+            events.push({ kind: 'close', ...closeEvent });
+            if (notifyClose) options.onClose?.(closeEvent);
+          }
+          if (closeNative) closeTask(closeInfo.code);
         };
         const abort = () => {
           if (state === 'connecting')
             retire(connectionFailure(url, signal.reason ?? 'Connection aborted'));
         };
-        const endpoint: NetEndpoint = {
+        const connection: WechatSocket = {
+          attachmentId,
+          get state() {
+            return state === 'open' ? 'open' : 'closed';
+          },
+          get bufferedBytes() {
+            return pendingBytes;
+          },
+          get pendingSends() {
+            return pendingSends;
+          },
+          get queuedBytes() {
+            return queuedBytes;
+          },
           poll() {
             queuedBytes = 0;
             return events.splice(0);
           },
-          send(target, data) {
+          send(data) {
             if (terminalError) return err(terminalError);
-            if (target !== peerId) return err(peerNotFound(target));
             if (
               pendingSends >= maxQueuedEvents ||
               pendingBytes + data.byteLength > maxBufferedBytes
             )
               return err(
                 sendFailure(
-                  peerId,
+                  attachmentId,
                   'Native send buffer limit exceeded; wait for sends to complete',
                 ),
               );
@@ -131,7 +229,7 @@ export function createWechatSocketConnector(
             pendingBytes += bytes.byteLength;
             pendingSends++;
             let settled = false;
-            const complete = (failure?: EndpointError) => {
+            const complete = (failure?: WechatSocketError) => {
               if (settled) return;
               settled = true;
               if (state !== 'open') return;
@@ -143,20 +241,14 @@ export function createWechatSocketConnector(
               socket?.send({
                 data: bytes,
                 success: () => complete(),
-                fail: (cause) => complete(sendFailure(peerId, cause)),
+                fail: (cause) => complete(sendFailure(attachmentId, cause)),
               });
             } catch (cause) {
-              complete(sendFailure(peerId, cause));
+              complete(sendFailure(attachmentId, cause));
             }
             return terminalError ? err(terminalError) : ok(undefined);
           },
-          disconnect(target) {
-            if (target !== peerId) return err(peerNotFound(target));
-            if (closed()) return err(connectionClosed(peerId));
-            retire(connectionClosed(peerId));
-            return ok(undefined);
-          },
-          close() {
+          close(code = 1000) {
             if (closed())
               return err(
                 terminalError?.code === 'already-closed' ? terminalError : alreadyClosed(),
@@ -164,9 +256,9 @@ export function createWechatSocketConnector(
             const failure = alreadyClosed();
             events.length = 0;
             queuedBytes = 0;
-            retire(failure, false);
+            retire(failure, false, { code, reason: 'closed locally' }, true);
             state = 'locally-closed';
-            closeTask();
+            closeTask(code);
             return terminalError && terminalError !== failure ? err(terminalError) : ok(undefined);
           },
         };
@@ -181,8 +273,8 @@ export function createWechatSocketConnector(
           if (subscribing) return;
           state = 'open';
           signal.removeEventListener('abort', abort);
-          events.push({ kind: 'peer-connected', peerId });
-          resolve(ok(endpoint));
+          events.push({ kind: 'open', attachmentId });
+          resolve(ok(connection));
         };
         signal.addEventListener('abort', abort, { once: true });
         if (signal.aborted) {
@@ -202,8 +294,9 @@ export function createWechatSocketConnector(
             retire(
               state === 'connecting'
                 ? connectionFailure(url, `Socket closed before open (${code}): ${reason}`)
-                : connectionClosed(peerId),
+                : connectionClosed(attachmentId),
               false,
+              { code, reason },
             );
           });
           socket.onMessage(({ data }) => {
@@ -220,7 +313,7 @@ export function createWechatSocketConnector(
               return;
             }
             queuedBytes += data.byteLength;
-            events.push({ kind: 'message', peerId, data: new Uint8Array(data).slice() });
+            events.push({ kind: 'message', attachmentId, data: new Uint8Array(data).slice() });
           });
           subscribing = false;
           if (closed()) closeTask();
@@ -243,12 +336,33 @@ function nativeCause(cause: unknown): string {
 }
 
 const connectionFailure = (address: string, cause: unknown) =>
-  new EndpointError({ code: 'connection-failed', detail: { address, cause: nativeCause(cause) } });
-const sendFailure = (peerId: PeerId, cause: unknown) =>
-  new EndpointError({ code: 'send-failed', detail: { peerId, cause: nativeCause(cause) } });
-const peerNotFound = (peerId: PeerId) =>
-  new EndpointError({ code: 'peer-not-found', detail: { peerId } });
-const connectionClosed = (peerId: PeerId) =>
-  new EndpointError({ code: 'connection-closed', detail: { peerId } });
-const alreadyClosed = (cause: unknown = 'Endpoint is closed') =>
-  new EndpointError({ code: 'already-closed', detail: { cause: nativeCause(cause) } });
+  new WechatSocketError({
+    code: 'connection-failed',
+    detail: { code: 'connection-failed', address, cause: nativeCause(cause) },
+    expected: 'an open WeChat SocketTask connection',
+    hint: 'inspect the native socket error and reconnect with a fresh attachment',
+  });
+
+const sendFailure = (attachmentId: number, cause: unknown) =>
+  new WechatSocketError({
+    code: 'send-failed',
+    detail: { code: 'send-failed', attachmentId, cause: nativeCause(cause) },
+    expected: 'an open SocketTask within native send buffer bounds',
+    hint: 'wait for pending native sends to settle or reconnect after send failure',
+  });
+
+const connectionClosed = (attachmentId: number) =>
+  new WechatSocketError({
+    code: 'connection-closed',
+    detail: { code: 'connection-closed', attachmentId },
+    expected: 'an open WeChat SocketTask attachment',
+    hint: 'open a replacement attachment through the connector',
+  });
+
+const alreadyClosed = (cause: unknown = 'Socket attachment is closed') =>
+  new WechatSocketError({
+    code: 'already-closed',
+    detail: { code: 'already-closed', cause: nativeCause(cause) },
+    expected: 'an unclosed WeChat SocketTask attachment',
+    hint: 'do not reuse or close an already retired SocketTask attachment',
+  });

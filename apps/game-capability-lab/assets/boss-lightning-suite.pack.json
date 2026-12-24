@@ -171,9 +171,9 @@
             },
             "renderers": [
               {
-                "kind": "beam",
+                "kind": "ribbon",
                 "material": "74679f70-682c-5d0b-9c47-03922f8d6261",
-                "endpointField": "velocity",
+                "stripKey": "alive-index",
                 "capacity": 8,
                 "overflow": "drop-newest",
                 "width": 0.018

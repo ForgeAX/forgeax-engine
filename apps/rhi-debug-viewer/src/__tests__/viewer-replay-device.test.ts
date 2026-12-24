@@ -1,9 +1,9 @@
-import { replayDeviceRequest, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { replayDeviceRequest, type Tape } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
 
-function tape(rhiCaps: V7Tape['header']['rhiCaps']): V7Tape {
+function tape(rhiCaps: Tape['header']['rhiCaps']): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps, eventCount: 0, blobCount: 0 },
     bootstrap: [],
     events: [],
     blobs: [],

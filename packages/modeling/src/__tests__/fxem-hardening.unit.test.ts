@@ -19,8 +19,8 @@ function sample(): Uint8Array {
   const m = model();
   m.box({ size: [1, 1, 1], tag: 'body' });
   m.inset(sel.facing('+y'), { thickness: 0.1, region: 'merged', label: 'panel' });
-  m.tag(sel.all(), 'second');
-  m.assign(sel.createdBy('panel', 'inner'), 'glow');
+  m.attributes(sel.all(), { tag: 'second' });
+  m.attributes(sel.createdBy('panel', 'inner'), { material: 'glow' });
   m.uv.project({ mode: 'box', scale: 1 });
   return m.snapshot();
 }

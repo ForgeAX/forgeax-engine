@@ -146,7 +146,12 @@ describe('Player mesh effects through ordinary Pack build production', () => {
     const catalog = await result;
     expect(catalog).toHaveLength(6);
     expect(new Set(catalog.map((asset) => asset.packageUrl)).size).toBe(1);
-    const packBytes = emitted.get(`assets/${packageIdText}.runtime-pack.json`);
+    const packageUrl = catalog[0]?.packageUrl ?? '';
+    expect(packageUrl).toMatch(
+      new RegExp(`^/assets/${packageIdText}\\.[0-9a-f]{16}\\.runtime-pack\\.json$`),
+    );
+    expect(catalog[0]?.publication?.current?.packageUrl).toBe(packageUrl);
+    const packBytes = emitted.get(packageUrl.replace(/^\//, ''));
     if (packBytes === undefined) throw new Error('production did not emit the Pack');
     const pack = JSON.parse(
       typeof packBytes === 'string' ? packBytes : new TextDecoder().decode(packBytes),

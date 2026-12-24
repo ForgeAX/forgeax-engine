@@ -1,4 +1,6 @@
-import { type Model, type Point2, recipes, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { cutPanelLine, rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
+import { localCoilSpring } from '../local-hardware.ts';
 import { cables, chamferRect, check, greebles, has, hose, hub, type Level, plate, ram, session, strut } from './kit.ts';
 
 /**
@@ -150,10 +152,9 @@ function shin(l: Level): Model {
   for (const dx of [-0.13, 0.13]) hose(m, { points: [[KNEE[0] + dx, KNEE[1] + 0.05, -0.12], [KNEE[0] + dx * 1.2, KNEE[1] - 0.3, -0.25], [ANKLE[0] + dx, ANKLE[1] + 0.12, -0.16]], radius: 0.02, rings: 2 }, l);
   const top: Tuple3 = [ANKLE[0], ANKLE[1] + 0.3, -0.16];
   if (has(l, 'hydraulics')) {
-    const s = recipes.coilSpring({ radius: 0.034, wire: 0.008, pitch: 0.024, turns: 9, segments: 24, wireSegments: 10, name: 'damper' });
-    if (!s.ok) throw new Error(`spring ${s.error.code}`);
-    const sm = s.value.model;
-    check(sm, sm.translate(sel.all(), [top[0], ANKLE[1] + 0.05, top[2]]));
+    const s = localCoilSpring({ radius: 0.034, wire: 0.008, pitch: 0.024, turns: 9, segments: 24, wireSegments: 10, name: 'damper' });
+    const sm = s.model;
+    check(sm, sm.transform(sel.all(), [1, 0, 0, top[0], 0, 1, 0, ANKLE[1] + 0.05, 0, 0, 1, top[2]]));
     check(m, m.append(sm, { tag: 'spring' }));
     check(m, m.cylinder({ radiusTop: 0.013, radiusBottom: 0.013, height: 0.3, radialSegments: 24, center: [top[0], ANKLE[1] + 0.16, top[2]], material: 'steel', tag: 'rod' }));
   } else {
@@ -370,11 +371,11 @@ function weapon(l: Level): Model {
     const b = session();
     check(b, b.cylinder({ radiusTop: 0.024, radiusBottom: 0.024, height: 0.34, radialSegments: l.high ? 32 : 8, material: 'frame', tag: 'barrel' }));
     check(b, b.bevel(sel.edges.dihedral('>', 60), { width: 0.004, segments: l.high ? 2 : 1 }), 'barrel.chamfer');
-    if (has(l, 'panels')) for (const y of [-0.1, 0.0, 0.1]) check(b, b.panelLine({ faces: sel.tag('barrel'), point: [0, y, 0], normal: [0, 1, 0] }, { width: 0.006, depth: 0.003, profile: 'u' }), 'barrel.ring');
+    if (has(l, 'panels')) for (const y of [-0.1, 0.0, 0.1]) check(b, cutPanelLine(b, { faces: sel.tag('barrel'), point: [0, y, 0], normal: [0, 1, 0] }, { width: 0.006, depth: 0.003, profile: 'u' }), 'barrel.ring');
     const e = eulerOfY(d);
-    check(b, b.rotate(sel.all(), 'x', e[0]));
-    check(b, b.rotate(sel.all(), 'y', e[1]));
-    check(b, b.translate(sel.all(), at(0.98 + 0.03 * i, [0.18 + 0.0, 0.035 * (i - 1), oz])));
+    check(b, b.transform(sel.all(), rotateMatrix('x', e[0])));
+    check(b, b.transform(sel.all(), rotateMatrix('y', e[1])));
+    check(b, b.transform(sel.all(), translateMatrix(at(0.98 + 0.03 * i, [0.18 + 0.0, 0.035 * (i - 1), oz]))));
     check(m, m.append(b, { tag: 'barrel' }));
   }
   hose(m, { points: [at(0.15, [0.12, 0.12, -0.08]), at(0.05, [0.2, 0.2, -0.16]), at(-0.1, [0.15, 0.25, -0.12])], radius: 0.022, rings: 2, material: 'accent' }, l);
@@ -527,14 +528,14 @@ function backpack(l: Level): Model {
   for (const s of [1, -1]) {
     const t = session();
     check(t, t.revolve({ points: [[0.0, -0.05], [0.06, -0.06], [0.095, -0.205], [0.11, -0.2], [0.07, -0.04], [0.06, 0.0], [0.0, 0.0]], segments: l.high ? 64 : 12, material: 'steel', tag: 'bell' }));
-    if (has(l, 'panels')) for (const y of [-0.08, -0.14]) check(t, t.panelLine({ faces: sel.tag('bell'), point: [0, y, 0], normal: [0, 1, 0] }, { width: 0.006, depth: 0.003, profile: 'v' }), 'bell.ring');
-    check(t, t.rotate(sel.all(), 'x', -25));
-    check(t, t.translate(sel.all(), [0.18 * s, 2.44, -0.58]));
+    if (has(l, 'panels')) for (const y of [-0.08, -0.14]) check(t, cutPanelLine(t, { faces: sel.tag('bell'), point: [0, y, 0], normal: [0, 1, 0] }, { width: 0.006, depth: 0.003, profile: 'v' }), 'bell.ring');
+    check(t, t.transform(sel.all(), rotateMatrix('x', -25)));
+    check(t, t.transform(sel.all(), [1, 0, 0, 0.18 * s, 0, 1, 0, 2.44, 0, 0, 1, -0.58]));
     check(m, m.append(t, { tag: 'thruster' }));
   }
   for (const s of [1, -1]) check(m, m.cylinder({ radiusTop: 0.08, radiusBottom: 0.08, height: 0.5, radialSegments: l.high ? 48 : 10, center: [0.25 * s, 2.72, -0.7], material: 'frame', tag: 'tank' }));
   check(m, m.bevel(sel.tag('tank').toEdges('contained').and(sel.edges.dihedral('>', 60)), { width: 0.014, segments: l.high ? 3 : 1 }), 'tank.bevel');
-  if (has(l, 'panels')) for (const y of [2.56, 2.72, 2.88]) check(m, m.panelLine({ faces: sel.tag('tank'), point: [0, y, 0], normal: [0, 1, 0] }, { width: 0.012, depth: 0.004, profile: 'u' }), 'tank.band');
+  if (has(l, 'panels')) for (const y of [2.56, 2.72, 2.88]) check(m, cutPanelLine(m, { faces: sel.tag('tank'), point: [0, y, 0], normal: [0, 1, 0] }, { width: 0.012, depth: 0.004, profile: 'u' }), 'tank.band');
   greebles(m, { rect: [-0.2, -0.24, 0.2, 0.24], z: 0, n: 14, seed: 3, place: { n: [0, 0, -1], at: [0, 2.74, -0.626] } }, l);
   for (const s of [1, -1]) hose(m, { points: [[0.12 * s, 3.0, -0.36], [0.2 * s, 3.1, -0.5], [0.25 * s, 2.99, -0.66]], radius: 0.02, rings: 1, material: s > 0 ? 'accent' : 'rubber' }, l);
   for (const s of [1, -1]) hose(m, { points: [[0.33 * s, 2.47, -0.48], [0.28 * s, 2.33, -0.4], [0.16 * s, 2.36, -0.3]], radius: 0.018, rings: 1 }, l);

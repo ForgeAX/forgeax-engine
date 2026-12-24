@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { deriveActionStates } from '../action-state';
 import { attachBrowserInputBackend } from '../browser-backend';
 import { snapshotFromSample } from '../input-snapshot';
 
@@ -157,15 +156,13 @@ describe('browser-backend focus loss', () => {
     env.fire('canvas', 'pointerdown', pointerEvent('down', 10, 'touch', 100, 200));
     env.fire('canvas', 'pointerdown', pointerEvent('down', 11, 'touch', 200, 200));
     env.fire('canvas', 'pointerdown', pointerEvent('down', 1, 'mouse', 400, 300));
-    const gestureStarted = env.backend.sample();
-    expect(gestureStarted.gestureEvents?.map((event) => event.kind)).toContain('pinch-begin');
+    env.backend.sample();
     env.fire('canvas', 'pointermove', pointerEvent('move', 10, 'touch', 80, 200));
     env.fire('canvas', 'pointermove', pointerEvent('move', 11, 'touch', 240, 200));
 
     const acquired = env.backend.sample();
     expect(acquired.downCodes?.has('KeyW')).toBe(true);
     expect(acquired.pointers).toHaveLength(3);
-    expect(acquired.gestures?.pinchScale).toBeGreaterThan(1);
     expect(acquired.pointerLocked).toBe(true);
     expect(acquired.buttons).toEqual([true, false, false]);
     expect(acquired.gamepads?.[0]?.pressed.has(0)).toBe(true);
@@ -192,26 +189,11 @@ describe('browser-backend focus loss', () => {
       'cancel',
       'cancel',
     ]);
-    expect(cancelled.gestures).toBeUndefined();
-    expect(cancelled.gestureEvents?.map((event) => event.kind)).toContain('pinch-cancel');
     expect(cancelled.gamepads?.[0]?.pressed.has(0)).toBe(true);
     expect(cancelled.gamepads?.[0]?.justPressed.has(0)).toBe(false);
     expect(cancelled.gamepads?.[0]?.justReleased.has(0)).toBe(false);
     const previousSnapshot = snapshotFromSample(acquired);
-    expect(snapshotFromSample(cancelled, undefined, previousSnapshot).mouse.justReleased(0)).toBe(
-      false,
-    );
-    const inputMap = [
-      { action: 'keyboard', bindings: [{ type: 'key' as const, key: 'w' }] },
-      { action: 'mouse', bindings: [{ type: 'mouseButton' as const, button: 0 as const }] },
-    ];
-    const previousActions = deriveActionStates(acquired, inputMap);
-    const resetActions = deriveActionStates(
-      cancelled,
-      inputMap,
-      (action) => previousActions.find((state) => state.action === action)?.pressed ?? false,
-    );
-    expect(resetActions.every((action) => action.justReleased === false)).toBe(true);
+    expect(snapshotFromSample(cancelled, previousSnapshot).mouse.justReleased(0)).toBe(false);
 
     const stableAfterLoss = env.backend.sample();
     expect(stableAfterLoss.gamepads?.[0]?.justPressed.has(0)).toBe(false);

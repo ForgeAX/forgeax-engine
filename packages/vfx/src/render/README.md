@@ -1,6 +1,6 @@
 # @forgeax/engine-vfx/render
 
-Production RenderFeature and host for persistent GPU particle simulation and indirect billboard, mesh, ribbon, trail, and beam drawing.
+Production RenderFeature and host for persistent GPU particle simulation and indirect billboard, mesh, ribbon, and trail drawing.
 
 Stock lit Mesh programs consume the receiving View's native lighting projection.
 Their prepared graphics resolver selects the same modifier-free lighting axis as
@@ -259,9 +259,6 @@ composition. Accepted replacement, failed preparation, rejected submission,
 detach and device recovery use the Renderer transaction and submission fence.
 There is no CPU particle mirror or per-frame particle readback. The ordinary
 Pack example is [`boss-lightning/sdf.html`](../../../../apps/hello/boss-lightning/sdf.html).
-The collision evidence report retains
-captured-input repairs, paired images, raw tapes, prior failures and the
-remaining delivery acceptance boundaries.
 
 ## Depth convention
 
@@ -287,7 +284,6 @@ world-distance and custom sorting keep their existing keys.
 | Mesh geometry/index data | Prepared graphics cache | Initial upload |
 | Ribbon strip resources | Ribbon renderer | Initial allocation; GPU indirect count |
 | Trail history resources | Trail renderer | Initial allocation; GPU history updates |
-| Beam endpoint resources | Beam renderer | Initial allocation; GPU endpoint projection |
 
 There is no steady-state particle readback or CPU particle upload.
 
@@ -300,7 +296,7 @@ and includes its complete stride/attributes in pipeline identity.
 | Adapter | Core instance bytes | First material-input shader location |
 |:--|--:|--:|
 | Billboard | 124 | 9 |
-| Ribbon / Trail / Beam | 48 | 4 |
+| Ribbon / Trail | 48 | 4 |
 | Mesh | 72 | 10 |
 
 Each selected input occupies its declared lane at `coreBytes + lane * 16`;
@@ -392,7 +388,7 @@ color/UV1 to locations 14/15, leaving 4..9 for instances and 10..13 for up to fo
 material-input lanes. Missing color defaults to white and missing UV1 to zero;
 source colors multiply particle colors. This applies with or without custom
 material inputs. Index uploads are four-byte aligned without changing authored
-indices, draw counts or firstIndex. Ribbon, trail, and beam use
+indices, draw counts or firstIndex. Ribbon and trail use
 independent resource plans and shader entry points. Parent variants and CPU
 counterparts remain outside this runtime boundary.
 

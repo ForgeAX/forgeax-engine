@@ -184,6 +184,43 @@ describe('KernelStandardSceneRenderer material param SceneDelta batching', () =>
     renderer.dispose();
   });
 
+  it('publishes material-only edits through the scene revision when no direct write exists', () => {
+    const { kernel, committedDeltas } = makeFakeKernel(false);
+    Object.defineProperty(kernel.assets, 'updateMaterialParams', { value: undefined });
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      hdrFormat: 'rgba16float',
+      outputFormat: 'bgra8unorm',
+    }).unwrap();
+    const source = renderer.createSceneSource('material-delta').unwrap();
+    try {
+      const mat = renderer
+        .ensureMaterial({
+          key: 'only-delta',
+          baseColor: [1, 1, 1, 1],
+          extraParams: new Float32Array([1, 2, 3, 4]),
+        })
+        .unwrap();
+      const prior = source.sceneRevision;
+      expect(renderer.updateMaterialExtraParams('only-delta', Float32Array.of(2, 3, 4, 5))).toBe(
+        true,
+      );
+      expect(renderer.updateMaterialExtraParams('only-delta', Float32Array.of(3, 4, 5, 6))).toBe(
+        true,
+      );
+      source.commitSceneDelta(() => {}).unwrap();
+      expect(source.sceneRevision).toBe(prior + 1);
+      expect(committedDeltas).toHaveLength(1);
+      const bytes = committedDeltas[0];
+      if (!bytes) throw new Error('Expected a material delta');
+      expect(decodeMaterialParamOpIds(bytes)).toEqual([mat]);
+      expect(
+        Array.from(new Float32Array(bytes.buffer, bytes.byteOffset + bytes.byteLength - 16, 4)),
+      ).toEqual([3, 4, 5, 6]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
   it('keeps immediate assets.updateMaterialParams on non-pipelined kernels (WebGPU / WasmRenderKernel)', () => {
     const { kernel, updateMaterialParams } = makeFakeKernel(false);
     const renderer = KernelStandardSceneRenderer.create(kernel, {

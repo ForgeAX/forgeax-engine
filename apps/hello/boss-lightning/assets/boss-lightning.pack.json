@@ -171,9 +171,10 @@
             },
             "renderers": [
               {
-                "kind": "beam",
+                "kind": "ribbon",
                 "material": "e395f457-6551-59ab-8752-ae2285b56864",
-                "endpointField": "velocity",
+                "stripKey": "alive-index",
+                "facing": "camera",
                 "capacity": 48,
                 "overflow": "drop-newest",
                 "width": 0.005

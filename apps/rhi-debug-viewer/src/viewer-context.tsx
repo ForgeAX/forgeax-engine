@@ -9,8 +9,8 @@ import {
   RHITAPE_MIME,
   type RhiDebugError,
   replayDeviceRequest,
+  type Tape,
   usesAccelerationStructures,
-  type V7Tape,
   type WorkInspection,
 } from '@forgeax/engine-rhi-debug';
 import { err, ok, type Result } from '@forgeax/engine-types';
@@ -40,7 +40,7 @@ export type ReadResource = (
 
 export interface ViewerContextValue {
   readonly model: ViewerModel;
-  readonly tape: V7Tape | null;
+  readonly tape: Tape | null;
   readonly inspectWork: InspectWork;
   readonly readResource: ReadResource;
   readonly capability?: ViewerShellCapability;
@@ -67,7 +67,7 @@ export interface RhiDebugViewerGlobal {
 
 export const ViewerContext = createContext<ViewerContextValue | null>(null);
 export const ViewModelContext = createContext<ViewerModel | null>(null);
-export const TapeContext = createContext<V7Tape | null>(null);
+export const TapeContext = createContext<Tape | null>(null);
 
 export function viewerShellCapability(error?: RhiDebugError | null): ViewerShellCapability {
   if (error !== undefined && error !== null) return { kind: 'core-error', error };
@@ -203,7 +203,7 @@ async function postProxyJson<T>(
   }
 }
 
-function resolveTapeBytes(tape: V7Tape, rawBytes?: Uint8Array): Uint8Array | null {
+function resolveTapeBytes(tape: Tape, rawBytes?: Uint8Array): Uint8Array | null {
   if (rawBytes !== undefined) return rawBytes;
   if (typeof encodeTape !== 'function') return null;
   const encoded = encodeTape(tape);
@@ -211,7 +211,7 @@ function resolveTapeBytes(tape: V7Tape, rawBytes?: Uint8Array): Uint8Array | nul
 }
 
 export async function openRemoteProxyReplay(
-  tape: V7Tape,
+  tape: Tape,
   rawBytes?: Uint8Array,
 ): Promise<ViewerReplay | null> {
   if (typeof fetch !== 'function') return null;
@@ -278,7 +278,7 @@ export async function openRemoteProxyReplay(
   };
 }
 
-async function requestBrowserDevice(tape: V7Tape): Promise<Result<GPUDevice, RhiDebugError>> {
+async function requestBrowserDevice(tape: Tape): Promise<Result<GPUDevice, RhiDebugError>> {
   if (typeof navigator === 'undefined' || navigator.gpu === undefined) {
     return err(viewerNoWebGpuError());
   }
@@ -303,7 +303,7 @@ async function requestBrowserDevice(tape: V7Tape): Promise<Result<GPUDevice, Rhi
   }
 }
 
-export async function openViewerReplay(tape: V7Tape, rawBytes?: Uint8Array): Promise<ViewerReplay> {
+export async function openViewerReplay(tape: Tape, rawBytes?: Uint8Array): Promise<ViewerReplay> {
   let proxyAttempt: Promise<ViewerReplay | null> | undefined;
   const tryProxy = () => (proxyAttempt ??= openRemoteProxyReplay(tape, rawBytes));
   const needsRayQuery =
@@ -346,7 +346,7 @@ export function useViewModel(): ViewerModel | null {
   return viewerContext?.model ?? viewModel;
 }
 
-export function useTape(): V7Tape | null {
+export function useTape(): Tape | null {
   const viewerContext = useContext(ViewerContext);
   const tapeContext = useContext(TapeContext);
   const tape = viewerContext?.tape ?? tapeContext;

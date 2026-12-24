@@ -8,7 +8,7 @@ import {
   workerData,
 } from 'node:worker_threads';
 // Self-reference keeps one modeling module instance shared with the job's own imports.
-import { buildMeshJobSet, type MeshJobRequest } from '@forgeax/engine-modeling';
+import { buildMeshJobSet, type MeshJobRequest } from '@forgeax/engine-modeling/tools';
 import type { ByteCache } from '@forgeax/engine-types';
 import { initModelingKernel } from './kernel';
 

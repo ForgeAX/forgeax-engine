@@ -46,11 +46,7 @@ import { Project, SyntaxKind } from 'ts-morph';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..', '..');
-const TARGETS = [
-  resolve(REPO_ROOT, 'packages/render/src/render-system-extract.ts'),
-  resolve(REPO_ROOT, 'packages/render/src/render-system-extract-tail.ts'),
-  resolve(REPO_ROOT, 'packages/render/src/extract/world-environment.ts'),
-];
+const TARGETS = [resolve(REPO_ROOT, 'packages/render/src/bridge/view-extract.ts')];
 
 const args = process.argv.slice(2);
 if (args.includes('--help') || args.includes('-h')) {

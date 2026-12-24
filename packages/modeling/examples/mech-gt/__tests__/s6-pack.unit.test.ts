@@ -1,4 +1,4 @@
-import { MESH_JOB_COOK_KIND } from '@forgeax/engine-modeling';
+import { MESH_JOB_COOK_KIND } from '@forgeax/engine-modeling/tools';
 import { describe, expect, it } from 'vitest';
 import front from '../s6-front.pack';
 import cabin from '../s6-cabin.pack';

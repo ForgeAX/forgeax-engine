@@ -124,7 +124,6 @@
   "compiling": "正在编译 WGSL 并渲染临时预览…",
   "previewReady": "预览已就绪（{{provenance}}）；像素 {{digest}}；规范捕获文件未更改。",
   "operationDetail": "操作详情",
-  "versionMismatch": "预期 v{{expected}}，实际 v{{found}}",
   "tonemap": "色调映射",
   "tonemapClamp": "截断",
   "tonemapAuto": "自动范围",

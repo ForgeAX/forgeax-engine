@@ -86,7 +86,7 @@ are separate from target-device qualification.
 | --- | --- |
 | Main game realm | Native canvas, clock, frame/lifecycle facts, packaged resources, touch and whole-string keyboard adapters |
 | Workers and other realms | No WeChat Worker, Worker V2 or open-data-domain transport/entry; the same-realm message fallback below does not supply them |
-| Multiplayer transport | Task-local `wx.connectSocket` implements the existing NetEndpointConnector with bounded binary queues; socket mechanics retain NetSession ownership of recovery |
+| Multiplayer transport | Task-local `wx.connectSocket` exposes a standalone `WechatSocketConnector` with bounded binary queues; games retain ownership of session and recovery policy |
 | Audio | Lazy `wx.createWebAudioContext` binding reuses the existing Web Audio graph for decoded clip bytes; simulator decode/play/control/disposal verified, streamed PCM transport and phones remain separate qualification |
 | Remote resources and persistence | Explicit HTTPS PackageFetcher, native download cancellation, optional bounded publication-scoped disk cache and restart recovery; CDN permissions and phone behavior need target qualification |
 | Phones and lifecycle matrix | Separate Android/iOS, orientation, background/foreground and mode qualification remains required; simulator success does not cover it |
@@ -190,8 +190,8 @@ tooling, login and full representative-game verification requirements.
 
 ## Native multiplayer transport
 
-`createWechatSocketConnector(wx, url, options?)` creates the existing
-[`NetEndpointConnector`](../net/README.md) over native
+`createWechatSocketConnector(wx, url, options?)` creates a task-local
+`WechatSocketConnector` over native
 [`SocketTask`](https://developers.weixin.qq.com/minigame/dev/api/network/websocket/SocketTask.html).
 It uses task-local callbacks; it installs no browser WebSocket global and owns no
 session, reconnect timer, ACK ledger or gameplay protocol.
@@ -202,14 +202,14 @@ import { createWechatSocketConnector } from '@forgeax/engine/platform-wechat';
 const connector = createWechatSocketConnector(wx, 'wss://game.example/socket');
 const result = await connector.connect(abortSignal);
 if (!result.ok) throw result.error;
-const endpoint = result.value; // Pass to the existing NetSession owner.
+const socket = result.value; // Pass to the game's session owner.
 ```
 
 `header` and `protocols` forward native connection options. The host enforces its
 configured server domains and concurrent socket limit. Aborting a pending attempt
-closes its task, fences callbacks and closes any late open; an accepted endpoint
-outlives that attempt's signal. Each replacement receives a new transport `PeerId`.
-Visibility does not independently retire or reconnect the session: the game/Session
+closes its task, fences callbacks and closes any late open; an accepted socket
+outlives that attempt's signal. Each replacement receives a new transport `attachmentId`.
+Visibility does not independently retire or reconnect the session: the game session
 owner chooses that policy using ordinary Platform lifecycle observations.
 
 Incoming binary messages preserve order and owned bytes. Sending copies exactly the

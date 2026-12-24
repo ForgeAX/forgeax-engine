@@ -1,6 +1,6 @@
 /**
- * Shared image helpers of the visual feedback operators (`model.compare`, `model.microscope`,
- * `model.turntable`): foreground segmentation with an explicit reliability verdict, subject
+ * Shared image helpers of `model.compare` and `model.reference`: foreground segmentation
+ * with an explicit reliability check, subject
  * bounding boxes, bbox-aligned resampling onto a common grid and enclosed-hole detection.
  */
 import type { ColorImage, PixelMask } from './image-metrics';
@@ -19,16 +19,20 @@ export type MaskSource = 'alpha' | 'color-key';
 export interface Foreground {
   readonly mask: PixelMask;
   readonly source: MaskSource;
+  /** Extracted foreground pixel count in the original image. */
+  readonly pixels: number;
+  /** Total pixel count (`width * height`) in the original image. */
+  readonly total: number;
   /** Foreground pixels over image pixels. */
   readonly coverage: number;
-  /** False when the subject is not isolated; every score derived from the mask is then void. */
+  /** Share of image-border pixels matching the keyed background color (present for `color-key`). */
+  readonly borderUniformity?: number;
+  /** False when the mask is empty or a color-keyed background is not separable. */
   readonly reliable: boolean;
-  readonly reason?: 'empty' | 'fills-frame' | 'background-not-uniform';
+  readonly reason?: 'empty' | 'background-not-uniform';
   readonly bbox?: Bbox;
 }
 
-const MIN_COVERAGE = 0.002;
-const MAX_COVERAGE = 0.9;
 const BORDER_UNIFORM = 0.9;
 
 export function bboxOf(mask: PixelMask, width: number, height: number): Bbox | undefined {
@@ -88,16 +92,17 @@ function median(values: number[]): number {
 
 /**
  * Segment the subject: alpha when the image carries any transparency, otherwise a key against the
- * median border color (threshold = max(0.06, 3 x the border's own deviation)). The result is the
- * largest component and is flagged unreliable when it is empty, fills the frame or the border is
- * not a uniform background, so callers fail closed instead of scoring a wrong mask.
+ * median border color (threshold = max(0.06, 3 x the border's own deviation)). Preserves all
+ * extracted foreground components (including detached parts) for both alpha and color-keyed inputs.
+ * Empty vs non-empty is determined directly by pixel count (`pixels === 0`), not an empirical floor.
  */
 export function foregroundMask(image: ColorImage, alpha?: Uint8Array): Foreground {
   const { width: w, height: h, rgb } = image;
   const n = w * h;
-  let raw: PixelMask = new Uint8Array(n);
+  const raw: PixelMask = new Uint8Array(n);
   let source: MaskSource = 'color-key';
   let borderOk = true;
+  let borderUniformity: number | undefined;
   if (alpha?.some((a) => a < 255)) {
     source = 'alpha';
     for (let i = 0; i < n; i++) raw[i] = (alpha[i] as number) >= 128 ? 1 : 0;
@@ -115,27 +120,22 @@ export function foregroundMask(image: ColorImage, alpha?: Uint8Array): Foregroun
     const spread = median(border.map((i) => Math.abs(dist(i))));
     const threshold = Math.max(0.06, 3 * spread);
     for (let i = 0; i < n; i++) raw[i] = dist(i) > threshold ? 1 : 0;
-    borderOk = border.filter((i) => raw[i] === 0).length / border.length >= BORDER_UNIFORM;
+    borderUniformity =
+      border.length > 0 ? border.filter((i) => raw[i] === 0).length / border.length : 0;
+    borderOk = borderUniformity >= BORDER_UNIFORM;
   }
-  // An alpha channel is the author's subject mask and keeps detached parts; a keyed mask keeps the
-  // largest part, since stray background specks key as subject.
-  if (source !== 'alpha') raw = largestComponent(raw, w, h);
   let count = 0;
   for (let i = 0; i < n; i++) count += raw[i] as number;
-  const coverage = count / n;
+  const coverage = n > 0 ? count / n : 0;
   const bbox = bboxOf(raw, w, h);
-  const reason =
-    count === 0 || coverage < MIN_COVERAGE
-      ? 'empty'
-      : coverage > MAX_COVERAGE && source !== 'alpha'
-        ? 'fills-frame'
-        : borderOk
-          ? undefined
-          : 'background-not-uniform';
+  const reason = count === 0 ? 'empty' : borderOk ? undefined : 'background-not-uniform';
   return {
     mask: raw,
     source,
+    pixels: count,
+    total: n,
     coverage,
+    ...(borderUniformity === undefined ? {} : { borderUniformity }),
     reliable: reason === undefined,
     ...(reason === undefined ? {} : { reason }),
     ...(bbox === undefined ? {} : { bbox }),
@@ -234,7 +234,11 @@ export function shiftAligned(a: Aligned, dx: number, dy: number, size: number): 
 
 const MARGIN = 0.04;
 
-/** Resample `image` and its foreground onto a `size` x `size` grid aligned on the subject bbox. */
+/**
+ * Resample `image` and its foreground onto a `size` x `size` grid aligned on the subject bbox.
+ * RGB sampling is strictly mask-weighted so RGB values stored in excluded/transparent pixels
+ * never bleed into foreground pixels.
+ */
 export function alignToGrid(image: ColorImage, mask: PixelMask, bbox: Bbox, size: number): Aligned {
   const bw = bbox.x1 - bbox.x0;
   const bh = bbox.y1 - bbox.y0;
@@ -243,7 +247,7 @@ export function alignToGrid(image: ColorImage, mask: PixelMask, bbox: Bbox, size
   const oy = (size - bh * scale) / 2;
   const rgb = new Float32Array(size * size * 3);
   const out = new Uint8Array(size * size);
-  const sample = (px: number, py: number, c: number) => {
+  const sampleMasked = (px: number, py: number, outRgb: [number, number, number]): boolean => {
     const fx = Math.min(image.width - 1, Math.max(0, px - 0.5));
     const fy = Math.min(image.height - 1, Math.max(0, py - 0.5));
     const x0 = Math.floor(fx);
@@ -252,17 +256,40 @@ export function alignToGrid(image: ColorImage, mask: PixelMask, bbox: Bbox, size
     const y1 = Math.min(image.height - 1, y0 + 1);
     const tx = fx - x0;
     const ty = fy - y0;
-    const at = (x: number, y: number) => image.rgb[(y * image.width + x) * 3 + c] as number;
-    return (
-      (at(x0, y0) * (1 - tx) + at(x1, y0) * tx) * (1 - ty) +
-      (at(x0, y1) * (1 - tx) + at(x1, y1) * tx) * ty
-    );
+    const corners = [
+      [x0, y0, (1 - tx) * (1 - ty)],
+      [x1, y0, tx * (1 - ty)],
+      [x0, y1, (1 - tx) * ty],
+      [x1, y1, tx * ty],
+    ] as const;
+    let wSum = 0;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    for (const [cx, cy, weight] of corners) {
+      if (weight <= 0) continue;
+      const idx = cy * image.width + cx;
+      if (mask[idx] === 0) continue;
+      wSum += weight;
+      r += (image.rgb[idx * 3] as number) * weight;
+      g += (image.rgb[idx * 3 + 1] as number) * weight;
+      b += (image.rgb[idx * 3 + 2] as number) * weight;
+    }
+    if (wSum <= 0) return false;
+    outRgb[0] = r / wSum;
+    outRgb[1] = g / wSum;
+    outRgb[2] = b / wSum;
+    return true;
   };
   const taps = [0.25, 0.75];
+  const tapRgb: [number, number, number] = [0, 0, 0];
   for (let ty = 0; ty < size; ty++)
     for (let tx = 0; tx < size; tx++) {
       let inside = 0;
-      const sum = [0, 0, 0];
+      let rgbCount = 0;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
       for (const ay of taps)
         for (const ax of taps) {
           const sx = bbox.x0 + (tx + ax - ox) / scale;
@@ -270,13 +297,29 @@ export function alignToGrid(image: ColorImage, mask: PixelMask, bbox: Bbox, size
           const ix = Math.floor(sx);
           const iy = Math.floor(sy);
           if (ix < 0 || iy < 0 || ix >= image.width || iy >= image.height) continue;
-          inside += mask[iy * image.width + ix] as number;
-          for (let c = 0; c < 3; c++) sum[c] = (sum[c] as number) + sample(sx, sy, c);
+          const hit = mask[iy * image.width + ix] as number;
+          inside += hit;
+          if (hit !== 0) {
+            if (sampleMasked(sx, sy, tapRgb)) {
+              sumR += tapRgb[0];
+              sumG += tapRgb[1];
+              sumB += tapRgb[2];
+              rgbCount++;
+            } else {
+              const idx = iy * image.width + ix;
+              sumR += image.rgb[idx * 3] as number;
+              sumG += image.rgb[idx * 3 + 1] as number;
+              sumB += image.rgb[idx * 3 + 2] as number;
+              rgbCount++;
+            }
+          }
         }
       const i = ty * size + tx;
-      if (inside >= 2) {
+      if (inside >= 2 && rgbCount > 0) {
         out[i] = 1;
-        for (let c = 0; c < 3; c++) rgb[i * 3 + c] = (sum[c] as number) / 4;
+        rgb[i * 3] = sumR / rgbCount;
+        rgb[i * 3 + 1] = sumG / rgbCount;
+        rgb[i * 3 + 2] = sumB / rgbCount;
       }
     }
   return {

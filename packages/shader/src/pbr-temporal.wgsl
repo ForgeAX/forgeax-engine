@@ -11,15 +11,15 @@ fn resolvePbrTemporalReactive(
   baseColorAlpha : f32,
   sampledAlpha : f32,
 ) -> f32 {
-  let coverage = clamp(baseColorAlpha * sampledAlpha, 0.0, 1.0);
+  let coverage = saturate(baseColorAlpha * sampledAlpha);
   let coverageReactive = 1.0 - coverage;
-  return max(clamp(reactive, 0.0, 1.0), coverageReactive);
+  return max(saturate(reactive), coverageReactive);
 }
 
 // SurfaceData.reactive (Unreal Responsive AA). Out-of-range values clamp to
 // [0, 1]; NaN and negative values keep the default history (0).
 fn surfaceTemporalReactive(reactive : f32) -> f32 {
-  return select(0.0, clamp(reactive, 0.0, 1.0), reactive >= 0.0);
+  return select(0.0, saturate(reactive), reactive >= 0.0);
 }
 
 fn applyPbrTemporalCoverage(

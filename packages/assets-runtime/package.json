@@ -15,6 +15,10 @@
       "types": "./dist/internal.d.ts",
       "import": "./dist/internal.mjs"
     },
+    "./terrain": {
+      "types": "./dist/terrain.d.ts",
+      "import": "./dist/terrain.mjs"
+    },
     "./package.json": "./package.json",
     "./video-importer": {
       "types": "./dist/video-importer.d.ts",
@@ -25,8 +29,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],
@@ -46,13 +49,13 @@
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-ui": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "@forgeax/engine-math": "workspace:*",
     "@noble/hashes": "^2.2.0",
     "@forgeax/engine-font": "workspace:*"
   },
   "devDependencies": {
+    "@forgeax/engine-ui": "workspace:*",
     "@webgpu/types": "^0.1.74"
   },
   "forgeax": {

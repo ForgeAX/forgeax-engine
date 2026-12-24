@@ -16,14 +16,13 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Whole reference, all files: rendering entries (spot aim, additive blend, shadow opt-out,
-// custom surface + per-frame uniform, Camera exposure, Atmosphere fields, light units),
-// every procedural geometry factory signature and the runtime mesh write API, the
-// playthrough helper (including release play), plus per-file headers. A task reads the
-// directory and one file.
-export const API_INDEX_MAX_BYTES = 27 * 1024;
+// Whole reference, all files: rendering entries (full Materials.standard PBR/texture/transmission/
+// triplanar fields, lights, sky, fog, volumetric fog/clouds, planar/SSR/probe reflections, AO,
+// post-processing, instancing), core POD asset contracts (Texture/Sampler/Equirect/Mesh/Submesh/
+// VertexAttributeMap), geometry builders/vertex colors, water pack inputs, and playthrough helpers.
+export const API_INDEX_MAX_BYTES = 48 * 1024;
 // One file is read in a single tool call; keep each well under a context-heavy read.
-export const API_FILE_MAX_BYTES = 6 * 1024;
+export const API_FILE_MAX_BYTES = 12 * 1024;
 /** The directory file; domain files live beside it under `api/`. */
 export const API_INDEX_FILE = 'api-index.md';
 
@@ -42,13 +41,19 @@ const DOMAINS = [
           'Result',
           'RenderQueue',
           'MaterialRenderState: cullMode depthWriteEnabled blend',
+          'TextureAsset: kind shape format data encoding colorSpace mips',
+          'SamplerAsset: *',
+          'EquirectAsset: *',
+          'MeshAsset: kind vertices indices attributes aabb submeshes',
+          'Submesh: *',
+          'VertexAttributeMap: position normal uv tangent color uv1',
           '+AssetHandle',
         ],
       ],
       [
         'ecs',
         [
-          'World: spawn get set addComponent despawn insertResource getResource addSystem removeSystem',
+          'World: spawn get set addComponent despawn query insertResource getResource addSystem removeSystem',
           'SystemDescriptor: queries fn after before',
           'SystemToken: name',
           'defineSystem',
@@ -72,7 +77,7 @@ const DOMAINS = [
           'sceneEntity',
           'readPresentationWorldMatrix',
           'setTransformLookAt',
-          '+Name worldDespawnScene GlobalTransform ChildOf Children PropagateTransforms PropagateTransformsFixed',
+          '+Name worldDespawnScene GlobalTransform ChildOf Children WaterZoneInstance WaterBodyInstance PropagateTransforms PropagateTransformsFixed',
         ],
       ],
       [
@@ -83,25 +88,26 @@ const DOMAINS = [
           'ray: getOrigin getDirection',
           'rng: create',
           'EulerOrder',
-          '+vec2 vec4 mat3 mat4 euler color box3 easing noise',
+          '+vec2 vec4 mat3 mat4 euler color box3',
         ],
       ],
-      ['pack/source', ['definePack', 'definePackageId']],
+      ['pack/source', ['definePack', 'definePackageId', 'gpuTextureOutputs', '+AssetGuid']],
     ],
     gotchas: [
-      'Import from `@forgeax/engine/<facade>` only, never physical `@forgeax/engine-*` packages.',
+      'Import from `@forgeax/engine/<facade>` only, never physical `@forgeax/engine-*` packages. Run one-off CLI snippets via `node --input-type=module -e "..."` (never `tsx -e`, which uses CommonJS resolution and triggers `ERR_PACKAGE_PATH_NOT_EXPORTED` on ESM-only exports).',
       'Use original objects for schedules, systems, sets and resources. Names are diagnostic; resource tokens infer types.',
-      'Expected failures return `Result` (`r.ok ? r.value : r.error`, `.unwrap()` throws): World methods, asset loads, geometry, pack builds.',
+      'Expected failures return `Result` (`r.ok ? r.value : r.error`, `.unwrap()` throws): World methods (`world.query({ read: [C] }).unwrap()`), asset loads, geometry, pack builds.',
       'Math values are branded `Float32Array`s from `vec3.create(x, y, z)` / `quat.create()`; functions write into `out` and return it. Component data takes plain arrays (`{ pos: [0, 1, 0] }`).',
-      'Pack output keys (sourceKeys) must match {{pack/guid PACK_SOURCE_KEY_RE}} (lowercase).',
-      "Declare every service a plugin reads in `inject` (`inject: ['world', 'assets', 'gameHost']`); add systems inside `ctx.effect` and `yield` their removal.",
+      'Pack output keys (sourceKeys) must match {{pack/guid PACK_SOURCE_KEY_RE}} (lowercase). CPU procedural texture helpers (`textureFrom`, `normalFromHeight`) live in `@forgeax/engine/modeling/bake`; `gpuTextureOutputs` lives in `@forgeax/engine/pack/source`.',
+      "Declare every service a plugin reads in `inject` (`inject: ['world', 'assets', 'gameHost']`); add systems inside `ctx.effect` and `yield` their removal. Build plugins (`kind: 'plugin'`, bound in `forge.json#roots.build`) configure app options via `ctx.provide('devkitAppOptions', { water: true })`.",
+      "Supported `TextureAsset.format` values include `'rgba8unorm'`, `'rgba8unorm-srgb'`, `'rgba16float'`, `'rgba32float'`; `EquirectAsset` accepts HDR `'rgba16float'`/`'rgba32float'` (`colorSpace: 'linear'`) or LDR `'rgba8unorm'`/`'rgba8unorm-srgb'`.",
     ],
   },
   {
     id: 'render',
-    title: 'Rendering: camera, lights, sky, fog, materials',
+    title: 'Rendering: camera, lights, sky, fog, reflections, clouds, materials',
     covers:
-      'Camera and exposure, light units, Atmosphere, Fog, MeshRenderer, Materials, transparency',
+      'Camera, lights, Atmosphere, Fog/VolumetricFog, PlanarReflection/SSR/Probes, Clouds, AO, Materials, Instances',
     sections: [
       [
         'render',
@@ -109,19 +115,31 @@ const DOMAINS = [
           'perspective(opts): fov aspect near far autoAspect',
           'orthographic(opts): left right bottom top near far',
           'Camera: clearColor tonemap exposure exposureMode compensationEv rangeEv rates antialias bloom bloomThreshold bloomIntensity',
-          'DirectionalLight: direction color intensity castShadow',
-          'PointLight: color intensity range',
-          'SpotLight: direction color intensity range innerConeDeg outerConeDeg castShadow',
-          'Skylight: color groundColor intensity',
-          'Fog: color mode near far skyOpacity',
+          'DirectionalLight: direction color useTemperature temperature intensity castShadow cascadeCount mapSize shadowDistance depthBias normalBias shadowFilter shadowRadius shadowIntensity contactShadowLength sourceAngle',
+          'PointLight: color useTemperature temperature intensity range decay sourceRadius sourceLength',
+          'PointLightShadow: *',
+          'SpotLight: direction color useTemperature temperature intensity range innerConeDeg outerConeDeg castShadow mapSize depthBias normalBias shadowIntensity',
+          'RectAreaLight: color useTemperature temperature intensity width height range',
+          'Skylight: color groundColor intensity equirect rotation',
+          'Fog: color mode density heightFalloff maxOpacity near far skyOpacity sunScatter',
+          'VolumetricFog: boundsMin boundsMax extinction albedo emission anisotropy maxDistance sampling',
           'Atmosphere: *',
+          'VolumetricCloudLayer: material enabled bottomMeters thicknessMeters extinctionOverridePerMeter coverageBias windOffsetMeters phaseG phaseG2 msContribution castCloudShadows',
+          'PlanarReflection: normal distance clipBias distortion distanceFadeStartM distanceFadeEndM angleFadeStartDegrees angleFadeEndDegrees captureExtraFovDegrees resolutionScale generateMipmaps updateIntervalFrames',
+          'ReflectionProbe: *',
+          'ScreenSpaceReflection: *',
+          'AmbientOcclusion: enabled radius bias intensity power fadeDistance quality',
+          'LensEffects: *',
           'ShadowParticipation: cast receive',
           'Visibility: state',
           'MeshFilter',
           'MeshRenderer: materials',
-          'Materials.standard(options): baseColor metallic roughness emissive emissiveIntensity baseColorTexture alphaCutoff renderState queue surfaceModule parameters values',
+          'Instances: *',
+          'Points: *',
+          'Lines: *',
+          'Materials.standard(options): baseColor metallic roughness emissive emissiveIntensity baseColorTexture metallicRoughnessTexture metallicTexture roughnessTexture normalTexture normalScale normalMapSpace occlusionTexture occlusionStrength emissiveTexture alphaTexture alphaCutoff alphaHash alphaMode shadowAlphaMode clearcoat clearcoatRoughness transmission transmissionTexture ior thickness thicknessTexture attenuationColor attenuationDistance diffuseTransmission diffuseTransmissionColor sheenColor sheenRoughness anisotropyStrength iridescence triplanar planarReflection displacementTexture displacementScale displacementMode flatShading skinned renderState queue staticSwitches surfaceModule parameters values',
           'Materials.unlit(opts): baseColorTexture alphaTexture alphaCutoff alphaMode blendMode renderState queue',
-          '+setActiveCamera SkyboxBackground CAMERA_EXPOSURE_MODE_AUTO CAMERA_EXPOSURE_MODE_MANUAL TONEMAP_ACES_FILMIC ANTIALIAS_FXAA BLOOM_ENABLED FogModeValue VisibilityStateValue VolumetricFog Lines Points Instances CanvasTexture PlanarReflection',
+          '+setActiveCamera SkyboxBackground CAMERA_EXPOSURE_MODE_AUTO CAMERA_EXPOSURE_MODE_MANUAL TONEMAP_ACES_FILMIC ANTIALIAS_FXAA BLOOM_ENABLED FogModeValue VisibilityStateValue CanvasTexture',
         ],
       ],
     ],
@@ -132,16 +150,17 @@ const DOMAINS = [
       '`Atmosphere` draws the sky and a sun disc opposite `DirectionalLight.direction` and reddens a low sun itself. The first shadow-casting `DirectionalLight` (else the first) is both sky sun and key light. Under `Atmosphere`, `Fog` already scatters sky and sun light and adds `color` on top: leave its black default (as Unreal), or haze turns the horizon white.',
       'Under `Atmosphere` a `Skylight` without `equirect` is the sky radiance times `intensity`, so the ambient follows the sun.',
       "No `opacity` field: use `baseColor` alpha plus `renderState: { blend, depthWriteEnabled: false }` and `queue: RenderQueue.Transparent`; per entity: bind an `assets.copy`, `assets.update` its `baseColor`. Additive: `color: { srcFactor: 'src-alpha', dstFactor: 'one' }`.",
+      "`triplanar: { space: 'world' | 'object', scale, sharpness }` (`scale > 0`, `sharpness >= 1`) projects baseColor/metallicRoughness/alpha/normal/emissive/occlusion without UVs, but conflicts with `normalMapSpace: 'object'`, `alphaCutoff > 0`, `alphaHash`, `bumpTexture`, `displacementTexture`, and extension textures (`clearcoat*Texture`, `transmission*Texture`, `sheen*Texture`, `anisotropyTexture`, `specular*Texture`, `iridescence*Texture`).",
       '`SpotLight` takes its position from `Transform` but aims by its world `direction` field (not Transform rotation); cone angles are half-angles in degrees. Beam: `createConeGeometry(r, h, 48, 1, true)` (open-ended). Blended-only meshes cast no shadow unless `ShadowParticipation { cast: true }`.',
-      'Particles (rain, snow, sparks, fire, dust): `point-list` mesh + `color`/`uv1` streams + `Points { size, sizeUnits: world, shape: soft }` + blended unlit material; `writeRange` per frame (see cookbook index). 10k+: VFX.',
-      'Custom lit shader: `Materials.standard({ surfaceModule, parameters, values })` names an `assets/` `.wgsl` module (`#define_import_path`) exporting `evaluate_surface(input: SurfaceInput) -> SurfaceData` from `forgeax_material::surface_v1`; read parameters as `material.<name>` and seconds as `input.frameTime`. Feed a uniform per frame with `assets.update(handle, { values: { name } })`.',
+      '`Instances.transforms` is a flat `Float32Array` of `16 * count` floats (column-major 4x4 matrices per instance). Particles (rain, snow, sparks, fire, dust): `point-list` mesh + `color`/`uv1` streams + `Points { size, sizeUnits: world, shape: soft }` + blended unlit material; `writeRange` per frame. 10k+: VFX.',
+      'Custom lit shader: `Materials.standard({ surfaceModule, parameters, values })` names an `assets/` `.wgsl` module (`#define_import_path`) exporting `evaluate_surface(input: SurfaceInput) -> SurfaceData` from `forgeax_material::surface_v1`; read parameters as `material.<name>`, vertex color as `input.color`, world pos/normal as `input.worldPosition`/`input.worldNormal`, and seconds as `input.frameTime`. Feed a uniform per frame with `assets.update(handle, { values: { name } })`.',
     ],
   },
   {
     id: 'geometry',
     title: 'Geometry and runtime assets',
     covers:
-      'procedural mesh factories, MeshBuilder, extrusion and sweeps, AssetRegistry create/update/writeRange',
+      'procedural mesh factories, MeshBuilder, vertex colors, extrusion/sweeps, AssetRegistry create/update/writeRange',
     sections: [
       [
         'geometry',
@@ -157,8 +176,6 @@ const DOMAINS = [
           'createDodecahedronGeometry',
           'createOctahedronGeometry',
           'createTetrahedronGeometry',
-          'create2dGeometry',
-          'create2dRingGeometry',
           'createEdgesGeometry',
           'createRevolutionGeometry',
           'createExtrusionGeometry',
@@ -173,6 +190,10 @@ const DOMAINS = [
           'MeshBuilderOptions: *',
           'MeshBuilder: *',
           'meshFromInterleaved',
+          'meshAttributeWindow',
+          'withVertexColor',
+          'withVertexColors',
+          'buildMeshCollision',
           'PROCEDURAL_FLOATS_PER_VERTEX',
         ],
       ],
@@ -186,6 +207,7 @@ const DOMAINS = [
     ],
     gotchas: [
       'Pack or runtime: build-time content (meshes, materials) is a `.pack.ts` output: `parameters` for variants, GUID `AssetGuid.derive(packageId, sourceKey)` from `@forgeax/engine/pack/guid`, `assets.load(guid, kind)`. Play-time content is `assets.create(mesh)`: bind the handle, then `release` it (the binding holds a reference). Change vertices with `writeRange` (same vertex count, per frame) or `replace` (new topology); material `values` never move vertices.',
+      'Multi-part / multi-material meshes: there is no `mergeGeometries` in `@forgeax/engine/geometry`; assemble sections with `createMeshBuilder` (multiple submeshes with `materialSlot` indices matching `MeshRenderer.materials`) or author editable meshes in `@forgeax/engine/modeling`. Use `withVertexColor` / `withVertexColors` to attach linear RGBA vertex colors.',
       'Standard materials read normal, uv and a vec4 `tangent`. Geometry factories, `meshFromInterleaved` and `createMeshBuilder` (triangle lists) derive omitted ones; other topologies author them.',
       'Procedural variation is a pure function of a seed: a Pack `seed` parameter or math `rng.create(seed)`. Never `Math.random()` or `Date.now()` in a Pack `build`: its output is cached.',
     ],
@@ -196,14 +218,8 @@ const DOMAINS = [
     covers:
       'InputSnapshot, viewportToWorld/pick, RigidBody/Collider/PhysicsWorld, AnimationPlayer, AudioSource, mountUi',
     sections: [
-      [
-        'input',
-        ['INPUT_SNAPSHOT_RESOURCE_KEY', 'InputSnapshot: keyboard mouse', '+getAxis getVector'],
-      ],
-      [
-        'runtime/picking',
-        ['viewportToWorld', 'pick', 'PickHit: *', '+pickTriangle pickVertex pickTile'],
-      ],
+      ['input', ['INPUT_SNAPSHOT_RESOURCE_KEY', 'InputSnapshot: keyboard mouse']],
+      ['runtime/picking', ['viewportToWorld', 'pick', 'PickHit: *', '+pickTriangle pickVertex']],
       [
         'physics',
         [
@@ -213,7 +229,7 @@ const DOMAINS = [
           'ColliderShapeValue',
           'CharacterController: snapToGroundDist grounded',
           'PhysicsWorld: raycast moveAndSlide teleport applyBodyImpulse setBodyMotion',
-          '+PhysicsWorldResource PhysicsWorld2DResource PhysicsSync PhysicsSimulation',
+          '+PhysicsWorldResource PhysicsSync PhysicsSimulation',
         ],
       ],
       [
@@ -230,14 +246,8 @@ const DOMAINS = [
       ],
       ['vfx', ['ParticleEffectPlayer: effect playing seed timeScale']],
       ['ui', ['mountUi', 'mountUi(options): root layer onAction', 'UiInstance: host dispose']],
-      [
-        'navigation',
-        [
-          'createNavigationGrid',
-          'NavigationGraph: findPath',
-          '+setNavigationTarget setNavigationPath createNavigationMesh',
-        ],
-      ],
+      ['geometry/navmesh', ['createNavigationMesh']],
+      ['scene/path', ['preparePath', 'advancePathDistance']],
     ],
     gotchas: [
       'Screen to ground: `viewportToWorld` (canvas pixels, top-left origin, after transform propagation) returns a world ray; solve `origin.y + t * dir.y = 0` for the ground. `pick` returns the nearest entity AABB hit.',
@@ -262,11 +272,43 @@ const DOMAINS = [
       ],
     ],
     gotchas: [
-      "A playthrough module default-exports `async (play) => ...`; type it with `/** @param {import('@forgeax/engine/devkit').PlayContext} play */`. Run it with `forgeax project play <script> --json`; `forgeax help project play --json` prints the same helper list. With a `forgeax dev start` owner running, `--session` reloads that owner's page and plays there, skipping the cold browser and dev server start.",
-      'Points are canvas-normalized: `[0, 0]` top-left, `[1, 1]` bottom-right. Under pointer lock the cursor does not move: the game must read mouse `movementDelta`, never `position`; `mouse.look(dx, dy)` sends a `movementDelta` in pixels, and a right-button `mouse.drag` produces one too. A cursor-aimed game calls `gameHost.setPointerLockAllowed(false)`.',
-      '`state(read)` and `waitFor(predicate, { read, timeoutMs })` read a projection the game registers with `gameHost.gameProjection.registerRead({ id, read })`; `read` defaults to the only one. `advance(seconds)` steps game time without waiting real time (timers, cooldowns). `step(name, run, { setup })` labels work: a failure reports the innermost step and `detail.rerun`, a `--from <step>` command that restarts at the failed top-level step, or the whole run plus `detail.setupHint` when that step has no `setup`. `--from` / `--steps a..b` skip the steps before the range without sending their input; the first step of a range runs its `setup(play)` to reach its starting state. `--time-scale <n>` runs the game in lockstep with the script on fixed 1/60 s frames (physics and input on the same frames), at most n game seconds per wall second: game time stands still between helper calls and advances only inside `wait`, `hold`, `waitFor`, `press` and `click`; `waitFor` and predicate holds check the state every 3 frames, and waits, holds and wait timeouts count game time.',
-      '`screenshot(name)` captures canvas and DOM UI; the report `warnings` cover script usage only, never how the frame looks, so open the PNG. `press` and `click` hold until three more Engine frames complete.',
-      '`--release` runs the same script against the built static release (`forgeax project build` first, `--dist <dir>` if elsewhere) in real time; that run is the final acceptance, and a script tuned only under `--time-scale` can fail it. `state`, `waitFor` and hold predicates read the registered read projection on both builds (read-only, so what `registerRead` returns is visible in a shipped build); `advance` needs the development host, so guard it with `play.release`. Requests to other hosts are blocked, listed in `externalRequests` and fail the run.',
+      "Default-export `async (play) => ...` typed with `/** @param {import('@forgeax/engine/devkit').PlayContext} play */`; run `forgeax project play <script> --json` (`forgeax help project play --json` lists helpers). With `forgeax dev start` running, `--session` reuses that owner's page.",
+      'Points are canvas-normalized (`[0, 0]` top-left, `[1, 1]` bottom-right). Under pointer lock read `movementDelta`, never `position`; `mouse.look(dx, dy)` and right-button `mouse.drag` emit pixel `movementDelta`. Cursor-aimed games call `gameHost.setPointerLockAllowed(false)`.',
+      "`state(read)` and `waitFor(predicate, { read, timeoutMs })` query `gameHost.gameProjection.registerRead({ id, read })` (`read` defaults to the sole projection). `advance(seconds)` steps game time without wall wait. `step(name, run, { setup })` reports `detail.rerun` (`--from <step>`) or `detail.setupHint`; `--from` / `--steps a..b` run the first step's `setup(play)`. `--time-scale <n>` locks fixed 1/60 s frames (<= n game s/wall s), advancing only in `wait`, `hold`, `waitFor`, `press` and `click` (predicates poll every 3 frames).",
+      '`screenshot(name)` captures canvas + DOM UI (`warnings` cover script usage only, so inspect the PNG). `press` and `click` hold for 3 Engine frames.',
+      '`--release` runs against `forgeax project build` (`--dist <dir>`) in real time as final acceptance. `state`/`waitFor`/hold predicates work on shipped builds; guard `advance` with `play.release`. External host requests fail in `externalRequests`.',
+    ],
+  },
+  {
+    id: 'water',
+    title: 'Water: zones, bodies, waves, materials',
+    covers:
+      'WaterZoneInput, WaterBodyInput, WaterWaveSetInput, buildWaterPackOutputs, buildWaterMaterialFamily, WaterContent, appWater',
+    sections: [
+      [
+        'water',
+        [
+          'WaterZoneInput: kind extentM farExtentM farMaterialGuid farOwnerBodyGuid farWaterLevelM tileSizeM tessellationFactor lodScale waterInfo',
+          'WaterBodyInput: kind type zoneGuid waveSetGuid baseHeightM fixedWaterDepthM oceanExtentM spline surfaceMaterialGuid lodMaterialGuid underwaterPostProcessMaterialGuid flags collision',
+          'WaterWaveSetInput: kind waveSource depthMaskM maxWaveHeightM timeSource',
+          'WaterSplinePointInput: positionM widthM depthM velocityMPerSec',
+          'buildWaterPackOutputs',
+          'buildWaterMaterialFamily',
+          'waterMaterialFamilySlots',
+          'stepWaterBuoyancy',
+          'WaterSystem: queryBody',
+          '+SIMPLE_GERSTNER_WAVE_GENERATOR_ID SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION WATER_SURFACE_PARAMETERS',
+        ],
+      ],
+      ['water/content', ['+WaterContent']],
+      ['water/scene', ['waterScenePlugin', 'inspectWaterScene']],
+      ['water/render', ['inspectWaterRenderCapabilities']],
+      ['water/app', ['appWater: plugin kernel receivedWorld']],
+    ],
+    gotchas: [
+      "Cook water packs via `buildWaterPackOutputs(entries, { packageId })`; enable water in your build plugin via `ctx.provide('devkitAppOptions', { water: true })` (installs `appWater`).",
+      '`ocean` vs `lake`: `ocean` omits `spline` (defaults closed empty), defaults `oceanExtentM` to zone extent, and uses `WaterZoneInput.farExtentM`/`farMaterialGuid`/`farOwnerBodyGuid` for the horizon skirt; `lake` requires `spline: { closed: true, points: [{ positionM: [x, y, z] }, ...] }` (>= 3 points) plus `zoneGuid`.',
+      "`buildWaterMaterialFamily(pkgId, baseKey, surfaceParams, opts)` generates matched `{ ocean, lake, river, far, waterInfo, underwater }` materials; spread `waterMaterialFamilySlots(family, 'ocean' | 'lake' | 'river')` onto `WaterBodyInput`.",
     ],
   },
 ];
@@ -389,6 +431,35 @@ function renderFunction(name, declarations) {
   return `${name}${renderSignature(nodes[0])}${note}`;
 }
 
+const SCHEMA_HELPER_TYPES = new Map([
+  ['cf32', 'f32'],
+  ['cf64', 'f64'],
+  ['cu32', 'u32'],
+  ['ci32', 'i32'],
+  ['cbool', 'bool'],
+  ['cvec3', 'array<f32, 3>'],
+  ['cvec4', 'array<f32, 4>'],
+]);
+
+function formatComponentField(kind, fallback, codes) {
+  const literal =
+    fallback !== undefined &&
+    (/^[-\w.'"]{1,12}$|^\[[-\d., ]{1,24}\]$/.test(fallback) ||
+      (codes !== undefined && fallback.startsWith(`${codes}.`)));
+  return `${kind}${codes === undefined ? '' : ` ${codes}`}${literal ? ` = ${fallback}` : ''}`;
+}
+
+function resolveSchemaHelperField(initializer) {
+  const helper = initializer.expression.getText();
+  const kind = SCHEMA_HELPER_TYPES.get(helper);
+  if (kind === undefined) return undefined;
+  const fallback =
+    helper === 'cvec3' || helper === 'cvec4'
+      ? `[${initializer.arguments.map((arg) => arg.getText()).join(', ')}]`
+      : initializer.arguments[0]?.getText();
+  return formatComponentField(kind, fallback, undefined);
+}
+
 function defineComponentFields(declaration) {
   const call = declaration.initializer;
   if (call === undefined || !ts.isCallExpression(call)) return undefined;
@@ -397,9 +468,13 @@ function defineComponentFields(declaration) {
   if (schema === undefined || !ts.isObjectLiteralExpression(schema)) return undefined;
   const fields = new Map();
   for (const property of schema.properties) {
-    if (!ts.isPropertyAssignment(property) || !ts.isObjectLiteralExpression(property.initializer)) {
+    if (!ts.isPropertyAssignment(property)) continue;
+    if (ts.isCallExpression(property.initializer)) {
+      const rendered = resolveSchemaHelperField(property.initializer);
+      if (rendered !== undefined) fields.set(property.name.getText(), rendered);
       continue;
     }
+    if (!ts.isObjectLiteralExpression(property.initializer)) continue;
     const attributes = new Map(
       property.initializer.properties
         .filter(ts.isPropertyAssignment)
@@ -413,15 +488,8 @@ function defineComponentFields(declaration) {
     // An enum field names the object of its codes: `mode: enum FogModeValue = FogModeValue.exp`.
     const labels = attributes.get('labels');
     const codes = labels !== undefined && ts.isIdentifier(labels) ? labels.text : undefined;
-    const literal =
-      fallback !== undefined &&
-      (/^[-\w.'"]{1,12}$|^\[[-\d., ]{1,24}\]$/.test(fallback) ||
-        (codes !== undefined && fallback.startsWith(`${codes}.`)));
     const kind = type ? type.getText().replace(/^'|'$/g, '') : 'unknown';
-    fields.set(
-      property.name.getText(),
-      `${kind}${codes === undefined ? '' : ` ${codes}`}${literal ? ` = ${fallback}` : ''}`,
-    );
+    fields.set(property.name.getText(), formatComponentField(kind, fallback, codes));
   }
   return fields;
 }
@@ -517,11 +585,24 @@ class ApiIndexBuilder {
 
   renderMember(name, member) {
     const declarations = this.memberDeclarations(member);
-    const label = `${name}${declarations[0]?.questionToken ? '?' : ''}`;
+    const optional =
+      declarations[0]?.questionToken !== undefined ||
+      ('flags' in member && Boolean(member.flags & ts.SymbolFlags.Optional));
+    const label = `${name}${optional ? '?' : ''}`;
     const signature = renderFunction(label, declarations);
     if (signature !== undefined) return signature;
     const declaration = declarations[0];
     if (declaration?.type !== undefined) return `${label}: ${textOf(declaration.type)}`;
+    if ('escapedName' in member) {
+      const renderedType = normalize(
+        this.checker.typeToString(
+          this.checker.getTypeOfSymbol(member),
+          undefined,
+          ts.TypeFormatFlags.NoTruncation,
+        ),
+      );
+      if (renderedType) return `${label}: ${renderedType}`;
+    }
     const value = declaration?.initializer;
     return value === undefined ? name : `${name}: ${textOf(value)}`;
   }

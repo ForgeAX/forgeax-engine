@@ -40,10 +40,10 @@ export const ASSETS = Object.freeze([
 ] satisfies readonly FixtureAsset[]);
 
 export const SCENE_NODES = Object.freeze([
-  { entity: 1, entityId: 'world', parentId: null, name: 'World', componentNames: ['Transform'] },
-  { entity: 2, entityId: 'ground', parentId: 'world', name: 'Ground', componentNames: ['Transform', 'MeshFilter', 'MeshRenderer', 'Collider'] },
-  { entity: 3, entityId: 'player', parentId: 'world', name: 'Player', componentNames: ['Transform', 'CharacterController', 'CameraFollow', 'MeshFilter', 'MeshRenderer', 'PlayerStatus'] },
-  { entity: 4, entityId: 'sun', parentId: 'world', name: 'Sun', componentNames: ['Transform', 'DirectionalLight'] },
+  { entity: 1, entityId: 'world', entityIndex: 1, entityGeneration: 0, parentId: null, name: 'World', componentNames: ['Transform'] },
+  { entity: 2, entityId: 'ground', entityIndex: 2, entityGeneration: 0, parentId: 'world', name: 'Ground', componentNames: ['Transform', 'MeshFilter', 'MeshRenderer', 'Collider'] },
+  { entity: 3, entityId: 'player', entityIndex: 3, entityGeneration: 0, parentId: 'world', name: 'Player', componentNames: ['Transform', 'CharacterController', 'CameraFollow', 'MeshFilter', 'MeshRenderer', 'PlayerStatus'] },
+  { entity: 4, entityId: 'sun', entityIndex: 4, entityGeneration: 0, parentId: 'world', name: 'Sun', componentNames: ['Transform', 'DirectionalLight'] },
 ]);
 
 const transform = (position: { x: number; y: number; z: number }, rotation: readonly [number, number, number, number] = [0, 0, 0, 1]) => ({

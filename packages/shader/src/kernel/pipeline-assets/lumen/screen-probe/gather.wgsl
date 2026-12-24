@@ -1,0 +1,413 @@
+
+// Pass 4C: UE 5.8.1 Screen Probe Importance Sampling + Multi-Mip Closest-HZB Screen-Space Trace
+// + Workgroup-Batched Wave Compaction for HWRT:
+//   - 64-pixel tile footprint SH1 BRDF PDF (parallel across 64 threads)
+//   - Post-spatial-filter probe history Lighting PDF with Sparse RC fallback on disoccluded/adaptive probes
+//   - 64-thread parallel rank-based structured importance sampling (SP_MIN_PDF_TO_TRACE = 0.1, 8x8 -> 16x16)
+//   - Clarberg Equal-Area octahedral ray directions + Sparse RC 2*sqrt(3)*CellSize early cutoff
+//   - Multi-Mip Closest-HZB screen trace; misses compacted into sp_hwrt_rays with screen-cleared TMin.
+
+__FX_TPL_0__
+__FX_TPL_1__
+
+@group(0) @binding(0) var<uniform> u_lumen: LumenUniforms;
+@group(0) @binding(1) var t_depth: texture_depth_2d;
+@group(0) @binding(2) var t_hzb: texture_2d<f32>;
+@group(0) @binding(3) var t_normal: texture_2d<f32>;
+@group(0) @binding(4) var t_scene_color: texture_2d<f32>;
+@group(0) @binding(5) var t_diffuse: texture_2d<f32>;
+@group(0) @binding(6) var t_gi_prev: texture_2d<f32>;
+@group(0) @binding(7) var t_gi_geom_hist: texture_2d<f32>;
+@group(0) @binding(8) var t_scene_velocity: texture_2d<u32>;
+@group(0) @binding(9) var t_sp_oct_prev: texture_2d<f32>;
+@group(0) @binding(10) var t_sp_hdr0_prev: texture_2d<f32>;
+@group(0) @binding(11) var<storage, read> sp_probe_hdr0: array<vec4<f32>>;
+@group(0) @binding(12) var<storage, read> sp_probe_hdr1: array<vec4<f32>>;
+@group(0) @binding(13) var<storage, read> sp_probe_speed: array<f32>;
+@group(0) @binding(14) var<storage, read> sp_adaptive_tile: array<u32>;
+@group(0) @binding(15) var<storage, read_write> sp_ctrl: array<atomic<u32>>;
+@group(0) @binding(16) var<storage, read_write> sp_ray_meta: array<u32>;
+@group(0) @binding(17) var<storage, read_write> sp_trace_rad: array<vec4<f32>>;
+@group(0) @binding(18) var<storage, read_write> sp_hwrt_rays: array<SpHwrtRay>;
+@group(0) @binding(19) var<uniform> u_rc: RcUniforms;
+@group(0) @binding(20) var<storage, read> rc_indir: array<u32>;
+@group(0) @binding(21) var<storage, read> rc_meta: array<RcProbeMeta>;
+@group(0) @binding(22) var t_rc_final_irr: texture_2d<f32>;
+@group(0) @binding(23) var t_rc_final_rad: texture_2d<f32>;
+@group(0) @binding(24) var t_rc_occ: texture_2d<f32>;
+@group(0) @binding(25) var s_lin: sampler;
+
+__FX_TPL_2__
+
+const SP_MIN_PDF_TO_TRACE: f32 = 0.1;
+
+var<workgroup> wg_hdr0: vec4<f32>;
+var<workgroup> wg_hdr1: vec4<f32>;
+var<workgroup> wg_probe_speed: f32;
+var<workgroup> wg_tile_coord: vec2<i32>;
+var<workgroup> wg_rc_cutoff: vec2<f32>;
+var<workgroup> wg_prev_pc: array<vec2<i32>, 4>;
+var<workgroup> wg_prev_w: array<f32, 4>;
+var<workgroup> wg_prev_w_sum: f32;
+var<workgroup> wg_fp_n: array<vec4<f32>, 64>;     // 64-px tile footprint normals (xyz, valid)
+var<workgroup> wg_brdf_pdf: array<f32, 64>;
+var<workgroup> wg_luma_pdf: array<f32, 64>;
+var<workgroup> wg_red: array<f32, 64>;
+var<workgroup> wg_pdf: array<f32, 64>;
+var<workgroup> wg_ray_info: array<u32, 64>;
+var<workgroup> wg_culled_slots: array<u32, 64>;
+var<workgroup> wg_culled_cnt: atomic<u32>;
+var<workgroup> wg_hwrt_local_cnt: atomic<u32>;
+var<workgroup> wg_hwrt_global_base: u32;
+var<workgroup> wg_pending_ray: array<SpHwrtRay, 64>;
+var<workgroup> wg_pending_slot: array<u32, 64>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let grid_w = i32(u_lumen.probe_grid.x + 0.5);
+  let grid_h = i32(u_lumen.probe_grid.y + 0.5);
+  let atlas_h = i32(u_lumen.rc_origin0.x + 0.5);
+  let max_adaptive = u32(u_lumen.rc_origin0.y + 0.5);
+  let pc = vec2<i32>(wid.xy);
+  if (pc.x >= grid_w || pc.y >= atlas_h) {
+    return;
+  }
+
+  let uniform_count = u32(grid_w * grid_h);
+  let probe_idx = u32(pc.y * grid_w + pc.x);
+  let total_probes = uniform_count + min(atomicLoad(&sp_ctrl[1]), max_adaptive);
+  let flat = lid.y * 8u + lid.x;
+  let ray_slot = probe_idx * 64u + flat;
+
+  if (probe_idx >= total_probes) {
+    return;
+  }
+
+  if (flat == 0u) {
+    wg_hdr0 = sp_probe_hdr0[probe_idx];
+    wg_hdr1 = sp_probe_hdr1[probe_idx];
+    wg_probe_speed = sp_probe_speed[probe_idx];
+    if (probe_idx < uniform_count) {
+      wg_tile_coord = pc;
+    } else {
+      let packed_px = sp_adaptive_tile[probe_idx - uniform_count];
+      wg_tile_coord = vec2<i32>(i32((packed_px & 0xffffu) >> 4u), i32(((packed_px >> 16u) & 0xffffu) >> 4u));
+    }
+    wg_prev_w_sum = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+      wg_prev_pc[k] = vec2<i32>(0);
+      wg_prev_w[k] = 0.0;
+    }
+    atomicStore(&wg_culled_cnt, 0u);
+    atomicStore(&wg_hwrt_local_cnt, 0u);
+    wg_hwrt_global_base = 0u;
+    wg_rc_cutoff = vec2<f32>(max(u_lumen.cam_pos_maxdist.w, 12.0), 0.0);
+
+    if (wg_hdr1.w >= 0.5) {
+      let wp = wg_hdr0.xyz;
+      let cam_d = max(wg_hdr0.w, 0.1);
+      let wn = wg_hdr1.xyz;
+      wg_rc_cutoff = rc_compute_probe_cutoff(wp, wn, u_lumen);
+
+      // Reproject 2x2 previous-frame uniform probes for post-spatial-filter Lighting PDF.
+      if (u_lumen.refl_params.w > 0.5) {
+        let clip_prev = u_lumen.prev_view_proj * vec4<f32>(wp, 1.0);
+        if (clip_prev.w > 1e-4) {
+          let ndc_p = clip_prev.xyz / clip_prev.w;
+          let prev_uv = vec2<f32>(ndc_p.x * 0.5 + 0.5, 0.5 - ndc_p.y * 0.5);
+          if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
+            let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+            let frame_u = u32(u_lumen.screen_frame.z);
+            let prev_jit = vec2<f32>(lumen_screen_tile_jitter((frame_u - 1u) & 7u));
+            let prev_pf = (prev_uv * vec2<f32>(d_dims) - (prev_jit + vec2<f32>(0.5))) / 16.0;
+            let pbase = clamp(vec2<i32>(floor(prev_pf)), vec2<i32>(0), max(vec2<i32>(grid_w - 2, grid_h - 2), vec2<i32>(0)));
+            let pfrac = saturate(prev_pf - vec2<f32>(pbase));
+            var pw_sum = 0.0;
+            var s_i = 0;
+            for (var py = 0; py <= 1; py = py + 1) {
+              let wy = select(1.0 - pfrac.y, pfrac.y, py == 1);
+              for (var px_i = 0; px_i <= 1; px_i = px_i + 1) {
+                let wx = select(1.0 - pfrac.x, pfrac.x, px_i == 1);
+                let ppc = clamp(pbase + vec2<i32>(px_i, py), vec2<i32>(0), vec2<i32>(grid_w - 1, grid_h - 1));
+                let ph0 = textureLoad(t_sp_hdr0_prev, ppc, 0);
+                var pw = 0.0;
+                if (ph0.w > 1e-3) {
+                  let pd = abs(dot(ph0.xyz - wp, wn));
+                  let rel_d = pd / cam_d;
+                  if (exp2(-10000.0 * rel_d * rel_d) > 0.1) {
+                    pw = max(wx * wy, 0.05);
+                  }
+                }
+                wg_prev_pc[s_i] = ppc;
+                wg_prev_w[s_i] = pw;
+                pw_sum += pw;
+                s_i += 1;
+              }
+            }
+            wg_prev_w_sum = pw_sum;
+          }
+        }
+      }
+    }
+  }
+  workgroupBarrier();
+
+  if (wg_hdr1.w < 0.5) {
+    sp_ray_meta[ray_slot] = 0u;
+    sp_trace_rad[ray_slot] = vec4<f32>(0.0);
+    return;
+  }
+
+  let wp = wg_hdr0.xyz;
+  let cam_d = max(wg_hdr0.w, 0.25);
+  let wn = wg_hdr1.xyz;
+  let frame_u = u32(u_lumen.screen_frame.z);
+
+  let pre_exp = lumen_pre_exposure(u_lumen);
+  let prev_pre_exp_corr = lumen_prev_pre_exp_corr(u_lumen);
+
+  // Stage 1A: 64-pixel tile footprint normal sampling (for BOTH uniform and adaptive probes, UE 5.9.0).
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+  let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
+  let n_mode = u32(u_lumen.screen_frame.w + 0.5);
+  var fp_val = vec4<f32>(wn, 0.0);
+  {
+    let fpx = clamp(wg_tile_coord * 16 + vec2<i32>(lid.xy) * 2 + vec2<i32>(1, 1), vec2<i32>(0), d_dims - vec2<i32>(1));
+    let fd = textureLoad(t_depth, fpx, 0);
+    if (fd > 0.0) {
+      let fuv = (vec2<f32>(fpx) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
+      let fwp = lumen_reconstruct_world(fuv, fd, u_lumen.inv_view_proj);
+      let rel_pd = abs(dot(fwp - wp, wn)) / cam_d;
+      if (rel_pd < 0.05) {
+        let fnp = clamp(vec2<i32>(fuv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
+        let fraw_n = textureLoad(t_normal, fnp, 0).xyz;
+        if (dot(fraw_n, fraw_n) > 1e-4) {
+          fp_val = vec4<f32>(lumen_decode_normal(fraw_n, n_mode, u_lumen.inv_view), 1.0);
+        }
+      }
+    }
+  }
+  wg_fp_n[flat] = fp_val;
+  workgroupBarrier();
+
+  // Stage 1B: Evaluate Clarberg Equal-Area direction, 64-px footprint BRDF PDF & Lighting PDF in parallel.
+  let cell_uv = (vec2<f32>(lid.xy) + vec2<f32>(0.5)) * 0.125;
+  let cell_d = rc_equi_area_decode(cell_uv);
+  let nd_center = dot(cell_d, wn);
+
+  // Strided 16-tap sample over the 64 footprint normals for curved/normal-mapped BRDF PDF.
+  var fp_brdf = max(nd_center, 0.0);
+  var fp_w = 1.0;
+  for (var s = 0u; s < 64u; s = s + 4u) {
+    let fn4 = wg_fp_n[s];
+    if (fn4.w > 0.5) {
+      fp_brdf += max(dot(cell_d, fn4.xyz), 0.0);
+      fp_w += 1.0;
+    }
+  }
+  let brdf_p = select(0.0, max(fp_brdf / fp_w, 0.05), nd_center > -0.15 || (fp_brdf / fp_w) > 0.04);
+  wg_brdf_pdf[flat] = brdf_p;
+
+  var luma_p = 0.0;
+  if (brdf_p > 0.0) {
+    if (wg_prev_w_sum > 0.01) {
+      var hr_sum = vec3<f32>(0.0);
+      var hw_sum = 0.0;
+      for (var k = 0; k < 4; k = k + 1) {
+        let pw = wg_prev_w[k];
+        if (pw > 1e-4) {
+          let hs = textureLoad(t_sp_oct_prev, wg_prev_pc[k] * 8 + vec2<i32>(lid.xy), 0);
+          if (hs.a > 0.0005) {
+            hr_sum += hs.rgb * prev_pre_exp_corr * pw;
+            hw_sum += pw;
+          }
+        }
+      }
+      if (hw_sum > 1e-4) {
+        luma_p = lumen_luma(hr_sum / hw_sum) + 0.02;
+      } else {
+        luma_p = 0.02;
+      }
+    } else {
+      // Disoccluded or adaptive probe: fall back to Sparse RC for Lighting PDF (UE 5.9.0).
+      let stoch_pdf = vec3<f32>(cell_uv.x, cell_uv.y, fract(cell_uv.x * 1.618 + cell_uv.y * 2.718));
+      let rc_pdf = sample_rc_radiance_parallax(wp, wn, cell_d, stoch_pdf, u_lumen);
+      luma_p = select(1.0, lumen_luma(rc_pdf.rgb * pre_exp) + 0.05, rc_pdf.a > 0.0005);
+    }
+  }
+  wg_luma_pdf[flat] = luma_p;
+  wg_red[flat] = luma_p;
+  workgroupBarrier();
+
+  // 64-thread parallel tree reduction for luma_sum.
+  for (var stride = 32u; stride > 0u; stride = stride >> 1u) {
+    if (flat < stride) {
+      wg_red[flat] = wg_red[flat] + wg_red[flat + stride];
+    }
+    workgroupBarrier();
+  }
+  let inv_luma_sum = 64.0 / max(wg_red[0], 1e-4);
+
+  // Stage 2: UE 5.9.0 LumenScreenProbeImportanceSampling.usf:364-376,430-493:
+  // Never let Lighting PDF cull a front-hemisphere BRDF cell below SP_MIN_PDF_TO_TRACE,
+  // and keep every leftover non-reassigned slot active so all 64 rays are traced (64/64).
+  let b_not_culled_by_brdf = brdf_p >= SP_MIN_PDF_TO_TRACE;
+  var combined_pdf = select(0.0, max(brdf_p * (0.20 + 0.80 * (luma_p * inv_luma_sum)), 0.0), brdf_p > 0.0);
+  if (b_not_culled_by_brdf) {
+    combined_pdf = max(combined_pdf, SP_MIN_PDF_TO_TRACE);
+  }
+  wg_pdf[flat] = combined_pdf;
+  // Keep all front-hemisphere BRDF cells active; culled back-hemisphere slots stay inactive
+  // unless reassigned to a 16x16 subdivided front-hemisphere ray (prevents back-hemisphere rays
+  // from firing into thin walls).
+  wg_ray_info[flat] = lid.x | (lid.y << 6u) | (2u << 12u) | (select(0u, 1u, combined_pdf >= SP_MIN_PDF_TO_TRACE) << 16u);
+  if (combined_pdf < SP_MIN_PDF_TO_TRACE) {
+    let cs = atomicAdd(&wg_culled_cnt, 1u);
+    wg_culled_slots[cs] = flat;
+  }
+  workgroupBarrier();
+
+  // Compute each active texel's descending PDF rank in parallel (64 shared reads per thread, no serial loop!).
+  let num_subdiv = min(atomicLoad(&wg_culled_cnt) / 3u, 16u);
+  if (combined_pdf >= SP_MIN_PDF_TO_TRACE && num_subdiv > 0u) {
+    var rank = 0u;
+    for (var j = 0u; j < 64u; j = j + 1u) {
+      let pj = wg_pdf[j];
+      if (pj > combined_pdf || (pj == combined_pdf && j < flat)) {
+        rank += 1u;
+      }
+    }
+    if (rank < num_subdiv) {
+      let bx = lid.x * 2u;
+      let by = lid.y * 2u;
+      let c0 = wg_culled_slots[rank * 3u + 0u];
+      let c1 = wg_culled_slots[rank * 3u + 1u];
+      let c2 = wg_culled_slots[rank * 3u + 2u];
+      wg_ray_info[flat] = bx | (by << 6u) | (1u << 12u) | (1u << 16u);
+      wg_ray_info[c0] = (bx + 1u) | (by << 6u) | (1u << 12u) | (1u << 16u);
+      wg_ray_info[c1] = bx | ((by + 1u) << 6u) | (1u << 12u) | (1u << 16u);
+      wg_ray_info[c2] = (bx + 1u) | ((by + 1u) << 6u) | (1u << 12u) | (1u << 16u);
+    }
+  }
+  workgroupBarrier();
+
+  // Stage 3: Trace Multi-Mip Closest-HZB Screen-Space Ray & Compact Misses for Wave-Compacted HWRT.
+  let info = wg_ray_info[flat];
+  let is_active = (info >> 16u) & 1u;
+  wg_pending_slot[flat] = 0xffffffffu;
+
+  if (is_active == 0u) {
+    sp_ray_meta[ray_slot] = 0u;
+    sp_trace_rad[ray_slot] = vec4<f32>(0.0);
+  } else {
+    let rx = info & 0x3fu;
+    let ry = (info >> 6u) & 0x3fu;
+    let lvl = (info >> 12u) & 0xfu;
+    let shift = 2u - lvl;
+    let mip_size = 8.0 * f32(1u << shift);
+    let jit = lumen_probe_jitter(wg_tile_coord, lid.xy, frame_u);
+    let oct_uv = (vec2<f32>(f32(rx), f32(ry)) + jit) / mip_size;
+    let rd = rc_equi_area_decode(oct_uv);
+
+    sp_ray_meta[ray_slot] = info;
+    let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
+    let rc_cutoff = wg_rc_cutoff.x;
+    let origin = wp + wn * 0.012;
+    let ss_dist = min(rc_cutoff, 6.5);
+    let ss = trace_screen_space_hzb(origin, rd, ss_dist, jit.x, 24, u_lumen, t_depth, t_hzb);
+
+    var resolved = false;
+    var rad = vec3<f32>(0.0);
+    var hit_t = rc_cutoff;
+    var ray_moving = false;
+
+    if (ss.hit) {
+      let snp = clamp(vec2<i32>(ss.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
+      let raw_sn = textureLoad(t_normal, snp, 0).xyz;
+      let ss_hit_n = lumen_decode_normal(raw_sn, n_mode, u_lumen.inv_view);
+      if (dot(raw_sn, raw_sn) > 1e-4 && dot(ss_hit_n, -rd) > -0.10) {
+        let sc = textureSampleLevel(t_scene_color, s_lin, ss.uv, 0.0).rgb;
+        let ss_hit_pos = ss.hit_pos;
+
+        // UE 5.9.0 IsTraceMoving via abs(ProbeSpeed - HitSpeed).
+        let v_dims = vec2<i32>(textureDimensions(t_scene_velocity, 0));
+        let svp = clamp(vec2<i32>(ss.uv * vec2<f32>(v_dims)), vec2<i32>(0), v_dims - vec2<i32>(1));
+        let vel_w = textureLoad(t_scene_velocity, svp, 0).x;
+        var hit_speed = 0.0;
+        if (vel_w != 0u && vel_w != SCENE_VELOCITY_INVALID_MOTION) {
+          let mot_uv = lumen_decode_scene_velocity(vel_w);
+          let prev_hpos = lumen_reconstruct_world(ss.uv - mot_uv, textureLoad(t_depth, clamp(vec2<i32>(ss.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1)), 0), u_lumen.inv_view_proj);
+          hit_speed = length(ss_hit_pos - prev_hpos);
+        }
+        if (abs(wg_probe_speed - hit_speed) / max(cam_d, 1.0) > 0.005) {
+          ray_moving = true;
+        }
+
+        var hit_gi = vec3<f32>(0.0);
+        var used_prev_gi = false;
+        let hit_in_local_dirty =
+          u_lumen.local_dirty_sphere.w > 0.0 &&
+          length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+        if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
+          let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
+          if (prev_hclip.w > 1e-4) {
+            let prev_hndc = prev_hclip.xyz / prev_hclip.w;
+            let prev_huv = vec2<f32>(prev_hndc.x * 0.5 + 0.5, 0.5 - prev_hndc.y * 0.5);
+            if (prev_huv.x > 0.005 && prev_huv.x < 0.995 && prev_huv.y > 0.005 && prev_huv.y < 0.995) {
+              let g_dims = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
+              let ghp = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
+              let pg = textureLoad(t_gi_geom_hist, ghp, 0);
+              let exp_d = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
+              if (pg.z > 1e-3 && abs(pg.z - exp_d) < exp_d * 0.04 && dot(ss_hit_n, oct_decode(pg.xy)) >= 0.5 && lumen_unpack_gi_frames(pg.w) >= 1.0) {
+                hit_gi = textureSampleLevel(t_gi_prev, s_lin, prev_huv, 0.0).rgb * prev_pre_exp_corr;
+                used_prev_gi = true;
+              }
+            }
+          }
+        }
+        if (!used_prev_gi) {
+          let stoch_ss = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
+          hit_gi = sample_rc_sh_stoch_fast(ss_hit_pos, ss_hit_n, -rd, min(ss.hit_dist * 0.45, 0.75), stoch_ss).rgb * pre_exp;
+        }
+        let hit_albedo = textureSampleLevel(t_diffuse, s_lin, ss.uv, 0.0).rgb;
+        rad = sc + hit_albedo * hit_gi;
+        hit_t = ss.hit_dist;
+        resolved = true;
+      }
+    }
+
+    if (resolved) {
+      let clamped = lumen_clamp_ray_intensity(rad, 10.0);
+      sp_trace_rad[ray_slot] = vec4<f32>(clamped, select(hit_t, -hit_t, ray_moving));
+    } else {
+      let cleared = select(0.0, ss.cleared_dist, dot(rd, wn) > 0.02);
+      let tmin = clamp(cleared - 0.12, 0.008, max(rc_cutoff - 0.05, 0.008));
+      let local_idx = atomicAdd(&wg_hwrt_local_cnt, 1u);
+      wg_pending_slot[flat] = local_idx;
+      wg_pending_ray[local_idx] = SpHwrtRay(
+        vec4<f32>(origin, tmin),
+        vec4<f32>(rd, rc_cutoff),
+        vec4<u32>(probe_idx, flat, bitcast<u32>(wg_probe_speed), pack2x16unorm(saturate(jit))),
+      );
+    }
+  }
+  workgroupBarrier();
+
+  // Single workgroup-level global atomicAdd to append all missed HWRT rays coherently!
+  let local_total = atomicLoad(&wg_hwrt_local_cnt);
+  if (flat == 0u && local_total > 0u) {
+    wg_hwrt_global_base = atomicAdd(&sp_ctrl[0], local_total);
+  }
+  workgroupBarrier();
+
+  let max_rays = u32(max(u_lumen.rc_origin0.z, 0.0) + 0.5);
+  if (flat < local_total) {
+    let dst = wg_hwrt_global_base + flat;
+    if (dst < max_rays) {
+      sp_hwrt_rays[dst] = wg_pending_ray[flat];
+    }
+  }
+}

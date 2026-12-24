@@ -1,15 +1,14 @@
 import { readFileSync } from 'node:fs';
-import {
-  type Domain,
-  type JournalEntry,
-  type Model,
-  type ModelOptions,
-  model,
-  Selector,
-} from '@forgeax/engine-modeling';
+import { type BooleanOperation, type Domain, type JournalEntry, type Model, type Selector, type ModelOptions, model } from '@forgeax/engine-modeling';
+import { isSelector } from '@forgeax/engine-modeling/recipes';
 
 /** Creates the modeling sessions of a case build; tools pass an observing factory. */
 export type SessionFactory = (name: string) => Model;
+
+export function booleanKind(entry: JournalEntry): BooleanOperation | undefined {
+  if (entry.op !== 'boolean') return undefined;
+  return (entry.args as { readonly kind: BooleanOperation }).kind;
+}
 
 /** One executed operation of a recorded build, with the session state it left. */
 export interface RecordedStep {
@@ -26,9 +25,6 @@ export interface RecordedStep {
   readonly selector?: Selector<Domain>;
 }
 
-function isSelector(value: unknown): value is Selector<Domain> {
-  return value instanceof Selector;
-}
 
 /**
  * A session factory that observes every operation: each call that adds a journal
@@ -104,18 +100,7 @@ export interface SourceCall {
   readonly loop?: { readonly first: number; readonly last: number };
 }
 
-/**
- * Operation calls of a build source, in order, with their 1-based lines. The source is
- * straight-line code, except that a braced `for` loop (one level) may repeat its body.
- * The case `join(session, 'union' | 'difference', ...)` helper preserves that call site.
- */
-export function sourceCalls(file: string): SourceCall[] {
-  const text = readFileSync(file, 'utf8');
-  const names = new Map<string, string>();
-  for (const match of text.matchAll(/const (\w+) = session\('([\w-]+)'\)/g)) {
-    names.set(match[1] as string, match[2] as string);
-  }
-  const lines = text.split('\n');
+function sourceLoops(lines: readonly string[]): { start: number; end: number }[] {
   const loops: { start: number; end: number }[] = [];
   for (const [index, line] of lines.entries()) {
     if (!/^\s*for \(.*\{\s*$/.test(line)) continue;
@@ -128,12 +113,39 @@ export function sourceCalls(file: string): SourceCall[] {
       }
     }
   }
+  return loops;
+}
+
+/**
+ * Operation calls of a build source, in order, with their 1-based lines. The source is
+ * straight-line code, except that a braced `for` loop (one level) may repeat its body.
+ * The case `join(session, 'union' | 'difference', ...)` helper preserves that call site.
+ */
+export function sourceCalls(file: string): SourceCall[] {
+  const text = readFileSync(file, 'utf8');
+  const names = new Map<string, string>();
+  for (const match of text.matchAll(/const (\w+) = session\('([\w-]+)'\)/g)) {
+    names.set(match[1] as string, match[2] as string);
+  }
+  const lines = text.split('\n');
+  const loops = sourceLoops(lines);
   const calls: { session: string; op: string; line: number; helper?: boolean }[] = [];
+  const recipeOps: Readonly<Record<string, string>> = {
+    arrayGeometry: 'array',
+    buildPipeNetwork: 'pipeNetwork',
+    addSupportLoops: 'supportLoops',
+    cutPanelLine: 'panelLine',
+    growStrands: 'strands',
+    buildLowpoly: 'lowpoly',
+    attachDrawing: 'drawing',
+    extrudeDrawingContour: 'extrudeContour',
+    intersectThreeView: 'threeView',
+  };
   for (const [index, line] of lines.entries()) {
-    for (const match of line.matchAll(/\b(?:(\w+)\.(uv\.\w+|cleanup\.\w+|voxel\.\w+|brep\.\w+|smooth\.implicit|\w+)\(|join\(\s*(\w+),\s*'(union|difference)')/g)) {
-      const session = names.get((match[1] ?? match[3]) as string);
-      const op = (match[2] ?? match[4]) as string;
-      if (session === undefined || op === 'toMesh' || op === 'checkpoint') continue;
+    for (const match of line.matchAll(/\b(?:(\w+)\.(uv\.\w+|cleanup\.\w+|voxel\.\w+|smooth\.implicit|\w+)\(|join\(\s*(\w+),\s*'(?:union|difference)'|(arrayGeometry|buildPipeNetwork|addSupportLoops|cutPanelLine|growStrands|buildLowpoly|attachDrawing|extrudeDrawingContour|intersectThreeView)\(\s*(\w+)\b)/g)) {
+      const session = names.get((match[1] ?? match[3] ?? match[5]) as string);
+      const op = match[3] !== undefined ? 'boolean' : match[4] !== undefined ? (recipeOps[match[4]] as string) : (match[2] as string);
+      if (session === undefined || op === 'toMesh' || op === 'checkpoint' || op === 'readSnapshot' || op === 'select' || op === 'importMesh' || op === 'editSnapshot') continue;
       calls.push({ session, op, line: index + 1, ...(match[3] === undefined ? {} : { helper: true }) });
     }
   }
@@ -164,7 +176,7 @@ export function attachSourceLines(
     }
     while (!matches(c, step) && calls[c]?.loop?.first === c) c = (calls[c]?.loop?.last as number) + 1;
     const call = calls[c];
-    if (step.entry.op === 'markRole' && call?.helper === true) {
+    if ((step.entry.op === 'attributes' || step.entry.op === 'markRole') && call?.helper === true) {
       return { ...step, line: call.line };
     }
     if (call === undefined || !matches(c, step)) {

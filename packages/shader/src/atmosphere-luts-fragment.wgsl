@@ -1,5 +1,5 @@
 #define_import_path forgeax_atmosphere::luts_fragment
-#import forgeax_view::common::{View, FullscreenOutput, fullscreen_triangle, view_atmosphere_fast_ap, view_atmosphere_fast_ap_samples}
+#import forgeax_view::common::{View, FullscreenOutput, fullscreen_triangle, view_atmosphere_fast_ap, view_atmosphere_fast_ap_samples, view_atmosphere_fast_ap_depth}
 #import forgeax_atmosphere::table_kernels::{atmosphere_transmittance_texel, atmosphere_multiple_scattering_texel, atmosphere_sky_view_texel, atmosphere_aerial_texel, atmosphere_distant_sky_sample, atmosphere_transmittance_steps, atmosphere_ue5_multiple_texel, atmosphere_ue5_sky_texel}
 
 @group(0) @binding(0) var<uniform> parameters: View;
@@ -45,7 +45,7 @@ fn atmosphere_packed_medium_fragment(input:FullscreenOutput)->@location(0) vec4<
 @fragment
 fn atmosphere_packed_aerial_fragment(input:FullscreenOutput)->@location(0) vec4<u32> {
   let fast=view_atmosphere_fast_ap(parameters);
-  let depth=select(32u,16u,fast);
+  let depth=select(32u,view_atmosphere_fast_ap_depth(parameters),fast);
   let point=vec2<u32>(input.uv*vec2<f32>(1024.0,f32(depth)));
   let id=vec3<u32>(point.x%32u,point.x/32u,point.y);
   let samples=select(64u,view_atmosphere_fast_ap_samples(parameters,id.z),fast);

@@ -1,3 +1,4 @@
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 // `gpuOcclusion: true` on the Standard profile, through the public Renderer: the picture equals
 // the direct path's and inspection reports what the GPU test left undrawn.
 
@@ -6,7 +7,6 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
   Camera,
-  createRenderPublisher,
   DEFAULT_STANDARD_PROFILE,
   DirectionalLight,
   Instances,
@@ -14,7 +14,6 @@ import {
   MeshFilter,
   MeshRenderer,
   perspective,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';

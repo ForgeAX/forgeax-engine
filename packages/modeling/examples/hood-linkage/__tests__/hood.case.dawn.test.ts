@@ -1,7 +1,7 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Model, model, type Pose, type Rig, recipes, sel } from '@forgeax/engine-modeling';
+import { type Model, model, type Pose, type Rig, sel } from '@forgeax/engine-modeling';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import { attachSourceLines, recordingSessions } from '../../case/record';
 import { CASE_FOV, createCaseRenderer, frame, frameModel, frameSnapshot, historyStep, stateMesh, touched, type View } from '../../case/render';
 import {
   buildHood,
+  buildPinJoint,
   HOOD_DEFAULTS,
   HOOD_FIRST,
   type HoodParameters,
@@ -70,7 +71,7 @@ function partMesh(snapshot: Uint8Array, highlight: readonly string[] = []): { me
   const legend: string[] = [];
   for (const b of hoodBindings()) {
     const group = b.part.includes('-') ? `${b.part.split('-')[1]}` : b.part;
-    view.assign(b.faces, highlight.includes(b.part) ? 'highlight' : `label:${group}`);
+    view.attributes(b.faces, { material: highlight.includes(b.part) ? 'highlight' : `label:${group}` });
     if (!legend.includes(group)) legend.push(group);
   }
   view.uv.project({ mode: 'box', scale: 0.5 });
@@ -85,7 +86,7 @@ function overlay(r: Rig, us: readonly number[]): { mesh: MeshAsset; legend: stri
   const legend = us.map((u) => `u${u}`);
   for (const [i, u] of us.entries()) {
     view.append(snapshotAt(r, u), { tag: legend[i] as string });
-    view.assign(sel.tag(legend[i] as string), `label:${legend[i]}`);
+    view.attributes(sel.tag(legend[i] as string), { material: `label:${legend[i]}` });
   }
   view.uv.project({ mode: 'box', scale: 0.5 });
   const out = view.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });
@@ -190,18 +191,17 @@ describe('C-116 case evidence on the real renderer (Dawn)', () => {
           },
         });
       }
-      const joint = recipes.pinJoint({ d: HOOD_DEFAULTS.pin, name: 'g1' });
-      if (!joint.ok) throw joint.error;
-      const close = frameModel(joint.value.model, [0.6, 0.5, 0.62]);
-      const jointMesh = joint.value.model.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });
+      const jointModel = buildPinJoint(HOOD_DEFAULTS.pin, 'g1');
+      const close = frameModel(jointModel, [0.6, 0.5, 0.62]);
+      const jointMesh = jointModel.toMesh({ normals: { mode: 'autoSmooth', angle: 35 } });
       if (!jointMesh.ok) throw jointMesh.error;
       rigImages.push({
         png: await at(close, jointMesh.value.mesh),
         entry: {
-          op: 'recipes.pinJoint',
-          sourceLine: sourceLine('recipes.pinJoint'),
+          op: 'buildPinJoint',
+          sourceLine: sourceLine('buildPinJoint'),
           args: { d: HOOD_DEFAULTS.pin, fit: 'H11/c11', shear: 'double', retainer: 'ring' },
-          result: { dimensions: joint.value.dimensions, contacts: joint.value.contacts?.length },
+          result: { parts: 5 },
         },
       });
       const firstRig = hoodRig(buildHood(HOOD_FIRST), HOOD_FIRST);
@@ -270,7 +270,7 @@ describe('C-116 case evidence on the real renderer (Dawn)', () => {
         'V-car': car,
         'V-lifted': lifted,
         'V-path': rigImages[rigImages.length - 3]?.png as PNG,
-        'V-joint': rigImages.find((x) => x.entry.op === 'recipes.pinJoint')?.png as PNG,
+        'V-joint': rigImages.find((x) => x.entry.op === 'buildPinJoint')?.png as PNG,
         'V-first-clash': rigImages.find((x) => String(x.entry.op).startsWith('scan (first'))?.png as PNG,
         'V-findings': rigImages[rigImages.length - 2]?.png as PNG,
         'V-findings-close': rigImages[rigImages.length - 1]?.png as PNG,

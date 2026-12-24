@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-const shaderNames = ['billboard', 'mesh', 'ribbon', 'trail', 'beam'] as const;
+const shaderNames = ['billboard', 'mesh', 'ribbon', 'trail'] as const;
 
 function shaderSource(name: (typeof shaderNames)[number]): string {
   return readFileSync(
@@ -13,7 +13,7 @@ function shaderSource(name: (typeof shaderNames)[number]): string {
 
 describe('VFX fog composition contract', () => {
   it('fogs every clip-space particle topology at its own depth through the shared View fog', () => {
-    for (const name of ['billboard', 'ribbon', 'trail', 'beam'] as const) {
+    for (const name of ['billboard', 'ribbon', 'trail'] as const) {
       const source = shaderSource(name);
       expect(source, name).toContain(
         '#import forgeax_view::fog::{forward_fog, vertex_height_fog, ndc_world}',

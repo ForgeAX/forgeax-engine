@@ -65,9 +65,9 @@ submission names the replacement generation.
 ## Reproduce the carrier
 
 ```bash
-FORGEAX_SKIP_HARNESS_SYNC=1 pnpm --filter @forgeax/hello-ssr build
-FORGEAX_SKIP_HARNESS_SYNC=1 SMOKE_MIN_FRAMES=60 pnpm --filter @forgeax/hello-ssr smoke:browser
-FORGEAX_SKIP_HARNESS_SYNC=1 SMOKE_MIN_FRAMES=60 pnpm --filter @forgeax/hello-ssr smoke
+pnpm --filter @forgeax/hello-ssr build
+SMOKE_MIN_FRAMES=60 pnpm --filter @forgeax/hello-ssr smoke:browser
+SMOKE_MIN_FRAMES=60 pnpm --filter @forgeax/hello-ssr smoke
 pnpm --filter @forgeax/hello-ssr smoke:paired
 pnpm --filter @forgeax/hello-ssr smoke:falsify
 pnpm --filter @forgeax/hello-ssr smoke:performance

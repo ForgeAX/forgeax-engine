@@ -25,7 +25,11 @@ function describeFault(fault: unknown): string {
 
 let kernelsWorkerRan = false;
 
-async function renderScene(workers: ExecutionWorkersOptions): Promise<Uint8ClampedArray> {
+async function renderScene(
+  mode: string,
+  workers: ExecutionWorkersOptions,
+): Promise<Uint8ClampedArray> {
+  const startedAt = performance.now();
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = SIZE;
   canvas.style.width = canvas.style.height = `${SIZE}px`;
@@ -54,10 +58,14 @@ async function renderScene(workers: ExecutionWorkersOptions): Promise<Uint8Clamp
       .poll(
         () => {
           const fault = app.execution.report().fault;
-          if (fault !== null) throw new Error(`execution fault: ${describeFault(fault)}`);
+          if (fault !== null) throw new Error(`${mode} execution fault: ${describeFault(fault)}`);
           return readyPictures.count;
         },
-        { timeout: 90_000 },
+        {
+          timeout: 90_000,
+          message: () =>
+            `${mode} settled pictures after ${Math.round(performance.now() - startedAt)}ms (count=${readyPictures.count})`,
+        },
       )
       .toBeGreaterThanOrEqual(SETTLED_PICTURES);
     expect(app.execution.report().fault).toBeNull();
@@ -102,8 +110,10 @@ function blockDifferences(a: Uint8ClampedArray, b: Uint8ClampedArray): number[] 
 }
 
 describe('execution-mode equivalence', () => {
-  it('draws the same authored scene with and without Engine and Render Workers', async () => {
-    const local = await renderScene({ engine: false, render: false, kernels: false });
+  let localReference: Uint8ClampedArray | undefined;
+
+  it('draws the local reference scene', async () => {
+    const local = await renderScene('local', { engine: false, render: false, kernels: false });
     const variance = blockDifferences(local, new Uint8ClampedArray(local.length)).filter(
       (mean) => mean > 8,
     ).length;
@@ -116,26 +126,31 @@ describe('execution-mode equivalence', () => {
       (local[centre] ?? 0) - Math.max(local[centre + 1] ?? 0, local[centre + 2] ?? 0),
       `centre pixel ${local.slice(centre, centre + 3).join(',')}`,
     ).toBeGreaterThan(40);
+    localReference = local;
+  }, 110_000);
 
-    const report: Record<string, { worst: number; mean: number }> = {};
-    for (const [name, workers] of [
-      ['engine-worker', { engine: true, render: false, kernels: false }],
-      ['engine-and-render-workers', { engine: true, render: true, kernels: false }],
-      // The Kernels Worker needs a cross-origin isolated page; `auto` selects it when available.
-      ['all-workers', { engine: true, render: true, kernels: 'auto' }],
-    ] as const) {
-      const blocks = blockDifferences(local, await renderScene(workers));
-      report[name] = {
+  for (const [name, workers] of [
+    ['engine-worker', { engine: true, render: false, kernels: false }],
+    ['engine-and-render-workers', { engine: true, render: true, kernels: false }],
+    // The Kernels Worker needs a cross-origin isolated page; `auto` selects it when available.
+    ['all-workers', { engine: true, render: true, kernels: 'auto' }],
+  ] as const) {
+    it(`matches local reference with ${name}`, async () => {
+      if (name === 'all-workers' && globalThis.crossOriginIsolated !== true) {
+        // Without COOP/COEP, `kernels: 'auto'` resolves to `false`, duplicating `engine-and-render-workers`.
+        expect(kernelsWorkerRan).toBe(false);
+        return;
+      }
+      expect(localReference, 'local reference must render before worker modes').toBeDefined();
+      const candidate = await renderScene(name, workers);
+      const blocks = blockDifferences(localReference as Uint8ClampedArray, candidate);
+      const difference = {
         worst: Math.round(Math.max(...blocks) * 10) / 10,
         mean: Math.round((blocks.reduce((sum, value) => sum + value, 0) / blocks.length) * 10) / 10,
       };
-    }
-    // The Render Worker requires the Engine Worker, so these are all selectable combinations.
-    expect(Object.keys(report), JSON.stringify(report)).toHaveLength(3);
-    for (const [name, difference] of Object.entries(report)) {
-      expect(difference.worst, `${name}: ${JSON.stringify(report)}`).toBeLessThan(12);
-      expect(difference.mean, `${name}: ${JSON.stringify(report)}`).toBeLessThan(4);
-    }
-    expect(kernelsWorkerRan).toBe(globalThis.crossOriginIsolated === true);
-  }, 300_000);
+      expect(difference.worst, `${name}: ${JSON.stringify(difference)}`).toBeLessThan(12);
+      expect(difference.mean, `${name}: ${JSON.stringify(difference)}`).toBeLessThan(4);
+      if (name === 'all-workers') expect(kernelsWorkerRan).toBe(true);
+    }, 110_000);
+  }
 });

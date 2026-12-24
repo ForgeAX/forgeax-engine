@@ -9,16 +9,16 @@
 
 ## 快速参考（按需查阅）
 
-按当前任务需要查阅即可，写代码前无需通读文档或先写规划文件：
+先看**特性树**快速建立引擎能力地图，再按当前任务打开所需的 1–3 篇单特性文档即可，写代码前无需通读文档或先写规划文件：
 
+- **特性树与单特性文档（首选入口）**：[特性目录](skills/forgeax-engine-authoring/references/feature-catalog.md)（按层级列出全部引擎特性，并直链 `skills/forgeax-engine-authoring/references/features/` 下的独立特性契约）
 - **引擎能力与默认行为**：[引擎概览](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
 - **导入路径与签名**：[API 索引](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI 命令与参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`
-- **专题技能**（按需打开）：`forgeax-engine-app`（循环/输入）、`forgeax-engine-ecs`、`forgeax-engine-render-pipeline`（相机/光照/天空/后处理）、`forgeax-engine-material` / `forgeax-engine-shader`、`forgeax-engine-modeling`、`forgeax-engine-physics`、`forgeax-engine-ui`、`forgeax-engine-vfx`、`forgeax-engine-water`、`forgeax-engine-audio`、`forgeax-engine-assets`、`forgeax-engine-cli`。
 
 ## 引擎契约
 
-- **根插件与执行域**：`forge.json#roots` 选择插件根（`engine` 在 Engine Worker 中运行游戏逻辑，`frontend` 负责 DOM/UI 与 Web Audio）。稳定 GUID 标识资产身份。
+- **根插件与执行域**：`forge.json#roots` 选择插件根（`engine` 在 Engine Worker 中运行游戏逻辑，`frontend` 负责 DOM/UI 与 Web Audio）。稳定 GUID 标识资产身份。在默认分 Worker 模式下，统计真实 3D 呈现帧率请使用 `@forgeax/engine/app` 的 `subscribeBrowserFrameCompleted(gameHost.canvas, ...)`（筛选 `event.presentation === 'ready'`），不要用主线程 `requestAnimationFrame` 或 ECS `Update` 次数。
 - **资产**：在 `assets/` 中创作源文件（`*.pack.ts`、`*.pack.json`、`<file>.meta.json`）；`dist/`、`pack-index.json`、DDC 和 `.forgeax/` 为生成产物。运行时创建的资产用 `ctx.assets.create(...)` 绑定，并在 `ctx.effect()` 中释放。
 - **插件**：游戏逻辑是原生 Cordis `Plugin`，清理逻辑注册在 `ctx.effect()` 中。
 - **导入路径**：仅导入 `@forgeax/engine` 或 `@forgeax/engine/<package-directory>`。

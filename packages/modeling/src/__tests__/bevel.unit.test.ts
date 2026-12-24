@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { EDGE_SEAM, EDGE_SHARP } from '../mesh';
 import { type Model, model } from '../model';
+import { rotateMatrix } from '../recipes/index';
 import { sel } from '../selectors';
 import { SPIKE_CASES } from './boolean-cases';
 import { expectContract, faceSizes, sharpEdges } from './contract';
@@ -311,7 +312,7 @@ describe('bevel: clamp', () => {
     const m = model();
     m.box({ size: [1, 0.2, 0.3] });
     m.triangulate(sel.all());
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     const top = mesh
       .faces()
       .filter((f) => mesh.faceVertices(f).every((v) => mesh.position(v)[1] > 0.09));
@@ -320,6 +321,8 @@ describe('bevel: clamp', () => {
     const lift = a.find((v) => !diagonal.includes(v)) as number;
     const p = mesh.position(lift);
     mesh.setPosition(lift, p[0], p[1] + 0.0005, p[2]);
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     const rims = mesh
       .edges()
       .map((e) => mesh.edgeVertices(e))
@@ -421,12 +424,12 @@ describe('bevel: contract', () => {
 
   it('needs `material` when the faces around a bevel use different slots', () => {
     const m = cube();
-    m.assign(sel.facing('+y'), 'top');
+    m.attributes(sel.facing('+y'), { material: 'top' });
     expect(m.bevel(sel.edges.all(), { width: 0.1, segments: 1 }).error?.code).toBe(
       'model-invalid-argument',
     );
     const named = cube();
-    named.assign(sel.facing('+y'), 'top');
+    named.attributes(sel.facing('+y'), { material: 'top' });
     const op = named.bevel(sel.edges.all(), { width: 0.1, segments: 1, material: 'trim' });
     expect(op.status).toBe('ok');
     expect(named.count(sel.material('trim'))).toBe(12 + 8);
@@ -435,7 +438,7 @@ describe('bevel: contract', () => {
   it('gives new faces the shared tags of their neighbours, the call tag and role identity only when labelled', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'shell' });
-    m.tag(sel.facing('+y'), 'lid');
+    m.attributes(sel.facing('+y'), { tag: 'lid' });
     m.bevel(sel.edges.all(), { width: 0.1, segments: 1, tag: 'trim' });
     expect(m.count(sel.tag('trim'))).toBe(20);
     expect(m.count(sel.tag('shell'))).toBe(26);
@@ -446,15 +449,15 @@ describe('bevel: contract', () => {
 
   it('keeps chamfers crisp where the edge was sharp and leaves rounds smooth with the seam on one rail', () => {
     const chamfer = cube();
-    chamfer.markSharp(sel.edges.all());
-    chamfer.markSeam(topFront);
+    chamfer.attributes(sel.edges.all(), { sharp: true });
+    chamfer.attributes(topFront, { seam: true });
     chamfer.bevel(topFront, { width: 0.1, segments: 1 });
     // 11 untouched edges + two rails + the strip's two end edges.
     expect(sharpEdges(chamfer.editMesh)).toBe(15);
     expect(flagged(chamfer, EDGE_SEAM)).toBe(2);
     const round = cube();
-    round.markSharp(sel.edges.all());
-    round.markSeam(topFront);
+    round.attributes(sel.edges.all(), { sharp: true });
+    round.attributes(topFront, { seam: true });
     round.bevel(topFront, { width: 0.1, segments: 3 });
     // 11 untouched edges + 3 + 3 end edges against the cut faces; the rails are smooth.
     expect(sharpEdges(round.editMesh)).toBe(17);
@@ -598,11 +601,11 @@ describe('bevel: postconditions on boolean results', () => {
         radialSegments: 12,
         label: `s${i}`,
       });
-      tools.rotate(sel.createdBy(`s${i}`), 'z', 90);
-      tools.translate(sel.createdBy(`s${i}`), [0.35, 0, 0]);
-      tools.rotate(sel.createdBy(`s${i}`), 'y', 72 * i + 7);
+      tools.transform(sel.createdBy(`s${i}`), rotateMatrix('z', 90));
+      tools.transform(sel.createdBy(`s${i}`), [1, 0, 0, 0.35, 0, 1, 0, 0, 0, 0, 1, 0]);
+      tools.transform(sel.createdBy(`s${i}`), rotateMatrix('y', 72 * i + 7));
     }
-    expect(m.difference(tools, { label: 'spoke' }).status).toBe('ok');
+    expect(m.boolean('difference', tools, { label: 'spoke' }).status).toBe('ok');
     const r = m.bevel(sel.createdBy('spoke', 'cutB').boundary(), { width: 0.008, segments: 2 });
     const crossed = m
       .validate()
@@ -653,7 +656,7 @@ describe('bevel: a crossing the halving cannot resolve fails (review V-1)', () =
 
   it('still bevels the same edge once the block is out of reach', () => {
     const m = build();
-    m.translate(sel.createdBy('block'), [0.1, 0.1, 0]);
+    m.transform(sel.createdBy('block'), [1, 0, 0, 0.1, 0, 1, 0, 0.1, 0, 0, 1, 0]);
     const r = m.bevel(sel.edges.concave(), { width: 0.05, segments: 1 });
     expect(r.status, r.error?.message).toBe('ok');
     expect(m.validate().issues.some((i) => i.code === 'self-intersection')).toBe(false);

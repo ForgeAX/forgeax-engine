@@ -10,7 +10,7 @@ import {
 import { cookParticleCodeProgram } from '@forgeax/engine-vfx-compiler';
 import { expect, it } from 'vitest';
 import { rhi } from '../../../../../scripts/test/structural-rhi-stub';
-import { worldRenderResources } from '../../../../render/src/publication/resource-scope';
+import { worldRenderResources } from '../../../../render/src/resource-scope';
 import { runtimeEffectFixture } from '../../__tests__/runtime-effect-fixture';
 import { createStructuredInputProvider } from '../host/data-interface-providers';
 import { createVfxRuntimeHost } from '../host/vfx-runtime-host';

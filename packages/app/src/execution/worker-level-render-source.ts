@@ -3,16 +3,16 @@ import {
   runtimeAssetSource,
   runtimeAssets,
 } from '@forgeax/engine-assets-runtime/internal';
+import type { SourceViewPreparation } from '@forgeax/engine-render/internal';
 import {
   type ClosedLevelAssetPayload,
   collectPublicationDependencies,
   LocalMeshSource,
   type PreparedMeshSource,
   type prepareExtractContext,
-  type SourceViewPreparation,
   StagedMeshSourceError,
   type StagedMeshSourceStatus,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import type { SceneRosterObservation } from '@forgeax/engine-scene/internal';
 import { type Asset, type AssetReferenceOwner, err, ok, type Result } from '@forgeax/engine-types';
 import type {

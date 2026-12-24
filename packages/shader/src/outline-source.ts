@@ -246,7 +246,7 @@ fn linearDepth(p:vec2<i32>,size:vec2<i32>)->f32{
   let tolerance=params.miscB.y+z*.02;
   let visibility=(1-smoothstep(tolerance,tolerance*2.5,z-here))*fade;
   if(visibility<=0){return base;}
-  let core=clamp(width-d+.5,0,1);
+  let core=saturate(width-d+.5);
   let tail=max(d-width,0);
   let glow=exp2(-3*tail/max(glowRadius,.001))*(1-smoothstep(reach*.65,reach,d));
   let breathe=1-params.accentShape.w*high*(.5+.5*sin(params.miscA.x*2.4));

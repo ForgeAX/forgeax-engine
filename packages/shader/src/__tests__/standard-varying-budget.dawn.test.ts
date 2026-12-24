@@ -14,13 +14,12 @@ it('validates full Standard and Water vertex-color interfaces at default device 
       const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
       const output = /struct VsOut \{[\s\S]*?\n\};/u.exec(source)?.[0];
       if (output === undefined) throw new Error(`Missing Standard vertex interface: ${file}`);
-      for (const water of [false, true]) {
-        for (const sceneIndex of [false, true]) {
-          const label = `${file}:water=${water}:scene-index=${sceneIndex}`;
+      for (const sceneIndex of [false, true]) {
+        {
+          const label = `${file}:scene-index=${sceneIndex}`;
           const projected = projectShaderConditionals(
             output,
             {
-              WATER_WAVES_AVAILABLE: water,
               GPU_DRIVEN_SCENE_INDEX_AVAILABLE: sceneIndex,
               VERTEX_COLOR_AVAILABLE: true,
             },
@@ -77,7 +76,6 @@ it.each([
   const source = projectShaderConditionals(
     readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8'),
     {
-      WATER_WAVES_AVAILABLE: true,
       GPU_DRIVEN_SCENE_INDEX_AVAILABLE: true,
       VERTEX_COLOR_AVAILABLE: false,
     },

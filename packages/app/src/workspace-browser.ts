@@ -467,9 +467,9 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       while (
         !readyCompleted ||
         readyCompleted.frameId <= frameFloor ||
-        (readyCompleted.barrelDistortion !== undefined &&
-          (readyCompleted.barrelDistortion.width !== canvas.width ||
-            readyCompleted.barrelDistortion.height !== canvas.height))
+        (readyCompleted.displayMapping !== undefined &&
+          (readyCompleted.displayMapping.width !== canvas.width ||
+            readyCompleted.displayMapping.height !== canvas.height))
       ) {
         assertAvailable();
         input.signal?.throwIfAborted();
@@ -503,12 +503,34 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       if (!png.startsWith('data:image/png'))
         throw new Error('Engine workspace canvas returned an invalid PNG');
       frameFloor = frameId;
+      const camera = readyCompleted.displayMapping?.camera;
+      const viewportOutputMode = targetTools.viewportOutput
+        ? (await targetTools.viewportOutput.get()).effectiveMode
+        : undefined;
       return {
         targetId: target.targetId,
+        worldId: readyCompleted.worldIdentity ?? app.world.identity,
         frameId,
+        deviceGeneration: readyCompleted.deviceGeneration,
         width: canvas.width,
         height: canvas.height,
         png,
+        objectIdentityAvailable: false as const,
+        objectIdentityUnavailableReason: 'capture-image-has-no-hit-data' as const,
+        ...(readyCompleted.configurationRevision === undefined
+          ? {}
+          : { configurationRevision: readyCompleted.configurationRevision }),
+        ...(viewportOutputMode === undefined ? {} : { viewportOutputMode }),
+        ...(camera === undefined
+          ? {}
+          : {
+              camera: {
+                projection: camera.projection,
+                far: camera.far,
+                viewMatrix: Array.from(camera.viewMatrix),
+                projectionMatrix: Array.from(camera.projectionMatrix),
+              },
+            }),
         ...(errors.length ? { errors: errors.slice() } : {}),
       };
     };

@@ -1,5 +1,10 @@
-import type { AudioClipAsset, AudioErrorDetail, AudioStreamManifest } from '@forgeax/engine-types';
-import { AudioError, validAudioStream } from '../index.js';
+import {
+  type AudioClipAsset,
+  AudioError,
+  type AudioErrorDetail,
+  type AudioStreamManifest,
+} from '@forgeax/engine-types';
+import { validAudioStream } from '../audio-stream.js';
 
 export interface AudioStreamState {
   readonly status: 'buffering' | 'playing' | 'paused' | 'ended' | 'failed';

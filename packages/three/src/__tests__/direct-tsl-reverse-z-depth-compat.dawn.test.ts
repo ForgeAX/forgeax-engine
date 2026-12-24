@@ -30,8 +30,8 @@ import {
   vec4,
 } from 'three/src/Three.TSL.js';
 import { describe, expect, it } from 'vitest';
-import { compileDirectTslPostGraph } from '../direct/direct-tsl-post-compiler';
 import { DepthTexture, PostProcessing, WebGPURenderer } from '../index';
+import { compileTslPostGraph } from '../tsl/post-feature-adapter';
 
 function sampleRgba(
   pixels: Uint8Array,
@@ -116,7 +116,10 @@ describe('Reverse-Z Three.js TSL depth compat on Dawn GPU (#5944)', () => {
       post.outputColorTransform = false;
 
       try {
-        const plan = compileDirectTslPostGraph(postOut, false, undefined, NoToneMapping);
+        const plan = compileTslPostGraph(postOut, {
+          outputColorTransform: false,
+          toneMapping: NoToneMapping,
+        });
         expect(plan).toBeDefined();
         const harness = renderer as unknown as {
           readyDirect(): {
@@ -135,7 +138,7 @@ describe('Reverse-Z Three.js TSL depth compat on Dawn GPU (#5944)', () => {
         const host = harness.readyDirect();
         const opts = {
           ...harness.buildDirectRenderOptions(host, scene, camera),
-          tslPostGraph: plan,
+          postPlan: plan,
         };
         const rb = await host.renderAndReadback(scene, camera, opts);
 
@@ -239,8 +242,8 @@ describe('Reverse-Z Three.js TSL depth compat on Dawn GPU (#5944)', () => {
     try {
       const harness = renderer as unknown as {
         readyDirect(): {
-          assetCache?: {
-            bindRenderTargetTexture(
+          assets: {
+            registerExternalTargetTexture(
               tex: DepthTexture,
               id: TextureId,
               isDepth: boolean,
@@ -261,13 +264,16 @@ describe('Reverse-Z Three.js TSL depth compat on Dawn GPU (#5944)', () => {
         ): Record<string, unknown>;
       };
       const host = harness.readyDirect();
-      host.assetCache?.bindRenderTargetTexture(extDepth, extTexId, true, 1, false);
+      host.assets.registerExternalTargetTexture(extDepth, extTexId, true, 1, false);
 
-      const plan = compileDirectTslPostGraph(postOut, false, undefined, NoToneMapping);
+      const plan = compileTslPostGraph(postOut, {
+        outputColorTransform: false,
+        toneMapping: NoToneMapping,
+      });
       expect(plan).toBeDefined();
       const opts = {
         ...harness.buildDirectRenderOptions(host, scene, camera),
-        tslPostGraph: plan,
+        postPlan: plan,
       };
       const rb = await host.renderAndReadback(scene, camera, opts);
       const [r] = sampleRgba(rb.pixels, width, height, 0.5, 0.5);

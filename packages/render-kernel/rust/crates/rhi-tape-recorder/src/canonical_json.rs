@@ -92,14 +92,14 @@ mod tests {
     #[test]
     fn sorts_nested_keys_deterministically() {
         let v = json!({
-            "header": { "rhiCaps": { "z": true, "a": "bgra8unorm" }, "formatVersion": 7, "blobCount": 0, "eventCount": 1 },
+            "header": { "rhiCaps": { "z": true, "a": "bgra8unorm" }, "blobCount": 0, "eventCount": 1 },
             "events": [{ "kind": "frameMark", "frameIdx": 0 }],
             "blobs": [],
             "bootstrap": []
         });
         assert_eq!(
             canonical_json(&v),
-            r#"{"blobs":[],"bootstrap":[],"events":[{"frameIdx":0,"kind":"frameMark"}],"header":{"blobCount":0,"eventCount":1,"formatVersion":7,"rhiCaps":{"a":"bgra8unorm","z":true}}}"#
+            r#"{"blobs":[],"bootstrap":[],"events":[{"frameIdx":0,"kind":"frameMark"}],"header":{"blobCount":0,"eventCount":1,"rhiCaps":{"a":"bgra8unorm","z":true}}}"#
         );
     }
 }

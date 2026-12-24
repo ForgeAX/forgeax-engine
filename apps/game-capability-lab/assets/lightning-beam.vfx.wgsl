@@ -16,6 +16,6 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
 fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   var parameters: VfxParameters;
   _ = parameters.intensity;
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   (*particle).color.a = 1.0 - life;
 }

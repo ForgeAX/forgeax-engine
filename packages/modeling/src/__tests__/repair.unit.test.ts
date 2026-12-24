@@ -42,22 +42,23 @@ describe('cleanup.planar', () => {
     const tagged = model();
     tagged.box({ size: [1, 1, 1] });
     tagged.triangulate(sel.all());
-    tagged.tag(sel.near([0.3, 0.5, 0.3], 1), 'decal');
+    tagged.attributes(sel.near([0.3, 0.5, 0.3], 1), { tag: 'decal' });
     tagged.cleanup.planar();
     expect(tagged.count(sel.facing('+y'))).toBe(2);
     const sharp = model();
     sharp.box({ size: [1, 1, 1] });
     sharp.triangulate(sel.facing('+y'));
-    sharp.markSharp(sel.facing('+y').toEdges('contained'));
+    sharp.attributes(sel.facing('+y').toEdges('contained'), { sharp: true });
     expect(sharp.cleanup.planar(sel.facing('+y')).error?.code).toBe('model-op-no-effect');
     const seams = model();
     seams.plane({ width: 2, height: 1, widthSegments: 2 });
     seams.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
     const left = sel.inBox([-1.1, -1, -1], [0.01, 1, 1]);
-    const mesh = seams.editMesh;
+    const mesh = seams.readSnapshot().clone();
     for (const f of left.evaluate(mesh)) {
       for (const h of mesh.faceHalves(f)) mesh.setCorner('uv0', h, [5, 5]);
     }
+    seams.importMesh(mesh).unwrap();
     expect(seams.cleanup.planar().error?.code).toBe('model-op-no-effect');
   });
 });
@@ -90,9 +91,10 @@ describe('resolveTJunctions', () => {
       ],
     });
     m.weld({ distance: 1e-7 });
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot();
     const before = boundaryEdges(mesh);
     const r = m.resolveTJunctions();
+    mesh = m.readSnapshot();
     expect(r.status).toBe('ok');
     expect(r.roles).toEqual({});
     expect(r.repair).toMatchObject({ op: 'resolveTJunctions', changed: 1 });
@@ -191,9 +193,10 @@ describe('weldEdgeSequence', () => {
     const m = model();
     m.plane({ width: 2, height: 1, widthSegments: 2, center: [0, 0.5, 0] });
     m.plane({ width: 2, height: 1, widthSegments: 3, center: [0, 1.5, 0] });
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot();
     expect(boundaryEdges(mesh)).toBe(14);
     const r = m.weldEdgeSequence(seamAt(1));
+    mesh = m.readSnapshot();
     expect(r.status, r.error?.message).toBe('ok');
     expect(r.roles).toEqual({});
     expect(r.repair).toMatchObject({ op: 'weldEdgeSequence', changed: 5, inserted: 3 });
@@ -263,7 +266,7 @@ describe('weldEdgeSequence', () => {
     const apart = model();
     apart.plane({ width: 2, height: 1, center: [0, 0.5, 0] });
     apart.plane({ width: 2, height: 1, center: [0, 1.5, 0] });
-    apart.translate(sel.inBox([-2, 0.99, -1], [2, 2.1, 1]), [0, 0, 0.5]);
+    apart.transform(sel.inBox([-2, 0.99, -1], [2, 2.1, 1]), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.5]);
     expect(apart.weldEdgeSequence(seamAt(1), { maxDistance: 0.1 }).error?.code).toBe(
       'model-precondition',
     );
@@ -276,7 +279,7 @@ describe('weldEdgeSequence', () => {
 describe('cleanup.slivers (B11b R-2)', () => {
   it('a needle on an interior edge joins the face across; on a boundary it just goes', () => {
     const m = model();
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     // Quad a b c d with a needle a -> e -> b under its edge a-b (e 0.02 mm below it).
     const [a, b, c, d, e] = [
       [0, 0, 0],
@@ -287,8 +290,12 @@ describe('cleanup.slivers (B11b R-2)', () => {
     ].map((p) => mesh.addVertex(...(p as [number, number, number])));
     expect(mesh.addFace([a, b, c, d] as number[]).ok).toBe(true);
     expect(mesh.addFace([b, a, e] as number[]).ok).toBe(true);
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     m.uv.project({ mode: 'planar', axis: 'z', scale: 1 });
+    mesh = m.readSnapshot();
     const r = m.cleanup.slivers(undefined, { width: 0.0001 });
+    mesh = m.readSnapshot();
     expect(r.status).toBe('ok');
     expect(r.roles).toEqual({});
     expect(r.repair).toMatchObject({ op: 'cleanup.slivers', changed: 1, found: 1, keptCount: 0 });
@@ -300,7 +307,7 @@ describe('cleanup.slivers (B11b R-2)', () => {
     expect(m.toMesh().ok).toBe(true);
     // A needle with two apex vertices keeps their order along the edge.
     const two = model();
-    const tm = two.editMesh;
+    let tm = two.readSnapshot().clone();
     const [n0, n1, n2, n3, x1, x2] = [
       [0, 0, 0],
       [1, 0, 0],
@@ -311,20 +318,24 @@ describe('cleanup.slivers (B11b R-2)', () => {
     ].map((c) => tm.addVertex(...(c as [number, number, number])));
     expect(tm.addFace([n0, n1, n2, n3] as number[]).ok).toBe(true);
     expect(tm.addFace([n1, n0, x2, x1] as number[]).ok).toBe(true);
+    two.importMesh(tm).unwrap();
+    tm = two.readSnapshot();
     expect(two.cleanup.slivers(undefined, { width: 0.0001 }).repair).toMatchObject({
       changed: 1,
     });
+    tm = two.readSnapshot();
     expect(tm.faceVertices(tm.faces()[0] as number)).toEqual([n0, x2, x1, n1, n2, n3]);
     expect(two.validate().issues.filter((i) => i.severity === 'error')).toEqual([]);
     // The same needle alone (its long edge on the boundary) is deleted.
     const lone = model();
-    const lm = lone.editMesh;
+    const lm = lone.readSnapshot().clone();
     const ids = [
       [0, 0, 0],
       [1, 0, 0],
       [0.3, -0.00002, 0],
     ].map((p) => lm.addVertex(...(p as [number, number, number])));
     lm.addFace(ids);
+    lone.importMesh(lm).unwrap();
     const q = lone.plane({ width: 1, height: 1, center: [0.5, 0.5, 0] });
     expect(q.status).toBe('ok');
     const gone = lone.cleanup.slivers(undefined, { width: 0.0001 });
@@ -334,7 +345,7 @@ describe('cleanup.slivers (B11b R-2)', () => {
 
   it('an interior needle whose apex leaves the neighbour plane stays, so no face bends (S6a note)', () => {
     const m = model();
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     // Needle b -> a -> e under the quad's edge a-b, its apex 0.05 mm out of the quad's
     // plane; a lower quad a-b-g-h shares its other two edges' ends, so the needle has
     // neighbours on every side (interior).
@@ -350,7 +361,10 @@ describe('cleanup.slivers (B11b R-2)', () => {
     mesh.addFace([a, b, c, d] as number[]);
     mesh.addFace([b, a, e] as number[]);
     mesh.addFace([a, h, g, b, e] as number[]);
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     const r = m.cleanup.slivers(undefined, { width: 0.0001 });
+    mesh = m.readSnapshot();
     expect(r.status).toBe('ok');
     expect(r.roles).toEqual({});
     expect(r.repair).toMatchObject({ op: 'cleanup.slivers', changed: 0, found: 1, keptCount: 1 });
@@ -366,7 +380,7 @@ describe('cleanup.slivers (B11b R-2)', () => {
 
   it('a needle on an open boundary goes even when its apex leaves the neighbour plane (S6a r7)', () => {
     const m = model();
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     const [a, b, c, d, e] = [
       [0, 0, 0],
       [1, 0, 0],
@@ -376,7 +390,10 @@ describe('cleanup.slivers (B11b R-2)', () => {
     ].map((p) => mesh.addVertex(...(p as [number, number, number])));
     mesh.addFace([a, b, c, d] as number[]);
     mesh.addFace([b, a, e] as number[]);
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     const r = m.cleanup.slivers(undefined, { width: 0.0001 });
+    mesh = m.readSnapshot();
     expect(r.repair).toMatchObject({ changed: 1 });
     expect(r.repair?.sites[0]?.deviation).toBeCloseTo(0.00003, 12);
     expect(mesh.faceCount).toBe(1);
@@ -386,14 +403,17 @@ describe('cleanup.slivers (B11b R-2)', () => {
 
   it('a collapsed strip reports how far its vertices moved to the survivor', () => {
     const m = model();
-    const mesh = m.editMesh;
+    let mesh = m.readSnapshot().clone();
     const xs = [0, 1, 1.00005, 2];
     const ids = xs.flatMap((x) => [mesh.addVertex(x, 0, 0), mesh.addVertex(x, 1, 0)]);
     for (let i = 0; i < 3; i++) {
       const [a, b, c, d] = [ids[2 * i], ids[2 * i + 1], ids[2 * i + 3], ids[2 * i + 2]] as number[];
       expect(mesh.addFace([a, d, c, b] as number[]).ok).toBe(true);
     }
+    m.importMesh(mesh).unwrap();
+    mesh = m.readSnapshot();
     const r = m.cleanup.slivers(undefined, { width: 0.0001 });
+    mesh = m.readSnapshot();
     expect(r.status, r.error?.message).toBe('ok');
     expect(r.repair).toMatchObject({ op: 'cleanup.slivers', changed: 1, found: 1, keptCount: 0 });
     expect(r.repair?.sites).toHaveLength(1);

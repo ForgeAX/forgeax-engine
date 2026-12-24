@@ -1,4 +1,5 @@
-import { type FaceSelector, type Model, SurfaceQuery, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, type Model, sel } from '@forgeax/engine-modeling';
+import { SurfaceQuery } from '@forgeax/engine-modeling/surface';
 
 /** C-200 G5 measurements: how closely an attachment sits on what it hangs on. */
 
@@ -60,7 +61,10 @@ type Point = readonly [number, number, number];
 
 /** The vertices of a part. */
 export function partPoints(m: Model, part: FaceSelector): Point[] {
-  return [...new Set(part.evaluate(m.editMesh).flatMap((f) => m.editMesh.faceVertices(f)))].map((v) => m.editMesh.position(v) as Point);
+  const mesh = m.readSnapshot();
+  return [...new Set(part.evaluate(mesh).flatMap((f) => mesh.faceVertices(f)))].map(
+    (v) => mesh.position(v) as Point,
+  );
 }
 
 

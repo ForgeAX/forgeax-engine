@@ -548,11 +548,14 @@ export const SPEC_CSS_VISUAL: readonly AtlasPage[] = [
       },
       {
         id: 'text-overflow-ellipsis',
-        title: '03 · Single-Line Truncation (white-space: nowrap + overflow: hidden + ellipsis)',
-        titleZh: '03 · 单行文本超长省略号截断 (text-overflow: ellipsis)',
+        expectedStatus: 'unsupported',
+        title:
+          '03 · Single-Line Truncation (white-space: nowrap + overflow: hidden + ellipsis — Upstream Gap)',
+        titleZh: '03 · 单行文本超长省略号截断 (text-overflow: ellipsis · 上游未实现基线)',
         description:
-          'Standard Web pattern for truncating long player names and item titles with "...".',
-        descriptionZh: 'Web 与游戏排行榜最常用的单行超长名字自动截断并追加 "..." 省略号组合测试。',
+          'Upstream Blitz & Parley do not implement text-overflow: ellipsis (Stylo parses it, blitz-dom/blitz-paint only apply overflow: hidden hard clip without "…"). Marked as expected unsupported baseline.',
+        descriptionZh:
+          'Blitz 官方上游与 Parley 尚未实现 text-overflow: ellipsis（Stylo 已解析但引擎层零引用，当前仅按 overflow: hidden 硬裁切、不绘制省略号），标记为已知未实现基线。',
         attrs: ['text-overflow: ellipsis', 'overflow: hidden', 'white-space: nowrap'],
         height: 116,
         css: `.el { width:180px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; background:#131b2e; border:1px solid #6366f1; border-radius:6px; padding:7px 10px; font-weight:600; }`,

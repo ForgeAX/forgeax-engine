@@ -8,19 +8,28 @@ interface NodeHash {
 
 // Match the RHI Debug codec's optional native path without a Node-only import
 // in browser/Worker bundles. Older Node carriers retain the portable digest.
-const nodeCrypto = (
-  globalThis as {
-    readonly process?: { readonly getBuiltinModule?: (id: string) => unknown };
+// Resolve lazily so importing unrelated helpers from `@forgeax/engine-types`
+// does not retain a module-evaluation side effect.
+type NodeCryptoHashFactory = { createHash(algorithm: 'sha256'): NodeHash };
+let resolvedNodeCrypto: NodeCryptoHashFactory | null | undefined;
+function getNodeCrypto(): NodeCryptoHashFactory | undefined {
+  if (resolvedNodeCrypto === undefined) {
+    resolvedNodeCrypto =
+      ((
+        globalThis as {
+          readonly process?: { readonly getBuiltinModule?: (id: string) => unknown };
+        }
+      ).process?.getBuiltinModule?.('node:crypto') as NodeCryptoHashFactory | undefined) ?? null;
   }
-).process?.getBuiltinModule?.('node:crypto') as
-  | { createHash(algorithm: 'sha256'): NodeHash }
-  | undefined;
+  return resolvedNodeCrypto ?? undefined;
+}
 
 /**
  * Deterministic synchronous SHA-256 hex for runtime contract identities. Text
  * hashes its UTF-8 encoding, so `sha256(text)` equals `sha256(utf8Bytes(text))`.
  */
 export function sha256(input: string | Uint8Array | Iterable<string | Uint8Array>): string {
+  const nodeCrypto = getNodeCrypto();
   if (typeof input === 'string' || ArrayBuffer.isView(input)) {
     if (nodeCrypto !== undefined)
       return nodeCrypto.createHash('sha256').update(input).digest('hex');
@@ -41,6 +50,7 @@ export function sha256(input: string | Uint8Array | Iterable<string | Uint8Array
 
 /** Deterministic synchronous SHA-256 for raw runtime readback bytes. */
 export function sha256Bytes(input: Uint8Array): string {
+  const nodeCrypto = getNodeCrypto();
   if (nodeCrypto !== undefined) return nodeCrypto.createHash('sha256').update(input).digest('hex');
   return bytesToHex(digest(input));
 }

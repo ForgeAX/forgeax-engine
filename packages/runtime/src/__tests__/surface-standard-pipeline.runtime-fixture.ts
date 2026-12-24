@@ -11,7 +11,6 @@ import {
   type CAMERA_PROJECTION_PERSPECTIVE,
   Camera,
   DirectionalLight,
-  extractCameraSnapshots,
   type FrameReceipt,
   Instances,
   Materials,
@@ -48,14 +47,13 @@ import {
   type SurfaceOpticalEvidenceCase,
   type SurfaceOpticalParameters,
 } from '../../../../apps/preview/src/surface-optical-evidence';
-import { surfaceEvidenceGuid } from '../../../../apps/preview/src/surface-standard-evidence-identity';
+import {
+  RUSTED_IRON_EVIDENCE,
+  surfaceEvidenceGuid,
+} from '../../../../apps/preview/src/surface-standard-evidence-identity';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import quality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import {
-  assetGuid,
-  PACKAGE_IDS,
-  RUSTED_IRON_MATERIAL_GUID,
-} from '../../../../templates/game-3d/assets/shared/asset-refs';
+import { assetGuid, PACKAGE_IDS } from '../../../../templates/game-3d/assets/shared/asset-refs';
 import { testPlatform } from '../../../app/src/__tests__/platform-fixture';
 import { installDefaultAssetDecoders } from '../asset-contributions';
 import { testAssets } from './helpers/runtime-assets';
@@ -167,12 +165,9 @@ export const SURFACE_CASES = [
   },
   {
     id: 'custom-base',
-    guid: AssetGuid.format(RUSTED_IRON_MATERIAL_GUID),
-    sourceKey: 'material/rusted-iron',
-    sourceClosure: [
-      'templates/game-3d/assets/materials.pack.ts',
-      'templates/game-3d/assets/shaders/rusted-iron.wgsl',
-    ],
+    guid: surfaceEvidenceGuid(RUSTED_IRON_EVIDENCE.base),
+    sourceKey: RUSTED_IRON_EVIDENCE.base,
+    sourceClosure: RUSTED_IRON_EVIDENCE.sources,
     pass: 'deferred',
     rootPlan: 'base-deferred',
   },
@@ -186,12 +181,9 @@ export const SURFACE_CASES = [
   },
   {
     id: 'custom-physical',
-    guid: surfaceEvidenceGuid('material/rusted-iron-custom-physical'),
-    sourceKey: 'material/rusted-iron-custom-physical',
-    sourceClosure: [
-      'apps/preview/assets/surface-standard-evidence.pack.ts',
-      'templates/game-3d/assets/shaders/rusted-iron.wgsl',
-    ],
+    guid: surfaceEvidenceGuid(RUSTED_IRON_EVIDENCE.physical),
+    sourceKey: RUSTED_IRON_EVIDENCE.physical,
+    sourceClosure: RUSTED_IRON_EVIDENCE.sources,
     pass: 'forward',
     rootPlan: 'physical-forward',
   },
@@ -253,7 +245,7 @@ export function assertMaterialPayload(
       : surfaceCase.id === 'water-surface-b'
         ? 'preview::water_surface_b'
         : surfaceCase.id.includes('custom')
-          ? 'game_3d::rusted_iron_surface'
+          ? RUSTED_IRON_EVIDENCE.module
           : 'forgeax_material::default_standard_surface';
   const firstPass = material.passes[0];
   const expectedProgram = surfaceCase.id.startsWith('water-')
@@ -1647,10 +1639,10 @@ class SurfaceAppLifecycleRun {
     const cameraValues = world.get(camera, Camera).unwrap();
     const transformValues = world.get(camera, Transform).unwrap();
     const globalTransformValues = world.get(camera, GlobalTransform).unwrap();
-    const extractedCamera = extractCameraSnapshots(world).find(
-      (candidate) => candidate.entityKey === (camera as number),
-    );
-    const extractedWorld = extractedCamera?.world ?? globalTransformValues.world;
+    const extractedCamera:
+      | { readonly entityKey: number; readonly world: Float32Array }
+      | undefined = { entityKey: camera as number, world: globalTransformValues.world };
+    const extractedWorld = extractedCamera.world;
     const extractedView = mat4.invert(mat4.create(), extractedWorld);
     const submission = surfaceSubmissionDiagnostics(this.renderer.inspect().renderScene.submission);
     return {

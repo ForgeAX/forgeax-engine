@@ -58,6 +58,8 @@ Before leaving responsibility unresolved, inspect the delivered source, the firs
 | No sound | Trusted activation, Context state, signal energy near output, pause/reload control and playback errors; distinguish graph output from device audibility and HRTF quality |
 | Input or effect appears frozen | Input activation/focus, acknowledged command, completed-frame progress and the first runtime failure; wait for the effect's authored onset before capture |
 | Slight visual penetration | Visible mesh versus collider geometry and contact tolerance before attributing tunnelling to the physics solver |
+| Stuttering or FPS mismatch | Separate Engine Worker vs Render Worker CPU profiles (checking per-frame `inspect()` polling and uncached per-entity asset `snapshot`/`read` clones), compare presented `Render FPS` against ECS `Update` Hz (split-worker `render: false` keeps `Update` ticking when GPU-bound), and verify with a minimal A/B control on the delivered build |
+| Works locally, stalls in Worker mode | Verify whether the owning component (especially one defined outside `packages/render`) is listed in `RENDER_WORLD_COMPONENTS` and replicated across the Engine/Render Worker boundary |
 
 Look beyond crashes: unreachable supported capabilities, misleading help/state, lost structured errors, unnecessary global scans/builds, repeated setup, stale identities, unclear execution targets, and recovery paths that require internal knowledge can all impose Engine responsibility. Check why the supported path was hard to discover before attributing a workaround to the model.
 
@@ -67,7 +69,7 @@ When an Engine-owned default or adapter makes ordinary consumer code predictably
 
 Read the affected package README and implemented contract, then follow the failing public entry to its owner. Compare the historical revision with current behavior; an old trace cannot prove a current defect.
 
-Use a minimal fixture through the same failing entry. Pair it with a control that changes one relevant condition, or invoke the underlying owner directly with the same inputs. This distinguishes an adapter omission from a missing capability. Preserve identity, collision, revision and artifact-integrity gates while isolating unrelated inputs.
+Use a minimal fixture through the same failing entry. Pair it with a control that changes one relevant condition, or invoke the underlying owner directly with the same inputs. This distinguishes an adapter omission from a missing capability. Also check capability-gate mismatches and accidental fallback bypasses (such as an eligibility branch or overly strict device-capability check that masks a defect in one demo while breaking ordinary scenes). Preserve identity, collision, revision and artifact-integrity gates while isolating unrelated inputs.
 
 When a valid requirement is unmet, use three primary responsibility classes: Engine (an owner contract defect or evidenced default/adapter usability defect), usage (the consumer omits or misuses a supported path), and guidance (wrong examples, misleading capability boundaries or an undiscoverable supported entry). Keep integration, external limitations and unresolved evidence as explicit qualifiers instead of forcing an Engine attribution. Split a mixed failure into separately evidenced causes. A correct rejection can still expose poor diagnostics or inefficient recovery. Do not classify ordinary autoplay policy, authored lifetime, invalid asset data or an absent native carrier as a runtime bug without reproducing the owner's obligation.
 
@@ -79,7 +81,7 @@ For a confirmed code defect, reproduce it with a regression at the owning bounda
 
 Preserve structured failures across boundaries, including the original code, relevant fields and actionable recovery. Scope inspection to its declared inputs; retain separate whole-project acceptance. Report unknown or unavailable state honestly instead of inventing healthy or unhealthy defaults.
 
-Improve the owning README or routed skill where discovery caused the failure. Put the general contract and shortest supported recovery there. Keep case history, raw traces and measurements in owner reports; do not expand every consumer's instructions with one game's details.
+Improve the owning README or routed skill where discovery caused the failure. Before editing any document, audit the delivered conversation traces to verify that consumers actually read it on their discovery path; editing unread docs adds no value. Put only the general Engine contract and shortest supported recovery there—keep case history, business specifics, raw traces and measurements out of shared skills. When rejecting a case caused by an ambiguous or misaligned prompt, state the verified Engine capability concisely and provide a short, refined prompt example expressing the observable interaction or acceptance check.
 
 ## Compare against another engine
 
@@ -108,7 +110,7 @@ Publish each conclusion to the track's live record as it lands, including negati
 
 ## Compare engines and run improvement rounds
 
-When the goal is to measure agent efficiency and correctness against a baseline or other engines, or to decide what to improve from many runs, follow engine comparison rounds: comparison objects and fairness, task design, metrics and statistics, blind judging, attribution, the improvement loop, submission, and publishing. Keep making-efficiency results separate from finished-game frame performance, and never claim significance from small samples.
+When the goal is to measure agent efficiency and correctness against a baseline or other engines, or to decide what to improve from many runs, run fair multi-run comparison rounds: align comparison objects, task prompts, metrics and statistics, blind judging, trajectory attribution, the improvement loop, submission, and publishing. Keep making-efficiency results separate from finished-game frame performance, and never claim significance from small samples.
 
 ### Run rounds as an experiment
 

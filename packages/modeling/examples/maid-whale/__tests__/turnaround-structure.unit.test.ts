@@ -1,4 +1,4 @@
-import { type Drawing, type DrawingItem, drawingCurve3, resolveDrawing } from '@forgeax/engine-modeling';
+import { type Drawing, type DrawingItem, drawingCurve3, resolveDrawing } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { alongEdges, measureTurnaroundStructure, type Segment, TURNAROUND_STRUCTURE } from '../drawing/turnaround-structure.ts';
 import { buildFaceted } from '../faceting.ts';

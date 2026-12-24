@@ -1,11 +1,13 @@
+import { terrainContribution } from '@forgeax/engine-assets-runtime/terrain';
 import { World } from '@forgeax/engine-ecs';
 import { Camera, DirectionalLight, samplerContribution } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
-import { standardSurfaceParameters } from '@forgeax/engine-types';
+import { type AssetDecoderContributionRef, standardSurfaceParameters } from '@forgeax/engine-types';
 import { assert, expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { defaultAssetDecoderContributions } from '../asset-contributions';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import {
   base64Bytes,
@@ -13,6 +15,13 @@ import {
   rgba16FloatPixel,
 } from './helpers/forward-gtao-capture';
 import { recordKernelDevice } from './helpers/kernel-device-recording';
+
+const terrainAssetDecoderContributions: readonly AssetDecoderContributionRef[] =
+  defaultAssetDecoderContributions.map((contribution) =>
+    contribution.kind.kind === 'terrain'
+      ? (terrainContribution as unknown as AssetDecoderContributionRef)
+      : contribution,
+  );
 
 it.each([
   { backend: 'webgpu', encoding: 'weights' },
@@ -29,6 +38,7 @@ it.each([
   const recording = recordKernelDevice(canvas, backend);
   const created = await createKernelCompatRenderer(canvas, {
     ...recording.options,
+    assetDecoderContributions: terrainAssetDecoderContributions,
   });
   if (!created.ok) {
     canvas.remove();

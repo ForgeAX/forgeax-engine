@@ -1,7 +1,7 @@
+import { navigationMeshContribution } from '@forgeax/engine-geometry/navmesh';
 import { equirectContribution } from '@forgeax/engine-image';
 import { type Asset, type AssetDecoderContribution, ok } from '@forgeax/engine-types';
 import { expect, test } from 'vitest';
-import { navigationMeshContribution } from '../../../navigation/src/navmesh';
 import {
   renderPipelineContribution,
   samplerContribution,

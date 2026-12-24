@@ -1,7 +1,8 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type FaceSelector, type MeshDiff, model, sel } from '@forgeax/engine-modeling';
+import { type FaceSelector, model, sel } from '@forgeax/engine-modeling';
+import type { MeshDiff } from '@forgeax/engine-modeling/recipes';
 import { createModelingTools, type ModelDiffReport } from '@forgeax/engine-modeling/tools';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
@@ -54,7 +55,7 @@ const STABLE: readonly [string, FaceSelector][] = [
 function section(p: HousingParameters) {
   const m = model();
   m.append(buildHousing(p).snapshot());
-  m.planeCut({ point: [0, 0, 0.012], normal: [0, 0, -1], keep: 'positive' });
+  m.cutPlane({ point: [0, 0, 0.012], normal: [0, 0, -1], keep: 'positive' });
   return m;
 }
 

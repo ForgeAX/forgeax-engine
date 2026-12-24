@@ -15,18 +15,19 @@ import {
   Scene,
 } from 'three/src/Three.Core.js';
 import { describe, expect, it } from 'vitest';
-import { ThreeDirectAssetCache } from '../direct/direct-asset-cache';
-import { ThreeDirectSceneSink } from '../direct/direct-scene-sink';
+import { ThinThreeAssetBridge } from '../assets/thin-asset-bridge';
+import { ThinThreeSceneSync } from '../scene/thin-scene-sync';
 
-describe('DirectSceneSink OBJ_FLAG_MASKED for alphaHash and discard-capable materials', () => {
+describe('ThinThreeSceneSync OBJ_FLAG_MASKED for alphaHash and discard-capable materials', () => {
   it('marks alphaHash and alphaTest materials with OBJ_FLAG_MASKED while keeping pure opaque and transparent separate across initial and steady-state sync', () => {
     if (!isNativeRenderKernelAvailable()) return;
     const kernel = createNativeRenderKernel().unwrap();
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
     }).unwrap();
-    const assets = new ThreeDirectAssetCache(renderer);
-    const sink = new ThreeDirectSceneSink(kernel, renderer, assets);
+    const source = renderer.createSceneSource('test-masked').unwrap();
+    const assets = new ThinThreeAssetBridge(renderer);
+    const sink = new ThinThreeSceneSync(source, assets);
     try {
       const scene = new Scene();
       const camera = new PerspectiveCamera(50, 1, 0.1, 100);
@@ -51,6 +52,7 @@ describe('DirectSceneSink OBJ_FLAG_MASKED for alphaHash and discard-capable mate
       scene.add(opaqueMesh, alphaTestMesh, alphaHashMesh, transparentMesh);
 
       const syncOnce = () => {
+        assets.beginFrame();
         const out = sink.syncScene(scene, {
           shadowMapEnabled: false,
           shadowMapAutoUpdate: false,
@@ -59,17 +61,15 @@ describe('DirectSceneSink OBJ_FLAG_MASKED for alphaHash and discard-capable mate
         expect(out.ok).toBe(true);
       };
 
-      // Frame 1 (initial sync) & Frame 2 (steady-state fast path)
       syncOnce();
       syncOnce();
 
-      const stateById = (
+      const tracked = (
         sink as unknown as {
-          stateById: ({ rows: { readonly objFlags: number }[] } | undefined)[];
+          tracked: Map<number, { rows: { readonly objFlags: number }[] }>;
         }
-      ).stateById;
-
-      const flagsOf = (m: Mesh) => stateById[m.id]?.rows[0]?.objFlags ?? -1;
+      ).tracked;
+      const flagsOf = (m: Mesh) => tracked.get(m.id)?.rows[0]?.objFlags ?? -1;
 
       expect(flagsOf(opaqueMesh) & OBJ_FLAG_MASKED).toBe(0);
       expect(flagsOf(opaqueMesh) & OBJ_FLAG_TRANSPARENT).toBe(0);

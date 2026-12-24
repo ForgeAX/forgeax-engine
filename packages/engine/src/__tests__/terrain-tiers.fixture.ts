@@ -2,11 +2,20 @@
 // execution tiers: the same plugin runs on the Host and as an Engine Worker bootstrap, so a test
 // can ask each tier for the picture.
 
+import { terrainContribution } from '@forgeax/engine-assets-runtime/terrain';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { Camera, perspective } from '@forgeax/engine-render';
+import { defaultAssetDecoderContributions } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
-import { standardSurfaceParameters } from '@forgeax/engine-types';
+import { type AssetDecoderContributionRef, standardSurfaceParameters } from '@forgeax/engine-types';
+
+export const terrainTiersAssetDecoders: readonly AssetDecoderContributionRef[] =
+  defaultAssetDecoderContributions.map((contribution) =>
+    contribution.kind.kind === 'terrain'
+      ? (terrainContribution as unknown as AssetDecoderContributionRef)
+      : contribution,
+  );
 
 export const terrainTiersPlugin: Plugin = {
   name: 'terrain-tiers-fixture',

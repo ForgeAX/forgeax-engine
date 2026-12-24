@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
 import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
+import { TONEMAP_SHADER_MODE } from '../tonemap';
 
 let preparedSource: Promise<string> | undefined;
 const compiled = () =>
@@ -548,6 +549,50 @@ it('preserves dark ramps, low-contrast FXAA and alpha through the dithered UNORM
     expect(afterAA.filter((_value, i) => i % 4 === 3)).toEqual(
       preAA.filter((_value, i) => i % 4 === 3),
     );
+  } finally {
+    await gpu.dispose();
+  }
+});
+
+it('dithers UE Filmic fractional gray codes before the fused UNORM8 store without chroma noise', async () => {
+  const gpu = await fixture();
+  try {
+    const values = params();
+    values[3] = TONEMAP_SHADER_MODE.ueFilmic;
+    values[22] = 1 / 255;
+    const policy = new Uint32Array(values.buffer);
+    policy[39] = 1;
+    const gray = (intensity: number) => {
+      const source = new Uint16Array(width * height * 4);
+      const linear = linearHalf(intensity);
+      for (let i = 0; i < source.length; i += 4) {
+        source.set([linear, linear, linear, linearHalf(0.5)], i);
+      }
+      return source;
+    };
+    const low = gray(0.005);
+    const high = gray(0.006);
+    const flat = image(() => [2, 2, 2, 128]);
+    for (const input of [low, high]) {
+      expect(await gpu.render('fs_grade', values, input)).toEqual(flat);
+    }
+    policy[38] = 1;
+    const a = await gpu.render('fs_grade', values, low);
+    const b = await gpu.render('fs_grade', values, high);
+    expect(a).not.toEqual(b);
+    expect(await gpu.render('fs_grade', values, low)).toEqual(a);
+    const black = await gpu.render('fs_grade', values, gray(0));
+    const white = await gpu.render('fs_grade', values, gray(16));
+    const redCodes = (pixels: Uint8Array) => new Set(pixels.filter((_, i) => i % 4 === 0));
+    expect(redCodes(black)).toEqual(new Set([0, 1]));
+    expect(redCodes(white)).toEqual(new Set([254, 255]));
+    for (const pixels of [a, b, black, white]) {
+      for (let i = 0; i < pixels.length; i += 4) {
+        expect(at(pixels, i)).toBe(at(pixels, i + 1));
+        expect(at(pixels, i)).toBe(at(pixels, i + 2));
+        expect(at(pixels, i + 3)).toBe(128);
+      }
+    }
   } finally {
     await gpu.dispose();
   }

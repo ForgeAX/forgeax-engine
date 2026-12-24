@@ -2,6 +2,10 @@
 
 Build-time MSDF atlas baking and the runtime Font decoder. A game binds one managed Font to `GlyphText`; the Renderer consumes the Font's current metrics and atlas without creating extra World components or derived assets.
 
+## Feature Documentation
+
+- [3D Text, MSDF Fonts & Signage Textures](features/text-rendering.md) (`rendering.text`)
+
 ## Runtime use
 
 ```ts

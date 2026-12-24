@@ -11,10 +11,12 @@ use std::f64::consts::PI;
 use crate::bake::analytic::{exact_patch_normal, patch_tags};
 #[cfg(all(feature = "bake", feature = "nurbs"))]
 use crate::dmath::cos;
+use crate::mesh::geom::Vec3;
 #[cfg(all(feature = "bake", feature = "nurbs"))]
 use crate::mesh::geom::{add, dot, length, scale, sub};
-use crate::mesh::geom::Vec3;
 use crate::mesh::triangulate::triangulate_loop;
+#[cfg(all(feature = "bake", feature = "nurbs"))]
+use crate::mesh::FACE_EDGE_ROUND;
 #[cfg(all(feature = "bake", feature = "nurbs"))]
 use crate::mesh::NONE;
 use crate::mesh::{CornerChannelKind, EditMesh};
@@ -148,6 +150,75 @@ pub(super) fn format_diagnostics_json(diagnostics: &[ExportDiagnostic]) -> Strin
 /// Returns unnormalized sums per normal-group root; the caller normalizes each vertex normal
 /// identically to `finish.ts`.
 #[cfg(all(feature = "bake", feature = "nurbs"))]
+pub(super) fn validate_surface_domain_attributes(
+    mesh: &EditMesh,
+    faces: &[i32],
+    surfaces: &[RecordedPatch],
+    domain: CornerChannelKind,
+) -> Result<(), ExportError> {
+    if domain != CornerChannelKind::Domain {
+        return Ok(());
+    }
+    let has_domain = mesh.channels[domain as usize].is_some();
+    if has_domain {
+        for &f in faces {
+            let h0 = mesh.f_half[f as usize];
+            if h0 == NONE {
+                continue;
+            }
+            let mut h = h0;
+            loop {
+                if let Some(dom) = mesh.corner(domain, h) {
+                    let pid = dom[0].round() as i32;
+                    if pid < 0 || (pid as usize) >= surfaces.len() {
+                        return Err(ExportError::new(
+                            "model-precondition",
+                            "analytic surface evaluation has a patch descriptor for every tracked surface domain patchId",
+                            format!("{{\"code\":\"missing-surface-patch\",\"patchId\":{pid},\"recordedPatches\":{},\"face\":{f}}}", surfaces.len()),
+                            Some("snapshots lack analytic surface evaluators unless recorded on the session; supply matching patch descriptors or use weighted normals".to_string()),
+                        ));
+                    }
+                }
+                h = mesh.h_next[h as usize];
+                if h == h0 {
+                    break;
+                }
+            }
+        }
+    } else if !surfaces.is_empty() {
+        let patch_tag_sets: Vec<Vec<i32>> =
+            surfaces.iter().map(|p| patch_tags(mesh, &p.name)).collect();
+        for &f in faces {
+            if (mesh.f_flags[f as usize] & FACE_EDGE_ROUND) != 0 {
+                continue;
+            }
+            let tagged = patch_tag_sets
+                .iter()
+                .any(|tags| tags.iter().any(|&t| t >= 0 && mesh.has_tag(f, t)));
+            if tagged {
+                return Err(ExportError::new(
+                    "model-precondition",
+                    "analytic surface evaluation requires the surface domain corner attribute on tracked patch faces",
+                    format!("{{\"code\":\"missing-surface-domain\",\"face\":{f}}}"),
+                    Some("the surface domain attribute is missing on tracked patch faces; analytic surface evaluation cannot continue".to_string()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(all(feature = "bake", feature = "nurbs")))]
+pub(super) fn validate_surface_domain_attributes(
+    _mesh: &EditMesh,
+    _faces: &[i32],
+    _surfaces: &[RecordedPatch],
+    _domain: CornerChannelKind,
+) -> Result<(), ExportError> {
+    Ok(())
+}
+
+#[cfg(all(feature = "bake", feature = "nurbs"))]
 pub(super) fn surface_normals(
     mesh: &EditMesh,
     faces: &[i32],
@@ -187,24 +258,39 @@ pub(super) fn surface_normals(
         loop {
             let root = groups.find(h as usize);
             if !failed.contains(&root) {
-                if candidates.is_empty() || !has_domain {
+                if !has_domain {
                     failed.insert(root);
                 } else if let Some(st) = mesh.corner(domain, h) {
-                    let s = st[0] as f64;
-                    let t = st[1] as f64;
-                    if (-1e-9..=1.0 + 1e-9).contains(&s) && (-1e-9..=1.0 + 1e-9).contains(&t) {
+                    let (explicit_pid, s, t) = if st.len() >= 3 {
+                        (Some(st[0].round() as isize), st[1] as f64, st[2] as f64)
+                    } else {
+                        (None, st[0] as f64, st[1] as f64)
+                    };
+                    if explicit_pid.is_none() && candidates.is_empty() {
+                        failed.insert(root);
+                    } else if (-1e-9..=1.0 + 1e-9).contains(&s) && (-1e-9..=1.0 + 1e-9).contains(&t)
+                    {
                         let p = mesh.position(mesh.h_vert[h as usize]);
                         let mut nearest: Option<&NurbsSurface> = None;
                         let mut offset = f64::INFINITY;
-                        for &idx in &candidates {
-                            let surf = patches[idx].0;
-                            let ((u0, u1), (v0, v1)) = surface_domain(surf);
-                            let q =
-                                surface_point(surf, u0 + (u1 - u0) * s, v0 + (v1 - v0) * t);
-                            let d = length(sub(q, p));
-                            if d < offset {
-                                offset = d;
+                        if let Some(pid) = explicit_pid {
+                            if pid >= 0 && (pid as usize) < patches.len() {
+                                let surf = patches[pid as usize].0;
+                                let ((u0, u1), (v0, v1)) = surface_domain(surf);
+                                let q = surface_point(surf, u0 + (u1 - u0) * s, v0 + (v1 - v0) * t);
+                                offset = length(sub(q, p));
                                 nearest = Some(surf);
+                            }
+                        } else {
+                            for &idx in &candidates {
+                                let surf = patches[idx].0;
+                                let ((u0, u1), (v0, v1)) = surface_domain(surf);
+                                let q = surface_point(surf, u0 + (u1 - u0) * s, v0 + (v1 - v0) * t);
+                                let d = length(sub(q, p));
+                                if d < offset {
+                                    offset = d;
+                                    nearest = Some(surf);
+                                }
                             }
                         }
                         if let Some(surf) = nearest {
@@ -227,7 +313,11 @@ pub(super) fn surface_normals(
                         } else {
                             failed.insert(root);
                         }
+                    } else {
+                        failed.insert(root);
                     }
+                } else {
+                    failed.insert(root);
                 }
             }
             h = mesh.h_next[h as usize];
@@ -244,10 +334,11 @@ pub(super) fn surface_normals(
             continue;
         }
         let extra = constraints.get(&root).map(Vec::as_slice).unwrap_or(&[]);
-        let consistent = list
-            .iter()
-            .chain(extra.iter())
-            .all(|&a| list.iter().chain(extra.iter()).all(|&b| dot(a, b) >= seam_cos));
+        let consistent = list.iter().chain(extra.iter()).all(|&a| {
+            list.iter()
+                .chain(extra.iter())
+                .all(|&b| dot(a, b) >= seam_cos)
+        });
         if consistent {
             let mut sum = [0.0, 0.0, 0.0];
             for &v in &list {
@@ -439,7 +530,11 @@ pub fn surface_contract_diagnostics(
 ) -> Vec<ExportDiagnostic> {
     let mut out = Vec::new();
     let faces = mesh.faces();
-    let default_need = [SurfaceChannel::Color, SurfaceChannel::Uv0, SurfaceChannel::Uv1];
+    let default_need = [
+        SurfaceChannel::Color,
+        SurfaceChannel::Uv0,
+        SurfaceChannel::Uv1,
+    ];
     let need = contract.need.as_deref().unwrap_or(&default_need);
     let missing: Vec<String> = need
         .iter()
@@ -459,10 +554,8 @@ pub fn surface_contract_diagnostics(
         let mut bad = Vec::new();
         for &f in &faces {
             let off = mesh.face_halves(f).into_iter().any(|h| {
-                mesh.corner(CornerChannelKind::Color, h).is_some_and(|c| {
-                    c.iter()
-                        .any(|&v| !v.is_finite() || v < 0.0 || v > 1.0)
-                })
+                mesh.corner(CornerChannelKind::Color, h)
+                    .is_some_and(|c| c.iter().any(|&v| !v.is_finite() || v < 0.0 || v > 1.0))
             });
             if off {
                 bad.push(f);
@@ -474,7 +567,11 @@ pub fn surface_contract_diagnostics(
                 &mut out,
                 "warn",
                 "color-range",
-                &format!("\"count\":{},\"faces\":{}", bad.len(), fmt_i32_array(capped)),
+                &format!(
+                    "\"count\":{},\"faces\":{}",
+                    bad.len(),
+                    fmt_i32_array(capped)
+                ),
             );
         }
     }
@@ -500,7 +597,11 @@ pub fn surface_contract_diagnostics(
                 &mut out,
                 "warn",
                 "uv1-range",
-                &format!("\"count\":{},\"faces\":{}", bad.len(), fmt_i32_array(capped)),
+                &format!(
+                    "\"count\":{},\"faces\":{}",
+                    bad.len(),
+                    fmt_i32_array(capped)
+                ),
             );
         }
         if contract.unique_uv1 {
@@ -692,6 +793,7 @@ pub(super) fn parse_corner_channel_name(name: &str) -> Option<CornerChannelKind>
         "uv6" => Some(CornerChannelKind::Uv6),
         "uv7" => Some(CornerChannelKind::Uv7),
         "color" => Some(CornerChannelKind::Color),
+        "domain" => Some(CornerChannelKind::Domain),
         _ => None,
     }
 }
@@ -883,7 +985,9 @@ fn parse_nurbs_surface_json(cur: &mut JsonCursor<'_>) -> Result<NurbsSurface, Ex
     let weights = match weights_grid {
         Some((wnu, wnv, ws)) => {
             if wnu != nu || wnv != nv {
-                return Err(bad_arg("surface.weights dimensions must match surface.points"));
+                return Err(bad_arg(
+                    "surface.weights dimensions must match surface.points",
+                ));
             }
             Some(ws)
         }
@@ -1077,8 +1181,9 @@ pub(super) fn parse_surface_contract_json(
                     let raw = parse_string_array(cur, ctx)?;
                     let mut channels = Vec::with_capacity(raw.len());
                     for s in raw {
-                        let ch = SurfaceChannel::from_name(&s)
-                            .ok_or_else(|| bad_arg("surface.need channels must be color, uv0, or uv1"))?;
+                        let ch = SurfaceChannel::from_name(&s).ok_or_else(|| {
+                            bad_arg("surface.need channels must be color, uv0, or uv1")
+                        })?;
                         channels.push(ch);
                     }
                     contract.need = Some(channels);
@@ -1136,9 +1241,9 @@ mod tests {
     };
     use crate::ops::wave2::mirror;
     use crate::query::export_mesh::{
-        encode_export_packet, export_mesh, export_mesh_from_json, export_mesh_with_surface_from_json,
-        ExportMeshOptions, NormalShading, NormalSplit, EDGE_KIND_BOUNDARY, EDGE_KIND_CREASE,
-        EDGE_KIND_HARD, EDGE_KIND_SEAM, EDGE_KIND_SMOOTH,
+        encode_export_packet, export_mesh, export_mesh_from_json,
+        export_mesh_with_surface_from_json, ExportMeshOptions, NormalShading, NormalSplit,
+        EDGE_KIND_BOUNDARY, EDGE_KIND_CREASE, EDGE_KIND_HARD, EDGE_KIND_SEAM, EDGE_KIND_SMOOTH,
     };
     use crate::uv::{project_uv, ProjectionMode};
 
@@ -1184,7 +1289,10 @@ mod tests {
         out
     }
 
-    fn build_surface_mesh(patches: &[(&str, NurbsSurface)], chord: f64) -> (EditMesh, Vec<RecordedPatch>) {
+    fn build_surface_mesh(
+        patches: &[(&str, NurbsSurface)],
+        chord: f64,
+    ) -> (EditMesh, Vec<RecordedPatch>) {
         let mut mesh = EditMesh::new();
         let inputs: Vec<SurfacePatch> = patches
             .iter()
@@ -1318,8 +1426,13 @@ mod tests {
             surface_to_json(&cyl)
         );
         let from_json = export_mesh_from_json(&mesh, &opts_json, None).unwrap();
-        assert_eq!(encode_export_packet(&exact), encode_export_packet(&from_json));
-        assert!(from_json.report_json.contains(&format!("\"exactNormals\":[{hit},{total}]")));
+        assert_eq!(
+            encode_export_packet(&exact),
+            encode_export_packet(&from_json)
+        );
+        assert!(from_json
+            .report_json
+            .contains(&format!("\"exactNormals\":[{hit},{total}]")));
     }
 
     #[test]
@@ -1327,7 +1440,12 @@ mod tests {
         let exact_at = |deg: f64| -> [usize; 2] {
             let t = deg.to_radians();
             let e = [0.1 * t.cos(), 0.0, 0.1 * t.sin()];
-            let a = plane_patch([-0.1, 0.0, 0.0], [-0.1, 0.1, 0.0], [0.0, 0.0, 0.0], [0.0, 0.1, 0.0]);
+            let a = plane_patch(
+                [-0.1, 0.0, 0.0],
+                [-0.1, 0.1, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.1, 0.0],
+            );
             let b = plane_patch([0.0, 0.0, 0.0], [0.0, 0.1, 0.0], e, [e[0], 0.1, e[2]]);
             let (mesh, patches) = build_surface_mesh(&[("a", a), ("b", b)], 0.001);
             let out = export_mesh(
@@ -1345,8 +1463,8 @@ mod tests {
             .unwrap();
             out.exact_normals.unwrap()
         };
-        assert_eq!(exact_at(0.0), [8, 8]);
-        assert_eq!(exact_at(90.0), [4, 8]);
+        assert_eq!(exact_at(0.0), [6, 6]);
+        assert_eq!(exact_at(90.0), [4, 6]);
     }
 
     #[test]
@@ -1458,11 +1576,11 @@ mod tests {
         };
         let (mut mesh, patches) = build_surface_mesh(&[("dome", dome)], 0.002);
 
-        // Move patch domain from uv1 to uv2 to verify custom `domain` and `normalDomain` reporting.
+        // Copy `(u, v)` from `Domain` to `Uv2` to verify custom `domain` and `normalDomain` reporting.
         for f in mesh.faces() {
             for h in mesh.face_halves(f) {
-                let st = mesh.corner(CornerChannelKind::Uv1, h).unwrap().to_vec();
-                mesh.set_corner(CornerChannelKind::Uv2, h, &st);
+                let dom = mesh.corner(CornerChannelKind::Domain, h).unwrap().to_vec();
+                mesh.set_corner(CornerChannelKind::Uv2, h, &[dom[1], dom[2]]);
             }
         }
         let out = export_mesh(
@@ -1530,7 +1648,11 @@ mod tests {
                 } else {
                     [0.0, 0.035, 0.065, 0.1][i]
                 };
-                pts.push([x, (j as f64) * 0.05, 0.02 * (x * 30.0).sin() + 0.01 * (j * j) as f64]);
+                pts.push([
+                    x,
+                    (j as f64) * 0.05,
+                    0.02 * (x * 30.0).sin() + 0.01 * (j * j) as f64,
+                ]);
             }
         }
         let cusp = NurbsSurface {
@@ -1581,12 +1703,20 @@ mod tests {
             tag_faces(&mut m, &hull_faces, "hull").unwrap();
             let glass_tag = m.find_tag_index("glass");
             for &f in &faces {
-                let cell = if m.has_tag(f, glass_tag) { 1.0f32 } else { 0.0f32 };
+                let cell = if m.has_tag(f, glass_tag) {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
                 for h in m.face_halves(f) {
                     let p = m.position(m.h_vert[h as usize]);
                     let lx = (p[0] + 0.5).clamp(0.0, 1.0) as f32;
                     let ly = (p[1] + p[2] + 0.5).clamp(0.0, 1.0) as f32;
-                    m.set_corner(CornerChannelKind::Uv0, h, &[cell + 0.1 + 0.8 * lx, 0.1 + 0.8 * ly]);
+                    m.set_corner(
+                        CornerChannelKind::Uv0,
+                        h,
+                        &[cell + 0.1 + 0.8 * lx, 0.1 + 0.8 * ly],
+                    );
                     m.set_corner(CornerChannelKind::Uv1, h, &[lx, ly]);
                     m.set_corner(CornerChannelKind::Color, h, &[0.5, 0.25, 0.0, 1.0]);
                 }
@@ -1657,7 +1787,9 @@ mod tests {
         let h0 = strad.face_halves(hull_f)[0];
         strad.set_corner(CornerChannelKind::Uv0, h0, &[1.4, 0.5]);
         let strad_diags = surface_contract_diagnostics(&strad, &contract);
-        assert!(strad_diags.iter().any(|d| d.message == "surface zone-straddle"));
+        assert!(strad_diags
+            .iter()
+            .any(|d| d.message == "surface zone-straddle"));
 
         let exempt_contract = SurfaceContract {
             zones: Some(zones),
@@ -1667,13 +1799,32 @@ mod tests {
         let exempt_diags = surface_contract_diagnostics(&strad, &exempt_contract);
         assert_eq!(exempt_diags.len(), 1);
         assert_eq!(exempt_diags[0].severity, "info");
-        assert!(exempt_diags[0].detail_json.contains("\"reason\":\"exempt\""));
+        assert!(exempt_diags[0]
+            .detail_json
+            .contains("\"reason\":\"exempt\""));
 
         // channel-missing when color and uv1 are absent.
         let mut uv0_only = EditMesh::new();
-        append_plane(&mut uv0_only, 1.0, 1.0, 1, 1, [0.0; 3], Attribution::default()).unwrap();
+        append_plane(
+            &mut uv0_only,
+            1.0,
+            1.0,
+            1,
+            1,
+            [0.0; 3],
+            Attribution::default(),
+        )
+        .unwrap();
         let f0 = uv0_only.faces();
-        project_uv(&mut uv0_only, &f0, ProjectionMode::Planar, 2, 1.0, CornerChannelKind::Uv0).unwrap();
+        project_uv(
+            &mut uv0_only,
+            &f0,
+            ProjectionMode::Planar,
+            2,
+            1.0,
+            CornerChannelKind::Uv0,
+        )
+        .unwrap();
         let miss_diags = surface_contract_diagnostics(&uv0_only, &SurfaceContract::default());
         assert_eq!(miss_diags[0].message, "surface channel-missing");
         assert!(miss_diags[0]
@@ -1686,20 +1837,55 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(!narrowed.iter().any(|d| d.message == "surface channel-missing"));
+        assert!(!narrowed
+            .iter()
+            .any(|d| d.message == "surface channel-missing"));
     }
 
     #[test]
     fn live_transfer_mesh_handle_and_edge_kinds_from_json_work_deterministically() {
         let mut dome = EditMesh::new();
-        append_sphere(&mut dome, 2.0, 32, 16, [0.0, -1.9, 0.0], Attribution::default()).unwrap();
+        append_sphere(
+            &mut dome,
+            2.0,
+            32,
+            16,
+            [0.0, -1.9, 0.0],
+            Attribution::default(),
+        )
+        .unwrap();
         let df = dome.faces();
-        project_uv(&mut dome, &df, ProjectionMode::Box, 1, 1.0, CornerChannelKind::Uv0).unwrap();
+        project_uv(
+            &mut dome,
+            &df,
+            ProjectionMode::Box,
+            1,
+            1.0,
+            CornerChannelKind::Uv0,
+        )
+        .unwrap();
 
         let mut grid = EditMesh::new();
-        append_plane(&mut grid, 1.0, 1.0, 4, 4, [0.0, 0.05, 0.0], Attribution::default()).unwrap();
+        append_plane(
+            &mut grid,
+            1.0,
+            1.0,
+            4,
+            4,
+            [0.0, 0.05, 0.0],
+            Attribution::default(),
+        )
+        .unwrap();
         let gf = grid.faces();
-        project_uv(&mut grid, &gf, ProjectionMode::Box, 1, 1.0, CornerChannelKind::Uv0).unwrap();
+        project_uv(
+            &mut grid,
+            &gf,
+            ProjectionMode::Box,
+            1,
+            1.0,
+            CornerChannelKind::Uv0,
+        )
+        .unwrap();
 
         let out_a = export_mesh_with_surface_from_json(
             &grid,
@@ -1721,9 +1907,24 @@ mod tests {
 
         // edge_kinds_from_json on a planar-UV box vs seam-bounded split.
         let mut cube = EditMesh::new();
-        append_box(&mut cube, [1.0, 1.0, 1.0], [1, 1, 1], [0.0; 3], Attribution::default()).unwrap();
+        append_box(
+            &mut cube,
+            [1.0, 1.0, 1.0],
+            [1, 1, 1],
+            [0.0; 3],
+            Attribution::default(),
+        )
+        .unwrap();
         let cf = cube.faces();
-        project_uv(&mut cube, &cf, ProjectionMode::Planar, 2, 1.0, CornerChannelKind::Uv0).unwrap();
+        project_uv(
+            &mut cube,
+            &cf,
+            ProjectionMode::Planar,
+            2,
+            1.0,
+            CornerChannelKind::Uv0,
+        )
+        .unwrap();
         let e0 = cube.edges()[0];
         mark_edge_flags(&mut cube, &[e0], EDGE_SHARP, true);
         let hard = edge_kinds_from_json(&cube, r#"{"mode":"autoSmooth","angle":45}"#).unwrap();
@@ -1731,11 +1932,22 @@ mod tests {
             edge_kinds_from_json(&cube, r#"{"mode":"autoSmooth","angle":45,"split":"seams"}"#)
                 .unwrap();
         let hard_count = hard.iter().filter(|&&k| (k & EDGE_KIND_HARD) != 0).count();
-        let bounded_hard = bounded.iter().filter(|&&k| (k & EDGE_KIND_HARD) != 0).count();
-        let bounded_smooth = bounded.iter().filter(|&&k| (k & EDGE_KIND_SMOOTH) != 0).count();
+        let bounded_hard = bounded
+            .iter()
+            .filter(|&&k| (k & EDGE_KIND_HARD) != 0)
+            .count();
+        let bounded_smooth = bounded
+            .iter()
+            .filter(|&&k| (k & EDGE_KIND_SMOOTH) != 0)
+            .count();
         assert_eq!(hard_count, 12);
         assert_eq!(bounded_hard, 0);
         assert_eq!(bounded_smooth, 12);
-        let _ = (EDGE_KIND_BOUNDARY, EDGE_KIND_SEAM, EDGE_KIND_CREASE, NormalSplit::Seams);
+        let _ = (
+            EDGE_KIND_BOUNDARY,
+            EDGE_KIND_SEAM,
+            EDGE_KIND_CREASE,
+            NormalSplit::Seams,
+        );
     }
 }

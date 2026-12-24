@@ -37,6 +37,8 @@ describe('consumer skill and capability filtering', () => {
       'forgeax-engine-debug',
       'forgeax-engine-evolve',
       'forgeax-engine-performance',
+      'forgeax-engine-shader-optimization',
+      'forgeax-engine-vsthree',
       'forgeax-scriptable-pack-review',
     ])
       expect(CONSUMER_EXCLUDED_SKILLS.has(id), id).toBe(true);

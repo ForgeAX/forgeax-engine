@@ -145,11 +145,14 @@ it('cooks imported material payloads before publishing the complete source packa
             guid: childGuid,
             kind: 'material',
             payload: {
-              kind: 'material',
-              parent: 0,
-              values: { baseColorTexture: { texture: 1, sampler: 2 }, roughness: 0.25 },
+              ...material,
+              values: {
+                ...material.values,
+                baseColorTexture: { texture: 0, sampler: 1 },
+                roughness: 0.25,
+              },
             },
-            refs: [{ guid }, { guid: textureGuid }, { guid: samplerGuid }],
+            refs: [{ guid: textureGuid }, { guid: samplerGuid }],
             artifacts: {},
           },
           {
@@ -227,9 +230,9 @@ it('cooks imported material payloads before publishing the complete source packa
     texture: textureGuid,
     sampler: samplerGuid,
   });
-  expect(childRecord.refs.parent).toContain(guid);
-  expect(child?.payload).toMatchObject({ parent: 0 });
-  expect(child?.refs[0]?.guid).toBe(guid);
+  expect(childRecord.refs.parent).toEqual([]);
+  expect(child?.payload).not.toHaveProperty('parent');
+  expect(child?.refs[0]?.guid).toBe(textureGuid);
   // Production's source-package route must carry the same registered cooker.
   const production = await produceSourcePackage({ meta, registry, fs, cookers });
   expect(production.ok).toBe(true);

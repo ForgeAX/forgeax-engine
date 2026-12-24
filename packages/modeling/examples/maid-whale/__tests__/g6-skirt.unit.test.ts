@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { facetRegions } from '../facet-metrics.ts';
 import { buildFaceted } from '../faceting.ts';
 import { SKIRT_GORES } from '../garments.ts';
+import { PLAN_TILING_LIMITS } from '../plan-units.ts';
 import PLAN from '../facet-plan.json' with { type: 'json' };
 
 /**
@@ -25,7 +26,7 @@ describe('C-200 G6 skirt', () => {
   };
 
   it('meets the mesh-quality tiling gate on every skirt, hem and pleat triangle', () => {
-    const q = m.meshQuality(skirt);
+    const q = m.meshQuality(skirt, PLAN_TILING_LIMITS);
     if (!q.ok) throw q.error;
     expect(q.value.failed).toEqual([]);
   });

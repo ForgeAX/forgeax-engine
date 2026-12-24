@@ -1,10 +1,10 @@
-import type { V7Tape } from '@forgeax/engine-rhi-debug';
+import type { Tape } from '@forgeax/engine-rhi-debug';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openViewerReplay } from '../viewer-context';
 
-function baseTape(rayQuery: boolean): V7Tape {
+function baseTape(rayQuery: boolean): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: rayQuery ? 1 : 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: rayQuery ? 1 : 0, blobCount: 0 },
     bootstrap: [],
     events: rayQuery
       ? [
@@ -12,7 +12,7 @@ function baseTape(rayQuery: boolean): V7Tape {
             kind: 'createBlas',
             handleId: 'blas:1',
             desc: { flags: 0, geometries: [] },
-          } as unknown as V7Tape['events'][number],
+          } as unknown as Tape['events'][number],
         ]
       : [],
     blobs: [],

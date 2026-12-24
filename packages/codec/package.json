@@ -26,10 +26,9 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "!dist/**/*.map",
     "pkg",
     "scripts",
-    "src",
-    "!src/**/__tests__/**",
     "README.md",
     "LICENSE"
   ],

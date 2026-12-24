@@ -1,10 +1,10 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x4d4a8effa05d276a
+// ABI_HASH: 0xdf21935e1a283569
 
 export const FORGEAX_NATIVE_ABI_VERSION = 2 as const;
-export const FORGEAX_NATIVE_ABI_HASH = 0x4d4a8effa05d276an as const;
-export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x4d4a8effa05d276a' as const;
+export const FORGEAX_NATIVE_ABI_HASH = 0xdf21935e1a283569n as const;
+export const FORGEAX_NATIVE_ABI_HASH_HEX = '0xdf21935e1a283569' as const;
 
 export const HANDLE_TAG = {
   Kernel: 1,

@@ -9,9 +9,9 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
+import { extractWorldViewToKernel } from '@forgeax/engine-render/kernel';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { extractSource } from '../../../../render/src/render-system-extract-tail';
 import { pick } from '../pick-core';
 
 const VIEWPORT = 600;
@@ -65,7 +65,7 @@ describe('visibility picking boundary', () => {
     const before = pick(world, camera, VIEWPORT / 2, VIEWPORT / 2, VIEWPORT, VIEWPORT);
 
     world.set(entity, Visibility, { state: VisibilityStateValue.hidden }).unwrap();
-    extractSource(world);
+    extractWorldViewToKernel(world, { width: VIEWPORT, height: VIEWPORT });
     propagateTransforms(world);
     const after = pick(world, camera, VIEWPORT / 2, VIEWPORT / 2, VIEWPORT, VIEWPORT);
 

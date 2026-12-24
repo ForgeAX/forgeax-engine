@@ -1,9 +1,9 @@
+import { DirectRowIndirectDrawPool } from '@forgeax/engine-shader/kernel-srp';
 import { expect, it } from 'vitest';
 import type { KernelAssetApi } from '../contract.js';
 import { ok } from '../errors.js';
 import type { KernelGraphRasterEncoder } from '../graph/types.js';
 import type { BufferId, MaterialId, MeshId, ShaderProgramId } from '../handles.js';
-import { DirectRowIndirectDrawPool } from '../pipeline/direct-row-indirect.js';
 import { OBJ_FLAG_VISIBLE } from '../scene-delta.js';
 
 it('keeps all visible scene rows when first shader registration grows WASM memory', () => {

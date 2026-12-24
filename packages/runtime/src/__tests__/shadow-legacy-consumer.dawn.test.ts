@@ -4,15 +4,14 @@ import { Time, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
   Camera,
-  createRenderPublisher,
   DirectionalLight,
   Materials,
   MeshFilter,
   MeshRenderer,
   type Renderer,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
-import { encodeRenderPublication } from '@forgeax/engine-render/internal';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
+import { encodeRenderPublication } from '@forgeax/engine-runtime/internal/publication';
 import { Transform } from '@forgeax/engine-scene';
 import { type ShaderProgramCompiler, ShaderRegistry } from '@forgeax/engine-shader';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';

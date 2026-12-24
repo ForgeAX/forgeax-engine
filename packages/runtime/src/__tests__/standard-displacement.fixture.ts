@@ -19,10 +19,10 @@ import {
   encodeTape,
   openReplay,
   type ReplaySession,
+  type RhiCallEvent,
   requestReplayBackend,
+  type Tape,
   tapeDigest,
-  type V7RhiCallEvent,
-  type V7Tape,
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
@@ -137,9 +137,9 @@ function sceneColorWork(model: ReturnType<typeof buildFrameModel>, renderPath: s
   return required(kernelWorks.at(-1));
 }
 
-function textureViews(tape: V7Tape) {
+function textureViews(tape: Tape) {
   // decodeTape validates bootstrap creation records with the same event schema.
-  const creates = tape.bootstrap.map(({ create }) => create as unknown as V7RhiCallEvent);
+  const creates = tape.bootstrap.map(({ create }) => create as unknown as RhiCallEvent);
   return [...creates, ...tape.events].filter((event) => event.kind === 'createTextureView');
 }
 
@@ -148,7 +148,7 @@ const originLayer = (origin: GPUOrigin3D | undefined) =>
 
 /** Resolve the physical fresh/retained shadow attachment used by replay. */
 function retainedShadowView(
-  tape: V7Tape,
+  tape: Tape,
   model: ReturnType<typeof buildFrameModel>,
   writerView: ReturnType<typeof textureViews>[number],
   expectedCached: boolean,

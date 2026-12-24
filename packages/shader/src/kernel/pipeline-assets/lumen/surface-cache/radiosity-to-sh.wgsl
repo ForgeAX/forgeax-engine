@@ -1,0 +1,114 @@
+// Pass SC-RAD-3: LumenRadiosityConvertToSHCS (UE 5.8.1 2-Band SH Projection + Prev-Indirect Stash).
+// - Threads 0..63 snapshot the 8x8 tile's previous `t_sc_indirect` irradiance into `s_rad_prev_irr`
+//   so Pass SC-RAD-4 can perform WebGPU-compliant temporal EMA (`MaxFramesAccumulated = 4`) without
+//   reading and writing `sc_indirect` in the same pass (zero extra atlas VRAM!).
+// - Threads 0..3 project each probe's 4x4 filtered uniform-hemisphere rays (`dw = 2*PI/16`) onto
+//   2-Band SH (`L0 + L1`, exact white-furnace irradiance conservation `E(N) = PI * L_sky`).
+
+__FX_TPL_0__
+
+const SH2_Y0: f32 = 0.28209479;
+const SH2_Y1: f32 = 0.48860251;
+
+@group(0) @binding(0) var<uniform> u_sc_dir: ScDirectUniforms;
+@group(0) @binding(1) var<storage, read> s_card_tiles: array<ScCardTile>;
+@group(0) @binding(2) var<storage, read> s_rad_probe_pos: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> s_rad_probe_nrm: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> s_rad_trace_filt: array<vec4<f32>>;
+@group(0) @binding(5) var t_sc_indirect: texture_2d<f32>;
+@group(0) @binding(6) var<storage, read_write> s_rad_probe_sh: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> s_rad_prev_irr: array<vec2<u32>>;
+
+fn rad_onb(n: vec3<f32>) -> mat3x3<f32> {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3<f32>(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+  let bt = vec3<f32>(b, s + n.y * n.y * a, -n.y);
+  return mat3x3<f32>(t, bt, n);
+}
+
+fn rad_hemisphere_dir(wn: vec3<f32>, rx: u32, ry: u32, frame_idx: u32) -> vec3<f32> {
+  let f = f32(frame_idx & 63u);
+  let jx = fract(0.5 + f * 0.7548776662);
+  let jy = fract(0.5 + f * 0.5698402909);
+  let u = clamp((f32(rx) + jx) * 0.25, 0.02, 0.999);
+  let v = fract((f32(ry) + jy) * 0.25);
+  let sin_t = sqrt(max(1.0 - u * u, 0.0));
+  let phi = 2.0 * SC_PI * v;
+  let local_d = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), u);
+  let basis = rad_onb(wn);
+  return normalize(basis * local_d);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_index) lidx: u32,
+) {
+  let tid = wid.x;
+  if (tid >= arrayLength(&s_card_tiles)) {
+    return;
+  }
+  let tile = s_card_tiles[tid];
+  let ptx = tile.phys_tile_xy & 0xffffu;
+  let pty = tile.phys_tile_xy >> 16u;
+  let lx = lidx & 7u;
+  let ly = lidx >> 3u;
+  let phys_coord = vec2<i32>(i32((ptx << 3u) + lx), i32((pty << 3u) + ly));
+  let dims = textureDimensions(t_sc_indirect, 0);
+
+  // 1. Stash previous IndirectLightingAtlas texel (un-exposed linear irradiance) for EMA blend.
+  let prev_slot = tid * 64u + lidx;
+  if (prev_slot < arrayLength(&s_rad_prev_irr)) {
+    var prev_e = vec3<f32>(0.0);
+    if (phys_coord.x < i32(dims.x) && phys_coord.y < i32(dims.y)) {
+      prev_e = max(textureLoad(t_sc_indirect, phys_coord, 0).rgb, vec3<f32>(0.0)) * u_sc_dir.tuning.x;
+    }
+    s_rad_prev_irr[prev_slot] = vec2<u32>(
+      pack2x16float(prev_e.rg),
+      pack2x16float(vec2<f32>(prev_e.b, 0.0)),
+    );
+  }
+
+  // 2. Threads 0..3 project each of the 4 probes in this 8x8 tile onto 2-Band SH (L0 + L1).
+  if (lidx >= 4u) {
+    return;
+  }
+  let probe_idx = lidx;
+  let probe_slot = tid * 4u + probe_idx;
+  let sh_base = probe_slot * 3u;
+  if (sh_base + 2u >= arrayLength(&s_rad_probe_sh) || probe_slot >= arrayLength(&s_rad_probe_pos)) {
+    return;
+  }
+  if (s_rad_probe_pos[probe_slot].w < 0.5) {
+    s_rad_probe_sh[sh_base + 0u] = vec4<f32>(0.0);
+    s_rad_probe_sh[sh_base + 1u] = vec4<f32>(0.0);
+    s_rad_probe_sh[sh_base + 2u] = vec4<f32>(0.0);
+    return;
+  }
+
+  let wn = s_rad_probe_nrm[probe_slot].xyz;
+  let frame_idx = max(u_sc_dir.params0.x, 1u);
+  let dw = (2.0 * SC_PI) / 16.0;
+
+  var sh_r = vec4<f32>(0.0);
+  var sh_g = vec4<f32>(0.0);
+  var sh_b = vec4<f32>(0.0);
+  let trace_base = tid * 64u + probe_idx * 16u;
+
+  for (var r = 0u; r < 16u; r = r + 1u) {
+    let rx = r & 3u;
+    let ry = r >> 2u;
+    let dir = rad_hemisphere_dir(wn, rx, ry, frame_idx);
+    let basis = vec4<f32>(SH2_Y0, SH2_Y1 * dir.x, SH2_Y1 * dir.y, SH2_Y1 * dir.z) * dw;
+    let rad = max(s_rad_trace_filt[trace_base + r].rgb, vec3<f32>(0.0));
+    sh_r += basis * rad.r;
+    sh_g += basis * rad.g;
+    sh_b += basis * rad.b;
+  }
+
+  s_rad_probe_sh[sh_base + 0u] = sh_r;
+  s_rad_probe_sh[sh_base + 1u] = sh_g;
+  s_rad_probe_sh[sh_base + 2u] = sh_b;
+}

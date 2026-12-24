@@ -1,67 +1,49 @@
+// Derived water sensor collision & query prism builder aligned with UE 5.8 WaterBooleanUtils.
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import type {
   BodyMotion,
   DerivedPhysicsCandidateInput,
   DerivedShapeInput,
 } from '@forgeax/engine-physics';
-import { AssetError, canonicalJson, err, ok, type Result, sha256 } from '@forgeax/engine-types';
+import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
 import cdt2d from 'cdt2d';
-import type {
-  Vec3,
-  WaterBakedQueryGrid,
-  WaterBodyAsset,
-  WaterExclusionVolumeSnapshot,
+import {
+  requireWaterValue,
+  type Vec2,
+  type Vec3,
+  type WaterBodyAsset,
+  type WaterExclusionVolumeSnapshot,
 } from './contracts.js';
 import {
-  vecAdd as add,
-  vecCross as cross,
-  vecDot as dot,
-  inverseTransformPoint,
   pointBoundsXZ,
-  vecScale as scale,
-  vecSub as subtract,
   transformPoint,
+  vecAdd,
+  vecCross,
+  vecDot,
+  vecNormalize,
+  vecScale,
+  vecSub,
 } from './mesh-transforms.js';
-import { requireWaterValue } from './required-value.js';
 import { validateWaterRuntimeBody } from './validate.js';
-import { finite, finiteVec, positive, safeInt } from './validation-schema.js';
+import { finiteVec } from './validation-schema.js';
 
-type Face = Vec3[];
-type Convex = Face[];
-type Plane = Readonly<{ normal: Vec3; distance: number }>;
-type RiverBakeCollisionSource = Readonly<{
-  bodyGeneration: number;
-  sourceBodyGuid: string;
-  grid: WaterBakedQueryGrid;
-}>;
-type WaterPhysicsCandidateInput = Readonly<{
-  entity: number;
-  sourceKey: string;
-  revision: number;
-  body: WaterBodyAsset;
-  bodyWorldMatrixM: readonly number[];
-  exclusionVolumes: readonly WaterExclusionVolumeSnapshot[];
-  riverBake?: RiverBakeCollisionSource;
-  /** An authored body retains its rigid pose; Water supplies local geometry. */
-  borrowedBodyPose?: Pick<BodyMotion, 'position' | 'rotation'>;
-}>;
+type ConvexFaceList = Vec3[][];
+interface ClippingPlane {
+  readonly normal: Vec3;
+  readonly distance: number;
+}
 
-const failure = (expected: string, detail: unknown): Result<never, AssetError> =>
-  err(
-    new AssetError({
-      code: 'asset-parse-failed',
-      expected,
-      hint: 'repair or simplify the water collision source and try again',
-      detail: { field: 'water-physics-candidate', got: detail },
-    }),
-  );
-const length = (a: Vec3): number => Math.hypot(...a);
-const normalize = (a: Vec3): Vec3 => scale(a, 1 / (length(a) || 1));
-const key = (point: Vec3): string => point.map((value) => Math.round(value * 1e7) / 1e7).join(',');
-const uniquePoints = (faces: readonly Face[]): Vec3[] => [
-  ...new Map(faces.flat().map((point) => [key(point), point])).values(),
-];
-const BOX_FACES = [
+export interface WaterPhysicsCandidateInput {
+  readonly entity: number;
+  readonly sourceKey: string;
+  readonly revision: number;
+  readonly body: WaterBodyAsset;
+  readonly bodyWorldMatrixM: readonly number[];
+  readonly exclusionVolumes: readonly WaterExclusionVolumeSnapshot[];
+  readonly borrowedBodyPose?: Pick<BodyMotion, 'position' | 'rotation'>;
+}
+
+const BOX_QUAD_FACES = [
   [0, 1, 3, 2],
   [4, 6, 7, 5],
   [0, 4, 5, 1],
@@ -69,677 +51,491 @@ const BOX_FACES = [
   [0, 2, 6, 4],
   [1, 5, 7, 3],
 ] as const;
-const sortCoplanar = (points: Vec3[], center: Vec3, u: Vec3, v: Vec3): Vec3[] =>
-  points.sort(
-    (a, b) =>
-      Math.atan2(dot(subtract(a, center), v), dot(subtract(a, center), u)) -
-      Math.atan2(dot(subtract(b, center), v), dot(subtract(b, center), u)),
+const BOX_CORNER_MASKS = [0, 1, 2, 3, 4, 5, 6, 7] as const;
+const ZERO_VEC3: Vec3 = [0, 0, 0];
+
+const scratchPos = vec3.create();
+const scratchQuat = quat.create();
+const scratchScale = vec3.create();
+const scratchShear = vec3.create();
+const scratchComposedMat = mat4.create();
+const scratchInvertedMat = mat4.create();
+
+function candidateFailure(expected: string, got: unknown): Result<never, AssetError> {
+  return err(
+    new AssetError({
+      code: 'asset-parse-failed',
+      expected,
+      hint: 'repair or simplify the water collision source and try again',
+      detail: { field: 'water-physics-candidate', got },
+    }),
   );
-const positiveVolume = (points: readonly Vec3[]): boolean => {
-  if (points.length < 4) return false;
-  const origin = requireWaterValue(points[0]);
-  for (let a = 1; a < points.length - 2; a++)
-    for (let b = a + 1; b < points.length - 1; b++)
-      for (let c = b + 1; c < points.length; c++)
-        if (
-          Math.abs(
-            dot(
-              subtract(requireWaterValue(points[a]), origin),
-              cross(
-                subtract(requireWaterValue(points[b]), origin),
-                subtract(requireWaterValue(points[c]), origin),
-              ),
-            ),
-          ) > 1e-10
-        )
-          return true;
+}
+
+const vecLength = (v: Vec3): number => Math.hypot(v[0], v[1], v[2]);
+const pointsNear = (a: Vec3, b: Vec3): boolean => vecLength(vecSub(a, b)) < 1e-6;
+
+function buildBoxCorners(minCorner: Vec3, maxCorner: Vec3): Vec3[] {
+  return BOX_CORNER_MASKS.map(
+    (mask): Vec3 => [
+      mask & 4 ? maxCorner[0] : minCorner[0],
+      mask & 2 ? maxCorner[1] : minCorner[1],
+      mask & 1 ? maxCorner[2] : minCorner[2],
+    ],
+  );
+}
+
+function collectUniqueFaceVertices(faces: ConvexFaceList): Vec3[] {
+  const unique: Vec3[] = [];
+  for (const face of faces) {
+    for (const vertex of face) {
+      if (!unique.some((existing) => pointsNear(existing, vertex))) unique.push(vertex);
+    }
+  }
+  return unique;
+}
+
+function hasPositiveConvexVolume(points: readonly Vec3[]): boolean {
+  const origin = points[0];
+  if (!origin || points.length < 4) return false;
+  for (let i = 1; i < points.length - 2; i++) {
+    const edgeA = vecSub(requireWaterValue(points[i]), origin);
+    for (let j = i + 1; j < points.length - 1; j++) {
+      const edgeB = vecSub(requireWaterValue(points[j]), origin);
+      for (let k = j + 1; k < points.length; k++) {
+        const edgeC = vecSub(requireWaterValue(points[k]), origin);
+        if (Math.abs(vecDot(edgeA, vecCross(edgeB, edgeC))) > 1e-10) return true;
+      }
+    }
+  }
   return false;
-};
+}
 
-function boxCorners(min: Vec3, max: Vec3): Vec3[] {
+function computePointBounds(points: readonly Vec3[]): [Vec3, Vec3] {
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (const [x, y, z] of points) {
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    minZ = Math.min(minZ, z);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+    maxZ = Math.max(maxZ, z);
+  }
   return [
-    [min[0], min[1], min[2]],
-    [min[0], min[1], max[2]],
-    [min[0], max[1], min[2]],
-    [min[0], max[1], max[2]],
-    [max[0], min[1], min[2]],
-    [max[0], min[1], max[2]],
-    [max[0], max[1], min[2]],
-    [max[0], max[1], max[2]],
+    [minX, minY, minZ],
+    [maxX, maxY, maxZ],
   ];
 }
 
-function boxPoly(min: Vec3, max: Vec3): Convex {
-  const p = boxCorners(min, max);
-  return BOX_FACES.map((face) => face.map((idx) => requireWaterValue(p[idx])));
-}
-
-function trianglePrism(
-  a: readonly [number, number],
-  b: readonly [number, number],
-  c: readonly [number, number],
-  minY: number,
-  maxY: number,
-): Convex {
-  const bottom: readonly [Vec3, Vec3, Vec3] = [
-    [a[0], minY, a[1]],
-    [b[0], minY, b[1]],
-    [c[0], minY, c[1]],
-  ];
-  const top: readonly [Vec3, Vec3, Vec3] = [
-    [a[0], maxY, a[1]],
-    [b[0], maxY, b[1]],
-    [c[0], maxY, c[1]],
-  ];
-  return [
-    [...bottom],
-    [...top],
-    [bottom[0], bottom[1], top[1], top[0]],
-    [bottom[1], bottom[2], top[2], top[1]],
-    [bottom[2], bottom[0], top[0], top[2]],
-  ];
-}
-
-function bodyConvexes(
-  body: WaterBodyAsset,
-  bodyWorldMatrixM: readonly number[],
-  riverBake?: RiverBakeCollisionSource,
-): Result<Convex[], AssetError> {
-  const checked = validateWaterRuntimeBody(body);
-  if (!checked.ok)
-    return failure(
-      'digest-verified cooked WaterBody before collision candidate generation',
-      checked.error,
+function buildUnscaledBodyFrame(worldMatrix: readonly number[]) {
+  const readAxis = (offset: number): Vec3 =>
+    vecNormalize(
+      [
+        requireWaterValue(worldMatrix[offset]),
+        requireWaterValue(worldMatrix[offset + 1]),
+        requireWaterValue(worldMatrix[offset + 2]),
+      ],
+      1e-9,
     );
-  if (!body.collision.enabled) return ok([]);
-  if (body.type === 'river') {
-    const descriptor = body.geometrySnapshot?.collisionDescriptor;
-    if (!descriptor?.riverSegmentConvexes)
-      return failure('digest-verified cooked River convex inputs', body.type);
-    if (riverBake) return riverConvexesWithBake(body, bodyWorldMatrixM, riverBake);
-    return ok(
-      descriptor.riverSegmentConvexes.flatMap((segment) =>
-        segment.map((points) => convexHullFaces(points)),
+  const axisX = readAxis(0);
+  const axisY = readAxis(4);
+  const axisZ = readAxis(8);
+  const origin: Vec3 = [
+    requireWaterValue(worldMatrix[12]),
+    requireWaterValue(worldMatrix[13]),
+    requireWaterValue(worldMatrix[14]),
+  ];
+  const invertible = vecLength(axisX) > 0.5 && vecLength(axisY) > 0.5 && vecLength(axisZ) > 0.5;
+  return {
+    toWorld: (localPoint: Vec3): Vec3 =>
+      vecAdd(
+        origin,
+        vecAdd(
+          vecScale(axisX, localPoint[0]),
+          vecAdd(vecScale(axisY, localPoint[1]), vecScale(axisZ, localPoint[2])),
+        ),
       ),
+    toLocal: (worldPoint: Vec3): Vec3 | undefined => {
+      if (!invertible) return undefined;
+      const offset = vecSub(worldPoint, origin);
+      return [vecDot(offset, axisX), vecDot(offset, axisY), vecDot(offset, axisZ)];
+    },
+  };
+}
+
+function triangulateRingsToPrisms(
+  rings: readonly (readonly Vec2[])[],
+  minYM: number,
+  maxYM: number,
+): Vec3[][] {
+  const vertices2d: [number, number][] = [];
+  const constraintEdges: [number, number][] = [];
+  for (const ring of rings) {
+    const baseOffset = vertices2d.length;
+    for (let index = 0; index < ring.length; index++) {
+      const point = ring[index];
+      if (!point) continue;
+      vertices2d.push([point[0], point[1]]);
+      constraintEdges.push([baseOffset + index, baseOffset + ((index + 1) % ring.length)]);
+    }
+  }
+  const triangles = cdt2d(vertices2d, constraintEdges, {
+    delaunay: true,
+    interior: true,
+    exterior: false,
+  });
+  return triangles.map((triangle) =>
+    triangle.flatMap((vertexIndex): Vec3[] => {
+      const [vx, vz] = requireWaterValue(vertices2d[vertexIndex]);
+      return [
+        [vx, minYM, vz],
+        [vx, maxYM, vz],
+      ];
+    }),
+  );
+}
+
+function buildLocalBoxConvex(
+  minWorld: Vec3,
+  maxWorld: Vec3,
+  worldMatrix: readonly number[],
+  bodyLabel: string,
+): Result<Vec3[][], AssetError> {
+  const localCorners = buildBoxCorners(minWorld, maxWorld).map(
+    buildUnscaledBodyFrame(worldMatrix).toLocal,
+  );
+  return localCorners.every((point): point is Vec3 => point !== undefined)
+    ? ok([localCorners])
+    : candidateFailure(`invertible ${bodyLabel} matrix`, worldMatrix);
+}
+
+function resolveBodyConvexes(
+  body: WaterBodyAsset,
+  worldMatrix: readonly number[],
+): Result<Vec3[][], AssetError> {
+  if (!body.collision.enabled) return ok([]);
+  const descriptor = body.geometrySnapshot?.collisionDescriptor;
+  if (body.type === 'river') {
+    const segments = descriptor?.riverSegmentConvexes;
+    return segments
+      ? ok(segments.flatMap((seg) => seg.map((hull) => hull.map((point): Vec3 => [...point]))))
+      : candidateFailure('River convexes', body.type);
+  }
+  if (!descriptor) return candidateFailure('3D water collision descriptor', body.type);
+
+  const [minX, minZ, maxX, maxZ] = pointBoundsXZ(descriptor.footprint.outer, 1);
+  const { minimumYM: minY, maximumYM: maxY } = descriptor;
+  if (!(maxX > minX && maxZ > minZ && maxY > minY)) {
+    return candidateFailure('positive water collision bounds', descriptor);
+  }
+  if (body.type === 'custom') {
+    const polygonPoints = body.collision.points;
+    const prisms = polygonPoints ? triangulateRingsToPrisms([polygonPoints], minY, maxY) : [];
+    return prisms.length > 0
+      ? ok(prisms)
+      : candidateFailure('Custom collision polygon prisms', polygonPoints);
+  }
+  if (body.type === 'ocean') {
+    const worldCenter = buildUnscaledBodyFrame(worldMatrix).toWorld([
+      (minX + maxX) / 2,
+      (minY + maxY) / 2,
+      (minZ + maxZ) / 2,
+    ]);
+    const halfExtents: Vec3 = [(maxX - minX) / 2, (maxY - minY) / 2, (maxZ - minZ) / 2];
+    return buildLocalBoxConvex(
+      vecSub(worldCenter, halfExtents),
+      vecAdd(worldCenter, halfExtents),
+      worldMatrix,
+      'Ocean',
     );
   }
-  const descriptor = body.geometrySnapshot?.collisionDescriptor;
-  if (!descriptor) return failure('enabled water collision has a finite 3D descriptor', body.type);
-  if (body.type === 'custom' && body.collision.type === 'custom-mesh')
-    return descriptor.version === 1 && descriptor.customMesh
-      ? ok([])
-      : failure('Cooked Custom trimesh payload', body.collision.meshGuid);
-  const [minX, minZ, maxX, maxZ] = pointBoundsXZ(descriptor.footprint.outer, 1);
-  const minY = descriptor.minimumYM,
-    maxY = descriptor.maximumYM;
-  if (!(maxX > minX && maxZ > minZ && maxY > minY))
-    return failure('water collision bounds have positive volume', {
-      minX,
-      maxX,
+  if (descriptor.footprint.holes.length > 0) {
+    const prisms = triangulateRingsToPrisms(
+      [descriptor.footprint.outer, ...descriptor.footprint.holes],
       minY,
       maxY,
-      minZ,
-      maxZ,
-    });
-  if (body.type === 'custom' && body.collision.type === 'polygon') {
-    const points = requireWaterValue(body.collision.points);
-    const triangles = cdt2d(
-      points.map((point) => [point[0], point[1]]),
-      points.map((_, index) => [index, (index + 1) % points.length]),
-      { delaunay: true, interior: true, exterior: false },
     );
-    return triangles.length
-      ? ok(
-          triangles.map((triangle) =>
-            trianglePrism(
-              requireWaterValue(points[requireWaterValue(triangle[0])]),
-              requireWaterValue(points[requireWaterValue(triangle[1])]),
-              requireWaterValue(points[requireWaterValue(triangle[2])]),
-              minY,
-              maxY,
-            ),
-          ),
-        )
-      : failure('Custom collision polygon triangulates into convex prisms', points);
+    return prisms.length > 0
+      ? ok(prisms)
+      : candidateFailure('Lake collision footprint prisms', descriptor.footprint);
   }
-  if (body.type === 'ocean')
-    return oceanCollisionConvex(bodyWorldMatrixM, [minX, minY, minZ], [maxX, maxY, maxZ]);
-  if (body.type === 'lake') {
-    const frame = unscaledBodyFrame(bodyWorldMatrixM);
-    const bounds = pointBounds(
-      boxCorners([minX, minY, minZ], [maxX, maxY, maxZ]).map((point) =>
-        transformPoint(bodyWorldMatrixM, point),
-      ),
-    );
-    const localPoints = boxCorners(bounds.min, bounds.max).map(frame.toLocal);
-    if (!localPoints.every((point): point is Vec3 => point !== undefined))
-      return failure(
-        'invertible Body transform for world-AABB Lake collision box',
-        bodyWorldMatrixM,
-      );
-    return ok([convexHullFaces(localPoints)]);
-  }
-  return ok([boxPoly([minX, minY, minZ], [maxX, maxY, maxZ])]);
-}
-
-function oceanCollisionConvex(
-  bodyWorldMatrixM: readonly number[],
-  [minX, minY, minZ]: Vec3,
-  [maxX, maxY, maxZ]: Vec3,
-): Result<Convex[], AssetError> {
-  const localCenter: Vec3 = [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2];
-  const frame = unscaledBodyFrame(bodyWorldMatrixM);
-  const center = frame.toWorld(localCenter);
-  const half: Vec3 = [(maxX - minX) / 2, (maxY - minY) / 2, (maxZ - minZ) / 2];
-  const points = boxCorners(subtract(center, half), add(center, half)).map(frame.toLocal);
-  if (!points.every((point): point is Vec3 => point !== undefined))
-    return failure(
-      'invertible Body transform for world-space Ocean collision box',
-      bodyWorldMatrixM,
-    );
-  return ok([convexHullFaces(points)]);
-}
-
-function convexHullFaces(points: readonly Vec3[]): Convex {
-  const unique = [...new Map(points.map((point) => [key(point), point])).values()];
-  const faces = new Map<string, Face>();
-  for (let i = 0; i < unique.length; i++)
-    for (let j = i + 1; j < unique.length; j++)
-      for (let k = j + 1; k < unique.length; k++) {
-        const normal = cross(
-          subtract(requireWaterValue(unique[j]), requireWaterValue(unique[i])),
-          subtract(requireWaterValue(unique[k]), requireWaterValue(unique[i])),
-        );
-        if (length(normal) < 1e-9) continue;
-        const offsets = unique.map((point) =>
-          dot(subtract(point, requireWaterValue(unique[i])), normal),
-        );
-        if (!(offsets.every((value) => value <= 1e-8) || offsets.every((value) => value >= -1e-8)))
-          continue;
-        const coplanar = unique.filter(
-          (_, index) => Math.abs(requireWaterValue(offsets[index])) <= 1e-8,
-        );
-        const center = scale(coplanar.reduce(add, [0, 0, 0]), 1 / coplanar.length);
-        const u = normalize(subtract(requireWaterValue(coplanar[0]), center));
-        sortCoplanar(coplanar, center, u, cross(normalize(normal), u));
-        faces.set(coplanar.map(key).sort().join('|'), coplanar);
-      }
-  return [...faces.values()];
-}
-
-function unscaledBodyFrame(matrix: readonly number[]) {
-  const axis = (offset: number): Vec3 =>
-    normalize([
-      requireWaterValue(matrix[offset]),
-      requireWaterValue(matrix[offset + 1]),
-      requireWaterValue(matrix[offset + 2]),
-    ]);
-  const x = axis(0),
-    y = axis(4),
-    z = axis(8);
-  const origin: Vec3 = [
-    requireWaterValue(matrix[12]),
-    requireWaterValue(matrix[13]),
-    requireWaterValue(matrix[14]),
-  ];
-  const invertible = !(length(x) < 1e-9 || length(y) < 1e-9 || length(z) < 1e-9);
-  return {
-    toWorld(point: Vec3): Vec3 {
-      return [
-        x[0] * point[0] + y[0] * point[1] + z[0] * point[2] + origin[0],
-        x[1] * point[0] + y[1] * point[1] + z[1] * point[2] + origin[1],
-        x[2] * point[0] + y[2] * point[1] + z[2] * point[2] + origin[2],
-      ];
-    },
-    toLocal(point: Vec3): Vec3 | undefined {
-      if (!invertible) return undefined;
-      const relative = subtract(point, origin);
-      return [dot(relative, x), dot(relative, y), dot(relative, z)];
-    },
-  };
-}
-
-function bakedSurfaceInBounds(
-  grid: WaterBakedQueryGrid,
-  minX: number,
-  maxX: number,
-  minZ: number,
-  maxZ: number,
-): number | undefined {
-  const firstX = Math.max(0, Math.ceil((minX - grid.originXZ[0]) / grid.spacingXZ[0]));
-  const lastX = Math.min(grid.width - 1, Math.floor((maxX - grid.originXZ[0]) / grid.spacingXZ[0]));
-  const firstZ = Math.max(0, Math.ceil((minZ - grid.originXZ[1]) / grid.spacingXZ[1]));
-  const lastZ = Math.min(
-    grid.height - 1,
-    Math.floor((maxZ - grid.originXZ[1]) / grid.spacingXZ[1]),
+  const [worldMin, worldMax] = computePointBounds(
+    buildBoxCorners([minX, minY, minZ], [maxX, maxY, maxZ]).map((c) =>
+      transformPoint(worldMatrix, c),
+    ),
   );
-  let maximum: number | undefined;
-  for (let z = firstZ; z <= lastZ; z++)
-    for (let x = firstX; x <= lastX; x++) {
-      const sample = (z * grid.width + x) * 4;
-      if (requireWaterValue(grid.samples[sample + 1]) <= 1e-7) continue;
-      const surface = grid.originY + requireWaterValue(grid.samples[sample]);
-      if (maximum === undefined || surface > maximum) maximum = surface;
-    }
-  return maximum;
+  return buildLocalBoxConvex(worldMin, worldMax, worldMatrix, 'Lake');
 }
 
-function riverConvexesWithBake(
-  body: WaterBodyAsset,
-  bodyWorldMatrixM: readonly number[],
-  source: RiverBakeCollisionSource,
-): Result<Convex[], AssetError> {
-  const descriptor = body.geometrySnapshot?.collisionDescriptor;
-  const convexes = descriptor?.riverSegmentConvexes;
-  const topCaps = descriptor?.riverSegmentConvexTopCapVertexIndices;
-  const lineage = source.grid.lineage;
-  if (
-    descriptor?.version !== 2 ||
-    !convexes ||
-    !topCaps ||
-    !lineage ||
-    lineage.version !== 'water-river-bake/2' ||
-    lineage.textureRevision === undefined ||
-    lineage.sourceBodyGuid.toLowerCase() !== source.sourceBodyGuid.toLowerCase() ||
-    lineage.sourceBodyGeneration !== source.bodyGeneration ||
-    !Number.isSafeInteger(source.bodyGeneration) ||
-    source.bodyGeneration < 0 ||
-    bodyWorldMatrixM.length !== 16 ||
-    !bodyWorldMatrixM.every(Number.isFinite)
-  )
-    return failure(
-      'current-generation River Bake lineage and version-2 cooked River top-cap roles',
-      { descriptorVersion: descriptor?.version, bodyGeneration: source.bodyGeneration },
-    );
-  const grid = source.grid;
-  const checkedGrid = validateRiverBakeCollisionGrid(grid);
-  if (!checkedGrid.ok) return checkedGrid;
-  const pieces: Convex[] = [];
-  const appendBakeAdjustedConvexes = () => {
-    for (const [segmentIndex, segment] of convexes.entries())
-      for (const [hullIndex, localPoints] of segment.entries()) {
-        const cap = topCaps[segmentIndex]?.[hullIndex];
-        if (
-          !cap ||
-          cap.length !== 4 ||
-          cap.some((index, roleIndex) => index !== [4, 5, 6, 7][roleIndex]) ||
-          localPoints.length !== 8
-        )
-          return failure('cooker-authored River convex with explicit vertices 4–7 as its top cap', {
-            segmentIndex,
-            hullIndex,
-            cap,
-          });
-        const worldPoints = localPoints.map((point) => transformPoint(bodyWorldMatrixM, point));
-        if (worldPoints.some((point) => !point.every(Number.isFinite)))
-          return failure('finite world-space cooked River convex points', {
-            segmentIndex,
-            hullIndex,
-          });
-        const [minX, minZ, maxX, maxZ] = pointBoundsXZ(worldPoints, 2);
-        const maximumSurface = bakedSurfaceInBounds(grid, minX, maxX, minZ, maxZ);
-        if (maximumSurface === undefined) {
-          pieces.push(convexHullFaces(localPoints));
-          continue;
-        }
-        for (const index of cap) {
-          const point = requireWaterValue(worldPoints[index]);
-          if (maximumSurface > point[1]) worldPoints[index] = [point[0], maximumSurface, point[2]];
-        }
-        const modifiedLocal = worldPoints.map((point) =>
-          inverseTransformPoint(bodyWorldMatrixM, point),
+function clipConvexByPlane(
+  polyhedron: ConvexFaceList,
+  plane: ClippingPlane,
+  keepInsideHalfSpace: boolean,
+): ConvexFaceList {
+  const clippedFaces: ConvexFaceList = [];
+  const capVertices: Vec3[] = [];
+  const shouldKeep = (d: number): boolean => (keepInsideHalfSpace ? d <= 1e-8 : d >= -1e-8);
+
+  for (const face of polyhedron) {
+    const clippedFace: Vec3[] = [];
+    for (let index = 0; index < face.length; index++) {
+      const start = requireWaterValue(face[index]);
+      const end = requireWaterValue(face[(index + 1) % face.length]);
+      const startDistance = vecDot(plane.normal, start) - plane.distance;
+      const endDistance = vecDot(plane.normal, end) - plane.distance;
+      if (shouldKeep(startDistance)) clippedFace.push(start);
+      if (shouldKeep(startDistance) !== shouldKeep(endDistance)) {
+        const hit = vecAdd(
+          start,
+          vecScale(vecSub(end, start), startDistance / (startDistance - endDistance)),
         );
-        if (!modifiedLocal.every((point): point is Vec3 => point !== undefined))
-          return failure(
-            'invertible current River Body transform for Bake-adjusted convex points',
-            bodyWorldMatrixM,
-          );
-        pieces.push(convexHullFaces(modifiedLocal));
-      }
-    return undefined;
-  };
-  const convexFailure = appendBakeAdjustedConvexes();
-  if (convexFailure !== undefined) return convexFailure;
-  return ok(pieces);
-}
-
-function validateRiverBakeCollisionGrid(grid: WaterBakedQueryGrid): Result<void, AssetError> {
-  if (
-    !safeInt(3)(grid.width) ||
-    !safeInt(3)(grid.height) ||
-    !finite(grid.originY) ||
-    !finiteVec(grid.originXZ, 2) ||
-    !grid.spacingXZ.every(positive) ||
-    grid.samples.length !== grid.width * grid.height * 4 ||
-    !grid.samples.every(finite) ||
-    grid.samples.some((value, index) => index % 4 === 1 && value < 0)
-  )
-    return failure('finite RGBA River Bake grid on its accepted world lattice', grid);
-  return ok(undefined);
-}
-
-function cutterPlanes(corners: readonly Vec3[]): Plane[] {
-  const center = scale(corners.reduce(add, [0, 0, 0]), 1 / corners.length);
-  return BOX_FACES.map(([i0, i1, i2]) => {
-    const p0 = requireWaterValue(corners[i0]),
-      p1 = requireWaterValue(corners[i1]),
-      p2 = requireWaterValue(corners[i2]);
-    let normal = normalize(cross(subtract(p1, p0), subtract(p2, p0)));
-    if (dot(normal, subtract(p0, center)) < 0) normal = scale(normal, -1);
-    return { normal, distance: dot(normal, p0) };
-  });
-}
-
-function clip(poly: Convex, plane: Plane, keepInside: boolean): Convex {
-  const signed = (point: Vec3) => dot(plane.normal, point) - plane.distance;
-  const isKept = (distance: number) => (keepInside ? distance <= 1e-8 : distance >= -1e-8);
-  const clippedFaces: Face[] = [],
-    cap = new Map<string, Vec3>();
-  for (const face of poly) {
-    const output: Vec3[] = [];
-    for (let i = 0; i < face.length; i++) {
-      const a = requireWaterValue(face[i]),
-        b = requireWaterValue(face[(i + 1) % face.length]),
-        da = signed(a),
-        db = signed(b),
-        insideA = isKept(da),
-        insideB = isKept(db);
-      if (insideA) output.push(a);
-      if (insideA !== insideB) {
-        const t = da / (da - db);
-        const point = add(a, scale(subtract(b, a), t));
-        output.push(point);
-        cap.set(key(point), point);
+        clippedFace.push(hit);
+        if (!capVertices.some((existing) => pointsNear(existing, hit))) capVertices.push(hit);
       }
     }
-    const compact = output.filter(
-      (point, index) => index === 0 || key(point) !== key(requireWaterValue(output[index - 1])),
+    const deduplicated = clippedFace.filter(
+      (point, i) => i === 0 || !pointsNear(point, requireWaterValue(clippedFace[i - 1])),
     );
     if (
-      compact.length > 2 &&
-      key(requireWaterValue(compact[0])) === key(requireWaterValue(compact.at(-1)))
-    )
-      compact.pop();
-    if (compact.length >= 3) clippedFaces.push(compact);
+      deduplicated.length > 2 &&
+      pointsNear(requireWaterValue(deduplicated[0]), requireWaterValue(deduplicated.at(-1)))
+    ) {
+      deduplicated.pop();
+    }
+    if (deduplicated.length >= 3) clippedFaces.push(deduplicated);
   }
-  if (cap.size >= 3) {
-    const points = [...cap.values()],
-      center = scale(points.reduce(add, [0, 0, 0]), 1 / points.length);
-    const reference =
-      Math.abs(plane.normal[0]) < 0.8 ? ([1, 0, 0] satisfies Vec3) : ([0, 1, 0] satisfies Vec3);
-    const u = normalize(cross(plane.normal, reference));
-    clippedFaces.push(sortCoplanar(points, center, u, cross(plane.normal, u)));
+
+  if (capVertices.length >= 3) {
+    const centroid = vecScale(capVertices.reduce(vecAdd, ZERO_VEC3), 1 / capVertices.length);
+    const referenceAxis: Vec3 = Math.abs(plane.normal[0]) < 0.8 ? [1, 0, 0] : [0, 1, 0];
+    const tangentU = vecNormalize(vecCross(plane.normal, referenceAxis));
+    const tangentV = vecCross(plane.normal, tangentU);
+    clippedFaces.push(
+      capVertices.sort((left, right) => {
+        const leftOffset = vecSub(left, centroid);
+        const rightOffset = vecSub(right, centroid);
+        return (
+          Math.atan2(vecDot(leftOffset, tangentV), vecDot(leftOffset, tangentU)) -
+          Math.atan2(vecDot(rightOffset, tangentV), vecDot(rightOffset, tangentU))
+        );
+      }),
+    );
   }
   return clippedFaces;
 }
 
-function subtractBox(poly: Convex, planes: readonly Plane[]): Convex[] {
-  let inside = poly;
-  const outside: Convex[] = [];
-  for (const plane of planes) {
-    const outsidePart = clip(inside, plane, false);
-    if (positiveVolume(uniquePoints(outsidePart))) outside.push(outsidePart);
-    inside = clip(inside, plane, true);
-    if (!positiveVolume(uniquePoints(inside))) break;
+function subtractBoxFromPolyhedron(
+  polyhedron: ConvexFaceList,
+  exclusionPlanes: readonly ClippingPlane[],
+): ConvexFaceList[] {
+  let remaining = polyhedron;
+  const fragments: ConvexFaceList[] = [];
+  for (const plane of exclusionPlanes) {
+    const outsidePiece = clipConvexByPlane(remaining, plane, false);
+    if (hasPositiveConvexVolume(collectUniqueFaceVertices(outsidePiece))) {
+      fragments.push(outsidePiece);
+    }
+    remaining = clipConvexByPlane(remaining, plane, true);
+    if (!hasPositiveConvexVolume(collectUniqueFaceVertices(remaining))) break;
   }
-  return outside;
+  return fragments;
 }
 
-function pointBounds(points: readonly Vec3[]): { min: Vec3; max: Vec3 } {
-  const min: [number, number, number] = [Infinity, Infinity, Infinity];
-  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-  for (const [x, y, z] of points) {
-    min[0] = Math.min(min[0], x);
-    min[1] = Math.min(min[1], y);
-    min[2] = Math.min(min[2], z);
-    max[0] = Math.max(max[0], x);
-    max[1] = Math.max(max[1], y);
-    max[2] = Math.max(max[2], z);
+function subtractOceanExclusions(
+  input: WaterPhysicsCandidateInput,
+  initialConvexes: Vec3[][],
+): Result<Vec3[][], AssetError> {
+  const oceanCorners = initialConvexes[0];
+  if (input.body.type !== 'ocean' || input.exclusionVolumes.length === 0 || !oceanCorners) {
+    return ok(initialConvexes);
   }
-  return { min, max };
-}
+  let polyhedra: ConvexFaceList[] = [
+    BOX_QUAD_FACES.map((indices) => indices.map((idx) => requireWaterValue(oceanCorners[idx]))),
+  ];
+  const bodyFrame = buildUnscaledBodyFrame(input.bodyWorldMatrixM);
+  const [oceanMin, oceanMax] = computePointBounds(oceanCorners.map(bodyFrame.toWorld));
 
-function overlaps(a: { min: Vec3; max: Vec3 }, b: { min: Vec3; max: Vec3 }): boolean {
-  return ([0, 1, 2] as const).every(
-    (axis) => a.min[axis] <= b.max[axis] && a.max[axis] >= b.min[axis],
-  );
-}
-
-function subtractWaterCollisionExclusions(
-  input: {
-    readonly body: WaterBodyAsset;
-    readonly bodyWorldMatrixM: readonly number[];
-    readonly exclusionVolumes: readonly WaterExclusionVolumeSnapshot[];
-  },
-  pieces: Convex[],
-): Result<Convex[], AssetError> {
-  if (input.body.type !== 'ocean' || input.exclusionVolumes.length === 0) return ok(pieces);
-  const frame = unscaledBodyFrame(input.bodyWorldMatrixM);
-  const bodyBounds = pointBounds(pieces.flatMap(uniquePoints).map(frame.toWorld));
   for (const exclusion of input.exclusionVolumes) {
-    const worldCorners = boxCorners(
-      subtract(exclusion.centerM, exclusion.halfExtentsM),
-      add(exclusion.centerM, exclusion.halfExtentsM),
-    ).map((point) => transformPoint(exclusion.worldMatrixM, point));
-    if (!overlaps(bodyBounds, pointBounds(worldCorners))) continue;
-    const corners = worldCorners.map(frame.toLocal);
-    if (!corners.every((point): point is Vec3 => point !== undefined))
-      return failure(
-        'invertible Body transform for exclusion collision cooking',
-        input.bodyWorldMatrixM,
-      );
-    const planes = cutterPlanes(corners);
-    pieces = pieces.flatMap((piece) => subtractBox(piece, planes));
-    if (pieces.length > 512)
-      return failure('Ocean/Body exclusion convex decomposition within 512 pieces', pieces.length);
+    const worldExclusionCorners = buildBoxCorners(
+      vecSub(exclusion.centerM, exclusion.halfExtentsM),
+      vecAdd(exclusion.centerM, exclusion.halfExtentsM),
+    ).map((corner) => transformPoint(exclusion.worldMatrixM, corner));
+    const [exMin, exMax] = computePointBounds(worldExclusionCorners);
+    if (
+      oceanMin[0] > exMax[0] ||
+      oceanMax[0] < exMin[0] ||
+      oceanMin[1] > exMax[1] ||
+      oceanMax[1] < exMin[1] ||
+      oceanMin[2] > exMax[2] ||
+      oceanMax[2] < exMin[2]
+    ) {
+      continue;
+    }
+    const localCorners = worldExclusionCorners.map(bodyFrame.toLocal);
+    if (!localCorners.every((point): point is Vec3 => point !== undefined)) {
+      return candidateFailure('invertible exclusion Body transform', input.bodyWorldMatrixM);
+    }
+    const center = vecScale(localCorners.reduce(vecAdd, ZERO_VEC3), 1 / localCorners.length);
+    const exclusionPlanes = BOX_QUAD_FACES.map(([i0, i1, i2]): ClippingPlane => {
+      const p0 = requireWaterValue(localCorners[i0]);
+      const p1 = requireWaterValue(localCorners[i1]);
+      const p2 = requireWaterValue(localCorners[i2]);
+      const rawNormal = vecNormalize(vecCross(vecSub(p1, p0), vecSub(p2, p0)));
+      const outwardNormal =
+        vecDot(rawNormal, vecSub(p0, center)) < 0 ? vecScale(rawNormal, -1) : rawNormal;
+      return { normal: outwardNormal, distance: vecDot(outwardNormal, p0) };
+    });
+    polyhedra = polyhedra.flatMap((polyhedron) =>
+      subtractBoxFromPolyhedron(polyhedron, exclusionPlanes),
+    );
+    if (polyhedra.length > 512) {
+      return candidateFailure('Ocean exclusion decomposition <= 512 pieces', polyhedra.length);
+    }
   }
-  return ok(pieces);
+  return ok(polyhedra.map(collectUniqueFaceVertices));
 }
 
-function waterBorrowedWorldToBody(
+function decomposeRiverMatrix(
+  matrix: readonly number[],
+): Result<{ sceneMatrix: readonly number[] }, AssetError> {
+  const rawMatrix = new Float32Array(matrix);
+  const invertible = mat4.decomposeAffine(
+    scratchPos,
+    scratchQuat,
+    scratchScale,
+    scratchShear,
+    rawMatrix,
+  );
+  return invertible
+    ? ok({ sceneMatrix: Object.freeze(Array.from(rawMatrix)) })
+    : candidateFailure('finite, invertible affine River Scene matrix', matrix);
+}
+
+function resolveBorrowedPoseInverseMatrix(
   input: WaterPhysicsCandidateInput,
 ): Result<readonly number[] | undefined, AssetError> {
-  if (input.borrowedBodyPose === undefined) return ok(undefined);
-  if (input.body.type !== 'river')
-    return failure('borrowed rigid pose projection is defined for River geometry', input.body.type);
-  const { position, rotation } = input.borrowedBodyPose;
+  const pose = input.borrowedBodyPose;
+  if (!pose) return ok(undefined);
+  if (input.body.type !== 'river') {
+    return candidateFailure('borrowed pose requires River', input.body.type);
+  }
   if (
-    position.length !== 3 ||
-    rotation.length !== 4 ||
-    !position.every(Number.isFinite) ||
-    !rotation.every(Number.isFinite) ||
-    Math.abs(Math.hypot(...rotation) - 1) > 1e-5
-  )
-    return failure('finite rigid pose with unit rotation', input.borrowedBodyPose);
-  const affine = decomposeWaterSourceTransform(input.bodyWorldMatrixM);
+    !finiteVec(pose.position, 3) ||
+    !finiteVec(pose.rotation, 4) ||
+    Math.abs(Math.hypot(...pose.rotation) - 1) > 1e-5
+  ) {
+    return candidateFailure('unit rigid pose', pose);
+  }
+  const affine = decomposeRiverMatrix(input.bodyWorldMatrixM);
   if (!affine.ok) return affine;
-  const rigidMatrix = mat4.compose(mat4.create(), position, rotation, [1, 1, 1]);
-  return ok(Array.from(mat4.invert(mat4.create(), rigidMatrix)));
+  mat4.compose(scratchComposedMat, pose.position, pose.rotation, [1, 1, 1]);
+  return ok(Array.from(mat4.invert(scratchInvertedMat, scratchComposedMat)));
 }
 
-function waterCandidateSourceTransform(
+function resolveDerivedShapes(
   input: WaterPhysicsCandidateInput,
-): Result<DerivedPhysicsCandidateInput['sourceTransform'], AssetError> {
-  return input.body.type === 'river' &&
-    input.body.collision.enabled &&
-    input.borrowedBodyPose === undefined
-    ? decomposeWaterSourceTransform(input.bodyWorldMatrixM)
-    : ok(undefined);
-}
-
-/** Build a single Physics-owned candidate, with exclusions applied as exact convex half-space differences. */
-export function buildWaterPhysicsCandidateInput(
-  input: WaterPhysicsCandidateInput,
-): Result<DerivedPhysicsCandidateInput & { readonly inputDigest: string }, AssetError> {
-  const projection = waterBorrowedWorldToBody(input);
-  if (!projection.ok) return projection;
-  const borrowedWorldToBody = projection.value;
-  const initial = bodyConvexes(input.body, input.bodyWorldMatrixM, input.riverBake);
-  if (!initial.ok) return initial;
-  let pieces = initial.value;
-  const exclusions = subtractWaterCollisionExclusions(input, pieces);
-  if (!exclusions.ok) return exclusions;
-  pieces = exclusions.value;
-  const pointSets = pieces.map((piece) => uniquePoints(piece)).filter(positiveVolume);
-  if (pointSets.length > 512)
-    return failure('water convex collision within 512 pieces', pointSets.length);
-  const shapes: DerivedShapeInput[] = pointSets.length
-    ? [
-        {
-          kind: 'convex-compound',
-          id: 'water-collision-v1',
-          revision: input.revision,
-          pieces: pointSets.map(
-            (points) =>
-              new Float32Array(
-                points.flatMap((point) =>
-                  borrowedWorldToBody === undefined
-                    ? [...point]
-                    : transformPoint(
-                        borrowedWorldToBody,
-                        transformPoint(input.bodyWorldMatrixM, point),
-                      ),
-                ),
-              ),
-          ),
-        },
-      ]
-    : [];
+  borrowedInverseMatrix?: readonly number[],
+): Result<DerivedShapeInput[], AssetError> {
+  const collisionGroups = input.body.collision.collisionGroups ?? 0xffffffff;
   if (input.body.type === 'custom' && input.body.collision.type === 'custom-mesh') {
     const descriptor = input.body.geometrySnapshot?.collisionDescriptor;
-    const customMesh = descriptor?.version === 1 ? descriptor.customMesh : undefined;
-    if (!customMesh || customMesh.meshGuid !== input.body.collision.meshGuid)
-      return failure(
-        'digest-verified Cooked Custom trimesh payload',
-        input.body.collision.meshGuid,
-      );
-    shapes.push({
-      kind: 'trimesh',
-      id: 'water-custom-trimesh-v1',
-      revision: input.revision,
-      vertices: new Float32Array(customMesh.vertices),
-      indices: new Uint32Array(customMesh.indices),
-    });
+    const customMesh = descriptor && 'customMesh' in descriptor ? descriptor.customMesh : undefined;
+    if (!customMesh || customMesh.meshGuid !== input.body.collision.meshGuid) {
+      return candidateFailure('Custom trimesh payload', input.body.collision.meshGuid);
+    }
+    return ok(
+      input.body.collision.enabled
+        ? [
+            {
+              kind: 'trimesh',
+              id: 'water-custom-trimesh-v1',
+              revision: input.revision,
+              isSensor: true,
+              collisionGroups,
+              vertices: new Float32Array(customMesh.vertices),
+              indices: new Uint32Array(customMesh.indices),
+            },
+          ]
+        : [],
+    );
   }
-  const shape = shapes.map((value) => ({
-    ...value,
-    isSensor: true,
-    collisionGroups: input.body.collision.collisionGroups ?? 0xffffffff,
-  }));
-  const riverBake = input.riverBake
-    ? (() => {
-        const { grid } = input.riverBake;
-        const surfaceSamples = new Float32Array(grid.width * grid.height * 2);
-        for (let cell = 0; cell < grid.width * grid.height; cell++) {
-          surfaceSamples[cell * 2] = requireWaterValue(grid.samples[cell * 4]);
-          surfaceSamples[cell * 2 + 1] = requireWaterValue(grid.samples[cell * 4 + 1]);
-        }
-        return {
-          sourceBodyGuid: input.riverBake.sourceBodyGuid,
-          bodyGeneration: input.riverBake.bodyGeneration,
-          digest: sha256(
-            canonicalJson({
-              originXZ: grid.originXZ,
-              originY: grid.originY,
-              spacingXZ: grid.spacingXZ,
-              width: grid.width,
-              height: grid.height,
-              surfaceSamples: Array.from(surfaceSamples),
-            }),
-          ),
-        };
-      })()
-    : undefined;
-  const collisionSource = {
-    type: input.body.type,
-    spline: input.body.spline,
-    baseHeightM: input.body.baseHeightM,
-    heightOffsetM: input.body.heightOffsetM,
-    collision: input.body.collision,
-    geometryDescriptorDigest: input.body.geometrySnapshot?.collisionDescriptor?.digest,
-    geometryAuthoringWorldMatrixM: input.body.geometryAuthoringWorldMatrixM,
-    ...(input.body.type === 'ocean'
-      ? { collisionHalfExtentsM: input.body.collision.collisionHalfExtentsM }
-      : {}),
-    ...(riverBake ? { riverBake } : {}),
-  };
-  const collisionExclusions = input.body.type === 'ocean' ? input.exclusionVolumes : [];
-  const inputDigest = sha256(
-    canonicalJson({
-      entity: input.entity,
-      sourceKey: input.sourceKey,
+  const rawConvexes = resolveBodyConvexes(input.body, input.bodyWorldMatrixM);
+  if (!rawConvexes.ok) return rawConvexes;
+  const subtracted = subtractOceanExclusions(input, rawConvexes.value);
+  if (!subtracted.ok) return subtracted;
+  const validHulls = subtracted.value.filter(hasPositiveConvexVolume);
+  if (validHulls.length > 512) {
+    return candidateFailure('water convex collision <= 512 pieces', validHulls.length);
+  }
+  if (validHulls.length === 0) return ok([]);
+  const projectVertex = (point: Vec3): Vec3 =>
+    borrowedInverseMatrix
+      ? transformPoint(borrowedInverseMatrix, transformPoint(input.bodyWorldMatrixM, point))
+      : point;
+  return ok([
+    {
+      kind: 'convex-compound',
+      id: 'water-collision-v1',
       revision: input.revision,
-      body: collisionSource,
-      bodyWorldMatrixM: input.bodyWorldMatrixM,
-      ...(input.borrowedBodyPose === undefined ? {} : { borrowedBodyPose: input.borrowedBodyPose }),
-      exclusionVolumes: collisionExclusions,
-      shapes: shape,
-    }),
-  );
-  const transformed = waterCandidateSourceTransform(input);
-  if (!transformed.ok) return transformed;
-  const sourceTransform = transformed.value;
+      isSensor: true,
+      collisionGroups,
+      pieces: validHulls.map((hull) => new Float32Array(hull.flatMap(projectVertex))),
+    },
+  ]);
+}
+
+export function buildWaterPhysicsCandidateInput(
+  input: WaterPhysicsCandidateInput,
+): Result<DerivedPhysicsCandidateInput, AssetError> {
+  const validated = validateWaterRuntimeBody(input.body);
+  if (!validated.ok) {
+    return candidateFailure(
+      'cooked WaterBody before collision candidate generation',
+      validated.error,
+    );
+  }
+  const borrowedMatrix = resolveBorrowedPoseInverseMatrix(input);
+  if (!borrowedMatrix.ok) return borrowedMatrix;
+  const shapes = resolveDerivedShapes(input, borrowedMatrix.value);
+  if (!shapes.ok) return shapes;
+  const needsSourceTransform =
+    input.body.type === 'river' && input.body.collision.enabled && !input.borrowedBodyPose;
+  const sourceTransform = needsSourceTransform
+    ? decomposeRiverMatrix(input.bodyWorldMatrixM)
+    : ok(undefined);
+  if (!sourceTransform.ok) return sourceTransform;
   return ok({
     entity: input.entity,
     sourceKey: input.sourceKey,
     revision: input.revision,
-    inputDigest,
-    ...(input.borrowedBodyPose === undefined ? { bodyType: 'static' as const } : {}),
-    shapes: shape,
-    ...(sourceTransform === undefined ? {} : { sourceTransform }),
+    ...(input.borrowedBodyPose ? {} : { bodyType: 'static' as const }),
+    shapes: shapes.value,
+    ...(sourceTransform.value ? { sourceTransform: sourceTransform.value } : {}),
   });
 }
 
-function decomposeWaterSourceTransform(
-  matrix: readonly number[],
-): Result<NonNullable<DerivedPhysicsCandidateInput['sourceTransform']>, AssetError> {
-  const sceneMatrix = new Float32Array(matrix);
-  const position = vec3.create();
-  const rotation = quat.create();
-  const scale = vec3.create();
-  const shear = vec3.create();
-  if (!mat4.decomposeAffine(position, rotation, scale, shear, sceneMatrix))
-    return failure(
-      'finite, invertible affine River Scene matrix for Native pose projection',
-      matrix,
-    );
-  return ok({
-    sceneMatrix: Object.freeze(Array.from(sceneMatrix)),
-  });
-}
-
-/** Triangulated 3D query volume derived from the Pack-authoritative footprint. */
 export function waterBodyQueryPrismParts(
   body: WaterBodyAsset,
 ): Result<readonly Float32Array[], AssetError> {
-  const checked = validateWaterRuntimeBody(body);
-  if (!checked.ok)
-    return failure('digest-verified cooked WaterBody before query generation', checked.error);
-  const boundary = body.geometrySnapshot?.queryFootprint;
-  if (!boundary) return failure('digest-verified Pack query footprint', body.type);
-  const rings = [boundary.outer, ...boundary.holes];
-  const points = rings.flatMap((ring) =>
-    ring.map((point) => [point[0], point[1]] as [number, number]),
-  );
-  const edges: [number, number][] = [];
-  let offset = 0;
-  for (const ring of rings) {
-    for (let index = 0; index < ring.length; index++)
-      edges.push([offset + index, offset + ((index + 1) % ring.length)]);
-    offset += ring.length;
+  const validated = validateWaterRuntimeBody(body);
+  if (!validated.ok) {
+    return candidateFailure('cooked WaterBody before query generation', validated.error);
   }
-  const triangles = cdt2d(points, edges, { delaunay: true, interior: true, exterior: false });
-  if (!triangles.length)
-    return failure('query footprint triangulates into exclusion-test regions', boundary);
-  const minimumY = requireWaterValue(body.geometrySnapshot).queryVolume.minimumYM;
-  const maximumY = requireWaterValue(body.geometrySnapshot).queryVolume.maximumYM;
-  const parts = triangles.map((triangle) => {
-    const vertices: number[] = [];
-    for (const index of triangle) {
-      const point = requireWaterValue(points[index]);
-      vertices.push(point[0], minimumY, point[1], point[0], maximumY, point[1]);
-    }
-    return new Float32Array(vertices);
-  });
-  return ok(Object.freeze(parts));
+  const snapshot = body.geometrySnapshot;
+  const queryFootprint = snapshot?.queryFootprint;
+  if (!snapshot || !queryFootprint) return candidateFailure('Pack query footprint', body.type);
+  const { minimumYM, maximumYM } = snapshot.queryVolume;
+  const prisms = triangulateRingsToPrisms(
+    [queryFootprint.outer, ...queryFootprint.holes],
+    minimumYM,
+    maximumYM,
+  );
+  return prisms.length > 0
+    ? ok(Object.freeze(prisms.map((prism) => new Float32Array(prism.flat()))))
+    : candidateFailure('non-empty query prisms', queryFootprint);
 }

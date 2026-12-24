@@ -11,7 +11,7 @@ parts.** Each step has a kernel tool that measures it, listed below. Method and 
 Parameters live in [../reference/surfaces.md](../reference/surfaces.md),
 [../reference/detail.md](../reference/detail.md) and [../reference/rig.md](../reference/rig.md).
 Worked sources: `examples/body-blockout`, `examples/quality-body`, `examples/body-panels`,
-`examples/patch-network`, `examples/door-hinge`, `examples/hood-linkage`,
+`examples/patch-network`, `examples/hood-linkage`,
 `examples/suspension`, `examples/wheel-rim`.
 
 ## 1. Package and stance first
@@ -31,7 +31,7 @@ judgement; useful quantities to read off the drawing:
 Record the numbers as `dimension` items and compare them with the built model through
 `validate({ drawing })`. Do not start surfacing before the `dimension` and `silhouette`
 checks pass on a three-view blockout (`examples/body-blockout`: public dimensions,
-three traced outlines fitted within 4 mm, `m.threeView`, wheel arches by `difference`
+three traced outlines fitted within 4 mm, `intersectThreeView`, wheel arches by `difference`
 with a short cylinder per wheel, glass assigned to faces above the beltline with `assign`).
 The blockout is a mass study; its flat walls are replaced in step 4.
 
@@ -78,7 +78,8 @@ lines, meeting at G0 creases that are held by small blends. Trimmed from
 `examples/quality-body` (hood, fender and door of one side; x along the car, y up, z outward):
 
 ```ts
-import { model, nurbs, type NurbsCurve, type Tuple3 } from '@forgeax/engine/modeling';
+import { model, type Tuple3 } from '@forgeax/engine/modeling';
+import { nurbs, type NurbsCurve } from '@forgeax/engine/modeling/surface';
 
 const unwrap = <T>(r: { ok: true; value: T } | { ok: false; error: Error }): T => {
   if (!r.ok) throw r.error;
@@ -166,37 +167,34 @@ wide the gaps. Considerations:
 - **Where.** On creases and feature lines when possible; keep splits parallel to a body
   line or perpendicular to it, avoid a gap that wanders across a crown. Mirror splits
   about the center plane.
-- **How wide.** Zones in `DTS_ZONES` give the defaults: zone A (visible body shuts) 3.5 mm
-  +- 0.25 with flush, parallelism and symmetry limits of 0.3 mm; zone B +- 0.4 / 0.5;
-  zone C +- 0.5 / 1 with no symmetry limit. A row may only tighten these.
+- **How wide.** Give `splitAlong` the physical gap you want. The example uses
+  3.5 mm. A bevel can widen the visible opening without changing that gap.
 - **How built.** `splitAlong(patch, cut, { gap, names, ring? })` splits one surface into two
   named patches with a constant gap: `cut` is `{ iso: 'u' | 'v', t }` or `{ curve }`, a 3D
   curve lying on the patch. Tessellate the halves with a small `snap` (the default can move
-  a trim vertex 0.25 mm). `panelLine(path, { width, depth, profile })` cuts a groove for
+  a trim vertex 0.25 mm). `cutPanelLine(m, path, { width, depth, profile })` cuts a groove for
   a cosmetic seam that does not separate the panels.
 
 ```ts
-import { model, splitAlong } from '@forgeax/engine/modeling';
+import { splitAlong } from '@forgeax/engine/modeling/surface';
+import { measureShutLines } from '@forgeax/engine/modeling/recipes';
 
 // `door` is a SurfacePatch surface from step 4
 const split = unwrap(splitAlong({ surface: door, flip: true }, { iso: 'u', t: 0.5 },
   { gap: 0.0035, names: ['door-front', 'door-rear'] }));
 const m2 = model();
 m2.surface({ patches: [split.a, split.b], chord: 0.0005, snap: 0.00002, nonPlanar: 'keep', tag: 'door' });
-const result = m2.shutLines({
-  table: [{ id: 'door-split', parts: ['door-front', 'door-rear'], zone: 'A' }],
+const result = measureShutLines(m2, {
+  table: [{ id: 'door-split', parts: ['door-front', 'door-rear'] }],
 });
+if (!result.ok) throw result.error;
+const [seam] = result.value.rows;
 ```
 
-`m.shutLines({ table })` (also `validate({ shutLines })`, which turns failing rows into
-`shut-line` errors) measures stations every 10 mm along each panel's edge: gap on the
-theoretical line, flush, parallelism, symmetry against a `mirror` row, visual gap and
-coverage (0.98). A row fails with `gap`, `flush`, `parallelism`, `symmetry`, `coverage`,
-`visual-gap`, `break` or `unmeasured` (fewer than 3 stations). A `clearance: { min }`
-row checks a designed separation such as a tire in its arch. A deviation you accept is an
-`exception` with limits, a reason and a date, and still shows as a warning. A row's
-`break: { drawing, item }` compares the measured seam with a drawn `break` curve. Details
-in [../reference/detail.md](../reference/detail.md).
+Read `seam.measured` and `seam.unmeasuredReason` first. Compare `gap` and `visualGap`
+along the split, then check `coverage` for missing stations. The project chooses
+the gap and flush tolerances for each panel. A `break: { drawing, item }` entry
+adds the projected deviation from the drawn seam. See [panel measurements](../reference/detail.md).
 
 ## 7. Openings, arches and glass
 
@@ -220,10 +218,8 @@ Doors, hoods and trunks add three constraints the static body does not have.
   others); `rig.release(part, path, { u, near, warn })` does the same along a motion
   path. An undercut means the part cannot leave that way; change the shape or the path.
 - **Hinge or linkage.** Draw `pivot` and `linkage` items, then build a `rig(m, { joints,
-  loops })` from the same numbers (`examples/door-hinge`: the hinge recipe bolted to body
-  and door brackets, a hold-open spring and a trim cover; `examples/hood-linkage`: a hood on
-  closed-loop linkages driven by a hydraulic cylinder). `recipes.pinJoint({ d, fit, ... })`
-  builds a lug and clevis pair with ISO fits; its anchors give the pin axis.
+  loops })` from the same numbers. See the [hood linkage](../examples/hood-linkage/) for a driven four-bar assembly.
+
 - **Prove the motion.** `scan(path, { clearance })` samples the path and reports
   `confirmed` interference, undesigned `candidate` contact and `clearance` pairs closer
   than the threshold; designed contacts (pins in holes) are declared once. For closed
@@ -243,24 +239,23 @@ no example takes an `m.surface` body through it, so this hand-off is unproven (s
 What exists today:
 
 - Parts that are solids (wheel rims, suspension arms, brackets) follow the chain as written;
-  `examples/wheel-rim` and `examples/hero-asset` show the shapes it accepts.
+  `examples/wheel-rim` shows the shapes it accepts.
 - Materials: [materials](../reference/materials.md#car-paint-and-glass) (`carPaint`, `glass`, `tire`, `metal`).
 - UV and bake decisions: [uv-cuts-lowpoly](uv-cuts-lowpoly.md), [baking-uv](baking-uv.md).
 - LODs and delivery: [export](../reference/export.md).
 
 ## Order of gates
 
-Run the cheap measurements at each stage and treat any unmeasured result as not passed. Gates 1 and 5
-(`drawing`, `shutLines`) and the `layout` check are options of `m.validate({ ... })` in code; the
-`forgeax model validate` command takes `surfaceQuality`, `edgeFlow`, `minThickness`, `uniqueUv`, `bake`
-and `contacts` only.
+Start with cheap measurements. Use `m.validate({ drawing: { minIoU } })` for the blockout,
+then `measureShutLines(m, { table })` for the assembled panels. Supply the project's
+limits explicitly for each comparison.
 
 1. Blockout: `dimension` and `silhouette` findings clean (`validate({ drawing })`).
 2. Lines: `curve-inflection`, `curve-spike`, `curve-curvature-rate` clean.
 3. Patches: `surface-density`, `surface-continuity`, `surface-fairness`, `highlight`,
    `patch-layout` clean; `nothing-checked` absent.
 4. Flow: `feature-loop`, `aspect`, `size-ratio` clean (or accepted by name).
-5. Panels: every `shutLines` row `pass`; exceptions listed, not hidden.
+5. Panels. Inspect each measured row against the project brief and record uncovered spans.
 6. Motion: `scan` has no `confirmed` pair, mobility as intended, stops landed.
 7. Delivery: `validate` has no errors; `finish` exports the mesh. Low mesh, UV, bake and LOD gates are in
    [game-asset-pipeline](game-asset-pipeline.md#checklist-before-a-bake) and apply once step 9 is solved.

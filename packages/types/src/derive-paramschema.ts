@@ -13,20 +13,22 @@ import { WGSL_NUMERIC_LAYOUT } from './wgsl-numeric-layout.js';
 const FRAGMENT = 0x2 as GPUShaderStageFlags;
 
 /** Numeric material ABI shared by layout derivation, WGSL emission and reflection. */
-export const MATERIAL_NUMERIC_LAYOUT = {
-  f32: { ...WGSL_NUMERIC_LAYOUT.f32, wgslType: 'f32' },
-  i32: { ...WGSL_NUMERIC_LAYOUT.i32, wgslType: 'i32' },
-  u32: { ...WGSL_NUMERIC_LAYOUT.u32, wgslType: 'u32' },
-  vec2: { ...WGSL_NUMERIC_LAYOUT['vec2<f32>'], wgslType: 'vec2<f32>' },
-  vec3: { ...WGSL_NUMERIC_LAYOUT['vec3<f32>'], wgslType: 'vec3<f32>' },
-  vec4: { ...WGSL_NUMERIC_LAYOUT['vec4<f32>'], wgslType: 'vec4<f32>' },
-  color: { ...WGSL_NUMERIC_LAYOUT['vec4<f32>'], wgslType: 'vec4<f32>' },
-} as const satisfies Record<
-  NumericParamType,
-  { size: number; alignment: number; wgslType: string }
->;
+export const MATERIAL_NUMERIC_LAYOUT = /* @__PURE__ */ (() =>
+  Object.freeze({
+    f32: Object.freeze({ ...WGSL_NUMERIC_LAYOUT.f32, wgslType: 'f32' as const }),
+    i32: Object.freeze({ ...WGSL_NUMERIC_LAYOUT.i32, wgslType: 'i32' as const }),
+    u32: Object.freeze({ ...WGSL_NUMERIC_LAYOUT.u32, wgslType: 'u32' as const }),
+    vec2: Object.freeze({ ...WGSL_NUMERIC_LAYOUT['vec2<f32>'], wgslType: 'vec2<f32>' as const }),
+    vec3: Object.freeze({ ...WGSL_NUMERIC_LAYOUT['vec3<f32>'], wgslType: 'vec3<f32>' as const }),
+    vec4: Object.freeze({ ...WGSL_NUMERIC_LAYOUT['vec4<f32>'], wgslType: 'vec4<f32>' as const }),
+    color: Object.freeze({ ...WGSL_NUMERIC_LAYOUT['vec4<f32>'], wgslType: 'vec4<f32>' as const }),
+  } as const satisfies Record<
+    NumericParamType,
+    { size: number; alignment: number; wgslType: string }
+  >))();
 
-const NUMERIC_TYPES = new Set<string>(Object.keys(MATERIAL_NUMERIC_LAYOUT));
+const NUMERIC_TYPES = /* @__PURE__ */ (() =>
+  new Set<string>(Object.keys(MATERIAL_NUMERIC_LAYOUT)))();
 
 type TextureViewParamType = Exclude<TextureBindingParamType, 'sampler' | 'sampler_comparison'>;
 
@@ -40,17 +42,22 @@ const texLayout = <
   wgslType: W,
   sampleType: S,
   external: E,
-) => ({ sampleType, viewDimension, external, wgslType }) as const;
+) => Object.freeze({ sampleType, viewDimension, external, wgslType } as const);
 
 /** Sampled texture ABI; sampler declarations are a separate parameter family. */
-export const MATERIAL_TEXTURE_LAYOUT = {
-  texture2d: texLayout('2d', 'texture_2d<f32>', 'float', false),
-  texture2d_array: texLayout('2d-array', 'texture_2d_array<f32>', 'float', false),
-  texture3d: texLayout('3d', 'texture_3d<f32>', 'float', false),
-  texture_cube: texLayout('cube', 'texture_cube<f32>', 'float', false),
-  texture_depth_2d: texLayout('2d', 'texture_depth_2d', 'depth', false),
-  texture_cube_array: texLayout('cube-array', 'texture_cube_array<f32>', 'float', false),
-  texture_external: texLayout('2d', 'texture_external', 'float', true),
+export const MATERIAL_TEXTURE_LAYOUT = /* @__PURE__ */ Object.freeze({
+  texture2d: /* @__PURE__ */ texLayout('2d', 'texture_2d<f32>', 'float', false),
+  texture2d_array: /* @__PURE__ */ texLayout('2d-array', 'texture_2d_array<f32>', 'float', false),
+  texture3d: /* @__PURE__ */ texLayout('3d', 'texture_3d<f32>', 'float', false),
+  texture_cube: /* @__PURE__ */ texLayout('cube', 'texture_cube<f32>', 'float', false),
+  texture_depth_2d: /* @__PURE__ */ texLayout('2d', 'texture_depth_2d', 'depth', false),
+  texture_cube_array: /* @__PURE__ */ texLayout(
+    'cube-array',
+    'texture_cube_array<f32>',
+    'float',
+    false,
+  ),
+  texture_external: /* @__PURE__ */ texLayout('2d', 'texture_external', 'float', true),
 } as const satisfies Record<
   TextureViewParamType,
   {
@@ -59,26 +66,18 @@ export const MATERIAL_TEXTURE_LAYOUT = {
     external: boolean;
     wgslType: string;
   }
->;
+>);
 
-for (const layout of Object.values(MATERIAL_NUMERIC_LAYOUT)) Object.freeze(layout);
-for (const layout of Object.values(MATERIAL_TEXTURE_LAYOUT)) Object.freeze(layout);
-Object.freeze(MATERIAL_NUMERIC_LAYOUT);
-Object.freeze(MATERIAL_TEXTURE_LAYOUT);
+const TEXTURE_VIEW_TYPES = /* @__PURE__ */ (() =>
+  new Set<string>(Object.keys(MATERIAL_TEXTURE_LAYOUT)))();
 
-const TEXTURE_VIEW_TYPES = new Set<string>(Object.keys(MATERIAL_TEXTURE_LAYOUT));
-
-const SAMPLER_TYPES: ReadonlySet<MaterialParamType> = new Set<MaterialParamType>([
+const SAMPLER_TYPES: ReadonlySet<MaterialParamType> = /* @__PURE__ */ new Set<MaterialParamType>([
   'sampler',
   'sampler_comparison',
 ]);
 
-const ALL_TYPES: ReadonlySet<string> = new Set<string>([
-  ...NUMERIC_TYPES,
-  ...TEXTURE_VIEW_TYPES,
-  ...SAMPLER_TYPES,
-  'storage_buffer',
-]);
+const ALL_TYPES: ReadonlySet<string> = /* @__PURE__ */ (() =>
+  new Set<string>([...NUMERIC_TYPES, ...TEXTURE_VIEW_TYPES, ...SAMPLER_TYPES, 'storage_buffer']))();
 
 function samplerBindingType(t: 'sampler' | 'sampler_comparison'): GPUSamplerBindingType {
   return t === 'sampler' ? 'filtering' : 'comparison';
@@ -239,14 +238,23 @@ interface ParamSchemaDerivation {
   readonly canonicalSchema?: string;
 }
 
-const ADMITTED_PARAM_SCHEMAS_BY_CONTENT = new Map<string, WeakRef<readonly ParamSchemaEntry[]>>();
-const collectedParamSchemas =
-  typeof FinalizationRegistry === 'function'
-    ? new FinalizationRegistry<string>((key) => {
-        if (ADMITTED_PARAM_SCHEMAS_BY_CONTENT.get(key)?.deref() === undefined)
-          ADMITTED_PARAM_SCHEMAS_BY_CONTENT.delete(key);
-      })
-    : undefined;
+const ADMITTED_PARAM_SCHEMAS_BY_CONTENT = /* @__PURE__ */ new Map<
+  string,
+  WeakRef<readonly ParamSchemaEntry[]>
+>();
+let collectedParamSchemas: FinalizationRegistry<string> | null | undefined;
+function getCollectedParamSchemas(): FinalizationRegistry<string> | undefined {
+  if (collectedParamSchemas === undefined) {
+    collectedParamSchemas =
+      typeof FinalizationRegistry === 'function'
+        ? new FinalizationRegistry<string>((key) => {
+            if (ADMITTED_PARAM_SCHEMAS_BY_CONTENT.get(key)?.deref() === undefined)
+              ADMITTED_PARAM_SCHEMAS_BY_CONTENT.delete(key);
+          })
+        : null;
+  }
+  return collectedParamSchemas ?? undefined;
+}
 
 /** JSON spelling plus whether it identifies the value exactly. */
 function exactSchemaJson(schema: readonly ParamSchemaEntry[]): {
@@ -328,7 +336,7 @@ export class ParamSchemaProjectionOwner {
       ADMITTED_PARAM_SCHEMA_PROJECTIONS.set(schema, admitted);
       if (spelled.exact) {
         ADMITTED_PARAM_SCHEMAS_BY_CONTENT.set(spelled.text, new WeakRef(schema));
-        collectedParamSchemas?.register(schema, spelled.text);
+        getCollectedParamSchemas()?.register(schema, spelled.text);
       }
     }
     const projection = Object.freeze({

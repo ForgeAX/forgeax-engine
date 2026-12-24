@@ -65,7 +65,7 @@ export function engineReleaseNotes(version) {
     `npm install -g @forgeax/engine@${version}`,
     '```',
     '',
-    'Or install offline from the release tarball:',
+    'Or install from the release tarball (requires a package manager to resolve third-party npm dependencies; do not extract the `.tgz` and run it directly or run `npm install` inside the extracted folder):',
     '',
     '```bash',
     `npm install -g ./forgeax-engine-${version}.tgz`,

@@ -6,7 +6,7 @@ import { baseTsupConfig } from '../../config/tsup.base';
 
 export default defineConfig({
   ...baseTsupConfig,
-  entry: ['src/index.ts'],
+  entry: ['src/index.ts', 'src/kernel-wgsl.ts', 'src/kernel-srp.ts'],
   esbuildPlugins: [{
     name: 'wgsl-source',
     setup(build) {
@@ -20,5 +20,11 @@ export default defineConfig({
       }));
     },
   }],
-  external: ['@forgeax/engine-codec', '@forgeax/engine-types', '@webgpu/types'],
+  // The internal entries load the root's canonical WGSL assets without bundling duplicate copies.
+  external: [
+    '@forgeax/engine-codec',
+    '@forgeax/engine-shader',
+    '@forgeax/engine-types',
+    '@webgpu/types',
+  ],
 });

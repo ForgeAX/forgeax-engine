@@ -413,6 +413,26 @@ pub fn kernel_create_mesh(_: u64, _: &str, _: &[u8], _: &[u8]) -> Result<u32, St
 }
 
 #[cfg(feature = "render")]
+pub fn kernel_set_mesh_external_vertex_buffer(
+    kernel: u64,
+    id: u32,
+    buffer_id: u32,
+) -> Result<(), String> {
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .set_mesh_external_vertex_buffer(id, (buffer_id != 0).then_some(buffer_id))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_set_mesh_external_vertex_buffer(_: u64, _: u32, _: u32) -> Result<(), String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
 pub fn kernel_update_mesh_vertices(kernel: u64, id: u32, bytes: &[u8]) -> Result<(), String> {
     registry()
         .kernels
@@ -935,11 +955,7 @@ pub fn kernel_submit_frame_sync_json(
     cmd_bytes: &[u8],
     uniform_bytes: &[u8],
 ) -> Result<String, String> {
-    #[cfg(feature = "canvas2d")]
-    canvas2d_worker().sync_barrier();
-    #[cfg(feature = "ui")]
-    ui_raster_worker().sync_barrier();
-    let cmds = bytes_to_u32_vec(cmd_bytes)?;
+    let cmds = prepare_frame_commands(cmd_bytes)?;
     let r = registry()
         .kernels
         .get(kernel)?
@@ -947,28 +963,116 @@ pub fn kernel_submit_frame_sync_json(
         .rt()?
         .submit_frame_sync(cmds, uniform_bytes.to_vec())
         .map_err(|e| e.to_string())?;
-    let payload = json!({
-        "frameId": r.frame_id,
-        "sceneRevision": r.scene_revision,
-        "submittedPassCount": r.submitted_pass_count,
-        "mergedPassCount": r.merged_pass_count,
-        "submittedDrawCount": r.submitted_draw_count,
-        "submittedSceneDrawCount": r.submitted_scene_draw_count,
-        "submittedTriangleCount": r.submitted_triangle_count,
-        "submittedIndirectCount": r.submitted_indirect_count,
-        "pendingPipelineCount": r.pending_pipeline_count,
-        "firstMissingObjectId": r.first_missing_object_id,
-        "firstMissingSubmesh": r.first_missing_submesh,
-        "poolTextureCount": r.pool_texture_count,
-        "poolAllocations": r.pool_allocations,
-        "poolReuses": r.pool_reuses,
-        "executedPasses": r.executed_passes,
-        "planUs": r.plan_us,
-        "encodeSubmitUs": r.encode_submit_us,
-        "resolvedPhysicalCommands": r.resolved_physical_commands,
-        "submittedBitmap": r.submitted_bitmap,
-    });
-    Ok(payload.to_string())
+    frame_receipt_json(r)
+}
+
+#[cfg(feature = "render")]
+fn prepare_frame_commands(cmd_bytes: &[u8]) -> Result<Vec<u32>, String> {
+    #[cfg(feature = "canvas2d")]
+    canvas2d_worker().sync_barrier();
+    #[cfg(feature = "ui")]
+    ui_raster_worker().sync_barrier();
+    bytes_to_u32_vec(cmd_bytes)
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_enqueue_frame(
+    kernel: u64,
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    culls_bytes: &[u8],
+    cmd_bytes: &[u8],
+    uniform_bytes: &[u8],
+) -> Result<(), String> {
+    let culls = decode_culls_binary(culls_bytes)?;
+    let cmds = prepare_frame_commands(cmd_bytes)?;
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .enqueue_frame(frame_id, width, height, culls, cmds, uniform_bytes.to_vec())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_enqueue_frame(
+    _: u64,
+    _: u64,
+    _: u32,
+    _: u32,
+    _: &[u8],
+    _: &[u8],
+    _: &[u8],
+) -> Result<(), String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_finish_frame_json(kernel: u64, wait: bool) -> Result<String, String> {
+    let receipt = registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .finish_frame(wait)
+        .map_err(|e| e.to_string())?;
+    match receipt {
+        Some(r) => frame_receipt_json(r),
+        None => Ok(String::new()),
+    }
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_finish_frame_json(_: u64, _: bool) -> Result<String, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+fn frame_receipt_json(r: forgeax_render_kernel_wgpu::NativeFrameReceipt) -> Result<String, String> {
+    // Serialize command words and submission bits straight into the ABI string.
+    // Building a Value tree first allocated one Value per word on every frame.
+    serde_json::to_string(&r).map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, feature = "render"))]
+#[test]
+fn frame_receipt_preserves_wire_fields_and_unsigned_command_words() {
+    let receipt = forgeax_render_kernel_wgpu::NativeFrameReceipt {
+        frame_id: 4294967297,
+        scene_revision: 2,
+        submitted_pass_count: 3,
+        merged_pass_count: 4,
+        submitted_draw_count: 5,
+        submitted_scene_draw_count: 6,
+        submitted_triangle_count: 4294967303,
+        submitted_indirect_count: 8,
+        pending_pipeline_count: 9,
+        first_missing_object_id: 10,
+        first_missing_submesh: 11,
+        pool_texture_count: 12,
+        pool_allocations: 13,
+        pool_reuses: 14,
+        executed_passes: 15,
+        plan_us: 16.5,
+        encode_submit_us: 17.25,
+        resolved_physical_commands: vec![0, u32::MAX],
+        submitted_bitmap: vec![1 << 31, 42],
+    };
+    let encoded = frame_receipt_json(receipt).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&encoded).unwrap(),
+        json!({
+            "frameId": 4294967297u64, "sceneRevision": 2, "submittedPassCount": 3,
+            "mergedPassCount": 4, "submittedDrawCount": 5, "submittedSceneDrawCount": 6,
+            "submittedTriangleCount": 4294967303u64, "submittedIndirectCount": 8,
+            "pendingPipelineCount": 9, "firstMissingObjectId": 10, "firstMissingSubmesh": 11,
+            "poolTextureCount": 12, "poolAllocations": 13, "poolReuses": 14,
+            "executedPasses": 15, "planUs": 16.5, "encodeSubmitUs": 17.25,
+            "resolvedPhysicalCommands": [0, 4294967295u32], "submittedBitmap": [2147483648u32, 42]
+        }),
+    );
 }
 
 #[cfg(not(feature = "render"))]
@@ -1132,6 +1236,39 @@ pub fn kernel_readback_buffer(
 
 #[cfg(not(feature = "render"))]
 pub fn kernel_readback_buffer(_: u64, _: u32, _: u32, _: u32) -> Result<Vec<u8>, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_begin_read_buffer(kernel: u64, buf_id: u32, size: u32) -> Result<u32, String> {
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .begin_read_buffer(buf_id, size)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_begin_read_buffer(_: u64, _: u32, _: u32) -> Result<u32, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_poll_read_buffer(kernel: u64, ticket_id: u32) -> Result<Vec<u8>, String> {
+    let opt = registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .poll_read_buffer(ticket_id)
+        .map_err(|e| e.to_string())?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_poll_read_buffer(_: u64, _: u32) -> Result<Vec<u8>, String> {
     Err("render feature disabled".to_owned())
 }
 
@@ -3668,10 +3805,18 @@ mod kernel_stats_wire_tests {
             gpu_pool_texture_count: 12,
             frame_bg_cache_len: 8,
             surface_format: Some("bgra8unorm".to_owned()),
+            adapter_name: "Adreno (TM) 740".to_owned(),
+            backend_name: "Vulkan".to_owned(),
+            adapter_driver: "Qualcomm".to_owned(),
+            adapter_driver_info: "512.744.0".to_owned(),
+            texture_atomic64: true,
             rt_triangle_count: 99,
             ..Default::default()
         };
         let v = serde_json::to_value(&stats).expect("serialize NativeThreadStats");
+        assert_eq!(v["adapterDriver"], "Qualcomm");
+        assert_eq!(v["adapterDriverInfo"], "512.744.0");
+        assert_eq!(v["textureAtomic64"], true);
         assert_eq!(v["submittedFrames"], 42);
         assert_eq!(v["lastEncodeSubmitUs"], 1234.5);
         assert_eq!(v["lastSyncGpuUs"], 100.0);
@@ -3694,7 +3839,7 @@ mod kernel_stats_wire_tests {
 
 
 // ============================================================================
-// Physics (FXP1 3D + 2D)
+// Physics (FXP1 3D)
 // ============================================================================
 
 pub fn physics_create_world(dim: u32, config_json: &str) -> Result<u64, String> {
@@ -3778,5 +3923,17 @@ pub fn physics_capabilities_json(world: u64) -> Result<String, String> {
     {
         let _ = world;
         Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn naga_call_json(request_json: &str) -> Result<String, String> {
+    #[cfg(feature = "render")]
+    {
+        crate::naga_cabi::call_json(request_json)
+    }
+    #[cfg(not(feature = "render"))]
+    {
+        let _ = request_json;
+        Err("render/naga feature is not compiled in forgeax-native-runtime".to_owned())
     }
 }

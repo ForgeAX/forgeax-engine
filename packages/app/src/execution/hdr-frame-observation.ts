@@ -13,6 +13,11 @@ export async function observeLinearHdr(
   if (domain === undefined)
     return rendererInspectionFailure('inspection', 'linear-hdr observation missing');
   const { width, height, bytesPerRow, format } = domain.metadata;
+  const displayMapping = (
+    receipt as {
+      readonly displayMapping?: import('@forgeax/engine-runtime/picking').SubmittedDisplayMapping;
+    }
+  ).displayMapping;
   return {
     ok: true,
     value: {
@@ -22,9 +27,7 @@ export async function observeLinearHdr(
       bytesPerRow,
       format,
       bytes: domain.bytes,
-      ...(receipt.barrelDistortion === undefined
-        ? {}
-        : { barrelDistortion: receipt.barrelDistortion }),
+      ...(displayMapping === undefined ? {} : { displayMapping }),
     },
   };
 }

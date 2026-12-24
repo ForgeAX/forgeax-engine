@@ -345,6 +345,7 @@ export class BlitzDocument {
   readonly nativeCanvas: NativeCanvas2DConstructor | undefined;
   pointerCapture: PointerCaptureController | null = null;
   private disposed = false;
+  private disposing = false;
   get isDisposed(): boolean {
     return this.disposed;
   }
@@ -1008,11 +1009,13 @@ export class BlitzDocument {
     return this.read('collect', (core) => core.collect_detached(retained));
   }
   dispose(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.disposing) return;
+    this.disposing = true;
     try {
       this.focus(null);
     } finally {
       this.disposed = true;
+      this.disposing = false;
       this.detachedDirty = false;
       this.focusListeners.clear();
       this.formResetListeners.clear();
@@ -2127,6 +2130,10 @@ class UiDocumentNode extends UiNode {
       active = root.host;
     return active;
   }
+  elementFromPoint(x: number, y: number): UiElement | null {
+    const id = this.read('elementFromPoint', (core) => core.hit(x, y));
+    return id === 0n ? null : retargetElement(this.realm.wrap(id) as UiElement, this);
+  }
   override querySelector(selector: string): UiElement | null {
     if (selector === 'body') return this.body;
     if (selector === 'head') return this.head;
@@ -2263,6 +2270,10 @@ export class UiShadowRoot extends UiFragment {
       active = root.host;
     }
   }
+  elementFromPoint(x: number, y: number): UiElement | null {
+    const id = this.read('elementFromPoint', (core) => core.hit(x, y));
+    return id === 0n ? null : retargetElement(this.realm.wrap(id) as UiElement, this);
+  }
 }
 
 const attributeName = (name: string): string =>
@@ -2279,6 +2290,18 @@ function isComposedInclusiveAncestor(ancestor: UiNode, descendant: UiNode): bool
     if (cur === ancestor) return true;
   }
   return false;
+}
+
+/** WHATWG DOM §4.2.5 retarget(A, B) for DocumentOrShadowRoot.elementFromPoint. */
+function retargetElement(target: UiElement, scope: UiNode): UiElement {
+  let current = target;
+  for (;;) {
+    const root = current.getRootNode();
+    if (!(root instanceof UiShadowRoot) || isComposedInclusiveAncestor(root, scope)) {
+      return current;
+    }
+    current = root.host;
+  }
 }
 
 /** Inertness follows the composed ancestry while the attribute remains native DOM state. */

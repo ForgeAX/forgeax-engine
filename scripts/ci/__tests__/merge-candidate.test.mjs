@@ -48,7 +48,7 @@ function repo() {
     return git(['rev-parse', 'HEAD']).trim();
   };
   git(['init', '--quiet', '--initial-branch=main']);
-  commit('packages/net/a.ts', 'a\n');
+  commit('packages/ecs/a.ts', 'a\n');
   git(['checkout', '--quiet', '-b', 'topic']);
   return { git, commit };
 }
@@ -56,7 +56,7 @@ function repo() {
 describe('integration tree', () => {
   it('equals the head tree only while the head contains the base tip', () => {
     const { git, commit } = repo();
-    const head = commit('packages/net/b.ts', 'b\n');
+    const head = commit('packages/ecs/b.ts', 'b\n');
     expect(integration(git, 'main', head)).toMatchObject({ conflict: false });
     expect(integration(git, 'main', head).tree).toBe(integration(git, 'main', head).headTree);
 
@@ -74,22 +74,22 @@ describe('integration tree', () => {
 
   it('reports a conflicted merge without a tree', () => {
     const { git, commit } = repo();
-    const head = commit('packages/net/a.ts', 'topic\n');
+    const head = commit('packages/ecs/a.ts', 'topic\n');
     git(['checkout', '--quiet', 'main']);
-    const base = commit('packages/net/a.ts', 'main\n');
+    const base = commit('packages/ecs/a.ts', 'main\n');
     expect(integration(git, base, head)).toMatchObject({ conflict: true, tree: undefined });
   });
 
   it('names the owners both sides changed', () => {
     const { git, commit } = repo();
-    const head = commit('packages/net/b.ts', 'b\n');
+    const head = commit('packages/ecs/b.ts', 'b\n');
     git(['checkout', '--quiet', 'main']);
     commit('packages/scene/c.ts', 'c\n');
-    const base = commit('packages/net/d.ts', 'd\n');
+    const base = commit('packages/ecs/d.ts', 'd\n');
     expect(drift(git, base, head)).toMatchObject({
       baseCommits: 2,
       basePaths: 2,
-      sharedOwners: ['packages/net'],
+      sharedOwners: ['packages/ecs'],
     });
     expect(pathOwner('scripts/ci/x.mjs')).toBe('scripts/ci');
     expect(pathOwner('package.json')).toBe('package.json');
@@ -161,7 +161,7 @@ describe('against the GitHub API shape', () => {
 
   it('checks a pull request end to end', () => {
     const { git, commit } = repo();
-    const head = commit('packages/net/b.ts', 'b\n');
+    const head = commit('packages/ecs/b.ts', 'b\n');
     const local = (args) => (args[0] === 'fetch' ? '' : git(args));
     const base = git(['rev-parse', 'main']).trim();
     const facts = { git: local, repository, number: 7 };
@@ -174,10 +174,10 @@ describe('against the GitHub API shape', () => {
     expect(check({ ...facts, api: api(head, base, [green[0]]) }).verdict).toBe('checks-pending');
 
     git(['checkout', '--quiet', 'main']);
-    const moved = commit('packages/net/c.ts', 'c\n');
+    const moved = commit('packages/ecs/c.ts', 'c\n');
     const stale = check({ ...facts, api: api(head, moved, green) });
     expect(stale.verdict).toBe('drifted');
-    expect(stale.drift.sharedOwners).toEqual(['packages/net']);
+    expect(stale.drift.sharedOwners).toEqual(['packages/ecs']);
   });
 
   it('verifies that main holds the tested tree', () => {

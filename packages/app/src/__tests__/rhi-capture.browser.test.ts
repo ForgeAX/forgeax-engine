@@ -43,7 +43,6 @@ describe.skipIf(!GPU_AVAILABLE)('App RHI capture capability in a real browser', 
       const decoded = decodeTape(result.value.bytes);
       expect(decoded.ok).toBe(true);
       if (!decoded.ok) throw new Error(decoded.error.hint);
-      expect(decoded.value.header.formatVersion).toBe(7);
       expect(decoded.value.events.some((event) => event.kind === 'clearBuffer')).toBe(true);
     } finally {
       await attached.dispose();

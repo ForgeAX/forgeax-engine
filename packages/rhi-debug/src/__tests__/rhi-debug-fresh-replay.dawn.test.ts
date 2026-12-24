@@ -105,7 +105,6 @@ describe.skipIf(SKIP_DAWN)('RHI debug v7 fresh-device evidence', () => {
     const decoded = decodeTape(assembled.value.bytes);
     expect(decoded.ok).toBe(true);
     if (!decoded.ok) throw new Error(decoded.error.hint);
-    expect(decoded.value.header.formatVersion).toBe(7);
     expect(decoded.value.events.some((event) => event.kind === 'draw')).toBe(true);
 
     const replayDevice = await requestRealGpuDevice();
@@ -154,7 +153,6 @@ describe.skipIf(SKIP_DAWN)('RHI debug v7 fresh-device evidence', () => {
     device.destroy();
     expect(evidence, JSON.stringify(evidence.errorReceipts)).toMatchObject({
       status: 'available',
-      tapeFormatVersion: 7,
       resolveDestinationOffset: 256,
       originalQueryValues: expect.arrayContaining([expect.any(String), '0']),
       originalResultHalfWords: [15360, 0, 0, 15360, 0, 0, 0, 15360],

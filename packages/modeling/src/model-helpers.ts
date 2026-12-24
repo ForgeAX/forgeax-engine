@@ -1,20 +1,12 @@
 import { type ByteCache, ok, type Result } from '@forgeax/engine-types';
-import type * as exact from './brep';
 import type { SourceSite } from './capture';
 import type { ComputeBackend, ComputeOptions, ComputePolicy } from './compute/job';
 import type { Contour, Drawing, ResolvedDrawing } from './drawing';
 import { resolveCurveSpec } from './drawing';
-import {
-  invalidArgument,
-  type ModelingError,
-  type ModelingSite,
-  modelingError,
-  modelingFailure,
-} from './errors';
+import { invalidArgument, type ModelingError, type ModelingSite, modelingError } from './errors';
 import type { ExportOptions, ExportSidecar, NormalMode } from './finish';
 import { checkSnapshotOperand, decodeSnapshot } from './fxem';
 import type { EditMesh, PartRole } from './mesh';
-import type { KernelPolicy } from './mesh-store-rust';
 import type { ImplicitSmoothOptions, SmoothOptions } from './model-op-types';
 import type { ValidationReport } from './model-validation';
 import { surfaceDomain, surfacePoint } from './nurbs';
@@ -24,21 +16,6 @@ import type { PlanSeamsOptions } from './seams';
 import { type FaceSelector, Selector, type SelectorUse, type VertSelector } from './selectors';
 import type { FeatureLine, NamedSurface, SurfaceQualityCode } from './surface-analysis';
 import type { SeamSource, TrimRegion } from './uv';
-
-export type ExactStage = Pick<
-  typeof exact,
-  | 'box'
-  | 'cylinder'
-  | 'cone'
-  | 'sphere'
-  | 'torus'
-  | 'extrude'
-  | 'revolve'
-  | 'tessellate'
-  | 'quadrangulate'
-  | 'brepError'
-  | 'BREP_LIMITS'
->;
 
 export type OpStatus = 'ok' | 'skipped' | 'failed';
 
@@ -88,14 +65,7 @@ export interface ModelOptions {
   readonly compute?: ComputePolicy;
   /** Native compute backend injected by the Host (design X6); absent, `native` is unavailable. */
   readonly native?: ComputeBackend;
-  /**
-   * The exact (B-rep) stage, injected so the main bundle never reaches it:
-   * `model({ exact: await import('@forgeax/engine-modeling/brep') })`. Absent, the `brep.*` ops and
-   * `fromShape` fail with `model-capability-unavailable`.
-   */
-  readonly exact?: ExactStage;
   /** Deprecated: CPU modeling runs unconditionally on the Rust kernel. */
-  readonly backend?: KernelPolicy;
   /**
    * Snapshot the mesh before every operation so an unexpected kernel throw (`model-internal`)
    * restores the pre-operation state. Defaults to active only under diagnostic capture or
@@ -211,19 +181,6 @@ export interface SmoothOperation {
   ): OpReport;
 }
 
-export const EXACT_STAGE_FUNCTIONS = [
-  'box',
-  'cylinder',
-  'cone',
-  'sphere',
-  'torus',
-  'extrude',
-  'revolve',
-  'tessellate',
-  'quadrangulate',
-  'brepError',
-] as const;
-
 export const PRODUCING_OPS = new Set([
   'bevel',
   'extrude',
@@ -238,7 +195,6 @@ export const PRODUCING_OPS = new Set([
   'layer',
   'strands',
   'panelLine',
-  'fromShape',
   'sweep',
   'loft',
   'pipeNetwork',
@@ -332,41 +288,6 @@ export function decodeOperand(bytes: Uint8Array): Result<EditMesh, ModelingError
   const poisoned = checkSnapshotOperand(bytes);
   if (!poisoned.ok) return poisoned;
   return decodeSnapshot(bytes);
-}
-
-function isPositiveFinite(x: unknown): boolean {
-  return typeof x === 'number' && Number.isFinite(x) && x > 0;
-}
-
-/** A JS caller's partial, null or non-object stage poisons the session at injection. */
-export function checkedStage(stage: unknown): ExactStage | ModelingError {
-  const candidate = stage as Partial<Record<string, unknown>> | null | undefined;
-  const complete =
-    typeof candidate === 'object' &&
-    candidate !== null &&
-    EXACT_STAGE_FUNCTIONS.every((name) => typeof candidate[name] === 'function') &&
-    isPositiveFinite((candidate.BREP_LIMITS as { faces?: unknown } | null | undefined)?.faces) &&
-    isPositiveFinite((candidate.BREP_LIMITS as { edges?: unknown } | null | undefined)?.edges);
-  return complete
-    ? (stage as ExactStage)
-    : modelingError(
-        'model-invalid-argument',
-        'model({ exact }) given the complete module namespace of @forgeax/engine-modeling/brep',
-        { option: 'exact' },
-      );
-}
-
-export function noExactStage(op: string): Result<never, ModelingError> {
-  return modelingFailure(
-    'model-capability-unavailable',
-    'the exact stage injected as model({ exact })',
-    { op },
-    "pass exact: await import('@forgeax/engine-modeling/brep') to model()",
-  );
-}
-
-export function shapeSize(shape: exact.Shape): { faces: number; edges: number } {
-  return { faces: shape.faces.length, edges: shape.edges.length };
 }
 
 /** A thrown value that is not an InvariantError becomes a structured kernel-defect failure. */

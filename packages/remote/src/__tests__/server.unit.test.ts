@@ -609,5 +609,57 @@ import { type ComponentIntrospectionDescriptor, type ConsoleHandle, startServer 
         await start2.value.close();
       }
     });
+
+    it('close() is idempotent and invalidates old instance references on replacement', async () => {
+      let releaseEval: (() => void) | undefined;
+      const oldWorld = {
+        id: 'old-instance',
+        wait: () =>
+          new Promise<string>((resolve) => {
+            releaseEval = () => resolve('stale-result');
+          }),
+      };
+      const start1 = await startServer({ port: 0, host: '127.0.0.1', world: oldWorld });
+      if (!start1.ok) throw start1.error;
+      const port = start1.value.port;
+      const ws1 = await connect(port);
+      const closedPromise = new Promise<void>((resolve) => {
+        ws1.once('close', () => resolve());
+      });
+      const receivedAfterClose: string[] = [];
+      ws1.on('message', (data) => receivedAfterClose.push(data.toString()));
+
+      ws1.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'eval',
+          params: { script: 'await world.wait()' },
+          id: 70,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      await Promise.all([start1.value.close(), start1.value.close()]);
+      await closedPromise;
+      releaseEval?.();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(receivedAfterClose).toEqual([]);
+
+      const newWorld = { id: 'new-instance' };
+      const start2 = await startServer({ port, host: '127.0.0.1', world: newWorld });
+      if (!start2.ok) throw start2.error;
+      try {
+        const ws2 = await connect(port);
+        const resp = await send(ws2, {
+          jsonrpc: '2.0',
+          method: 'eval',
+          params: { script: 'world.id' },
+          id: 71,
+        });
+        expect(resp.result).toBe('new-instance');
+        ws2.close();
+      } finally {
+        await start2.value.close();
+      }
+    });
   });
 }

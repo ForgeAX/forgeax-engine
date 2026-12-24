@@ -1,4 +1,4 @@
-import { OVERLAY_KINDS } from '@forgeax/engine-modeling';
+import { OVERLAY_KINDS } from '@forgeax/engine-modeling/recipes';
 import {
   CAPTURE_HEAP_ARG,
   CAPTURE_TIMEOUT_ARG,
@@ -154,7 +154,7 @@ const argsSchema = {
     alpha: {
       type: 'boolean',
       description:
-        'Make the background of each view PNG transparent (default false): the alpha channel is the exact subject mask, so model.compare and model.turntable key a dark subject on the dark backdrop without a color key. The contact sheet stays opaque',
+        'Make the background of each view PNG transparent (default false): the alpha channel is the exact subject mask, so model.compare keys a dark subject on the dark backdrop without a color key. The contact sheet stays opaque',
     },
     measure: {
       type: 'array',

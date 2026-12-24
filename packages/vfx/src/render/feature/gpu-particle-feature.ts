@@ -6,7 +6,11 @@ import type {
   RenderFeatureSubmission,
 } from '@forgeax/engine-render';
 import { MeshFilter } from '@forgeax/engine-render';
-import { ownRenderFeatureProgramData } from '@forgeax/engine-render/internal';
+import type { RenderFeatureGpuProgramDescriptor } from '@forgeax/engine-render/internal';
+import {
+  ownRenderFeatureProgramData,
+  RenderFeatureStageFailedError,
+} from '@forgeax/engine-render/internal';
 import { GlobalTransform } from '@forgeax/engine-scene';
 import {
   err,
@@ -15,8 +19,6 @@ import {
   type MeshAsset,
   ok,
 } from '@forgeax/engine-types';
-import { RenderFeatureStageFailedError } from '../../../../render/src/errors/render';
-import type { RenderFeatureGpuProgramDescriptor } from '../../../../render/src/features/prepared-gpu-work';
 import type { VfxDataInterfaceResource, VfxDataInterfaceTextureView } from '../../index.js';
 import {
   buildVfxRecoveryIntents,

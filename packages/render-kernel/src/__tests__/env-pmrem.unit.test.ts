@@ -1,3 +1,8 @@
+import {
+  PMREM_CUBE_UV_MIN_WIDTH_UNIT,
+  PMREM_DEFAULT_FACES_PER_STEP,
+  pmremCubeUvExtent,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomSurfaceWgsl,
@@ -7,11 +12,6 @@ import {
   prefilterEnvironmentCubemapRgba16f,
   WGSL_KERNEL_4BGL_PBR,
 } from '../index.js';
-import {
-  PMREM_CUBE_UV_MIN_WIDTH_UNIT,
-  PMREM_DEFAULT_FACES_PER_STEP,
-  pmremCubeUvExtent,
-} from '../pipeline/env-pmrem.js';
 
 function makeSolidCubemapU16(
   faceSize: number,
@@ -170,9 +170,9 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
   it('embeds shared analytic DFG and multiscatter IBL in standard and custom 4-BGL shaders', () => {
     expect(WGSL_KERNEL_4BGL_PBR).toContain('fn env_approximate_dfg(');
     expect(WGSL_KERNEL_4BGL_PBR).toContain(
-      'let ibl_scale = u_view.env_meta.x * max(u_mat.normal_extra.z, 0.0);',
+      'let ibl_scale = u_view.env_meta.x * u_mat.normal_extra.z;',
     );
-    expect(WGSL_KERNEL_4BGL_PBR).toContain('eval_ibl_multiscatter(');
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('sky_light = eval_ibl_multiscatter_dfg(');
 
     const custom = buildKernel4BglCustomSurfaceWgsl({
       skinned: false,
@@ -180,7 +180,25 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
       fsSurfaceWgsl: 'base = vec3<f32>(0.5, 0.5, 0.5);',
     });
     expect(custom).toContain('fn env_approximate_dfg(');
-    expect(custom).toContain('eval_ibl_multiscatter(');
+    expect(custom).toContain('sky_light = eval_ibl_multiscatter_dfg(');
+  });
+
+  it('shares one dielectric response with the sky and passes diffuse-only irradiance to the material hook once', () => {
+    const hook = 'indirect_diffuse *= vec3f(0.5);';
+    const custom = buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: 'base = vec3f(0.5);',
+      fsIndirectLightingWgsl: hook,
+    });
+    for (const source of [WGSL_KERNEL_4BGL_PBR, custom]) {
+      expect(source).not.toContain('let hemi_kd = eval_dielectric_diffuse_kd');
+      expect(source).not.toContain('ambient = ambient + eval_ibl_multiscatter');
+      expect(source).toContain('env_rad, env_irr, env_irr + base_hemi_irr');
+      expect(source).toContain('env_irr * multi * ao');
+      expect(source).toContain('base_diff * kd * diffuse_irr * ao');
+    }
+    expect(custom.split(hook)).toHaveLength(2);
   });
 
   it('matches prefilterEnvironmentCubemapRgb32f and prefilterEnvironmentCubemapRgba16f within FP16 precision across all mips', () => {

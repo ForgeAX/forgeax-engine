@@ -22,7 +22,7 @@ describe('standard PBR MASK alpha contract', () => {
       /resolveStandardCoverage\(\s*sampledStandardOpacity\(materialValue\.baseColor\.a, vertexColor\.a, baseSample\.a, alpha\)/,
     );
     expect(surfaceMaps).toContain('return materialAlpha * baseAlpha * vertexAlpha * alpha;');
-    expect(surfaceMaps).toContain('let sampledAlpha = clamp(rawAlpha, 0.0, 1.0);');
+    expect(surfaceMaps).toContain('let sampledAlpha = saturate(rawAlpha);');
     expect(surface).toContain('return evaluate_standard_surface(input, material)');
   });
 

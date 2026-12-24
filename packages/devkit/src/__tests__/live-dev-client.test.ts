@@ -32,6 +32,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 });
 
 import { currentLiveDevBuild, liveDevControl, startLiveDev } from '../live-dev.js';
+import { inspectStartLock } from '../live-dev-owner.js';
 import { runUnifiedCli } from '../unified-cli.js';
 
 const cleanup: Array<() => Promise<unknown>> = [];
@@ -511,6 +512,38 @@ describe('live command transport', () => {
     } finally {
       daemonFixture.entry = undefined;
     }
+  });
+
+  it('reports the owning pid when start times out waiting on a live dev-start.lock holder', async () => {
+    const root = await project();
+    await writeFile(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'lock-timeout', forgeax: { startupTimeoutMs: 250 } }),
+    );
+    await mkdir(join(root, '.forgeax'), { recursive: true });
+    const lockPath = join(root, '.forgeax/dev-start.lock');
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, token: 'live-holder' }));
+    const info = await inspectStartLock(lockPath);
+    expect(info).toMatchObject({
+      lockPath,
+      holderPid: process.pid,
+      holderAlive: true,
+    });
+    const outcome = await startLiveDev(root);
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: {
+        code: 'live-start-timeout',
+        hint: expect.stringContaining(`pid ${process.pid}`),
+        detail: {
+          startLock: {
+            lockPath,
+            holderPid: process.pid,
+            holderAlive: true,
+          },
+        },
+      },
+    });
   });
 
   it('terminates an unresponsive owner of this project on start and on stop', async () => {

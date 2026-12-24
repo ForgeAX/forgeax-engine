@@ -22,7 +22,8 @@ fn fog_at_depth(position: vec2<f32>, size: vec2<u32>, depth: f32) -> vec4<f32> {
   let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
   let projected = fog_view.inverseViewProj * ndc;
   let fog = height_fog(fog_view, projected.xyz / projected.w);
-  return vec4<f32>(fog.inscatter, 1.0 - fog.transmittance);
+  let preExposure = select(1.0, fog_view.ssrQuality.w, fog_view.ssrQuality.w > 0.0);
+  return vec4<f32>(fog.inscatter * preExposure, 1.0 - fog.transmittance);
 }
 
 @fragment fn fs_main(input: FullscreenOutput) -> @location(0) vec4<f32> {

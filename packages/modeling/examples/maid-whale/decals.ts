@@ -1,15 +1,5 @@
-import {
-  type DecalLayer,
-  type DecalTextureOptions,
-  decalTexture,
-  type FaceSelector,
-  type Model,
-  type ModelingError,
-  type Rgba,
-  type StandardMaterialOptions,
-  sel,
-  type TextureSink,
-} from '@forgeax/engine-modeling';
+import { type DecalLayer, type DecalTextureOptions, decalTexture, type Rgba, type StandardMaterialOptions, type TextureSink } from '@forgeax/engine-modeling/bake';
+import { type FaceSelector, type Model, type ModelingError, sel } from '@forgeax/engine-modeling';
 import type { Result, TextureAsset } from '@forgeax/engine-types';
 import { FACE_SHEET } from './head-plan.ts';
 import { paletteEntry, srgbToLinear } from './materials.ts';
@@ -445,7 +435,7 @@ export function applyFaceDecal(m: Model, options: { readonly mips?: boolean } = 
   const faces = faceSlotFaces();
   boundsInside(m, faces, FACE_RECT, 'face');
   const n = m.count(faces);
-  m.assign(faces, 'face');
+  m.attributes(faces, { material: 'face' });
   projectDecalUv(m);
   return { slot: 'face', faces: n, material: decalMaterial('maid-whale-face', FACE_RECT, () => decalTexture(faceDecalSheet(options))) };
 }
@@ -460,7 +450,7 @@ export function applyEmblem(m: Model, options: { readonly mips?: boolean } = {})
   const faces = apronFrontFaces();
   boundsInside(m, faces, APRON_RECT, 'apron front');
   const n = m.count(faces);
-  m.assign(faces, 'apron-front');
+  m.attributes(faces, { material: 'apron-front' });
   projectDecalUv(m);
   return { slot: 'apron-front', faces: n, material: decalMaterial('maid-whale-apron-emblem', APRON_RECT, () => decalTexture(emblemSheet(options))) };
 }

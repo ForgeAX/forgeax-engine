@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { bakeMaps, createBakeCooker, MATERIAL_ID_PALETTE } from '@forgeax/engine-modeling';
+import { bakeMaps, createBakeCooker, MATERIAL_ID_PALETTE } from '@forgeax/engine-modeling/bake';
 import { executePackBuild } from '@forgeax/engine-pack/source';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';

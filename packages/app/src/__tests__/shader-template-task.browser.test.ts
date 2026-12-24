@@ -119,7 +119,7 @@ fn materialColor() -> vec4f { return vec4f(0.25, 0.5, 0.75, 1); }`;
 @fragment fn fs_main() -> @location(0) vec4f { return materialColor(); }
 `;
   const materials: MaterialTable = {
-    root: {
+    material: {
       kind: 'material',
       parameters: [],
       passes: [
@@ -127,7 +127,6 @@ fn materialColor() -> vec4f { return vec4f(0.25, 0.5, 0.75, 1); }`;
         { name: 'unused', program: { module: projectModule } },
       ],
     },
-    material: { kind: 'material', parent: 'root' },
   };
   const sources = buildMaterialSourceCatalog({
     engine: [{ path: engineModule, source: engineSource }],

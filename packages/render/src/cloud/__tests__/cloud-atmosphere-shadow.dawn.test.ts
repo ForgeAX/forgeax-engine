@@ -7,12 +7,11 @@ import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { Atmosphere } from '../../components/atmosphere';
+import { createOwnedHeadlessKernel } from '../../__tests__/owned-kernel.fixture';
+import { KernelRenderHost } from '../../bridge/kernel-render-host';
 import { Camera, perspective } from '../../components/camera';
-import { DirectionalLight } from '../../components/directional-light';
+import { Atmosphere, DirectionalLight } from '../../components/index';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
-import { createOwnedHeadlessKernel } from '../../kernel/__tests__/owned-kernel.fixture';
-import { KernelRenderHost } from '../../kernel/kernel-render-host';
 
 const SIZE = 64;
 

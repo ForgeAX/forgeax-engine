@@ -15,6 +15,7 @@ import { EDGE_SEAM, EditMesh } from '../mesh';
 import { syncRustToTs, syncTsToRust } from '../mesh-store-rust';
 import { model } from '../model';
 import type { Point2 } from '../primitives';
+import { buildPipeNetwork } from '../recipes/index';
 import { Selector, sel } from '../selectors';
 import { uvOverlapPairs } from '../uv-overlap';
 
@@ -29,13 +30,21 @@ const outline: Point2[] = [
 ];
 
 it('keeps every corner when WASM memory grows during mesh handoff', () => {
-  const source = model({ backend: 'ts' });
+  const source = model({});
   source.plane({ width: 1, height: 1 });
   const face = source.editMesh.faces()[0] as number;
   const halves = source.editMesh.faceHalves(face);
   for (const [i, h] of halves.entries()) {
-    source.editMesh.setCorner('uv0', h, [i, 0.5]);
-    source.editMesh.setCorner('uv1', h, [0.125, i]);
+    source
+      .editSnapshot(source.readSnapshot(), (__draft) => {
+        __draft.setCorner('uv0', h, [i, 0.5]);
+      })
+      .unwrap();
+    source
+      .editSnapshot(source.readSnapshot(), (__draft) => {
+        __draft.setCorner('uv1', h, [0.125, i]);
+      })
+      .unwrap();
   }
   const write = RustEditMesh.prototype.setCorner;
   const grow = vi.spyOn(RustEditMesh.prototype, 'setCorner').mockImplementationOnce(function (
@@ -67,7 +76,7 @@ it('keeps every corner when WASM memory grows during mesh handoff', () => {
 
 it('keeps native curve deformation on the same spatial frame as the editable fallback', () => {
   const fallback = model();
-  const native = model({ backend: 'rust' });
+  const native = model({});
   try {
     for (const m of [fallback, native]) {
       m.box({ size: [0.18, 0.32, 2], segments: [1, 1, 12] });
@@ -138,7 +147,7 @@ it('uses native-only primitives with the existing authoring options', () => {
 });
 
 it('builds non-XY and non-zero-Z polygons in the native kernel', () => {
-  const m = model({ backend: 'ts' });
+  const m = model({});
   try {
     const points: [number, number, number][] = [
       [1, 0, 2],
@@ -189,9 +198,9 @@ it('checks oversized primitive segmentation before changing the mesh', () => {
   }
 });
 
-describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backend) => {
+describe('modeling operator contracts', () => {
   it('emits outward loft sides and UVs through a rotated section', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
       const loft = m.loft({
         match: 'index',
@@ -216,9 +225,9 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('connects a branching network into a single closed outward component', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
-      const network = m.pipeNetwork({
+      const network = buildPipeNetwork(m, {
         nodes: [
           [0, 0, 0],
           [0, 0.6, 0],
@@ -247,7 +256,7 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('copies material and source UV corners onto the inner shell', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
       m.plane({ width: 1, height: 1, material: 'paint', tag: 'panel' });
       m.uv.project({ mode: 'box', scale: 1 });
@@ -264,11 +273,11 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('unwraps islands without overlap and derives the lightmap from UV0', () => {
-    const m = model({ backend });
-    const missing = model({ backend });
+    const m = model({});
+    const missing = model({});
     try {
       m.box({ size: [1, 0.8, 1.2], segments: [2, 2, 2] });
-      m.markSeam(sel.edges.dihedral('>', 45));
+      m.attributes(sel.edges.dihedral('>', 45), { seam: true });
       expect(m.uv.unwrap({ seams: 'marked' }).status).toBe('ok');
       expect(uvOverlapPairs(m.editMesh, m.editMesh.faces())).toEqual([]);
       expect(m.uv.lightmap({ resolution: 128, padding: 4 }).status).toBe('ok');
@@ -284,9 +293,9 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('validates segment counts before executing and reports an empty required selection', () => {
-    const m = model({ backend });
-    const n = model({ backend });
-    const p = model({ backend });
+    const m = model({});
+    const n = model({});
+    const p = model({});
     try {
       expect(
         m.cylinder({
@@ -310,7 +319,7 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('keeps a remeshed closed box close to its input volume', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
       m.box({ size: [1, 0.8, 1.2], segments: [2, 2, 2] });
       m.triangulate(sel.all());
@@ -323,7 +332,7 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('keeps pinned rim edges even when they are longer than the remesh target', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
       m.plane({ width: 1, height: 1 });
       expect(
@@ -342,7 +351,7 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('rejects fractional remesh iterations before touching the geometry', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
       m.box({ size: [1, 0.8, 1.2] });
       const before = m.snapshot();
@@ -356,7 +365,7 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('assigns a drilled bolt seat to the authored material and role', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
       m.box({ size: [1, 0.4, 1], material: 'alloy' });
       const drilled = m.hole(sel.facing('+y'), {
@@ -388,7 +397,7 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('does not discard authored corner data when drilling a simple hole', () => {
-    const m = model({ backend });
+    const m = model({});
     try {
       m.box({ size: [1, 0.4, 1] });
       m.uv.project({ mode: 'box', scale: 1 });
@@ -422,13 +431,13 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('keeps corner UVs through a boolean union', () => {
-    const host = model({ backend });
-    const tool = model({ backend });
+    const host = model({});
+    const tool = model({});
     try {
       host.box({ size: [1, 1, 1], material: 'body' });
       tool.box({ size: [0.7, 0.8, 1.2], center: [0.25, 0.2, 0], material: 'trim' });
       for (const mesh of [host, tool]) mesh.uv.project({ mode: 'box', scale: 1 });
-      expect(host.union(tool).status).toBe('ok');
+      expect(host.boolean('union', tool).status).toBe('ok');
       expect(host.store.backend).toBe('rust');
       expect(host.count(sel.edges.meshBoundary())).toBe(0);
       expect(host.finish({ key: 'boolean' }).ok).toBe(true);
@@ -439,12 +448,12 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('uses the requested operand translation in a boolean cut', () => {
-    const host = model({ backend });
-    const tool = model({ backend });
+    const host = model({});
+    const tool = model({});
     try {
       host.box({ size: [1, 1, 1] });
       tool.box({ size: [0.7, 0.8, 1.2], center: [2.25, 0.2, 0] });
-      expect(host.difference(tool, { translate: [-2, 0, 0] }).status).toBe('ok');
+      expect(host.boolean('difference', tool, { translate: [-2, 0, 0] }).status).toBe('ok');
       expect(host.count(sel.edges.meshBoundary())).toBe(0);
       expect(facesVolume(host.editMesh, host.editMesh.faces())).toBeCloseTo(0.58, 8);
     } finally {
@@ -454,15 +463,16 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('keeps cut creases and inherited seams in the selected boolean backend', () => {
-    const host = model({ backend });
-    const cutter = model({ backend });
+    const host = model({});
+    const cutter = model({});
     try {
       host.box({ size: [1, 1, 1], material: 'body' });
       cutter.box({ size: [0.7, 0.8, 1.2], center: [0.25, 0.2, 0], material: 'tool' });
-      expect(host.markSeam(sel.edges.parallel('z').and(sel.edges.dihedral('>', 80))).status).toBe(
-        'ok',
-      );
-      expect(host.difference(cutter).status).toBe('ok');
+      expect(
+        host.attributes(sel.edges.parallel('z').and(sel.edges.dihedral('>', 80)), { seam: true })
+          .status,
+      ).toBe('ok');
+      expect(host.boolean('difference', cutter).status).toBe('ok');
       expect(host.store.backend).toBe('rust');
       expect(host.count(sel.edges.meshBoundary())).toBe(0);
       expect(host.count(sel.edges.sharp())).toBeGreaterThan(0);
@@ -474,8 +484,8 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('reconstructs continuous bake maps within a chart and leaves categorical IDs discrete', () => {
-    const base = model({ backend: 'ts' });
-    const detail = model({ backend: 'ts' });
+    const base = model({});
+    const detail = model({});
     try {
       base.plane({ width: 1, height: 1 });
       base.uv.project({ mode: 'box', scale: 1 });
@@ -486,7 +496,6 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
         bakeMaps({
           base,
           detail,
-          backend,
           resolution: 32,
           direction: 'face',
           maps: ['baseColor', 'materialId'],
@@ -518,8 +527,8 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('uses the authored distance for capped thickness measurements', () => {
-    const base = model({ backend: 'ts' });
-    const detail = model({ backend: 'ts' });
+    const base = model({});
+    const detail = model({});
     try {
       base.plane({ width: 0.6, height: 0.6, center: [0, 0, 0.01] });
       detail.box({ size: [1, 1, 0.02] });
@@ -530,7 +539,6 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
         bakeMaps({
           base,
           detail,
-          backend,
           resolution: 32,
           direction: 'face',
           maps: ['thickness'],
@@ -546,8 +554,8 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
   });
 
   it('keeps an explicit material ID distinct from the appearance color in a bake', () => {
-    const base = model({ backend: 'ts' });
-    const detail = model({ backend: 'ts' });
+    const base = model({});
+    const detail = model({});
     try {
       base.plane({ width: 1, height: 1, center: [0, 0, 0] });
       detail.plane({ width: 1, height: 1, center: [0, 0, 0], material: 'panel' });
@@ -556,7 +564,6 @@ describe.each(['ts', 'rust'] as const)('%s modeling operator contracts', (backen
       const baked = bakeMaps({
         base,
         detail,
-        backend,
         resolution: 32,
         direction: 'face',
         maps: ['materialId'],
@@ -606,11 +613,11 @@ it('keeps intent edits on the native mesh with custom selectors and sparse topol
 
     const face = new Selector('face', 'one retained face', (mesh) => mesh.faces().slice(0, 1));
     const edge = new Selector('edge', 'one retained edge', (mesh) => mesh.edges().slice(0, 1));
-    expect(m.markRole(face, 'detail').roles.detail).toBe(1);
-    expect(m.markFloat(face).roles.float).toBe(1);
-    expect(m.markSeam(edge).roles.edges).toBe(1);
-    expect(m.markCrease(edge, 1.5).roles.edges).toBe(1);
-    expect(m.markSharp(edge).roles.edges).toBe(1);
+    expect(m.attributes(face, { role: 'detail' }).roles.detail).toBe(1);
+    expect(m.attributes(face, { float: true }).roles.float).toBe(1);
+    expect(m.attributes(edge, { seam: true }).roles.edges).toBe(1);
+    expect(m.attributes(edge, { crease: 1.5 }).roles.edges).toBe(1);
+    expect(m.attributes(edge, { sharp: true }).roles.edges).toBe(1);
     expect(m.store.backend).toBe('rust');
     expect(m.journal.at(-1)?.selectors?.[0]?.matched).toBe(1);
     const state = m.inspect();
@@ -620,10 +627,10 @@ it('keeps intent edits on the native mesh with custom selectors and sparse topol
     expect(sharp).toHaveLength(1);
     expect((editable.eFlags[sharp[0] as number] as number) & EDGE_SEAM).toBe(EDGE_SEAM);
 
-    expect(m.markSharp(edge, false).roles.edges).toBe(1);
-    expect(m.markSeam(edge, false).roles.edges).toBe(1);
-    expect(m.markRole(face, 'form').roles.form).toBe(1);
-    expect(m.markFloat(face, false).roles.unfloat).toBe(1);
+    expect(m.attributes(edge, { sharp: false }).roles.edges).toBe(1);
+    expect(m.attributes(edge, { seam: false }).roles.edges).toBe(1);
+    expect(m.attributes(face, { role: 'form' }).roles.form).toBe(1);
+    expect(m.attributes(face, { float: false }).roles.unfloat).toBe(1);
     expect(m.inspect().roles).toMatchObject({ float: 0, form: 6 });
     expect(m.editMesh.edges().every((e) => m.editMesh.eFlags[e] === 0)).toBe(true);
   } finally {
@@ -643,7 +650,7 @@ it('honors a custom selector using the current editable mesh face ID', () => {
     const face = new Selector('face', 'selected editable face', (mesh) =>
       mesh.isFaceAlive(id) ? [id] : [],
     );
-    expect(m.markRole(face, 'detail').roles.detail).toBe(1);
+    expect(m.attributes(face, { role: 'detail' }).roles.detail).toBe(1);
     expect(m.inspect().roles.detail).toBe(1);
   } finally {
     m.dispose();

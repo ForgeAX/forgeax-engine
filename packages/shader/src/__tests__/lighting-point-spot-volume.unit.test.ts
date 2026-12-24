@@ -44,7 +44,7 @@ describe('shared punctual optics for volumetric fog', () => {
 
   it('keeps the punctual volume path finite and monotonic at range boundaries', () => {
     expect(punctual).toMatch(/max\([^\n]*1e-4/);
-    expect(attenuation).toMatch(/clamp\(1\.0 - \(safeDistance \* invRangeSquared\)/);
+    expect(attenuation).toMatch(/saturate\(1\.0 - \(safeDistance \* invRangeSquared\)/);
     expect(attenuation).toContain('return distance * cone');
     expect(integrate).toContain('isFinite');
   });

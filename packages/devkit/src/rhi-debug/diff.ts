@@ -5,10 +5,10 @@ import {
   formatTapeDiffTable,
   type PassDiffEntry,
   type RhiDebugError,
+  type Tape,
   type TapeDiffOptions,
   type TapeDiffResult,
   type TapeDiffSummary,
-  type V7Tape,
 } from '@forgeax/engine-rhi-debug';
 import type { CommandError, CommandResult } from '../types.js';
 import { completeCommand, failCommand } from '../types.js';
@@ -45,16 +45,11 @@ export interface RhiDiffOutput {
   readonly table: string;
 }
 
-export const RHI_DIFF_OPTION_PROPERTIES = {
-  label: { type: 'string' },
-  maeThreshold: { type: 'number', minimum: 0 },
-  maxPasses: { type: 'integer', minimum: 1 },
-  heatmapDir: { type: 'string' },
-} as const;
+export { RHI_DIFF_OPTION_PROPERTIES } from './manifest.js';
 
 export type OpenedTapeReplayLease = OpenedReplayLease & {
   readonly artifact: ArtifactRef;
-  readonly tape: V7Tape;
+  readonly tape: Tape;
 };
 
 /** operations.ts helpers, injected so this module never imports operations values (no cycle). */

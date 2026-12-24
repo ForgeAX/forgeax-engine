@@ -37,13 +37,14 @@ describe('material-ID mips keep IDs', () => {
   ])('keeps category colors through supersampling, filtering and gutter fill (authored: %s)', (authored) => {
     const base = model();
     base.plane({ width: 1, height: 1 });
-    const mesh = base.editMesh;
-    for (const face of mesh.faces()) {
-      for (const half of mesh.faceHalves(face)) {
-        const [x, y] = mesh.position(mesh.hVert[half] as number);
-        mesh.setCorner('uv0', half, [0.5 + x * 0.6, 0.5 + y * 0.6]);
+    base.editSnapshot(base.readSnapshot(), (mesh) => {
+      for (const face of mesh.faces()) {
+        for (const half of mesh.faceHalves(face)) {
+          const [x, y] = mesh.position(mesh.hVert[half] as number);
+          mesh.setCorner('uv0', half, [0.5 + x * 0.6, 0.5 + y * 0.6]);
+        }
       }
-    }
+    });
     const detail = model();
     for (const [name, left, right] of [
       ['left', -0.5, 0.013],
@@ -125,7 +126,7 @@ describe('material-ID mips keep IDs', () => {
     base.uv.auto({ resolution: RES, padding: 2 });
     const detail = model();
     detail.append(base);
-    detail.assign(sel.inBox([0, -9, -9], [9, 9, 9], { by: 'centroid' }), 'steel');
+    detail.attributes(sel.inBox([0, -9, -9], [9, 9, 9], { by: 'centroid' }), { material: 'steel' });
     const r = bakeMaps({ base, detail, maps: ['materialId'], resolution: RES, filter: 'none' });
     if (!r.ok) throw r.error;
     const id = r.value.textures.materialId as TextureAsset;

@@ -2,7 +2,7 @@ import { type BrowserFrameCompleted, FORGEAX_FRAME_COMPLETED_EVENT } from '@forg
 import { createApp } from '@forgeax/engine-app/browser';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';
-import { terrainTiersPlugin } from './terrain-tiers.fixture';
+import { terrainTiersAssetDecoders, terrainTiersPlugin } from './terrain-tiers.fixture';
 
 type Tier = 'local' | 'Engine Worker' | 'split Worker';
 
@@ -22,7 +22,15 @@ async function rendersTerrain(tier: Tier): Promise<void> {
   const bundler = { shaderManifestUrl: new URL('/shaders/manifest.json', location.href).href };
   const app = (
     tier === 'local'
-      ? await createApp(canvas, { plugins: [terrainTiersPlugin] }, bundler)
+      ? await createApp(
+          canvas,
+          {
+            plugins: [terrainTiersPlugin],
+            assetDecoderMode: 'explicit',
+            assetDecoders: terrainTiersAssetDecoders,
+          },
+          bundler,
+        )
       : await createApp(
           canvas,
           {

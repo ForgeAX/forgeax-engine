@@ -145,7 +145,7 @@ export function startServer(opts: StartServerOptions): Promise<Result<ConsoleHan
       perMessageDeflate: false,
     });
 
-    const roots: RemoteRootValues = {
+    let currentRoots: RemoteRootValues | undefined = {
       world: opts.world,
       renderer: opts.renderer ?? {},
       assets: opts.assets ?? {},
@@ -158,7 +158,10 @@ export function startServer(opts: StartServerOptions): Promise<Result<ConsoleHan
         ? {}
         : { introspection: opts.introspection }),
     };
+    let currentImportModule = opts.importModule;
     let settled = false;
+    let closed = false;
+    let closePromise: Promise<void> | undefined;
     let boundPort = opts.port;
 
     wss.on('error', (e: NodeJS.ErrnoException) => {
@@ -167,6 +170,8 @@ export function startServer(opts: StartServerOptions): Promise<Result<ConsoleHan
         return;
       }
       settled = true;
+      currentRoots = undefined;
+      currentImportModule = undefined;
       const errno = e.code ?? 'unknown';
       resolve(
         err(
@@ -183,16 +188,28 @@ export function startServer(opts: StartServerOptions): Promise<Result<ConsoleHan
     });
 
     wss.on('connection', (ws: WebSocket) => {
+      if (closed || currentRoots === undefined) {
+        ws.terminate();
+        return;
+      }
       ws.on('message', (raw) => {
+        if (closed || currentRoots === undefined) return;
+        const rootsSnapshot = currentRoots;
+        const importModuleSnapshot = currentImportModule;
         const text = typeof raw === 'string' ? raw : raw.toString();
-        handleEnvelope(text, { roots, importModule: opts.importModule, host, port: boundPort })
+        handleEnvelope(text, {
+          roots: rootsSnapshot,
+          importModule: importModuleSnapshot,
+          host,
+          port: boundPort,
+        })
           .then((response) => {
-            if (response !== null && ws.readyState === ws.OPEN) {
+            if (!closed && response !== null && ws.readyState === ws.OPEN) {
               ws.send(JSON.stringify(response));
             }
           })
           .catch((e: unknown) => {
-            if (ws.readyState === ws.OPEN) {
+            if (!closed && ws.readyState === ws.OPEN) {
               ws.send(JSON.stringify(respondError(null, -32603, `Internal error: ${String(e)}`)));
             }
           });
@@ -209,13 +226,19 @@ export function startServer(opts: StartServerOptions): Promise<Result<ConsoleHan
       boundPort = port;
       const handle: ConsoleHandle = {
         port,
-        close: () =>
-          new Promise<void>((closeResolve) => {
+        close: () => {
+          if (closePromise !== undefined) return closePromise;
+          closed = true;
+          currentRoots = undefined;
+          currentImportModule = undefined;
+          closePromise = new Promise<void>((closeResolve) => {
             for (const client of wss.clients) {
               client.terminate();
             }
             wss.close(() => closeResolve());
-          }),
+          });
+          return closePromise;
+        },
       };
       resolve(ok(handle));
     });

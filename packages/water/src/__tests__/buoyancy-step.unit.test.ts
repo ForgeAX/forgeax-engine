@@ -3,18 +3,10 @@ import type {
   PhysicsBodyDynamics,
   PhysicsSensorOverlap,
   PhysicsSensorOverlaps,
-  PhysicsSolverStepContext,
   PhysicsWorld,
 } from '@forgeax/engine-physics';
-import { PhysicsFixedError } from '@forgeax/engine-physics';
-import { err, ok, sha256 } from '@forgeax/engine-types';
+import { err, ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import {
-  decodeWaterSolverOutput,
-  encodeWaterSolverSnapshot,
-  processWaterBuoyancySolverTask,
-  waterSolverBodySnapshot,
-} from '../async-buoyancy.js';
 import {
   sphericalCapVolumeM3,
   stepWaterBuoyancy,
@@ -25,7 +17,6 @@ import {
   type WaterPontoon,
 } from '../buoyancy.js';
 import type { Vec3, WaterBodySourceAsset } from '../contracts.js';
-import { activeWaterFoamMaterialInput, type WaterFoamMaterialInput } from '../foam-input.js';
 import { buildWaterPackOutputs } from '../pack-cook.js';
 import { WaterSystem } from '../system.js';
 
@@ -136,7 +127,8 @@ async function fixture(
     ok(undefined),
   );
   const applyBodyTorque = vi.fn<NonNullable<PhysicsWorld['applyBodyTorque']>>(() => ok(undefined));
-  const physics: PhysicsWorld = { dispose() {}, applyBodyForceAtPoint, applyBodyTorque };
+  const wakeBody = vi.fn<NonNullable<PhysicsWorld['wakeBody']>>(() => ok(undefined));
+  const physics: PhysicsWorld = { dispose() {}, applyBodyForceAtPoint, applyBodyTorque, wakeBody };
   const overlaps: PhysicsSensorOverlaps = {
     rootEntity: 1,
     rootGeneration: 7,
@@ -176,328 +168,11 @@ async function fixture(
     input,
     applyBodyForceAtPoint,
     applyBodyTorque,
+    wakeBody,
     step: (change: Partial<typeof input> = {}) =>
       stepWaterBuoyancy({ ...input, ...change }).unwrap(),
   };
 }
-
-async function solverFixture() {
-  const f = await fixture();
-  const encoded = encodeWaterSolverSnapshot({
-    schema: 'forgeax-water-solver/3',
-    nativePhysicsTimeSeconds: null,
-    sourceDynamics: dynamics,
-    overlaps: f.input.overlaps,
-    pontoons: f.input.pontoons,
-    coefficientResolution: new WaterBuoyancyCoefficientCache().resolve(
-      f.input.pontoons,
-      dynamics.localCenterOfMassM,
-      true,
-    ),
-    settings: f.input.settings,
-    bodies: [{ ...waterSolverBodySnapshot(f.snapshot('body/low'), [], 0), entity: 2 }],
-  });
-  const task = {
-    taskId: 1,
-    entity: 1,
-    entityGeneration: 7,
-    sourceStep: 40,
-    solveStep: 41,
-    referenceTimeSeconds: 9.25,
-    ...encoded,
-  };
-  const context: PhysicsSolverStepContext = {
-    solveStep: 41,
-    deltaSeconds: 1 / 60,
-    timestampSeconds: 0.5,
-    getBodyDynamics: () => ok(dynamics),
-    applyForceAtPoint: f.applyBodyForceAtPoint,
-    applyTorque: f.applyBodyTorque,
-    raycast: () => undefined,
-    traceTerrainDown: () => undefined,
-  };
-  const { payload: _payload, ...identity } = task;
-  const output = (bytes: Uint8Array) => ({
-    ...identity,
-    completedStep: 41,
-    inputReleased: true as const,
-    outputTimestampSeconds: 0.5,
-    result: ok(bytes),
-  });
-  return { f, task, context, output };
-}
-
-describe('Water solver byte admission', () => {
-  it('roundtrips unavailable local status and reordered completed bindings while retaining native base force', async () => {
-    const { f, task, context, output } = await solverFixture();
-    for (const completed of [false, true]) {
-      const snapshot = JSON.parse(new TextDecoder().decode(task.payload));
-      snapshot.nativePhysicsTimeSeconds = 0.5;
-      const body = snapshot.bodies[0].body;
-      const binding = {
-        worldIdentity: 'world',
-        bodyGuid: body.guid,
-        bodyGeneration: body.sceneGeneration,
-        maximumAgeSeconds: 0.25,
-      };
-      const domain = {
-        resolution: 32,
-        centerXZ: [0, 0],
-        domainLengthM: 16,
-        baseHeightM: 0,
-        yawRadians: 0,
-      };
-      snapshot.bodies[0].localResidual = {
-        binding,
-        domain,
-        ...(completed
-          ? {
-              field: {
-                ...domain,
-                binding: {
-                  maximumAgeSeconds: 0.25,
-                  bodyGeneration: body.sceneGeneration,
-                  bodyGuid: body.guid,
-                  worldIdentity: 'world',
-                },
-                recipeGuid: 'recipe',
-                recipeVersion: 'v1',
-                patchGeneration: 1,
-                deviceGeneration: 1,
-                sourceSequence: 1,
-                sourcePhysicsStep: 40,
-                timeSeconds: 0.5,
-                simulationTimeSeconds: 0.5,
-                completedFrame: 9,
-                offset: [0, 0],
-                size: [32, 32],
-                receivers: [{ entity: 1, generation: 7 }],
-                heightsM: Array(2048).fill(0.1),
-              },
-            }
-          : {}),
-      };
-      const payloadText = JSON.stringify(snapshot),
-        payload = new TextEncoder().encode(payloadText),
-        snapshotHash = sha256(payloadText);
-      const bytes = processWaterBuoyancySolverTask(
-        { ...task, payload, snapshotHash },
-        context,
-      ).unwrap();
-      const decoded = decodeWaterSolverOutput({ ...output(bytes), snapshotHash }).unwrap();
-      const point = decoded.pontoons[0],
-        candidate = point?.candidateRoster[0]?.result;
-      expect(point?.buoyancyForceN[1]).toBeGreaterThan(0);
-      expect(candidate?.ok).toBe(true);
-      if (candidate?.ok) {
-        expect(candidate.value.localResidual?.ok).toBe(completed);
-        if (completed) expect(candidate.value.localResidual?.unwrap().heightM).toBeCloseTo(0.1);
-        else
-          expect(candidate.value.localResidual).toMatchObject({
-            ok: false,
-            error: { detail: { reason: 'not-completed' } },
-          });
-      }
-      if (completed) {
-        snapshot.bodies[0].localResidual.field.binding.invented = true;
-        const changed = JSON.stringify(snapshot);
-        expect(
-          processWaterBuoyancySolverTask(
-            { ...task, payload: new TextEncoder().encode(changed), snapshotHash: sha256(changed) },
-            context,
-          ).ok,
-        ).toBe(false);
-      }
-    }
-    expect(f.applyBodyForceAtPoint).toHaveBeenCalled();
-  });
-
-  it('rejects malformed, unversioned, nonfinite and oversized inputs before native force calls', async () => {
-    const { f, task, context } = await solverFixture();
-    const json = new TextDecoder().decode(task.payload);
-    const source = JSON.parse(json);
-    const inputs = [
-      new Uint8Array([0xff]),
-      new TextEncoder().encode('{'),
-      new TextEncoder().encode(JSON.stringify({ ...source, schema: 'forgeax-water-solver/1' })),
-      new TextEncoder().encode(JSON.stringify({ ...source, sourceDynamics: null })),
-      new TextEncoder().encode(JSON.stringify({ ...source, settings: {} })),
-      new TextEncoder().encode(
-        JSON.stringify({ ...source, pontoons: Array(33).fill(source.pontoons[0]) }),
-      ),
-      new TextEncoder().encode(json.replace('"massKg":10', '"massKg":1e400')),
-      new Uint8Array(16 * 1024 * 1024 + 1),
-    ];
-    for (const payload of inputs) {
-      const snapshotHash = sha256(new TextDecoder().decode(payload));
-      const result = processWaterBuoyancySolverTask({ ...task, payload, snapshotHash }, context);
-      expect(result).toMatchObject({ ok: false, error: { code: 'fixed-input-invalid' } });
-    }
-    expect(f.applyBodyForceAtPoint).not.toHaveBeenCalled();
-    expect(f.applyBodyTorque).not.toHaveBeenCalled();
-  });
-
-  it('rejects malformed output envelopes, Results, query sets and capacities without throwing', async () => {
-    const { task, context, output } = await solverFixture();
-    const valid = processWaterBuoyancySolverTask(task, context).unwrap();
-    const wire = JSON.parse(new TextDecoder().decode(valid));
-    expect(wire.schema).toBe('forgeax-water-solver-output/2');
-    const mutate = (change: (value: typeof wire) => void) => {
-      const copy = JSON.parse(JSON.stringify(wire));
-      change(copy);
-      return new TextEncoder().encode(JSON.stringify(copy));
-    };
-    const inputs = [
-      new Uint8Array([0xff]),
-      new TextEncoder().encode('{'),
-      mutate((value) => {
-        value.schema = 'forgeax-water-solver-output/0';
-      }),
-      mutate((value) => {
-        value.schema = 'forgeax-water-solver-output/1';
-      }),
-      new TextEncoder().encode(JSON.stringify({ ok: true, value: null })),
-      mutate((value) => {
-        value.result = { ok: true, value: null };
-      }),
-      mutate((value) => {
-        value.result.value.pontoons[0].candidateRoster[0].result.value.valid = {
-          waterQueryFields: 'depth',
-        };
-      }),
-      mutate((value) => {
-        value.result.value.pontoons[0].candidateRoster[0].result.value.valid = {
-          waterQueryFields: ['unknown'],
-        };
-      }),
-      mutate((value) => {
-        value.result.value.pontoons[0].candidateRoster[0].result.value.localResidual = {
-          invented: true,
-        };
-      }),
-      mutate((value) => {
-        const sample = value.result.value.pontoons[0].candidateRoster[0].result.value;
-        sample.localResidual = {
-          ok: true,
-          value: {
-            worldIdentity: 'world',
-            bodyGuid: sample.bodyGuid,
-            bodyGeneration: sample.bodyGeneration,
-            recipeGuid: 'recipe',
-            recipeVersion: 'v1',
-            patchGeneration: 1,
-            deviceGeneration: 1,
-            sourceSequence: 1,
-            sourcePhysicsStep: 41,
-            completedFrame: 1,
-            queryPhysicsStep: 40,
-            timeSeconds: 0.5,
-            simulationTimeSeconds: 0.5,
-            ageSeconds: 0,
-            maximumAgeSeconds: 0.25,
-            queryPhysicsTimeSeconds: 0.5,
-            heightM: 0.1,
-            weight: 1,
-          },
-        };
-      }),
-      mutate((value) => {
-        value.result.value.pontoons = Array(33).fill(value.result.value.pontoons[0]);
-      }),
-      mutate((value) => {
-        value.result.value.bodyForceResult = { ok: false, error: { code: 'invented', detail: {} } };
-      }),
-      mutate((value) => {
-        value.result.value.rootEntity++;
-      }),
-      mutate((value) => {
-        value.result.value.rootGeneration++;
-      }),
-      mutate((value) => {
-        value.result.value.physicsStep++;
-      }),
-      mutate((value) => {
-        value.result.value.dynamics.completedStep++;
-      }),
-      mutate((value) => {
-        delete value.result.value.splashWakeEvents[0].contact;
-      }),
-      mutate((value) => {
-        value.result.value.splashWakeEvents[0].sourcePhysicsStep++;
-      }),
-      mutate((value) => {
-        value.result.value.splashWakeEvents[0].bodyGeneration++;
-      }),
-      mutate((value) => {
-        value.result.value.splashWakeEvents[0].queryTimeSeconds++;
-      }),
-      mutate((value) => {
-        value.result.value.splashWakeEvents.push(value.result.value.splashWakeEvents[0]);
-      }),
-      mutate((value) => {
-        value.result.value.splashWakeEvents[0].contact.radiusM = -1;
-      }),
-      mutate((value) => {
-        value.result.value.splashWakeEvents[0].contact.positionM[1]++;
-      }),
-      new TextEncoder().encode(
-        new TextDecoder().decode(valid).replace('"massKg":10', '"massKg":1e400'),
-      ),
-      new Uint8Array(16 * 1024 * 1024 + 1),
-    ];
-    for (const payload of inputs)
-      expect(decodeWaterSolverOutput(output(payload))).toMatchObject({
-        ok: false,
-        error: { code: 'fixed-input-invalid' },
-      });
-  });
-
-  it.each([
-    ['fixed-backend-failed', 'rebuild-required'],
-    ['fixed-body-missing', 'await-native-sync'],
-  ] as const)('round-trips real Worker results and structured %s recovery', async (code, recovery) => {
-    const { f, task, context, output } = await solverFixture();
-    const failure = new PhysicsFixedError(code, {
-      entity: 1,
-      reason: 'native force rejected',
-      recovery,
-    });
-    f.applyBodyForceAtPoint.mockReturnValue(err(failure));
-    const payload = processWaterBuoyancySolverTask(task, context).unwrap();
-    const result = decodeWaterSolverOutput(output(payload)).unwrap();
-    const point = result.pontoons[0];
-    const candidate = point?.candidateRoster[0]?.result.unwrap();
-    if (!point || !candidate) throw new Error('Missing completed Water query fixture');
-    expect(candidate.valid).toBeInstanceOf(Set);
-    expect(candidate.valid.has('immersion')).toBe(true);
-    const restored = point.result;
-    expect(restored).toMatchObject({
-      ok: false,
-      error: {
-        code: failure.code,
-        detail: failure.detail,
-        expected: failure.expected,
-        hint: failure.hint,
-      },
-    });
-    if (!restored.ok) expect(restored.error).toBeInstanceOf(PhysicsFixedError);
-    expect(() => restored.unwrap()).toThrow(PhysicsFixedError);
-    expect(() => result.bodyForceResult.unwrap()).toThrow(PhysicsFixedError);
-    expect(result.bodyTorqueResult.unwrap()).toBeUndefined();
-    for (const deniedRecovery of [
-      'invented',
-      ...(code === 'fixed-backend-failed' ? ['await-native-sync'] : []),
-    ]) {
-      const malformed = new TextDecoder()
-        .decode(payload)
-        .replaceAll(`"recovery":"${recovery}"`, `"recovery":"${deniedRecovery}"`);
-      expect(decodeWaterSolverOutput(output(new TextEncoder().encode(malformed)))).toMatchObject({
-        ok: false,
-        error: { code: 'fixed-input-invalid' },
-      });
-    }
-  });
-});
 
 describe('synchronous buoyancy owner', () => {
   it('captures the water-plane circle and point-relative velocity before integration', async () => {
@@ -547,7 +222,10 @@ describe('synchronous buoyancy owner', () => {
       bodyGuid: 'body/low',
       bodyGeneration: f.snapshot('body/low').sceneGeneration,
     };
-    const step = f.step({ pontoons: [{ ...pontoon([0, centerY, 0]), previousWaterState }] });
+    const step = f.step({
+      dynamics: { ...dynamics, linearVelocityMps: [0.2, 0, 0] },
+      pontoons: [{ ...pontoon([0, centerY, 0]), previousWaterState }],
+    });
     expect(step.splashWakeEvents).toMatchObject([{ contact: { kind: 'none', reason } }]);
   });
 
@@ -584,77 +262,17 @@ describe('synchronous buoyancy owner', () => {
     ).toEqual([]);
   });
 
-  it('lets the async negative shore blend extrapolate before the acceleration cap', async () => {
-    const f = await fixture('river');
-    const step = f.step({
-      solverSafe: true,
-      fixedDeltaSeconds: 0.1,
-      pontoons: [pontoon([0, 0, 7.5])],
-      settings: {
-        ...f.input.settings,
-        applyRiverForces: true,
-        riverVelocityStrength: 0,
-        riverShoreFactor: -0.2,
-        riverTraversalPathWidthM: 3,
-        maxLateralAccelerationMps2: 3,
-        alwaysAllowLateralPush: true,
-      },
-    });
-    expect(step.riverAccelerationMps2).toEqual([0, 0, -3]);
-  });
-
-  it('carries the GT cached coefficient solve into solver execution without recomputing animated sockets', async () => {
+  it('caches coefficient solve by enabled-mask without recomputing animated sockets', async () => {
     const f = await fixture();
-    const cache = new WaterBuoyancyCoefficientCache();
+    const coefficientCache = new WaterBuoyancyCoefficientCache();
     const original = [pontoon([-1, 0, 0], 0), pontoon([1, 0, 0], 1)];
-    const solved = cache.resolve(original, [0, 0, 0], false);
+    const solved = coefficientCache.resolve(original, [0, 0, 0], false);
     const animated = original.map((value, index) => ({
       ...value,
       centerM: [index + 5, 0, 0] as Vec3,
       coefficientPositionM: [index + 5, 0, 0] as Vec3,
     }));
-    const coefficientResolution = cache.resolve(animated, [0.25, 0, 0], false);
-    expect(coefficientResolution.hit).toBe(true);
-    expect(coefficientResolution.result).toBe(solved.result);
-    const encoded = encodeWaterSolverSnapshot({
-      schema: 'forgeax-water-solver/3',
-      nativePhysicsTimeSeconds: null,
-      sourceDynamics: dynamics,
-      overlaps: f.input.overlaps,
-      pontoons: animated,
-      coefficientResolution,
-      settings: f.input.settings,
-      bodies: [{ ...waterSolverBodySnapshot(f.snapshot('body/low'), [], 0), entity: 2 }],
-    });
-    const context: PhysicsSolverStepContext = {
-      solveStep: 41,
-      deltaSeconds: 1 / 60,
-      timestampSeconds: 0.5,
-      getBodyDynamics: () => ok({ ...dynamics, localCenterOfMassM: [0.25, 0, 0] }),
-      applyForceAtPoint: f.applyBodyForceAtPoint,
-      applyTorque: f.applyBodyTorque,
-      raycast: () => undefined,
-      traceTerrainDown: () => undefined,
-    };
-    const task = {
-      taskId: 1,
-      entity: 1,
-      entityGeneration: 7,
-      sourceStep: 40,
-      solveStep: 41,
-      referenceTimeSeconds: 9.25,
-      ...encoded,
-    };
-    const bytes = processWaterBuoyancySolverTask(task, context);
-    expect(bytes.ok, JSON.stringify(bytes)).toBe(true);
-    const { payload: _payload, ...identity } = task;
-    const result = decodeWaterSolverOutput({
-      ...identity,
-      completedStep: 41,
-      inputReleased: true,
-      outputTimestampSeconds: 0.5,
-      result: bytes,
-    }).unwrap();
+    const result = f.step({ pontoons: animated, coefficientCache });
     expect(result.coefficientCache).toEqual({ enabledMask: 3, hit: true });
     expect(result.coefficientSolve).toEqual(solved.result.unwrap());
     expect(result.pontoons.map((value) => value.coefficient)).toEqual([0.5, 0.5]);
@@ -815,7 +433,7 @@ describe('synchronous buoyancy owner', () => {
       expect(trace.applicationPointM).toEqual(trace.centerM);
     }
     expect(step.forceEvents).toHaveLength(count);
-    expect(f.applyBodyForceAtPoint).toHaveBeenCalledTimes(count + 1);
+    expect(f.applyBodyForceAtPoint).toHaveBeenCalledTimes(count);
     expect(step.pontoons.reduce((sum, p) => sum + p.buoyancyForceN[1], 0)).toBeCloseTo(
       (2000 * Math.PI) / 3,
       10,
@@ -985,42 +603,204 @@ describe('synchronous buoyancy owner', () => {
     expect(step.pontoons[0]?.selectedBodyGuid).toBeUndefined();
     expect(step.riverAccelerationMps2).toEqual([0, 0, 0]);
   });
-});
 
-describe('independent foam inputs', () => {
-  it('retires disabled dynamic/Baked bindings while preserving all static inputs independently', () => {
-    const input: WaterFoamMaterialInput = {
-      sourceGeneration: 7,
-      staticTexture: { guid: 'static', version: 2 },
-      staticNormalTexture: { guid: 'normal', version: 3 },
-      volumeNoiseTexture: { guid: 'noise', version: 4 },
-      fluidRt: { targetKey: 'fluid', simulationGeneration: 11 },
-      bakedRef: { guid: 'baked', assetGeneration: 12 },
-      materialSwitches: {
-        waterOceanFoam: true,
-        fluidSimulationFoam: false,
-        waterBakedSimulation: false,
-      },
+  it('clamps large-dt linear, vertical, and angular drag below momentum ceiling without velocity sign reversal', async () => {
+    const f = await fixture();
+    const dt = 0.1;
+    const massKg = 5;
+    const inertia: Vec3 = [1.5, 2.0, 2.5];
+    const strongDragSettings: WaterBuoyancySettings = {
+      ...f.input.settings,
+      applyRiverForces: false,
+      applyDrag: true,
+      linearDragCoefficient: 800,
+      quadraticDragCoefficient: 60,
+      maxDragSpeedMps: 50,
+      angularDragPerSecond: 120,
+      dampingNPerMps: 3000,
+      dampingNPerMpsSquared: 500,
+      buoyancyCoefficientNPerM3: 9810,
+      maxBuoyantForceN: 50000,
     };
-    const staticOnly = activeWaterFoamMaterialInput(input);
-    expect(staticOnly).not.toHaveProperty('fluidRt');
-    expect(staticOnly).not.toHaveProperty('bakedRef');
-    expect(staticOnly.staticTexture).toBe(input.staticTexture);
-    expect(staticOnly.staticNormalTexture).toBe(input.staticNormalTexture);
-    expect(staticOnly.volumeNoiseTexture).toBe(input.volumeNoiseTexture);
-    expect(
-      activeWaterFoamMaterialInput({
-        ...input,
-        materialSwitches: {
-          waterOceanFoam: false,
-          fluidSimulationFoam: true,
-          waterBakedSimulation: true,
+
+    // Slightly non-unit f32-drifted quaternion must still preserve orthogonal inertia torque without angular overshoot.
+    let linearVel: Vec3 = [12, 3.5, -8];
+    let angularVel: Vec3 = [6, -4.5, 5];
+    let prevHorizontalAndRotKE =
+      0.5 * massKg * (linearVel[0] ** 2 + linearVel[2] ** 2) +
+      0.5 *
+        (inertia[0] * angularVel[0] ** 2 +
+          inertia[1] * angularVel[1] ** 2 +
+          inertia[2] * angularVel[2] ** 2);
+
+    for (let stepIdx = 0; stepIdx < 12; stepIdx++) {
+      const completedStep = 40 + stepIdx;
+      const step = f.step({
+        fixedDeltaSeconds: dt,
+        settings: strongDragSettings,
+        overlaps: { ...f.input.overlaps, completedStep },
+        dynamics: {
+          ...dynamics,
+          completedStep,
+          nextFixedStep: completedStep + 1,
+          massKg,
+          rotation: [0, 0, 0, 1.0002],
+          principalInertiaKgM2: inertia,
+          linearVelocityMps: linearVel,
+          angularVelocityRadps: angularVel,
         },
-      }),
-    ).toMatchObject({
-      fluidRt: input.fluidRt,
-      bakedRef: input.bakedRef,
-      staticTexture: input.staticTexture,
+      });
+
+      const trace = step.pontoons[0];
+      expect(trace).toBeDefined();
+      if (linearVel[1] > 0) {
+        expect(Math.abs((trace?.dampingN ?? 0) * dt)).toBeLessThanOrEqual(massKg * linearVel[1]);
+      }
+
+      const nextVx = linearVel[0] + step.dragAccelerationMps2[0] * dt;
+      const nextVz = linearVel[2] + step.dragAccelerationMps2[2] * dt;
+      // Also verify float32-quantized Rapier WASM integration never flips sign.
+      const f32DragForceX = Math.fround(step.dragAccelerationMps2[0] * massKg);
+      const f32NextVx = Math.fround(
+        Math.fround(linearVel[0]) +
+          Math.fround(Math.fround(f32DragForceX * Math.fround(1 / massKg)) * Math.fround(dt)),
+      );
+      expect(Math.sign(nextVx === 0 ? 0 : nextVx)).not.toBe(-Math.sign(linearVel[0]));
+      expect(Math.sign(nextVz === 0 ? 0 : nextVz)).not.toBe(-Math.sign(linearVel[2]));
+      expect(Math.sign(f32NextVx === 0 ? 0 : f32NextVx)).not.toBe(-Math.sign(linearVel[0]));
+
+      const nextWx = angularVel[0] + (step.angularDragTorqueNm[0] / inertia[0]) * dt;
+      const nextWy = angularVel[1] + (step.angularDragTorqueNm[1] / inertia[1]) * dt;
+      const nextWz = angularVel[2] + (step.angularDragTorqueNm[2] / inertia[2]) * dt;
+      expect(Math.sign(nextWx === 0 ? 0 : nextWx)).not.toBe(-Math.sign(angularVel[0]));
+      expect(Math.sign(nextWy === 0 ? 0 : nextWy)).not.toBe(-Math.sign(angularVel[1]));
+      expect(Math.sign(nextWz === 0 ? 0 : nextWz)).not.toBe(-Math.sign(angularVel[2]));
+
+      const nextKE =
+        0.5 * massKg * (nextVx ** 2 + nextVz ** 2) +
+        0.5 * (inertia[0] * nextWx ** 2 + inertia[1] * nextWy ** 2 + inertia[2] * nextWz ** 2);
+      expect(nextKE).toBeLessThanOrEqual(prevHorizontalAndRotKE);
+      prevHorizontalAndRotKE = nextKE;
+      linearVel = [
+        nextVx,
+        Math.max(0, linearVel[1] + ((trace?.dampingN ?? 0) / massKg) * dt),
+        nextVz,
+      ];
+      angularVel = [nextWx, nextWy, nextWz];
+    }
+    expect(prevHorizontalAndRotKE).toBeLessThan(1e-6);
+  });
+
+  it('rejects non-finite kinematics, infinite pontoon radius, and non-positive dt before applying forces', async () => {
+    const f = await fixture();
+    for (const badInput of [
+      { fixedDeltaSeconds: 0 },
+      { fixedDeltaSeconds: -1 / 60 },
+      { fixedDeltaSeconds: Number.NaN },
+      { dynamics: { ...dynamics, linearVelocityMps: [Number.NaN, 0, 0] as const } },
+      {
+        dynamics: { ...dynamics, angularVelocityRadps: [0, Number.POSITIVE_INFINITY, 0] as const },
+      },
+      { dynamics: { ...dynamics, principalInertiaKgM2: [-1, 2, 3] as const } },
+      { dynamics: { ...dynamics, rotation: [0, 0, 0, 0] as const } },
+      { pontoons: [{ ...pontoon(), radiusM: Number.POSITIVE_INFINITY }] },
+    ]) {
+      const result = stepWaterBuoyancy({ ...f.input, ...badInput });
+      expect(result.ok).toBe(false);
+    }
+    expect(f.applyBodyForceAtPoint).not.toHaveBeenCalled();
+    expect(f.applyBodyTorque).not.toHaveBeenCalled();
+  });
+
+  it('keeps sleeping calm-water bodies asleep with zero force calls and wakes on surface or flow excitation', async () => {
+    const f = await fixture('lake', (asset) => ({
+      ...asset,
+      spline: {
+        ...asset.spline,
+        points: asset.spline.points.map((point) => ({ ...point, velocityMPerSec: 0 })),
+      },
+    }));
+    const calmPrior = {
+      inWater: true,
+      bodyGuid: 'body/low',
+      bodyGeneration: f.snapshot('body/low').sceneGeneration,
+      waterYM: 0,
+      waterVelocityMps: [0, 0, 0] as const,
+    };
+    const calmSleeping = f.step({
+      isSleeping: true,
+      pontoons: [{ ...pontoon([0, 0, 0]), previousWaterState: calmPrior }],
     });
+    expect(calmSleeping.sleeping).toBe(true);
+    expect(calmSleeping.forceEvents).toEqual([]);
+    expect(f.applyBodyForceAtPoint).not.toHaveBeenCalled();
+    expect(f.applyBodyTorque).not.toHaveBeenCalled();
+    expect(f.wakeBody).not.toHaveBeenCalled();
+
+    // Carving out water beneath a sleeping floating pontoon (0 N buoyant force) explicitly calls wakeBody.
+    f.water
+      .setExclusionVolumes('body/low', [
+        {
+          entity: 99,
+          centerM: [0, 0, 0],
+          halfExtentsM: [5, 5, 5],
+          worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        },
+      ])
+      .unwrap();
+    const drained = f.step({
+      isSleeping: true,
+      pontoons: [
+        {
+          ...pontoon([0, 0, 0]),
+          previousWaterState: {
+            ...calmPrior,
+            bodyGeneration: f.snapshot('body/low').sceneGeneration,
+          },
+        },
+      ],
+    });
+    expect(drained.sleeping).toBe(false);
+    expect(drained.forceEvents).toEqual([]);
+    expect(f.applyBodyForceAtPoint).not.toHaveBeenCalled();
+    expect(f.wakeBody).toHaveBeenCalledWith(dynamics.entity);
+    f.water.setExclusionVolumes('body/low', []).unwrap();
+
+    // Raising the water surface by 0.05 m (> 2 mm deadband) immediately wakes and applies buoyant force.
+    await f.mount('body/low', 0.05);
+    const shiftedPrior = {
+      ...calmPrior,
+      bodyGeneration: f.snapshot('body/low').sceneGeneration,
+      waterYM: 0,
+    };
+    const woken = f.step({
+      isSleeping: true,
+      pontoons: [{ ...pontoon([0, 0, 0]), previousWaterState: shiftedPrior }],
+    });
+    expect(woken.sleeping).toBe(false);
+    expect(woken.forceEvents).toHaveLength(1);
+    expect(f.applyBodyForceAtPoint).toHaveBeenCalledWith(expect.objectContaining({ wakeUp: true }));
+
+    // Introducing river flow speed (> 0.02 m/s deadband) at unchanged waterYM=0 also immediately wakes.
+    const river = await fixture('river');
+    const flowWoken = river.step({
+      isSleeping: true,
+      pontoons: [
+        {
+          ...pontoon([0, 0, 0]),
+          previousWaterState: {
+            inWater: true,
+            bodyGuid: 'body/low',
+            bodyGeneration: river.snapshot('body/low').sceneGeneration,
+            waterYM: 0,
+            waterVelocityMps: [0, 0, 0] as const,
+          },
+        },
+      ],
+    });
+    expect(flowWoken.sleeping).toBe(false);
+    expect(river.applyBodyForceAtPoint).toHaveBeenCalledWith(
+      expect.objectContaining({ wakeUp: true }),
+    );
   });
 });

@@ -1,13 +1,13 @@
-import type { V7Tape } from '@forgeax/engine-rhi-debug';
+import type { Tape } from '@forgeax/engine-rhi-debug';
 import { fireEvent, render } from '@testing-library/react';
 import { createElement } from 'react';
 import { describe, expect, it } from 'vitest';
 import { ViewerPanels } from '../App';
 import { buildViewerModel } from '../viewer-model';
 
-function tape(): V7Tape {
+function tape(): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 3, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 3, blobCount: 0 },
     bootstrap: [],
     events: [
       {

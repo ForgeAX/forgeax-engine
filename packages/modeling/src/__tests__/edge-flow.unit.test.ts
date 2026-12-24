@@ -34,15 +34,19 @@ describe('edge flow', () => {
   it('passes a regular grid whose loop follows the feature line and locates the gap of one that does not', () => {
     const m = model();
     m.plane({ width: 1, height: 1, widthSegments: 8, heightSegments: 8 });
-    const on = checkEdgeFlow(m.editMesh, [
-      {
-        name: 'waist',
-        curve: line([
-          [-0.5, 0.125, 0],
-          [0.5, 0.125, 0],
-        ]),
-      },
-    ]);
+    const on = checkEdgeFlow(
+      m.editMesh,
+      [
+        {
+          name: 'waist',
+          curve: line([
+            [-0.5, 0.125, 0],
+            [0.5, 0.125, 0],
+          ]),
+        },
+      ],
+      { coverage: 0.98 },
+    );
     if (!on.ok) throw on.error;
     expect(on.value.featureLoops[0]).toMatchObject({
       coverage: 1,
@@ -53,30 +57,43 @@ describe('edge flow', () => {
     expect(on.value.quads).toBe(64);
     expect(on.value.poles.count).toBe(0);
     expect(on.value.pass).toBe(true);
-    const off = checkEdgeFlow(m.editMesh, [
-      {
-        name: 'shoulder',
-        curve: line([
-          [-0.5, 0.18, 0],
-          [0.5, 0.18, 0],
-        ]),
-      },
-    ]);
+    const off = checkEdgeFlow(
+      m.editMesh,
+      [
+        {
+          name: 'shoulder',
+          curve: line([
+            [-0.5, 0.18, 0],
+            [0.5, 0.18, 0],
+          ]),
+        },
+      ],
+      { coverage: 0.98 },
+    );
     if (!off.ok) throw off.error;
     expect(off.value.featureLoops[0]?.coverage).toBe(0);
     expect(off.value.issues.map((i) => i.code)).toEqual(['feature-loop']);
     expect(off.value.pass).toBe(false);
   });
 
-  it('reports stretched faces, size jumps, triangles and poles with their locations', () => {
+  it('measures all faces uniformly without default limits or tag exemptions, and applies limits only when requested (R3-05)', () => {
     const m = model();
-    m.plane({ width: 1, height: 0.1 });
+    m.plane({ width: 1, height: 0.1, tag: 'support' });
     m.triangulate(sel.all());
-    const report = checkEdgeFlow(m.editMesh, []);
-    if (!report.ok) throw report.error;
-    expect(report.value.triangles).toBe(2);
-    expect(report.value.aspect.over).toBe(2);
-    expect(report.value.issues.map((i) => i.code).sort()).toEqual(['aspect', 'triangles']);
+    const facts = checkEdgeFlow(m.editMesh, []);
+    if (!facts.ok) throw facts.error;
+    expect(facts.value.triangles).toBe(2);
+    expect(facts.value.aspect.max).toBeGreaterThan(4);
+    expect(facts.value.aspect.over).toBeUndefined();
+    expect(facts.value.pass).toBeUndefined();
+    expect(facts.value.issues.map((i) => i.code)).toEqual(['triangles']);
+
+    const checked = checkEdgeFlow(m.editMesh, [], { maxAspect: 4 });
+    if (!checked.ok) throw checked.error;
+    expect(checked.value.aspect.over).toBe(2);
+    expect(checked.value.pass).toBe(false);
+    expect(checked.value.issues.map((i) => i.code).sort()).toEqual(['aspect', 'triangles']);
+
     const sphere = model();
     sphere.sphere({ radius: 1, widthSegments: 12, heightSegments: 6 });
     const poles = checkEdgeFlow(sphere.editMesh, []);
@@ -110,7 +127,7 @@ describe('V-wire overlay and validate', () => {
       ]),
     });
     expect(m.validate().issues.some((i) => i.code === 'edge-flow')).toBe(false);
-    const report = m.validate({ edgeFlow: true });
+    const report = m.validate({ edgeFlow: { coverage: 0.98 } });
     const flow = report.issues.filter((i) => i.code === 'edge-flow');
     expect(flow.map((i) => i.detail.check)).toEqual(['feature-loop']);
     expect(flow[0]).toMatchObject({ severity: 'warn', detail: { line: 'shoulder', opIndex: 1 } });
@@ -151,19 +168,28 @@ describe('isoparm export with support loops', () => {
       spacing: 'even',
     });
     m.featureLine({ name: 'crease', curve: crease.value, continuity: 'G0' });
-    const flow = checkEdgeFlow(m.editMesh, m.diagnostics().featureLines);
+    const snap = m.readSnapshot();
+    const wholeFlow = checkEdgeFlow(snap, m.diagnostics().featureLines, { coverage: 0.98 });
+    if (!wholeFlow.ok) throw wholeFlow.error;
+    expect(wholeFlow.value.triangles).toBe(0);
+    expect(wholeFlow.value.featureLoops[0]).toMatchObject({ coverage: 1, chains: 1, pass: true });
+    const nonSupport = sel.all().minus(sel.tag('support')).evaluate(snap);
+    const flow = checkEdgeFlow(snap, [], {
+      faces: nonSupport,
+      maxAspect: 4,
+      maxSizeRatio: 2.05,
+    });
     if (!flow.ok) throw flow.error;
     expect(flow.value.triangles).toBe(0);
-    expect(flow.value.featureLoops[0]).toMatchObject({ coverage: 1, chains: 1, pass: true });
     expect(flow.value.aspect.over).toBe(0);
     expect(flow.value.sizeRatio.max).toBeLessThan(2.05);
     const support = m.count(sel.tag('support'));
     expect(support).toBeGreaterThan(0);
     const adaptive = model();
     adaptive.surface({ patches: [{ surface: hood }, { surface: fender }], chord: 0.0005 });
-    const plain = checkEdgeFlow(adaptive.editMesh, []);
+    const plain = checkEdgeFlow(adaptive.editMesh, [], { maxAspect: 4 });
     if (!plain.ok) throw plain.error;
-    expect(plain.value.triangles + plain.value.aspect.over).toBeGreaterThan(0);
+    expect(plain.value.triangles + (plain.value.aspect.over ?? 0)).toBeGreaterThan(0);
   });
 
   it('rejects malformed support', () => {
@@ -191,7 +217,9 @@ describe('edge flow on a closed feature line', () => {
   it('covers a closed loop whose seam vertex is the curve start and end', () => {
     const m = model();
     m.plane({ width: 1, height: 1, widthSegments: 8, heightSegments: 8 });
-    const flow = checkEdgeFlow(m.editMesh, [{ name: 'window', curve: line(ring) }]);
+    const flow = checkEdgeFlow(m.editMesh, [{ name: 'window', curve: line(ring) }], {
+      coverage: 0.98,
+    });
     if (!flow.ok) throw flow.error;
     expect(flow.value.featureLoops[0]).toMatchObject({
       coverage: 1,
@@ -210,7 +238,9 @@ describe('validate edgeFlow lines', () => {
       [-0.5, 0.18, 0],
       [0.5, 0.18, 0],
     ]);
-    const report = m.validate({ edgeFlow: { lines: [{ name: 'shoulder', curve: off }] } });
+    const report = m.validate({
+      edgeFlow: { lines: [{ name: 'shoulder', curve: off }], coverage: 0.98 },
+    });
     const loop = report.issues.find(
       (i) => i.code === 'edge-flow' && i.detail.check === 'feature-loop',
     );

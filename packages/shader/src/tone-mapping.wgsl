@@ -20,7 +20,7 @@ fn toneMapLinearLdr(color : vec3<f32>, outputGamut : u32) -> vec3<f32> {
 }
 
 fn tonemapReinhard(color : vec3<f32>) -> vec3<f32> {
-  return clamp(color / (color + vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate(color / (color + vec3<f32>(1.0)));
 }
 
 fn tonemapCineon(color : vec3<f32>) -> vec3<f32> {
@@ -50,7 +50,7 @@ fn tonemapAcesFilmic(color : vec3<f32>) -> vec3<f32> {
   let input = acesInput(color / vec3<f32>(0.6));
   let a = input * (input + vec3<f32>(0.0245786)) - vec3<f32>(0.000090537);
   let b = input * ((input + vec3<f32>(0.4329510)) * vec3<f32>(0.983729)) + vec3<f32>(0.238081);
-  return clamp(acesOutput(a / b), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate(acesOutput(a / b));
 }
 
 fn rec2020FromSrgb(color : vec3<f32>) -> vec3<f32> {
@@ -102,14 +102,12 @@ fn tonemapAgx(color : vec3<f32>) -> vec3<f32> {
   let max_ev = 4.026069;
   let rec2020 = agxInset(rec2020FromSrgb(color));
   let log_color = log2(max(rec2020, vec3<f32>(1e-10)));
-  let normalized = clamp(
+  let normalized = saturate(
     (log_color - vec3<f32>(min_ev)) / vec3<f32>(max_ev - min_ev),
-    vec3<f32>(0.0),
-    vec3<f32>(1.0),
   );
   let contrasted = agxContrastApprox(normalized);
   let encoded = pow(max(agxOutset(contrasted), vec3<f32>(0.0)), vec3<f32>(2.2));
-  return clamp(srgbFromRec2020(encoded), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate(srgbFromRec2020(encoded));
 }
 
 fn tonemapNeutral(color : vec3<f32>) -> vec3<f32> {
@@ -276,7 +274,7 @@ fn ueFilmToneMap(colorAp1 : vec3<f32>) -> vec3<f32> {
   toeColor = select(straightColor, toeColor, logColor < vec3<f32>(toeMatch));
   shoulderColor = select(straightColor, shoulderColor, logColor > vec3<f32>(shoulderMatch));
 
-  var t = clamp((logColor - vec3<f32>(toeMatch)) / (shoulderMatch - toeMatch), vec3<f32>(0.0), vec3<f32>(1.0));
+  var t = saturate((logColor - vec3<f32>(toeMatch)) / (shoulderMatch - toeMatch));
   if (shoulderMatch < toeMatch) {
     t = vec3<f32>(1.0) - t;
   }
@@ -303,7 +301,7 @@ fn tonemapUeFilmic(color : vec3<f32>) -> vec3<f32> {
     ap1,
   );
   ap1 = mix(ap1, unblue, UE_BLUE_CORRECTION);
-  return clamp(srgbFromAp1(ap1), vec3<f32>(0.0), vec3<f32>(1.0));
+  return saturate(srgbFromAp1(ap1));
 }
 
 fn mapTone(sample : vec3<f32>, exposure : f32, whitePoint : f32, mode : u32, outputGamut : u32) -> vec3<f32> {

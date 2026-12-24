@@ -1,8 +1,3 @@
-// @forgeax/engine-render/debug-draw -- public barrel.
-//
-// Immediate-mode wireframe staging: a DebugDrawSource collects line vertices for one frame
-// (line / aabb / sphere / frustum / arrow / axes) and hands them to the renderer that draws them.
-
 export {
   createDebugDrawSource,
   DEBUG_OVERLAY_SHADER,

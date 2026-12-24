@@ -1,4 +1,4 @@
-import { measureUv } from '@forgeax/engine-modeling';
+import { measureUv } from '@forgeax/engine-modeling/recipes';
 import { describe, expect, it } from 'vitest';
 import { buildTurretAsset, unwrapLow } from '../asset';
 

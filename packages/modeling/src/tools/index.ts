@@ -1,8 +1,8 @@
 import { fork } from 'node:child_process';
 import { totalmem } from 'node:os';
 import { isAbsolute, relative } from 'node:path';
-import { OVERLAY_KINDS } from '@forgeax/engine-modeling';
 import type { JsonValue, ToolContribution, ToolJsonSchema } from '@forgeax/engine-tool-runtime';
+import { OVERLAY_KINDS } from '../diagnostics';
 import type { ValidateOptions } from '../model-validation';
 import { modelBakeTool } from './bake-tool';
 import { confineToRoot } from './confine';
@@ -68,6 +68,8 @@ export type {
   CaptureRequest,
   CheckpointSummary,
   HistoryStep,
+  MeshOutputSummary,
+  OutputSubmeshSummary,
   OverlayPayload,
   ParameterRange,
   RenderPayload,
@@ -105,52 +107,14 @@ export {
   type StabilityCheck,
 } from './synthesize-tool';
 export {
-  type CompareCode,
+  type AlignedMaskFacts,
   type CompareOptions,
   type CompareResult,
-  type CompareVerdict,
   compareImages,
+  type MaskFacts,
   MODEL_COMPARE_REPORT,
   type ModelCompareReport,
 } from './visual-compare';
-export {
-  type Feature,
-  type FeatureScore,
-  type FeatureTier,
-  type MicroscopeCode,
-  MODEL_MICROSCOPE_REPORT,
-  type ModelMicroscopeReport,
-  scoreFeatures,
-} from './visual-microscope';
-export {
-  ACCEPT_LEVELS,
-  type AcceptCode,
-  type AcceptLevel,
-  accept,
-  type ContractEntry,
-  type ConvergeAction,
-  type ConvergeCode,
-  type ConvergeEntry,
-  type ConvergeOptions,
-  type ConvergeRule,
-  converge,
-  evaluateTurntable,
-  type GateResult,
-  type GateRow,
-  type GateStatus,
-  type LevelRow,
-  type LevelStatus,
-  MODEL_ACCEPT_REPORT,
-  MODEL_CONVERGE_REPORT,
-  MODEL_TURNTABLE_REPORT,
-  type ModelAcceptReport,
-  type ModelConvergeReport,
-  type ModelTurntableReport,
-  type PartRow,
-  type TurntableCapture,
-  type TurntableCode,
-  type TurntableOptions,
-} from './visual-tools';
 
 export interface ModelingToolOptions {
   /** Project root that `source` paths are resolved against and confined to. */
@@ -173,10 +137,6 @@ export const MODELING_OPERATION_IDS = [
   'model.bake',
   'model.reference',
   'model.compare',
-  'model.microscope',
-  'model.turntable',
-  'model.converge',
-  'model.accept',
 ] as const;
 
 const common = {
@@ -499,15 +459,7 @@ export function createModelingTools(options: ModelingToolOptions): readonly Tool
   const tool = (
     id: Exclude<
       (typeof MODELING_OPERATION_IDS)[number],
-      | 'model.diff'
-      | 'model.synthesize'
-      | 'model.bake'
-      | 'model.reference'
-      | 'model.compare'
-      | 'model.microscope'
-      | 'model.turntable'
-      | 'model.converge'
-      | 'model.accept'
+      'model.diff' | 'model.synthesize' | 'model.bake' | 'model.reference' | 'model.compare'
     >,
     title: string,
     summary: string,
@@ -552,7 +504,7 @@ export function createModelingTools(options: ModelingToolOptions): readonly Tool
     tool(
       'model.inspect',
       'Modeling inspect',
-      'Re-runs a modeling Pack build and reports outputs, sessions, tags, labeled roles, checkpoints and operation counts (model.history lists the operations).',
+      'Re-runs a modeling Pack build and reports outputs (with lightweight finished MeshAsset facts in build.meshOutputs), edit-state sessions, tags, labeled roles, checkpoints and operation counts (model.history lists the operations).',
       schema([]),
       (report) => ({
         build: report.build,
@@ -604,7 +556,7 @@ export function createModelingTools(options: ModelingToolOptions): readonly Tool
         drawing: {
           type: ['boolean', 'object'],
           description:
-            'Check the state against the session design drawings (drawing, detail.check: section, silhouette IoU under 0.93, feature, dimension, material): true for the defaults, or {"reach":0.05,"coverage":0.98}',
+            'Check the state against the session design drawings (drawing, detail.check: section, silhouette, feature, dimension, material). Spatial tolerances come from each item; pass explicit {"reach":0.05,"coverage":0.98,"minIoU":0.93} to enforce feature coverage or silhouette IoU thresholds',
         },
         shells: {
           type: ['boolean', 'object'],
@@ -614,7 +566,7 @@ export function createModelingTools(options: ModelingToolOptions): readonly Tool
         surfaceQuality: {
           type: ['boolean', 'object'],
           description:
-            'Check the NURBS patches and feature lines of each session (surface-quality, detail.check: surface-continuity, surface-density, curve-inflection, curve-spike, curve-curvature-rate, highlight): true for the defaults, or thresholds {"position":1e-4,"angle":0.5,"curvature":0.05,"continuity":"G1","maxNet":[8,6],"fairness":{"maxInflections":0,"spike":0.5,"maxRateRatio":15}}; add "highlights":{"field":"reflection","eye":[x,y,z],"right":[1,0,0],"up":[0,1,0],"width":3} to judge highlight lines',
+            'Check the NURBS patches and feature lines of each session (surface-quality, detail.check: surface-continuity, surface-density, curve-inflection, curve-spike, curve-curvature-rate, highlight): true for the defaults, or explicit thresholds {"position":1e-4,"angle":0.5,"curvature":0.05,"continuity":"G1","maxNet":[12,12],"fairness":{"maxInflections":0,"spike":0.5,"maxRateRatio":15}}; add "highlights":{"field":"reflection","eye":[x,y,z],"right":[1,0,0],"up":[0,1,0],"width":3} to inspect highlight lines',
         },
         contacts: {
           type: 'array',
@@ -739,3 +691,32 @@ export function createModelingTools(options: ModelingToolOptions): readonly Tool
     ...visualFeedbackTools(options.projectRoot),
   ];
 }
+
+export {
+  type AssetsJob,
+  type AssetsJobError,
+  assetsJobOutputs,
+  assetsJobSources,
+  buildMeshJobSet,
+  createMeshJobCooker,
+  type JsonValue as MeshJobFingerprint,
+  MESH_JOB_COOK_KIND,
+  type MeshJob,
+  type MeshJobCookInput,
+  type MeshJobCookSource,
+  type MeshJobExecutor,
+  type MeshJobRequest,
+  type MeshJobSetResult,
+  meshJobSources,
+  type RigJob,
+  rigJobOutputs,
+  rigJobSources,
+} from '../mesh-job';
+export {
+  type ExplodedPart,
+  type ExplodeGrouping,
+  type ExplodeOptions,
+  evenOddHatch,
+  explodeMesh,
+  hatchSpacing,
+} from './drawing-explode';

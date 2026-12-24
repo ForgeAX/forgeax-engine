@@ -18,14 +18,14 @@ fn capsuleVisibility(position : vec3<f32>, toLight : vec3<f32>, a : vec3<f32>, r
   let denominator = lengthSq - along * along;
   var s = 0.0;
   if (denominator > 1e-6) {
-    s = clamp((along * dot(toLight, w0) - dot(d, w0)) / denominator, 0.0, 1.0);
+    s = saturate((along * dot(toLight, w0) - dot(d, w0)) / denominator);
   } else if (lengthSq > 1e-6) {
-    s = clamp(-dot(d, w0) / lengthSq, 0.0, 1.0);
+    s = saturate(-dot(d, w0) / lengthSq);
   }
   let toCapsule = a + s * d - position;
   let t = dot(toCapsule, toLight);
   if (t <= 0.0) { return 1.0; }
-  let fade = clamp(3.0 - 3.0 * t / reach, 0.0, 1.0);
+  let fade = saturate(3.0 - 3.0 * t / reach);
   if (fade <= 0.0) { return 1.0; }
   let distance = max(length(toCapsule), 1e-4);
   // Receivers inside the capsule shrink it so the occluder never covers the whole sky.
@@ -33,7 +33,7 @@ fn capsuleVisibility(position : vec3<f32>, toLight : vec3<f32>, a : vec3<f32>, r
   let omega = atan(apparent / distance);
   let beta = acos(clamp(t / distance, -1.0, 1.0));
   let low = abs(cone - omega);
-  let overlap = 1.0 - clamp((beta - low) / max(cone + omega - low, 1e-5), 0.0, 1.0);
+  let overlap = 1.0 - saturate((beta - low) / max(cone + omega - low, 1e-5));
   let occlusion = capsuleCapArea(min(cone, omega)) * smoothstep(0.0, 1.0, overlap) /
     capsuleCapArea(cone);
   return 1.0 - min(occlusion, 1.0) * fade;

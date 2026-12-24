@@ -20,7 +20,7 @@ describe('dissolve', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'body' });
     m.loopCut(sel.edges.parallel('y'), { cuts: 1 });
-    m.tag(sel.inBox([-1, 0, -1], [1, 1, 1]), 'upper');
+    m.attributes(sel.inBox([-1, 0, -1], [1, 1, 1]), { tag: 'upper' });
     const op = m.dissolve(flat());
     expect(op.roles).toEqual({ dissolvedEdges: 4, merged: 4 });
     expect(faceSizes(m.editMesh)).toEqual({ 4: 2, 6: 4 });
@@ -32,7 +32,7 @@ describe('dissolve', () => {
   it('reports unselected interior edges that the merge removes', () => {
     const m = model();
     m.plane({ width: 2, height: 2, widthSegments: 2, heightSegments: 2 });
-    m.markSharp(sel.edges.all().minus(sel.edges.meshBoundary()));
+    m.attributes(sel.edges.all().minus(sel.edges.meshBoundary()), { sharp: true });
     expect(sharpEdges(m.editMesh)).toBe(4);
     const left = sel.inBox([-1.1, -1.1, -1], [0, 1.1, 1]).toEdges('contained');
     const inner = sel.edges.all().minus(sel.edges.meshBoundary());
@@ -49,7 +49,7 @@ describe('dissolve', () => {
     expect(ring.dissolve(sel.edges.parallel('y')).error?.code).toBe('model-precondition');
     const mixed = model();
     mixed.box({ size: [1, 1, 1] });
-    mixed.assign(sel.facing('+y'), 'red');
+    mixed.attributes(sel.facing('+y'), { material: 'red' });
     expect(mixed.dissolve(sel.edges.all()).error?.code).toBe('model-invalid-argument');
     const open = model();
     open.plane({ width: 1, height: 1 });
@@ -61,7 +61,7 @@ describe('split', () => {
   it('opens a closed loop of edges into two boundaries with intent kept', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
-    m.markSharp(sel.edges.dihedral('>', 40));
+    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
     const op = m.split(sel.facing('+y').boundary());
     expect(op.roles).toEqual({ splitVertices: 4 });
     const report = m.validate();
@@ -93,10 +93,10 @@ describe('split', () => {
 
 describe('native winding edits', () => {
   it('retains seams and repairs winding at a large world offset', () => {
-    const m = model({ backend: 'ts' });
+    const m = model();
     try {
       m.box({ size: [1, 2, 3], center: [1e12, 2e12, 3e12], material: 'paint', tag: 'panel' });
-      m.markSeam(sel.edges.all());
+      m.attributes(sel.edges.all(), { seam: true });
       expect(m.flip(sel.all()).roles).toEqual({ flipped: 6 });
       expect(m.store.backend).toBe('rust');
       expect(m.count(sel.edges.seam())).toBe(12);
@@ -214,15 +214,18 @@ describe('fillHoles', () => {
     const m = model();
     m.box({ size: [1, 1, 1] });
     m.delete(sel.facing('+y'));
-    const mesh = m.editMesh;
-    const corner = mesh
-      .vertices()
-      .find(
-        (v) =>
-          mesh.position(v)[0] === 0.5 && mesh.position(v)[1] === 0.5 && mesh.position(v)[2] === 0.5,
-      );
-    expect(corner).toBeDefined();
-    mesh.setPosition(corner as number, 0.5, 0.51, 0.5);
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      const corner = mesh
+        .vertices()
+        .find(
+          (v) =>
+            mesh.position(v)[0] === 0.5 &&
+            mesh.position(v)[1] === 0.5 &&
+            mesh.position(v)[2] === 0.5,
+        );
+      expect(corner).toBeDefined();
+      mesh.setPosition(corner as number, 0.5, 0.51, 0.5);
+    });
     const op = m.fillHoles(sel.edges.meshBoundary());
     expect(op.status, op.error?.message).toBe('ok');
     expect(op.roles).toEqual({ cap: 1 });
@@ -238,12 +241,12 @@ describe('fillHoles', () => {
     expect(closed.fillHoles(sel.edges.all()).error?.code).toBe('model-precondition');
     const mixed = model();
     mixed.box({ size: [1, 1, 1] });
-    mixed.assign(sel.facing('+x'), 'red');
+    mixed.attributes(sel.facing('+x'), { material: 'red' });
     mixed.delete(sel.facing('+y'));
     expect(mixed.fillHoles(sel.edges.meshBoundary()).error?.code).toBe('model-invalid-argument');
     const chosen = model();
     chosen.box({ size: [1, 1, 1] });
-    chosen.assign(sel.facing('+x'), 'red');
+    chosen.attributes(sel.facing('+x'), { material: 'red' });
     chosen.delete(sel.facing('+y'));
     chosen.fillHoles(sel.edges.meshBoundary(), { material: 'red' });
     expect(chosen.count(sel.material('red'))).toBe(2);

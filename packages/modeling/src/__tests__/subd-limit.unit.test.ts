@@ -82,7 +82,9 @@ function cap(n: number, apexHeight: number): EditMesh {
 function cubeMesh(): EditMesh {
   const m = model();
   m.box({ size: [2, 2, 2] });
-  return m.editMesh;
+  const out = m.editMesh.clone();
+  m.dispose();
+  return out;
 }
 
 describe('limit evaluation', () => {
@@ -188,20 +190,22 @@ describe('limit evaluation', () => {
   it('keeps the limit of a cage equal to the limit of its refinement, creases and boundary included', () => {
     const m = model();
     m.box({ size: [2, 1.4, 1] });
-    const mesh = m.editMesh;
-    const pre = subdivide(
-      mesh,
-      mesh.faces(),
-      { levels: 1 },
-      { tolerance: 1e-9, policy: 'ts', faceBudget: 100_000 },
-      [],
-    );
-    if (!pre.ok) throw pre.error;
-    const faces = mesh.faces();
-    const loop = mesh.faceHalves(faces[5] as number).map((h) => h >> 1);
-    for (const e of loop) mesh.eFlags[e] = EDGE_SHARP;
-    const open = faces[faces.length - 1] as number;
-    mesh.removeFace(open);
+    m.editSnapshot(m.readSnapshot(), (mesh) => {
+      const pre = subdivide(
+        mesh,
+        mesh.faces(),
+        { levels: 1 },
+        { tolerance: 1e-9, policy: 'ts', faceBudget: 100_000 },
+        [],
+      );
+      if (!pre.ok) throw pre.error;
+      const faces = mesh.faces();
+      const loop = mesh.faceHalves(faces[5] as number).map((h) => h >> 1);
+      for (const e of loop) mesh.eFlags[e] = EDGE_SHARP;
+      const open = faces[faces.length - 1] as number;
+      mesh.removeFace(open);
+    });
+    const mesh = m.readSnapshot();
     for (const boundary of ['edgeAndCorner', 'edgeOnly'] as const) {
       const before = limit(mesh, { boundary });
       const next = mesh.clone();

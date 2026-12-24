@@ -2,10 +2,6 @@
   "generationBaselineCommit": "11d914eddf3c0c6db8ce64fd48dd39638addc02e",
   "capabilities": [
     {
-      "name": "Tauri platform packaging",
-      "form": "build-time"
-    },
-    {
       "name": "Renderer extract/prepare/record",
       "form": "built-in"
     },
@@ -20,10 +16,6 @@
     {
       "name": "Standard Deferred lighting",
       "form": "opt-in"
-    },
-    {
-      "name": "URP/HDRP parity asset configuration",
-      "form": "test-experimental"
     },
     {
       "name": "Typed RenderGraph",
@@ -70,15 +62,7 @@
       "form": "built-in"
     },
     {
-      "name": "Non-XR stereo output",
-      "form": "opt-in"
-    },
-    {
       "name": "Reverse-Z depth",
-      "form": "built-in"
-    },
-    {
-      "name": "Render bundle reuse",
       "form": "built-in"
     },
     {
@@ -110,14 +94,6 @@
       "form": "test-experimental"
     },
     {
-      "name": "GPU WaterMesh",
-      "form": "test-experimental"
-    },
-    {
-      "name": "Async water solver buoyancy",
-      "form": "test-experimental"
-    },
-    {
       "name": "Synchronous water buoyancy",
       "form": "test-experimental"
     },
@@ -126,15 +102,7 @@
       "form": "test-experimental"
     },
     {
-      "name": "Static water foam",
-      "form": "test-experimental"
-    },
-    {
       "name": "Local water fluid simulation",
-      "form": "test-experimental"
-    },
-    {
-      "name": "Advanced shallow water simulation",
       "form": "test-experimental"
     },
     {
@@ -151,10 +119,6 @@
     },
     {
       "name": "Orthographic camera",
-      "form": "built-in"
-    },
-    {
-      "name": "Orbit follow camera rig",
       "form": "built-in"
     },
     {
@@ -175,14 +139,6 @@
     },
     {
       "name": "Public clipping planes",
-      "form": "opt-in"
-    },
-    {
-      "name": "Selection outline",
-      "form": "opt-in"
-    },
-    {
-      "name": "Editor assistance",
       "form": "opt-in"
     },
     {
@@ -298,10 +254,6 @@
       "form": "opt-in"
     },
     {
-      "name": "Analytic Sky",
-      "form": "opt-in"
-    },
-    {
       "name": "Physical Sky Background",
       "form": "opt-in"
     },
@@ -347,18 +299,6 @@
     },
     {
       "name": "FXAA",
-      "form": "opt-in"
-    },
-    {
-      "name": "SMAA 1x",
-      "form": "opt-in"
-    },
-    {
-      "name": "Lens effects",
-      "form": "opt-in"
-    },
-    {
-      "name": "BarrelDistortion",
       "form": "opt-in"
     },
     {
@@ -415,10 +355,6 @@
     },
     {
       "name": "Pass-based MaterialAsset",
-      "form": "built-in"
-    },
-    {
-      "name": "Material inheritance",
       "form": "built-in"
     },
     {
@@ -507,10 +443,6 @@
     },
     {
       "name": "3D Procedural Geometry",
-      "form": "built-in"
-    },
-    {
-      "name": "2D Procedural Geometry",
       "form": "built-in"
     },
     {
@@ -606,10 +538,6 @@
       "form": "opt-in"
     },
     {
-      "name": "Object property animation",
-      "form": "opt-in"
-    },
-    {
       "name": "Inverse kinematics",
       "form": "opt-in"
     },
@@ -624,10 +552,6 @@
     {
       "name": "Animation timeline and root motion",
       "form": "opt-in"
-    },
-    {
-      "name": "AnimationGraph",
-      "form": "built-in"
     },
     {
       "name": "Code-driven animation blending",
@@ -646,35 +570,7 @@
       "form": "opt-in"
     },
     {
-      "name": "Sprite",
-      "form": "built-in"
-    },
-    {
-      "name": "Sprite Atlas",
-      "form": "built-in"
-    },
-    {
-      "name": "Sprite Instances",
-      "form": "built-in"
-    },
-    {
-      "name": "Sprite Lit",
-      "form": "built-in"
-    },
-    {
       "name": "Continuous and dashed line paths",
-      "form": "built-in"
-    },
-    {
-      "name": "Tilemap",
-      "form": "built-in"
-    },
-    {
-      "name": "Tile flip/rotation bits",
-      "form": "built-in"
-    },
-    {
-      "name": "Tilemap object semantics",
       "form": "built-in"
     },
     {
@@ -720,10 +616,6 @@
     {
       "name": "WebGL2 downlevel lane",
       "form": "opt-in"
-    },
-    {
-      "name": "Native wgpu/Ray Query spike",
-      "form": "test-experimental"
     },
     {
       "name": "Native wgpu source pin",
@@ -810,10 +702,6 @@
       "form": "opt-in"
     },
     {
-      "name": "Beam particles",
-      "form": "opt-in"
-    },
-    {
       "name": "VFX fixed-bounds culling",
       "form": "opt-in"
     },
@@ -850,10 +738,6 @@
       "form": "built-in"
     },
     {
-      "name": "2D geometry queries",
-      "form": "built-in"
-    },
-    {
       "name": "Color conversion",
       "form": "built-in"
     },
@@ -887,10 +771,6 @@
     },
     {
       "name": "FixedUpdate schedule",
-      "form": "built-in"
-    },
-    {
-      "name": "Timers and tweens",
       "form": "built-in"
     },
     {
@@ -935,10 +815,6 @@
     },
     {
       "name": "Saved paths and world-distance following",
-      "form": "opt-in"
-    },
-    {
-      "name": "Graph/grid navigation and path following",
       "form": "opt-in"
     },
     {
@@ -990,10 +866,6 @@
       "form": "built-in"
     },
     {
-      "name": "Project startup presentation",
-      "form": "opt-in"
-    },
-    {
       "name": "Explicit Worker World rebuild",
       "form": "opt-in"
     },
@@ -1042,18 +914,6 @@
       "form": "host-side"
     },
     {
-      "name": "Action mapping",
-      "form": "built-in"
-    },
-    {
-      "name": "Virtual axis/joystick",
-      "form": "built-in"
-    },
-    {
-      "name": "Gesture recognition",
-      "form": "built-in"
-    },
-    {
       "name": "Input capability probe",
       "form": "built-in"
     },
@@ -1079,14 +939,6 @@
     },
     {
       "name": "Physics ECS interface",
-      "form": "built-in"
-    },
-    {
-      "name": "2D Rapier backend",
-      "form": "opt-in"
-    },
-    {
-      "name": "2D shape queries and joints",
       "form": "built-in"
     },
     {
@@ -1166,60 +1018,12 @@
       "form": "host-side"
     },
     {
-      "name": "Acoustic regions",
-      "form": "opt-in"
-    },
-    {
       "name": "Audio entity epoch fencing",
-      "form": "host-side"
-    },
-    {
-      "name": "Quantized layered music",
       "form": "host-side"
     },
     {
       "name": "Audio cleanup",
       "form": "host-side"
-    },
-    {
-      "name": "Host-neutral NetEndpoint",
-      "form": "built-in"
-    },
-    {
-      "name": "NetSession",
-      "form": "built-in"
-    },
-    {
-      "name": "Replication profile",
-      "form": "opt-in"
-    },
-    {
-      "name": "Authority replication",
-      "form": "opt-in"
-    },
-    {
-      "name": "Per-session replication visibility",
-      "form": "opt-in"
-    },
-    {
-      "name": "Replica atomic validation",
-      "form": "opt-in"
-    },
-    {
-      "name": "Replica presentation interpolation",
-      "form": "opt-in"
-    },
-    {
-      "name": "Browser WebSocket client",
-      "form": "opt-in"
-    },
-    {
-      "name": "Node WebSocket client/listener",
-      "form": "opt-in"
-    },
-    {
-      "name": "Memory fault transport",
-      "form": "test-experimental"
     },
     {
       "name": "External Meta sidecar",
@@ -1394,7 +1198,7 @@
       "form": "built-in"
     },
     {
-      "name": "DynamicTextureStore",
+      "name": "Dynamic texture operations",
       "form": "built-in"
     },
     {
@@ -1570,10 +1374,6 @@
       "form": "development"
     },
     {
-      "name": "Workspace selection outline",
-      "form": "development"
-    },
-    {
       "name": "Current-project Editor Play",
       "form": "development"
     },
@@ -1686,10 +1486,6 @@
       "form": "built-in"
     },
     {
-      "name": "Tile-cell picking",
-      "form": "built-in"
-    },
-    {
       "name": "Pointer targets",
       "form": "built-in"
     },
@@ -1715,10 +1511,6 @@
     },
     {
       "name": "SDK agent onboarding",
-      "form": "development"
-    },
-    {
-      "name": "SDK update discovery",
       "form": "development"
     },
     {

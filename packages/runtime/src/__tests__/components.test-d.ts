@@ -165,6 +165,8 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     expectTypeOf<keyof Data>().toEqualTypeOf<
       | 'direction'
       | 'color'
+      | 'useTemperature'
+      | 'temperature'
       | 'intensity'
       | 'lightingChannels'
       | 'castShadow'
@@ -195,6 +197,8 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
     >();
     expectTypeOf<Data['direction']>().toEqualTypeOf<Float32Array>();
     expectTypeOf<Data['color']>().toEqualTypeOf<Float32Array>();
+    expectTypeOf<Data['useTemperature']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['temperature']>().toEqualTypeOf<number>();
     expectTypeOf<Data['intensity']>().toEqualTypeOf<number>();
     expectTypeOf<Data['lightingChannels']>().toEqualTypeOf<number>();
     expectTypeOf<Data['perPixelAtmosphereTransmittance']>().toEqualTypeOf<boolean>();

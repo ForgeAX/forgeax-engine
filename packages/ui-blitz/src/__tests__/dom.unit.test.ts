@@ -963,3 +963,52 @@ it('supports W3C DOM Level 2 *AttributeNS methods including SVG xlink:href', asy
   expect(img.getAttribute('xlink:href')).toBeNull();
   expect(img.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(false);
 });
+
+it('retargets document.elementFromPoint and shadowRoot.elementFromPoint per WHATWG DOM §4.2.5', async () => {
+  const ui = await create(
+    '<style>html,body{margin:0;padding:0;width:100px;height:100px}#outer,#peer,#light{display:block;width:100px;height:30px}</style>' +
+      '<div id="outer"></div><div id="peer"></div><div id="light"></div>',
+  );
+  const outerHost = required(ui.document.getElementById('outer'));
+  const peerHost = required(ui.document.getElementById('peer'));
+  const lightEl = required(ui.document.getElementById('light'));
+
+  const outerShadow = outerHost.attachShadow({ mode: 'open' });
+  outerShadow.innerHTML =
+    '<style>#inner-host,#outer-leaf{display:inline-block;width:40px;height:30px;vertical-align:top}</style>' +
+    '<div id="inner-host"></div><div id="outer-leaf"></div>';
+  const innerHost = required(outerShadow.getElementById('inner-host'));
+  const outerLeaf = required(outerShadow.getElementById('outer-leaf'));
+
+  const innerShadow = innerHost.attachShadow({ mode: 'open' });
+  innerShadow.innerHTML =
+    '<style>#deep{display:block;width:40px;height:30px}</style><div id="deep"></div>';
+  const deepEl = required(innerShadow.getElementById('deep'));
+
+  const peerShadow = peerHost.attachShadow({ mode: 'open' });
+  peerShadow.innerHTML =
+    '<style>#peer-leaf{display:block;width:100px;height:30px}</style><div id="peer-leaf"></div>';
+  const peerLeaf = required(peerShadow.getElementById('peer-leaf'));
+
+  // Point (10, 10) hits #deep inside innerShadow -> innerHost -> outerShadow -> outerHost.
+  expect(ui.elementFromPoint(10, 10)).toBe(deepEl);
+  expect(ui.document.elementFromPoint(10, 10)).toBe(outerHost);
+  expect(outerShadow.elementFromPoint(10, 10)).toBe(innerHost);
+  expect(innerShadow.elementFromPoint(10, 10)).toBe(deepEl);
+  expect(peerShadow.elementFromPoint(10, 10)).toBe(outerHost);
+
+  // Point (60, 10) hits #outer-leaf inside outerShadow.
+  expect(ui.document.elementFromPoint(60, 10)).toBe(outerHost);
+  expect(outerShadow.elementFromPoint(60, 10)).toBe(outerLeaf);
+  expect(innerShadow.elementFromPoint(60, 10)).toBe(outerLeaf);
+
+  // Point (10, 45) hits #peer-leaf inside sibling peerShadow.
+  expect(ui.document.elementFromPoint(10, 45)).toBe(peerHost);
+  expect(outerShadow.elementFromPoint(10, 45)).toBe(peerHost);
+  expect(peerShadow.elementFromPoint(10, 45)).toBe(peerLeaf);
+
+  // Point (10, 75) hits light DOM #light.
+  expect(ui.document.elementFromPoint(10, 75)).toBe(lightEl);
+  expect(outerShadow.elementFromPoint(10, 75)).toBe(lightEl);
+  expect(innerShadow.elementFromPoint(10, 75)).toBe(lightEl);
+});

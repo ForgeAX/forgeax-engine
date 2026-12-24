@@ -1,6 +1,11 @@
 import { readFileSync } from 'node:fs';
 import type { TextureAsset } from '@forgeax/engine-types';
-import { initModelingKernelWasmSync, modelingKernelWasmUrl } from '@forgeax/modeling-kernel';
+import {
+  getModelingKernelWasm,
+  initModelingKernelWasmSync,
+  liveRustMeshCount,
+  modelingKernelWasmUrl,
+} from '@forgeax/modeling-kernel';
 import { beforeAll, expect, it } from 'vitest';
 import {
   type BakeMapKind,
@@ -11,39 +16,70 @@ import {
   dilateAtlas,
   dilateAtlasWithGpu,
   evaluateBakeMapsWithGpu,
-  model,
-  sel,
-} from '..';
+} from '../bake/index';
+import { model, sel } from '../index';
+
+function ensureModelingKernelWasm() {
+  return (
+    getModelingKernelWasm() ?? initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()))
+  );
+}
 
 beforeAll(() => {
-  initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+  ensureModelingKernelWasm();
 });
 
 function makeHighLowScene(bevelSegments = 2, cylSegs = 24) {
-  const detail = model();
-  detail.box({ size: [1.0, 0.2, 0.8] });
-  detail.bevel(sel.edges.dihedral('>', 45), { width: 0.03, segments: bevelSegments });
-  detail.assign(sel.all(), 'armor');
+  let detail: ReturnType<typeof model> | undefined;
+  let base: ReturnType<typeof model> | undefined;
+  try {
+    detail = model();
+    detail.box({ size: [1.0, 0.2, 0.8] });
+    detail.bevel(sel.edges.dihedral('>', 45), { width: 0.03, segments: bevelSegments });
+    detail.attributes(sel.all(), { material: 'armor' });
 
-  const boss = model();
-  boss.cylinder({ radiusTop: 0.14, radiusBottom: 0.14, height: 0.06, radialSegments: cylSegs });
-  boss.translate(sel.all(), [0.15, 0.125, -0.1]);
-  boss.assign(sel.all(), 'trim');
-  detail.append(boss);
+    const boss = model();
+    try {
+      boss.cylinder({ radiusTop: 0.14, radiusBottom: 0.14, height: 0.06, radialSegments: cylSegs });
+      boss.transform(sel.all(), [1, 0, 0, 0.15, 0, 1, 0, 0.125, 0, 0, 1, -0.1]);
+      boss.attributes(sel.all(), { material: 'trim' });
+      detail.append(boss);
+    } finally {
+      boss.dispose();
+    }
 
-  const rivet = model();
-  rivet.box({ size: [0.06, 0.03, 0.06] });
-  rivet.translate(sel.all(), [-0.28, 0.12, 0.18]);
-  rivet.assign(sel.all(), 'trim');
-  rivet.tag(sel.all(), 'floater');
-  rivet.markRole(sel.all(), 'detail');
-  detail.append(rivet);
+    const rivet = model();
+    try {
+      rivet.box({ size: [0.06, 0.03, 0.06] });
+      rivet.transform(sel.all(), [1, 0, 0, -0.28, 0, 1, 0, 0.12, 0, 0, 1, 0.18]);
+      rivet.attributes(sel.all(), { material: 'trim' });
+      rivet.attributes(sel.all(), { tag: 'floater' });
+      rivet.attributes(sel.all(), { role: 'detail' });
+      detail.append(rivet);
+    } finally {
+      rivet.dispose();
+    }
 
-  const base = model();
-  base.box({ size: [1.0, 0.2, 0.8] });
-  base.markSharp(sel.edges.dihedral('>', 45));
-  base.uv.auto({ resolution: 128, respectSharp: true, padding: { mips: 2 } });
-  return { base, detail };
+    base = model();
+    base.box({ size: [1.0, 0.2, 0.8] });
+    base.attributes(sel.edges.dihedral('>', 45), { sharp: true });
+    base.uv.auto({ resolution: 128, respectSharp: true, padding: { mips: 2 } });
+
+    const ownedBase = base;
+    const ownedDetail = detail;
+    return {
+      base: ownedBase,
+      detail: ownedDetail,
+      dispose() {
+        ownedBase.dispose();
+        ownedDetail.dispose();
+      },
+    };
+  } catch (error) {
+    base?.dispose();
+    detail?.dispose();
+    throw error;
+  }
 }
 
 function makeTexture(width: number, height: number, data: Uint8Array, srgb = false): TextureAsset {
@@ -67,6 +103,7 @@ function maxChannelDelta(a: Uint8Array, b: Uint8Array): number {
 }
 
 it('dilateAtlasWithGpu matches CPU dilateAtlas and reports zero protected bleed', async () => {
+  const meshesBefore = liveRustMeshCount();
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error('Dawn must supply a WebGPU adapter');
   const device = await adapter.requestDevice();
@@ -143,14 +180,20 @@ it('dilateAtlasWithGpu matches CPU dilateAtlas and reports zero protected bleed'
   } finally {
     device.destroy();
   }
+  expect(liveRustMeshCount()).toBe(meshesBefore);
 });
 
 it('bakeCorrespondWithGpu + evaluateBakeMapsWithGpu matches bakeMapsWithGpu & CPU across iterative map edits and delivers 1024x1024 speedup', async () => {
+  const meshesBefore = liveRustMeshCount();
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error('Dawn must supply a WebGPU adapter');
   const device = await adapter.requestDevice();
+  let scene: ReturnType<typeof makeHighLowScene> | undefined;
+  let heavy: ReturnType<typeof makeHighLowScene> | undefined;
+  let endToEndBase: ReturnType<typeof model> | undefined;
   try {
-    const { base, detail } = makeHighLowScene(2, 24);
+    scene = makeHighLowScene(2, 24);
+    const { base, detail } = scene;
     const maps: readonly BakeMapKind[] = [
       'normal',
       'normalObject',
@@ -299,12 +342,14 @@ it('bakeCorrespondWithGpu + evaluateBakeMapsWithGpu matches bakeMapsWithGpu & CP
         device,
       )
     ).unwrap();
-    expect(endToEnd.pass, JSON.stringify(endToEnd.issues)).toBe(true);
+    endToEndBase = endToEnd.base;
+    expect(endToEnd.bake.issues, JSON.stringify(endToEnd.bake.issues)).toEqual([]);
+    expect(endToEnd.validation.pass).toBe(true);
     expect(endToEnd.mesh.kind).toBe('mesh');
     expect(endToEnd.textures.normal?.mips.kind).toBe('packed');
 
     // 3. 1024x1024 benchmark: fused vs decoupled correspondence + repeated look-dev evaluations
-    const heavy = makeHighLowScene(4, 64);
+    heavy = makeHighLowScene(4, 64);
     const benchMaps: readonly BakeMapKind[] = [
       'normal',
       'ormh',
@@ -369,17 +414,24 @@ it('bakeCorrespondWithGpu + evaluateBakeMapsWithGpu matches bakeMapsWithGpu & CP
     const evalNoAoMs = Date.now() - tEvalNoAo0;
     expect(evalNoAoMs).toBeLessThan(fusedMs);
   } finally {
+    endToEndBase?.dispose();
+    heavy?.dispose();
+    scene?.dispose();
     device.destroy();
   }
+  expect(liveRustMeshCount()).toBe(meshesBefore);
 }, 120_000);
 
 it('retains split GPU correspondence across reuse and growth of the native bake arena', async () => {
-  const wasm = initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));
+  const wasm = ensureModelingKernelWasm();
+  const meshesBefore = liveRustMeshCount();
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Dawn must supply a WebGPU adapter');
   const device = await adapter.requestDevice();
+  let scene: ReturnType<typeof makeHighLowScene> | undefined;
   try {
-    const { base, detail } = makeHighLowScene(1, 12);
+    scene = makeHighLowScene(1, 12);
+    const { base, detail } = scene;
     const request = { base, detail, resolution: 48, tags: { floater: 'floater' } };
     const correspondence = (await bakeCorrespondWithGpu(request, device)).unwrap();
     const maps: readonly BakeMapKind[] = ['normal', 'ao'];
@@ -398,6 +450,8 @@ it('retains split GPU correspondence across reuse and growth of the native bake 
         ),
       ).toBe(0);
   } finally {
+    scene?.dispose();
     device.destroy();
   }
+  expect(liveRustMeshCount()).toBe(meshesBefore);
 });

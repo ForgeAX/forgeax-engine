@@ -10,9 +10,9 @@ import {
 import {
   createRhiDebugError,
   requestReplayBackend,
+  type Tape,
   tapeDigest,
   usesAccelerationStructures,
-  type V7Tape,
 } from '@forgeax/engine-rhi-debug';
 import { err } from '@forgeax/engine-types';
 import { nodeGpu } from '../node-gpu.js';
@@ -56,7 +56,7 @@ function requestedReplayProvider(): 'auto' | 'native' | 'dawn' {
  * structures, so when Dawn is forced or the native runtime addon is absent on a
  * tape that builds them, fail at provider admission with an actionable hint.
  */
-async function replayGpu(tape: V7Tape): Promise<ProviderResult> {
+async function replayGpu(tape: Tape): Promise<ProviderResult> {
   const unavailable = (expected: string, hint: string, cause: string): ProviderResult =>
     failCommand('replay-backend-unavailable', expected, hint, { stage: 'provider', cause });
   if (usesAccelerationStructures(tape)) {
@@ -72,7 +72,7 @@ async function replayGpu(tape: V7Tape): Promise<ProviderResult> {
 
 function openNativeReplayLease(
   tapeBytes: Uint8Array,
-  tape: V7Tape,
+  tape: Tape,
 ): CommandResult<OpenedReplayLease> {
   if (!isNativeRenderKernelAvailable()) {
     return failCommand(
@@ -235,7 +235,7 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
         );
       }
     },
-    async openReplaySession(tapeBytes: Uint8Array, tape: V7Tape) {
+    async openReplaySession(tapeBytes: Uint8Array, tape: Tape) {
       const mode = requestedReplayProvider();
       if (mode === 'dawn') return undefined;
       if (mode === 'native' || usesAccelerationStructures(tape)) {
@@ -243,7 +243,7 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
       }
       return undefined;
     },
-    async createReplayBackend(tape: V7Tape) {
+    async createReplayBackend(tape: Tape) {
       const provider = await replayGpu(tape);
       if (!provider.ok) return provider;
       let info: GPUAdapterInfo | undefined;

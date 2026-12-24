@@ -1,7 +1,7 @@
 import type { RenderFeatureWorkPlan } from '@forgeax/engine-render';
+import type { RenderFeatureGpuProgramDescriptor } from '@forgeax/engine-render/internal';
 import { ownRenderFeatureProgramData } from '@forgeax/engine-render/internal';
 import type { ShaderEntryPointReads } from '@forgeax/engine-types';
-import type { RenderFeatureGpuProgramDescriptor } from '../../../../render/src/features/prepared-gpu-work';
 
 type Resource = RenderFeatureWorkPlan['resources'][number];
 type Pass = RenderFeatureWorkPlan['passes'][number];

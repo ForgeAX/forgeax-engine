@@ -86,15 +86,15 @@ const ENGINE_SHADER_DEFAULT_DEFINES: Record<string, boolean> = {
 };
 
 const STANDARD_NON_CLUSTER_VARIANT_KEY =
-  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
+  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false';
 const STANDARD_EXTENDED_LIGHTING_OFF_VARIANT_KEY =
-  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=false+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=false+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=false+REFLECTION_FALLBACK_AVAILABLE=false+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=false+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
+  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=false+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=false+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=false+REFLECTION_FALLBACK_AVAILABLE=false+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=false+VISIBLE_SURFACE_AVAILABLE=false';
 const STANDARD_SHARED_TRANSMISSION_VARIANT_KEY = STANDARD_EXTENDED_LIGHTING_OFF_VARIANT_KEY.replace(
   'TRANSMISSION_AVAILABLE=false',
   'TRANSMISSION_AVAILABLE=true',
 );
 const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
-  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=true+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
+  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=true+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false';
 
 {
   describe('shared-engine-inputs.test.ts', () => {
@@ -522,13 +522,44 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
     });
 
     it('removes cached material rows when the active package provider becomes empty', async () => {
-      const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url));
-      let activePackages = [
-        resolve(
-          repoRoot,
-          'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.pack.json',
-        ),
-      ];
+      const fixtureDir = mkdtempSync(join(tmpdir(), 'forgeax-empty-provider-'));
+      writeFileSync(
+        join(fixtureDir, 'empty-check.wgsl'),
+        [
+          '#define_import_path fixture::empty_check',
+          '@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }',
+          '@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }',
+        ].join('\n'),
+      );
+      const packPath = join(fixtureDir, 'empty-check.pack.json');
+      writeFileSync(
+        packPath,
+        JSON.stringify({
+          schemaVersion: '3.0.0',
+          packageId: '0bd661fa-4722-5e56-8a85-c18d01403f9a',
+          assets: {
+            'empty-check.wgsl': {
+              kind: 'material',
+              payload: {
+                kind: 'material',
+                passes: [
+                  {
+                    name: 'Forward',
+                    program: {
+                      module: 'fixture::empty_check',
+                      vertexEntry: 'vs_main',
+                      fragmentEntry: 'fs_main',
+                    },
+                  },
+                ],
+                parameters: [],
+              },
+              refs: [],
+            },
+          },
+        }),
+      );
+      let activePackages = [packPath];
       const plugin = forgeaxShader({
         engineEntries: false,
         materialPackagesProvider: () => activePackages,
@@ -558,6 +589,7 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
         }
       } finally {
         await plugin.closeBundle();
+        rmSync(fixtureDir, { recursive: true, force: true });
       }
     });
 
@@ -1576,8 +1608,8 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
       ).toBe(true);
       expect(
         manifest.materialShaders.length,
-        'materialShaders[] must contain exactly 56 named engine shader entries',
-      ).toBe(56);
+        'materialShaders[] must contain exactly 52 named engine shader entries',
+      ).toBe(52);
 
       const diffusion = manifest.materialShaders.find(
         (entry) => entry.identifier === 'forgeax::engine-subsurface-diffusion',
@@ -1691,8 +1723,6 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
         'forgeax::msdf-text',
         'forgeax::pbr-skin',
         'forgeax::points-lines',
-        'forgeax::sprite',
-        'forgeax::sprite-lit',
         'forgeax::ssr-compose-fragment',
         'forgeax::ssr-trace-fragment',
         'forgeax::standard-output-v2',
@@ -1702,8 +1732,6 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
         'forgeax::standard-terrain-ids',
         'forgeax::standard-terrain-ids-shadow',
         'forgeax::standard-terrain-shadow',
-        'forgeax::vfx-render.particles.beam',
-        'forgeax::vfx-render.particles.beam-inputs',
         'forgeax::vfx-render.particles.billboard',
         'forgeax::vfx-render.particles.billboard-inputs',
         'forgeax::vfx-render.particles.billboard-water-sphere',
@@ -1809,8 +1837,6 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
           'forgeax::msdf-text',
           'forgeax::pbr-skin',
           'forgeax::points-lines',
-          'forgeax::sprite',
-          'forgeax::sprite-lit',
           'forgeax::ssr-compose-fragment',
           'forgeax::ssr-trace-fragment',
           'forgeax::standard-output-v2',
@@ -1820,8 +1846,6 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
           'forgeax::standard-terrain-ids',
           'forgeax::standard-terrain-ids-shadow',
           'forgeax::standard-terrain-shadow',
-          'forgeax::vfx-render.particles.beam',
-          'forgeax::vfx-render.particles.beam-inputs',
           'forgeax::vfx-render.particles.billboard',
           'forgeax::vfx-render.particles.billboard-inputs',
           'forgeax::vfx-render.particles.billboard-water-sphere',
@@ -1990,21 +2014,14 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
     );
 
     it(
-      'buildEngineShaderManifest() preserves sprite instance-region variants',
+      'buildEngineShaderManifest() omits retired sprite and beam shaders (D46/D16)',
       async () => {
         const manifest = await defaultEngineManifest();
-        const sprite = manifest.materialShaders.find(
-          (entry) => entry.identifier === 'forgeax::sprite',
-        );
-        expect(sprite, 'sprite must be registered as a material shader').toBeDefined();
-        expect(sprite?.variants.some((variant) => variant.definesKey === '')).toBe(true);
-        expect(
-          sprite?.variants.some(
-            (variant) =>
-              variant.defines.PER_INSTANCE_REGION === false &&
-              variant.defines.STORAGE_BUFFER_AVAILABLE === true,
-          ),
-        ).toBe(true);
+        const ids = new Set(manifest.materialShaders.map((entry) => entry.identifier));
+        expect(ids.has('forgeax::sprite')).toBe(false);
+        expect(ids.has('forgeax::sprite-lit')).toBe(false);
+        expect(ids.has('forgeax::vfx-render.particles.beam')).toBe(false);
+        expect(ids.has('forgeax::vfx-render.particles.beam-inputs')).toBe(false);
       },
       SHADER_MANIFEST_TEST_TIMEOUT_MS,
     );

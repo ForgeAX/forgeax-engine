@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
-import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
+import { createGpuRendererFixture } from './post-process-gpu-fixture';
 import { verifyStandardDisplacement } from './standard-displacement.fixture';
 import {
   PARALLAX_SIZE,
@@ -14,7 +14,7 @@ it('validates vertex displacement pixels, material bytes and fresh RHI replay in
   timeout: 240_000,
 }, async () => {
   const recorder = attachRecorder(webgpu).unwrap();
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width: 64,
     height: 64,
     rhi: recorder.backend.rhi,
@@ -35,7 +35,7 @@ it('validates parallax displacement off/on, zero identity and the analytic edge 
   timeout: 240_000,
 }, async () => {
   const recorder = attachRecorder(webgpu).unwrap();
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width: PARALLAX_SIZE,
     height: PARALLAX_SIZE,
     rhi: recorder.backend.rhi,
@@ -59,7 +59,7 @@ it('validates parallax displacement off/on, zero identity and the analytic edge 
 it('hides tiled pit floors below the critical angle like the C-401 perforated panel in Dawn', {
   timeout: 240_000,
 }, async () => {
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width: PARALLAX_SIZE,
     height: PARALLAX_SIZE,
   });

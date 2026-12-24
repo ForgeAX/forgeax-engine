@@ -12,13 +12,23 @@ const PLAY_OPTIONS = {
 };
 
 describe('AudioIntent producer', () => {
-  it('does not invent Host state without feedback', () => {
+  it('does not invent Host state without feedback and distinguishes null from observed zero voices', () => {
     const backend = createAudioIntentBackend({ emit() {} });
     expect(backend.getState()).toMatchObject({
       contextState: 'unavailable',
       activeSourceCount: null,
     });
     expect(backend.getActiveSourceCount()).toBeNull();
+
+    const observedZero = createAudioIntentBackend({
+      emit() {},
+      state: () => ({ contextState: 'running', activeSourceCount: 0, lastError: null }),
+    });
+    expect(observedZero.getState()).toMatchObject({
+      contextState: 'running',
+      activeSourceCount: 0,
+    });
+    expect(observedZero.getActiveSourceCount()).toBe(0);
   });
   it('publishes the admitted bus values independently of author objects', () => {
     const emit = vi.fn();

@@ -15,8 +15,6 @@ function consumeError(error: RhiDebugError): string {
     case 'readback-failed':
     case 'readback-unsupported':
       return error.hint;
-    case 'tape-version-unsupported':
-      return `${error.detail?.foundVersion ?? 0}/${error.detail?.expectedVersion ?? 7}`;
   }
 }
 
@@ -29,7 +27,6 @@ describe('RHI debug error consumer', () => {
       | 'capture-snapshot-failed'
       | 'capture-timeout'
       | 'tape-invalid'
-      | 'tape-version-unsupported'
       | 'replay-capability-mismatch'
       | 'replay-event-failed'
       | 'replay-position-invalid'

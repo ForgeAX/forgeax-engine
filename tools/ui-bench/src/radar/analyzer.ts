@@ -33,6 +33,19 @@ export function analyzeReportsToRadar(
   return defects;
 }
 
+function pushCaseDefect(
+  out: RadarDefect[],
+  report: CaseRunReport,
+  defect: Omit<RadarDefect, 'caseId' | 'caseTitle' | 'atlasTarget'>,
+): void {
+  out.push({
+    ...defect,
+    caseId: report.caseId,
+    caseTitle: report.title,
+    ...(report.atlasTarget !== undefined ? { atlasTarget: report.atlasTarget } : {}),
+  });
+}
+
 function collectCaseDefects(report: CaseRunReport, out: RadarDefect[]): void {
   collectExecutionDefects(report, out);
   collectLayoutDefects(report, out);
@@ -41,10 +54,8 @@ function collectCaseDefects(report: CaseRunReport, out: RadarDefect[]): void {
 
 function collectExecutionDefects(report: CaseRunReport, out: RadarDefect[]): void {
   for (let i = 0; i < report.runtimeErrors.length; i += 1) {
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-runtime-${i}`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'runtime',
       severity: 'critical',
       summary: 'Runtime error during Blitz execution',
@@ -53,10 +64,8 @@ function collectExecutionDefects(report: CaseRunReport, out: RadarDefect[]): voi
   }
 
   if (report.portableErrors.length > 0) {
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-portable`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'portable',
       severity: 'medium',
       summary: `${report.portableErrors.length} portableCheck admission diagnostic(s)`,
@@ -66,10 +75,8 @@ function collectExecutionDefects(report: CaseRunReport, out: RadarDefect[]): voi
 
   for (const assertion of report.assertions) {
     if (!assertion.passed) {
-      out.push({
+      pushCaseDefect(out, report, {
         id: assertion.id,
-        caseId: report.caseId,
-        caseTitle: report.title,
         category: 'assertion',
         severity: assertion.severity,
         summary: assertion.label,
@@ -80,15 +87,14 @@ function collectExecutionDefects(report: CaseRunReport, out: RadarDefect[]): voi
 }
 
 function collectLayoutDefects(report: CaseRunReport, out: RadarDefect[]): void {
+  const knownGap = report.atlasTarget?.expectedUnsupported === true;
   if (report.geometryDiffs.length > 0) {
     const worst = report.geometryDiffs[0];
     const maxDelta = worst?.maxDelta ?? 0;
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-geom`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'geometry',
-      severity: maxDelta >= 12 ? 'high' : 'medium',
+      severity: knownGap ? 'info' : maxDelta >= 12 ? 'high' : 'medium',
       summary: `${report.geometryDiffs.length} geometry mismatch(es) (max ${maxDelta}px)`,
       detail:
         worst !== undefined
@@ -103,10 +109,8 @@ function collectLayoutDefects(report: CaseRunReport, out: RadarDefect[]): void {
         ? Math.round((report.hitDiffs.length / report.hitTotalProbes) * 1000) / 10
         : 0;
     const sample = report.hitDiffs[0];
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-hit`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'hit-test',
       severity: rate >= 15 ? 'high' : 'medium',
       summary: `${report.hitDiffs.length}/${report.hitTotalProbes} hit-test mismatches (${rate}%)`,
@@ -119,11 +123,10 @@ function collectLayoutDefects(report: CaseRunReport, out: RadarDefect[]): void {
 }
 
 function collectRenderAndPerfDefects(report: CaseRunReport, out: RadarDefect[]): void {
+  const knownGap = report.atlasTarget?.expectedUnsupported === true;
   if (report.gpu.attempted && !report.gpu.succeeded) {
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-gpu`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'gpu',
       severity: 'high',
       summary: 'paintGpu() failed',
@@ -132,10 +135,8 @@ function collectRenderAndPerfDefects(report: CaseRunReport, out: RadarDefect[]):
   }
 
   if (report.pixelSanity?.isBlankOrSolid) {
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-pixel-blank`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'pixel',
       severity: 'critical',
       summary: 'Blitz rendered a blank or single-color frame',
@@ -143,14 +144,12 @@ function collectRenderAndPerfDefects(report: CaseRunReport, out: RadarDefect[]):
     });
   }
 
-  if (report.pixelDiff !== null && report.pixelDiff.diffPercent > 5) {
+  if (report.pixelDiff !== null && report.pixelDiff.diffPercent > 4) {
     const top = report.pixelDiff.hotspots[0];
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-pixel-diff`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'pixel',
-      severity: report.pixelDiff.diffPercent > 20 ? 'high' : 'medium',
+      severity: knownGap ? 'info' : report.pixelDiff.diffPercent > 20 ? 'high' : 'medium',
       summary: `Browser vs Blitz pixel diff ${report.pixelDiff.diffPercent}% (PSNR ${report.pixelDiff.psnrDb} dB)`,
       detail:
         top !== undefined
@@ -160,10 +159,8 @@ function collectRenderAndPerfDefects(report: CaseRunReport, out: RadarDefect[]):
   }
 
   if (report.blitzParityDiff !== null && report.blitzParityDiff.diffPercent > 0.5) {
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-pixel-parity`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'pixel',
       severity: 'high',
       summary: `Blitz self-parity drift ${report.blitzParityDiff.diffPercent}% (PSNR ${report.blitzParityDiff.psnrDb} dB)`,
@@ -172,10 +169,8 @@ function collectRenderAndPerfDefects(report: CaseRunReport, out: RadarDefect[]):
   }
 
   if (report.timing.p95Ms > 16.67) {
-    out.push({
+    pushCaseDefect(out, report, {
       id: `${report.caseId}-perf-p95`,
-      caseId: report.caseId,
-      caseTitle: report.title,
       category: 'perf',
       severity: report.timing.p95Ms > 50 ? 'high' : 'medium',
       summary: `Frame P95 ${report.timing.p95Ms}ms exceeds 16.67ms (60fps budget)`,

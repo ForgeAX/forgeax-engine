@@ -1,6 +1,6 @@
 import type { UiResult } from './errors.js';
 import type { UiLocalization } from './localization/resources.js';
-import type { UiResource } from './resources.js';
+import type { UiResource } from './resource-helpers.js';
 
 /** Explicit browser requirements; these never widen the portable native profile. */
 export const UI_BROWSER_EXTENSIONS = ['css', 'backdrop-filter'] as const;

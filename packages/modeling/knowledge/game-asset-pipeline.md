@@ -1,13 +1,9 @@
 # Game-grade asset pipeline: form, seams, low, bake
 
-A game asset made from **closed solid parts** with this kernel goes through one fixed chain. The chain
-exists to stop
-the older result: a low mesh built from many appended instances, cut into thousands of small
-UV islands (the turret example had 2229) with strips a few texels wide. Each stage below
-removes one cause of that result. The API owners are [`reference/uv-bake.md`](../reference/uv-bake.md)
-(`uv.plan`, `uv.pack`, `bakeMaps`), [`reference/voxels-remesh.md`](../reference/voxels-remesh.md)
-(`lowpoly`) and [`reference/export.md`](../reference/export.md). The decisions behind seams and
-bakes are in [uv-cuts-lowpoly.md](uv-cuts-lowpoly.md) and [baking-uv.md](baking-uv.md).
+For a rigid assembly, first decide which parts can be merged. Keep moving
+parts separate. Bake small features onto a simpler shell when they do not affect
+its silhouette. Inspect [seams and charts](uv-cuts-lowpoly.md) before the
+[bake](baking-uv.md). Compare a second parameter set at the same camera.
 
 ```mermaid
 flowchart LR
@@ -20,71 +16,28 @@ flowchart LR
   D --> B
 ```
 
-`deliverAsset(source, profile, options)` (`src/deliver.ts`) runs the whole chain for an exact B-rep
-source in one call and returns `Result<DeliveredAsset, DeliveryError>`. `profile` is an
-`AssetOutputProfileId` (`mobile-hero`, `mobile-prop`, `mobile-scenery`, `desktop-hero`) or a custom
-`AssetOutputProfile`; the limits live in `ASSET_OUTPUT_PROFILES` (`src/asset-budget.ts`).
+Call `assetStats([{ id, mesh }])` on finished meshes for vertex, triangle,
+material and buffer counts. Request `checkDegenerate: true` for a geometric
+scan or `uvGridSize` for UV raster measurements. These scans cost more than
+reading the buffers' metadata. `batchMeshDeliveryParts` groups compatible
+static parts by material and returns the ranges needed to locate each part.
 
 ```mermaid
 flowchart LR
-  P["raw parts"] --> Q["quad: per-part mesher route"]
-  Q --> A["assign: material slots, merge"]
-  A --> S["seams: B-rep creases (respectSharp)"]
-  S --> U["unwrap"]
-  U --> K["pack: mip-padded raster"]
-  K --> B["bake: detail onto base, one group per part"]
-  B --> T["atlas: base colour per source slot"]
-  T --> L["lod: coarser re-quad"]
-  L --> G["budget: triangles, vertices, materials, UV, bytes"]
+  P["authored or imported parts"] --> F["toMesh / finish or external MeshAsset"]
+  F --> B["optional batchMeshDeliveryParts (static material-grouped batching)"]
+  B --> S["Pack / AssetRegistry: structural payload validation and live publication"]
 ```
 
-Options (`DeliverOptions`):
-
-| Option | Meaning |
-|:--|:--|
-| `exact` | the injected exact stage (`brep/index.ts`) |
-| `sizes` | quad sizes tried in order; the first that passes the profile is kept |
-| `merge` | output slot renames, for example `{ BodyMetal: 'Atlas' }` |
-| `detailSize` | quad size of the detail for the bake (default `min(sizes) / 2.5`) |
-| `bake` | `{ resolution, maps: ('normal' \| 'ao')[] }`: detail baked onto the delivered base |
-| `lods` | coarser LOD sizes; each must be larger than LOD0 |
-| `albedo` | `{ size, colors }`: base-colour atlas, one colour per source slot |
-
-`DeliveredAsset` holds `mesh`, `model` (the base-level session, read-only for inspection; editing
-it does not change `mesh`), `lods`, `textures` (`normal`, `ao`, `albedo` when requested) and
-`report: DeliveryReport` (attempts, stats, budget verdict, UV facts, step trail, bake report).
-
-Refusals:
-
-- `delivery-invalid-argument`: a bad option, or an albedo slot without a finite colour. Checked before
-  any size is tried; a missing colour is never a default fill.
-- `delivery-part-refused`: a part no mesher can quad.
-- `delivery-no-size-fits`: no size in `sizes` passes the profile.
-- `delivery-kernel-failed`: a step failed; `detail.step` names the step; a LOD
-  whose topology check fails reports step `lod` with code `lod-topology-missing` in its detail.
-
-A refused or failing bake is data, not an error: `report.bake.refusal` or `pass: false` carries the reason.
-
-Byte budget (`textureBytes(w, h, mips)`): 128 by 128 without mips is 65536 bytes; 1024 with mips is 5.33 MiB; a
-normal and AO bake at 1024 without mips is 8 MiB, and with mips 10.67 MiB. The profile limits are 12 MiB (mobile) and 32 MiB (desktop). The
-verdict counts the bake maps at the bake resolution without mips. The albedo atlas is not in that verdict yet.
-
-Atlas: one colour per source slot, taken from each face's part tag before `merge`. It does not sample
-source textures; a source image or decal is not part of the atlas.
-
-Measured on the blaster (`examples/hero-asset`): `mobile-hero` at 0.9 reaches 11170 triangles, 7384
-vertices and 1 material after the Atlas merge. The 1024 normal bake takes about 53 s for the full
-`deliverAsset` call, of which about 10 s is the base delivery. Breakdown and open items are in
-[design-asset-delivery.md](notes/design-asset-delivery.md).
+Byte sizing (`textureBytes(w, h, mips)`): 128 by 128 without mips is 65536 bytes; 1024 with mips is 5.33 MiB; a normal and AO bake at 1024 without mips is 8 MiB, and with mips 10.67 MiB.
 
 ## Scope: what the chain accepts
 
-`lowpoly` takes closed parts with positive volume; an open or inside-out part is `model-precondition`
-([voxels-remesh](../reference/voxels-remesh.md)). `deliverAsset` takes exact B-rep `Shape` parts
-(`DeliveryPart.shape`). The measured assets (turret, blaster) are machined solids.
+`buildLowpoly` takes closed parts with positive volume; an open or inside-out part is `model-precondition`
+([voxels-remesh](../reference/voxels-remesh.md)). Structural payload invariants on finished `MeshAsset`s are enforced by `validateMeshPayload` and `AssetRegistry`; creative intent and trade-offs stay with the caller. The measured assets (turret, blaster) are machined solids.
 
 A body built from NURBS patches with `m.surface` is an open shell. No example runs such a body
-through `uv.plan`, `lowpoly` and `bakeMaps`, so that route is **unproven**: closing the shell into a
+through `uv.plan`, `buildLowpoly` and `bakeMaps`, so that route is **unproven**: closing the shell into a
 solid first, or remeshing it with `remesh`, are candidates to try and measure, not documented
 practice. Vehicle bodies are in this case ([vehicle-design](vehicle-design.md#9-hand-off-to-the-game-asset)).
 Record what a trial gives (islands, stretch, bake clipping) before treating it as a rule.
@@ -104,7 +57,7 @@ mirror only anonymous parts. See [hard-surface-mech](hard-surface-mech.md#detail
 These are rules of the chain, not options, for closed rigid parts. Each has a measured reason.
 
 1. **One shell per rigid part.** Boolean-merge the raw parts of a rigid part into one `form`
-   (`lowpoly` unions with the exact boolean). Appended overlapping instances bake buried faces
+   (`buildLowpoly` unions with the exact boolean). Appended overlapping instances bake buried faces
    into the maps and give every instance its own islands.
 2. **Three roles per feature.** A feature is `form` (part of the shell: it is in the low and
    in the high), `detail` (floats over the form: bolts, rivets, vents; it exists only in the high
@@ -112,7 +65,7 @@ These are rules of the chain, not options, for closed rigid parts. Each has a me
    the high uses `float`, the low source uses `omit`. Detail never enters the low and never
    decides a seam.
 3. **Seams are planned on the form, not on the low.** `uv.plan` runs on the form before
-   `lowpoly`. The low has too few faces to show the real corners, and ring lines or generatrices
+   `buildLowpoly`. The low has too few faces to show the real corners, and ring lines or generatrices
    of a revolve are construction artifacts, not shape. The plan uses hard edges (`hardAngle`
    75), material and tag borders, then measurement.
 4. **Few key lines.** `smallGroup` (8) gives up angle seams around tiny face groups, `minWidth`
@@ -122,7 +75,7 @@ These are rules of the chain, not options, for closed rigid parts. Each has a me
    `maxStretch` without flips or overlap. A thin island tries up to three neighbors, longest
    shared border first, before it stays; the `thin` count in the plan info lists the islands
    still under `minWidth`.
-5. **Simplify keeps the seams.** `lowpoly` keeps marked seam edges; the planned seam length on
+5. **Simplify keeps the seams.** `buildLowpoly` keeps marked seam edges; the planned seam length on
    a bevelled box was 28.65 m before and 28.56 m after (a test gates +-5 %). Use `slivers` (meters) to
    remove chamfer ribbons that would only unwrap to strips a few texels wide.
 6. **Re-plan the final low in `manual` mode.** `uv.plan({ manual: true, mergeMarked: true })`

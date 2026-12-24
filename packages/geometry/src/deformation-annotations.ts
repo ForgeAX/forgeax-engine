@@ -87,6 +87,18 @@ function isValidClothAnisotropic(value: unknown): boolean {
   return isValidSpring(value.warp) && isValidSpring(value.weft) && isValidSpring(value.shear);
 }
 
+function isValidClothContact(value: Record<string, unknown>): boolean {
+  if (value.oriented !== undefined && typeof value.oriented !== 'boolean') return false;
+  if (value.surfaceRadius !== undefined && !isPositiveFinite(value.surfaceRadius)) return false;
+  if (value.contactSkin !== undefined && !isNonNegativeFinite(value.contactSkin)) return false;
+  if (
+    value.additionalIterations !== undefined &&
+    (!Number.isInteger(value.additionalIterations) || (value.additionalIterations as number) < 0)
+  )
+    return false;
+  return true;
+}
+
 /** Validate cloth constitutive physics properties. */
 export function isValidClothPhysics(value: unknown): value is ClothPhysics {
   if (!isPlainRecord(value)) return false;
@@ -101,6 +113,7 @@ export function isValidClothPhysics(value: unknown): value is ClothPhysics {
   if (value.bend !== undefined && !isValidSpring(value.bend)) return false;
   if (value.anisotropic !== undefined && !isValidClothAnisotropic(value.anisotropic)) return false;
   if (value.tensionOnly !== undefined && typeof value.tensionOnly !== 'boolean') return false;
+  if (!isValidClothContact(value)) return false;
   return true;
 }
 
@@ -187,6 +200,12 @@ export function cloneClothPhysics(src: ClothPhysics): ClothPhysics {
         }
       : {}),
     ...(src.tensionOnly !== undefined ? { tensionOnly: src.tensionOnly } : {}),
+    ...(src.oriented !== undefined ? { oriented: src.oriented } : {}),
+    ...(src.surfaceRadius !== undefined ? { surfaceRadius: src.surfaceRadius } : {}),
+    ...(src.contactSkin !== undefined ? { contactSkin: src.contactSkin } : {}),
+    ...(src.additionalIterations !== undefined
+      ? { additionalIterations: src.additionalIterations }
+      : {}),
   };
 }
 

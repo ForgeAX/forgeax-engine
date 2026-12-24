@@ -62,7 +62,7 @@ export function decalPoles(m: Model, plane: FaceSelector = facePlane()): { reado
  * while the plane-only fold check passed), with the edge midpoint.
  */
 export function decalFolds(m: Model): { readonly edges: number; readonly maxDeg: number; readonly worst: Tuple3 } {
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot();
   const boxes = Object.values(faceDecals());
   let [edges, maxDeg, worst] = [0, 0, [0, 0, 0] as Tuple3];
   for (const e of sel.all().toEdges('contained').evaluate(mesh)) {
@@ -70,7 +70,7 @@ export function decalFolds(m: Model): { readonly edges: number; readonly maxDeg:
     const mid = [0, 1, 2].map((i) => (a![i]! + b![i]!) / 2) as unknown as Tuple3;
     if (!inDecal(mid, boxes)) continue;
     edges++;
-    const [n, k] = [faceNormal(m, mesh.hFace[e * 2] as number), faceNormal(m, mesh.hFace[e * 2 + 1] as number)];
+    const [n, k] = [faceNormal(mesh, mesh.hFace[e * 2] as number), faceNormal(mesh, mesh.hFace[e * 2 + 1] as number)];
     const deg = (Math.acos(Math.max(-1, Math.min(1, n[0] * k[0] + n[1] * k[1] + n[2] * k[2]))) * 180) / Math.PI;
     if (deg > maxDeg) [maxDeg, worst] = [deg, mid];
   }
@@ -83,13 +83,13 @@ export function decalFolds(m: Model): { readonly edges: number; readonly maxDeg:
  * the head's open border (against the collar or trunk) has one head face and does not count.
  */
 export function neckFolds(m: Model, top: number): { readonly edges: number; readonly maxDeg: number; readonly worst: Tuple3 } {
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot();
   let [edges, maxDeg, worst] = [0, 0, [0, 0, 0] as Tuple3];
   for (const e of sel.tag('head').toEdges('contained').evaluate(mesh)) {
     const [a, b] = mesh.edgeVertices(e).map((v) => mesh.position(v) as number[]);
     if (a![1]! > top || b![1]! > top) continue;
     edges++;
-    const [n, k] = [faceNormal(m, mesh.hFace[e * 2] as number), faceNormal(m, mesh.hFace[e * 2 + 1] as number)];
+    const [n, k] = [faceNormal(mesh, mesh.hFace[e * 2] as number), faceNormal(mesh, mesh.hFace[e * 2 + 1] as number)];
     const deg = (Math.acos(Math.max(-1, Math.min(1, n[0] * k[0] + n[1] * k[1] + n[2] * k[2]))) * 180) / Math.PI;
     if (deg > maxDeg) [maxDeg, worst] = [deg, [0, 1, 2].map((i) => (a![i]! + b![i]!) / 2) as unknown as Tuple3];
   }
@@ -130,8 +130,8 @@ export function decalFaces(m: Model, plane: FaceSelector): Readonly<Record<strin
 }
 
 /** Unit normal of a face from its first three corners (the plan's faces are triangles). */
-function faceNormal(m: Model, f: number): Tuple3 {
-  const [a, b, c] = m.editMesh.faceVertices(f).map((v) => m.editMesh.position(v));
+function faceNormal(mesh: ReturnType<Model['readSnapshot']>, f: number): Tuple3 {
+  const [a, b, c] = mesh.faceVertices(f).map((v) => mesh.position(v));
   const [u, w] = [0, 1].map((k) => [0, 1, 2].map((i) => ((k === 0 ? b : c) as number[])[i]! - (a as number[])[i]!));
   const n = [u![1]! * w![2]! - u![2]! * w![1]!, u![2]! * w![0]! - u![0]! * w![2]!, u![0]! * w![1]! - u![1]! * w![0]!];
   const l = Math.hypot(...n);
@@ -144,11 +144,11 @@ function faceNormal(m: Model, f: number): Tuple3 {
  * over the edges between two face-plane faces, and the midpoint of that edge.
  */
 export function facePlaneFolds(m: Model, plane: FaceSelector = facePlane()): { readonly interior: number; readonly maxDeg: number; readonly worst: Tuple3 } {
-  const mesh = m.editMesh;
+  const mesh = m.readSnapshot();
   const interior = plane.toEdges('contained').evaluate(mesh);
   let [maxDeg, worst] = [0, [0, 0, 0] as Tuple3];
   for (const e of interior) {
-    const [n, k] = [faceNormal(m, mesh.hFace[e * 2] as number), faceNormal(m, mesh.hFace[e * 2 + 1] as number)];
+    const [n, k] = [faceNormal(mesh, mesh.hFace[e * 2] as number), faceNormal(mesh, mesh.hFace[e * 2 + 1] as number)];
     const deg = (Math.acos(Math.max(-1, Math.min(1, n[0] * k[0] + n[1] * k[1] + n[2] * k[2]))) * 180) / Math.PI;
     if (deg <= maxDeg) continue;
     const [a, b] = mesh.edgeVertices(e).map((v) => mesh.position(v));

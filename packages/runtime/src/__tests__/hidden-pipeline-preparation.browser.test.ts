@@ -5,15 +5,14 @@ import {
   ANTIALIAS_NONE,
   BLOOM_DISABLED,
   Camera,
-  createRenderPublisher,
   DirectionalLight,
   Materials,
   MeshFilter,
   MeshRenderer,
-  renderPublicationTransfers,
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';

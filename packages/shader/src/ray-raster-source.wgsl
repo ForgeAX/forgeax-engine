@@ -120,7 +120,7 @@ fn unitRandom(x: u32) -> f32 { return f32(x >> 8u) * (1.0 / 16777216.0); }
 fn reflectionTraceAlpha(roughness: f32) -> f32 {
   let limit = bitcast<f32>(sample.z);
   let fade = max(bitcast<f32>(sample.w), 1e-3);
-  return clamp((limit - roughness) / fade, 0.0, 1.0);
+  return saturate((limit - roughness) / fade);
 }
 
 @compute @workgroup_size(64) fn generateReflectionRays(@builtin(global_invocation_id) id: vec3u) {

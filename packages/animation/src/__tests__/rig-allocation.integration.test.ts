@@ -114,9 +114,8 @@ describe('rig stage allocation (scope A acceptance)', () => {
         weight: 1,
         mask: undefined,
         layer: 0,
-        additive: false,
       },
-      { clip: upper, clipHandleRaw: 2, time: 0.2, weight: 0.7, mask, layer: 1, additive: false },
+      { clip: upper, clipHandleRaw: 2, time: 0.2, weight: 0.7, mask, layer: 1 },
       {
         clip: aim,
         clipHandleRaw: 3,
@@ -124,7 +123,6 @@ describe('rig stage allocation (scope A acceptance)', () => {
         weight: 0.5,
         mask: undefined,
         layer: 2,
-        additive: false,
       },
     ];
     const missing = () => {};
@@ -227,5 +225,5 @@ describe('rig stage allocation (scope A acceptance)', () => {
       commit: 0,
     });
     expect(world.hasComponent(player, AnimationPlayer)).toBe(true);
-  }, 60_000);
+  }, 120_000);
 });

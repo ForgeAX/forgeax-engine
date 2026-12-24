@@ -1,4 +1,4 @@
-import type { RenderFeatureGpuProgramDescriptor } from '../../../../render/src/features/prepared-gpu-work';
+import type { RenderFeatureGpuProgramDescriptor } from '@forgeax/engine-render/internal';
 import type { VfxGpuTickIntent } from '../../index.js';
 
 export interface VfxComputeBatchProgram {

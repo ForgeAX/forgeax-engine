@@ -12,14 +12,28 @@
       "browser": "./dist/index.mjs",
       "import": "./dist/index.mjs"
     },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "browser": "./dist/core.mjs",
+      "import": "./dist/core.mjs"
+    },
+    "./tools": {
+      "types": "./dist/tools.d.ts",
+      "browser": "./dist/tools.mjs",
+      "import": "./dist/tools.mjs"
+    },
+    "./asset": {
+      "types": "./dist/asset-entry.d.ts",
+      "browser": "./dist/asset.mjs",
+      "import": "./dist/asset.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "src",
-    "!src/**/__tests__/**",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],

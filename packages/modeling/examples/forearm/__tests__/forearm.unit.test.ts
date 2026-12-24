@@ -53,7 +53,10 @@ describe('C-016 ARAP forearm guard fitted to a posed arm', () => {
 
   it('lands both cuffs on the posed joints, which the plain bend misses (falsifier)', () => {
     const { steps } = recorded();
-    const blank = steps.find((s) => s.entry.op === 'markSharp')?.snapshot as Uint8Array;
+    const blank = steps.find(({ entry }) =>
+      entry.op === 'attributes' && (entry.args as { changes: { sharp?: boolean } }).changes.sharp === true,
+    )?.snapshot;
+    if (blank === undefined) throw new Error('missing sharp plate outline');
     const fits = compareFits(blank);
     expect(fits.arap.elbowCuffError).toBeLessThan(1e-9);
     expect(fits.arap.wristCuffError).toBeLessThan(1e-9);

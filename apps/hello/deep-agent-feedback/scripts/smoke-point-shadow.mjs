@@ -206,9 +206,10 @@ try {
     removeEventListener() {},
   };
 
-  const [app, ecs, render, scene, runtime, shader, geometry] = await Promise.all([
+  const [app, ecs, plugin, render, scene, runtime, shader, geometry] = await Promise.all([
     import('@forgeax/engine-app'),
     import('@forgeax/engine-ecs'),
+    import('@forgeax/engine-plugin'),
     import('@forgeax/engine-render'),
     import('@forgeax/engine-scene'),
     import('@forgeax/engine-runtime'),
@@ -224,7 +225,7 @@ try {
   });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
-  recipeContext = new app.Context();
+  recipeContext = new plugin.Context();
   await recipeContext.plugin(app.rendererPlugin(renderer));
   await recipeContext.plugin(app.pointShadowPlugin());
   validAdmission = recipeContext.pointShadow?.admit(1);

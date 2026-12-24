@@ -63,7 +63,7 @@ function pair(): Model {
     const out = buildLamp(p).toMesh({ normals: { mode: 'weighted' } });
     if (!out.ok) throw out.error;
     m.lift(out.value.mesh, { label: x < 0 ? 'desk' : 'tall' });
-    m.translate(sel.createdBy(x < 0 ? 'desk' : 'tall'), [x, 0, 0]);
+    m.transform(sel.createdBy(x < 0 ? 'desk' : 'tall'), [1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0]);
   }
   return m;
 }

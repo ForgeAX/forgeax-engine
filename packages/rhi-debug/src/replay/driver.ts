@@ -18,6 +18,7 @@ import {
 import {
   closedPasses,
   type ReplayRunOptions,
+  type SteadyEntry,
   type TimedReplay,
   type TimingHost,
   timedReplay,
@@ -30,6 +31,7 @@ export interface ReplayDriverTimedRunOptions {
   readonly isolate?: boolean;
   readonly skipPassIndices?: readonly number[];
   readonly skipEventIndices?: readonly number[];
+  readonly steady?: boolean;
 }
 
 export interface ReplayDriverTimedTicks {
@@ -43,6 +45,8 @@ export interface ReplayDriver {
     workIndex: number,
     signal?: AbortSignal,
   ) => Promise<Result<void, RhiDebugError>>;
+  readonly enterSteady?: () => Promise<Result<SteadyEntry, RhiDebugError>>;
+  readonly leaveSteady?: () => Result<void, RhiDebugError>;
   readonly readAtWorks: (
     requests: readonly BatchReadRequest[],
     signal?: AbortSignal,
@@ -191,11 +195,30 @@ function createDriverTimingHost(
 ): TimingHost {
   const closed = closedPasses(index);
   const contextStub = { tape } as unknown as ReplayExecutionContext;
+  let steadyActive = false;
   return {
     context: contextStub,
     index,
     retained,
     reset: async () => ok(undefined),
+    ...(driver.enterSteady === undefined
+      ? {}
+      : {
+          async enterSteady() {
+            const entered = await driver.enterSteady?.();
+            if (entered === undefined) {
+              return ok({ steady: false, reason: 'driver has no steady restore' });
+            }
+            if (entered.ok && entered.value.steady) {
+              steadyActive = true;
+            }
+            return entered;
+          },
+          leaveSteady() {
+            steadyActive = false;
+            return driver.leaveSteady?.() ?? ok(undefined);
+          },
+        }),
     async replayTimedFrame(
       options: ReplayRunOptions,
       signal?: AbortSignal,
@@ -203,6 +226,7 @@ function createDriverTimingHost(
       if (signal?.aborted) return abortedRead();
       const timed = await driver.replayTimedTicks(
         {
+          steady: steadyActive,
           ...(options.isolate ? { isolate: true } : {}),
           ...(options.skip?.passIndices ? { skipPassIndices: options.skip.passIndices } : {}),
           ...(options.skip?.events ? { skipEventIndices: [...options.skip.events] } : {}),
@@ -220,12 +244,6 @@ export function openDriverReplay(
   tape: Tape,
   driver: ReplayDriver,
 ): Result<ReplaySession, RhiDebugError> {
-  if (tape.header.formatVersion !== 7) {
-    return debugFailure('tape-version-unsupported', {
-      foundVersion: tape.header.formatVersion,
-      expectedVersion: 7,
-    });
-  }
   const index = buildTapeIndex(tape);
   const model = buildFrameModel(tape);
   const retained = retainedReplayHandles(tape);

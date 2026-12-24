@@ -196,7 +196,7 @@ struct StandardCoverage {
 
 fn resolveStandardCoverage(rawAlpha : f32, positionOS : vec3<f32>,
     materialValue : MaterialParameters) -> StandardCoverage {
-  let sampledAlpha = clamp(rawAlpha, 0.0, 1.0);
+  let sampledAlpha = saturate(rawAlpha);
   var alphaClipThreshold = 0.0;
 #ifdef ALPHA_CLIPPING_AVAILABLE
 #ifdef SURFACE_COVERAGE_DEFERRED

@@ -1,6 +1,8 @@
-import type { KernelStandardLightInput } from '@forgeax/engine-render-kernel';
+import {
+  cullFinitePunctualLightsByFrustum,
+  type KernelStandardLightInput,
+} from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import { cullFinitePunctualLightsByFrustum } from '../kernel-render-host-helpers';
 
 const view = (x: number) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x, 0, 0, 1]);
 const point = (id: number, x: number): KernelStandardLightInput => ({

@@ -1,17 +1,16 @@
-import { CONTENT_PACKAGE_IDS } from '@forgeax/engine/content';
+import { WATER_CONTENT_PACKAGE_IDS } from '@forgeax/engine/water/content';
 import { AssetGuid, type PackBuildReadContext } from '@forgeax/engine/pack/source';
 import { err, type MaterialRootAsset, ok } from '@forgeax/engine/types';
 import { buildWaterMaterialFamily } from '@forgeax/engine/water';
 import { expect, it } from 'vitest';
 import r3 from '../r3-slw-reflection-underwater/assets/water-r3.pack';
-import r5 from '../r5-gpu-mesh-async-pontoons/assets/estuary.pack';
 import r6 from '../r6-legacy-rt-fluid/assets/basins.pack';
 import r7 from '../r7-advanced-shallow-bake-fft/assets/reach.pack';
 
-const water = buildWaterMaterialFamily(CONTENT_PACKAGE_IDS.water);
+const water = buildWaterMaterialFamily(WATER_CONTENT_PACKAGE_IDS.water);
 const dependencies = Object.fromEntries(
   Object.entries(water.outputs).map(([key, asset]) => [
-    AssetGuid.format(AssetGuid.derive(CONTENT_PACKAGE_IDS.water, key)),
+    AssetGuid.format(AssetGuid.derive(WATER_CONTENT_PACKAGE_IDS.water, key)),
     asset,
   ]),
 );
@@ -24,7 +23,6 @@ const readByGuid: PackBuildReadContext['readByGuid'] = async <TAsset>(guid: Asse
 
 it.each([
   r3,
-  r5,
   r6,
   r7,
 ])('publishes opaque reflection sources for both render paths: $name', async (pack) => {

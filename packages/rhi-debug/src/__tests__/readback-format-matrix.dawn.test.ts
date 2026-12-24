@@ -94,7 +94,7 @@ describe.skipIf(SKIP_DAWN)('Dawn replay-owned readback matrix', () => {
     const device = await requestRealGpuDevice();
     try {
       const tape: Tape = {
-        header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+        header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
         bootstrap: [colorResource()],
         events: [],
         blobs: [],
@@ -126,7 +126,7 @@ describe.skipIf(SKIP_DAWN)('Dawn replay-owned readback matrix', () => {
     try {
       const replay = await openReplay(
         {
-          header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 1 },
+          header: { rhiCaps: {}, eventCount: 0, blobCount: 1 },
           bootstrap: [
             {
               handleId: 'buffer:known',
@@ -190,7 +190,7 @@ describe.skipIf(SKIP_DAWN)('Dawn replay-owned readback matrix', () => {
       });
       const replay = await openReplay(
         {
-          header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 1 },
+          header: { rhiCaps: {}, eventCount: 0, blobCount: 1 },
           bootstrap: [
             matrixTextureResource(),
             view('view:array', '2d-array', 4, 2),
@@ -251,7 +251,7 @@ describe.skipIf(SKIP_DAWN)('Dawn replay-owned readback matrix', () => {
     try {
       const replay = await openReplay(
         {
-          header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+          header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
           bootstrap: [depthResource('texture:depth32', 'depth32float')],
           events: [],
           blobs: [],
@@ -284,7 +284,7 @@ describe.skipIf(SKIP_DAWN)('Dawn replay-owned readback matrix', () => {
     try {
       const replay = await openReplay(
         {
-          header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+          header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
           bootstrap: [depthResource('texture:depth24plus', 'depth24plus')],
           events: [],
           blobs: [],
@@ -319,7 +319,7 @@ describe.skipIf(SKIP_DAWN)('Dawn replay-owned readback matrix', () => {
     try {
       const replay = await openReplay(
         {
-          header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+          header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
           bootstrap: [depthResource('texture:stencil', 'depth24plus-stencil8')],
           events: [],
           blobs: [],

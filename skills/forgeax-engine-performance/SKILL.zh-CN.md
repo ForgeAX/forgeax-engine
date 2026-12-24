@@ -4,9 +4,11 @@
 
 供人阅读的简体中文版本；工具固定入口为 SKILL.md。
 
+优化生成的程序时，按[着色器优化](../forgeax-engine-shader-optimization/SKILL.zh-CN.md)追查 Uniform 写入、按稳定输入生成代码，并核验实际绘制。
+
 先定位成本最高的 owner，按实际变化频率移除冗余工作，再验证用户要求的工作负载。遵守[交付与渲染门禁](../../AGENTS.zh-CN.md)。压缩后的发布大小、解码成本、各 owner 的传输副本分开报告。原生 LOD carrier 在独立 Renderer 之间共享原始 plain/zstd 的单个 owned URL，dispose 后 revoke；各 consumer 保留精确 shader roster 和真实解码。保留 GPU completion 失败样本；allocation 下降不能证明恢复成功。
 
-CI CPU ratio 通过 pnpm ci:focus --kind performance --select ecs-ratios 或 render-ratios 复现，保留完整 single-worker、无 instrumentation 的 project 及 CPU admission 诊断。ratio 断言通过与总 sampling 超时是不同问题。daily 仅延后无断言诊断数据流，受门禁约束的 paired sample、workload、threshold、case bound 均不变。visibility 保两条各101 sample、10k entity 数据流；flat 诊断留在 full profile。比较相同 profile，保留失败。可复用行动规则归此入口，详细方法、反例、带日期测量归 Harness 链接；raw capture 留源码检出目录之外。经验更新同时维护规则和证据。
+CI CPU ratio 通过 pnpm ci:focus --kind performance --select ecs-ratios 或 render-ratios 复现，保留完整 single-worker、无 instrumentation 的 project 及 CPU admission 诊断。ratio 断言通过与总 sampling 超时是不同问题。daily 仅延后无断言诊断数据流，受门禁约束的 paired sample、workload、threshold、case bound 均不变。visibility 保两条各101 sample、10k entity 数据流；flat 诊断留在 full profile。比较相同 profile，保留失败。可复用行动规则归此入口，配合包契约与 `scripts/` 本地分析工具使用；raw capture 与带日期测量留源码检出目录之外。经验更新直接维护本入口规则。
 
 ## 交付性能证据
 
@@ -32,13 +34,13 @@ CPU timeline.html 使用固定 Perfetto v59.1，提供 timeline/zoom/pan/track/s
 | timeline.json/analysis.json/call-trees.json/query | 全机器数据、有界 range/target |
 | timeline.svg/生成 PNG 或截图 | 与 live viewer 一起交付 |
 
-必须确认 Perfetto canvas 真正绘制 slice：选中 slice 查看原 name/source，验证 zoom/pan、改变 completion range、重开文件。PING/PONG 只证明消息接收，不证明解析或绘图。sampled JavaScript target 不等于 OS thread，completion gap 不等于 execution scope，重新渲染仍保 capture identity。cpu.mjs 通过公共 project play adapter 捕获和生成报告，report 可重开，calibrate 测精确 browser sampler cadence。按需读 CPU 流程。
+必须确认 Perfetto canvas 真正绘制 slice：选中 slice 查看原 name/source，验证 zoom/pan、改变 completion range、重开文件。PING/PONG 只证明消息接收，不证明解析或绘图。sampled JavaScript target 不等于 OS thread，completion gap 不等于 execution scope，重新渲染仍保 capture identity。cpu.mjs 通过公共 project play adapter 捕获和生成报告，report 可重开，calibrate 测精确 browser sampler cadence，运行 `node scripts/cpu.mjs --help` 查看完整选项。
 
 实际程序的采样细节资格须保完整 call tree、native/unknown/source coverage、真实 interval median/p95/rate。归因前先数短调用样本；zoom 不能补回未采到的调用。请求值为正整数、timestamp 粒度和观察 cadence 均不能证明逐调用精度，未达标准须明报。profiler-off 对照独立；无业务插桩的 signal 仍会中断执行，高频采样属于诊断。focused target 可提高细节，但不能把独立 capture 拼成同时逐帧数据。优先显示 function/system 名称，source/VM 信息放 hover，从认证 mapping 恢复名称。completion gap、CPU estimate、GPU scheduler、同窗诊断与早期 stall 分开报告。
 
 ## 内存层级
 
-工具契约运行 node --expose-gc --test skills/forgeax-engine-performance/scripts/__tests__/*.test.mjs；ci-core 执行相同完整 suite。GC flag 只用于显式 allocation-event 对照，不用于普通捕获/验收。memory.mjs 的 report 输出 normalized AI、离线 folder/treemap HTML 和两个 SVG；inspect 提供有界 path/children/record/reference 分页；rank 提供全局分页热点（--by self|total --query NAME）；capture 仅运行明确拥有的 Node workload。见内存流程。
+工具契约运行 node --expose-gc --test skills/forgeax-engine-performance/scripts/__tests__/*.test.mjs；ci-core 执行相同完整 suite。GC flag 只用于显式 allocation-event 对照，不用于普通捕获/验收。memory.mjs 的 report 输出 normalized AI、离线 folder/treemap HTML 和两个 SVG；inspect 提供有界 path/children/record/reference 分页；rank 提供全局分页热点（--by self|total --query NAME）；capture 仅运行明确拥有的 Node workload，运行 `node scripts/memory.mjs --help` 查看完整子命令选项。
 
 | Population | 层级/指标 | 边界 |
 |:--|:--|:--|
@@ -93,7 +95,7 @@ movement route 需全 character footprint 避障，含 transport 反馈延迟/tu
 
 asset admission 先失败保留 named startup stage/failed scene，collector 内不重试 generation/延 deadline。健康 fresh owner+同 payload 验证后重启完整 cohort，不混之前成功 window 和后来 count/census。未复现 registration stall 仍 unproven。V8 inferred class 名可能 iterator 非 function Object() { [native code] }，查 generated 位置。live Query 已保留则不加 cache；完整同步内部 walk 若 row 不 escape 可借 Query.forEach cursor，保留 public 独立 iterator/nested isolation/failure close。
 
-1. 全 build 成功终态后冻结 source/build/native payload、scene/backend/Workers/quality/actions，保原失败；content/profile/ABI 变要新 baseline，渲染不明走[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md)。
+1. 全 build 成功终态后冻结 source/build/native payload、scene/backend/Workers/quality/actions，保原失败；content/profile/ABI 变要新 baseline，渲染不明走[RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md)。
 2. 编辑前归因真实昂贵 population，分普通 completion 吞吐/侵入 profile/private control；指出可移工作和反证。
 3. 先列有界已归因机会，选中全部实现后联合 build/regression/game capture，不每点广测。量完整 replacement 的 key/validation/allocation/retained/publication/upload/retire。
 4. semantic control 后比预选 matched window；implementation/helper/wholeWorker/未完成 target 分报，已验证 owner 变化合批后再广跑。
@@ -170,7 +172,7 @@ pass 归因用真实 Render Worker/local Renderer 既有[GPU timing](../../packa
 
 presented rate 低于 target、CPU 在预算内且 GPU timestamp union≥budget 才 GPU-bound。先以单代表 captured frame 做 benchmark；tape 固定 command/resource/graph，排 CPU/vsync/pacing/publication-credit 噪声。
 
-1. 冻结 scene 稳态、跳 warmup，recorder host（dev start --rhi-capture true→rhi capture），保留 build identity/tape 源外，见[RHI capture](../forgeax-engine-rhi-debug/SKILL.zh-CN.md#game-cli-entry)。
+1. 冻结 scene 稳态、跳 warmup，recorder host（dev start --rhi-capture true→rhi capture），保留 build identity/tape 源外，见[RHI capture](../../packages/rhi-debug/features/rhi-frame-debug.md)。
 2. rhi timing T.rhitape 报 union p50/95%interval/drift/top/preflight，--json 全 pass。首行 INVALID（前后 GPU 忙/quantized timestamp）丢。summary --passes --json 将 target/draw/pipeline 映 owner。
 3. 改前估候选：--skip '<regex>'/--skip-passes/--skip-works 加 ABBA 变体，paired delta/significant 估删除收益；--isolate 读独立 cost、sum 仅上界。先最大可去成本，小 delta 加--ci-ms0.05。
 4. 同 scene state 新 build 重 capture，timing after --compare before，交错两 tape、paired union verdict/per-pass；rhi read/同 tick 截图验图。
@@ -249,7 +251,7 @@ hotcall 数非大 workingset，longlife 非 stablevalues。避免 perentity/mate
 
 | 工作 | 优先 | 保持 |
 |:--|:--|:--|
-| readonly 非 temporal 含 sparse/optional | prepared query.batches，column 每 batch resolve 一次 | physicalstart,end)，indexed rows[0..count)，batch 边界验 optional absence |
+| readonly 非 temporal 含 sparse/optional | prepared query.batches，column 每 batch resolve 一次 | physical[start,end)，indexed rows[0..count)，batch 边界验 optional absence |
 | dense required numeric write | spans/shared kernel | declaredwrite/version/structuralfence/eligibility |
 | tiny/knownentity | numeric worldRead probe | optional/type/bounds，fragmented1row 可 probe 更好 |
 | incrementalderived | changed Query/StateProjection | 全 dep/membership/remove/recovery，changedrow 不替全 aggregate |
@@ -318,7 +320,7 @@ many-static-light 每帧多为重建未变 snapshot；componentmutationepoch per
 | 工作 | 边界 | 验证 |
 |:--|:--|:--|
 | 材质 constantUV math | 原 cook/uploadderived ABI | f32round/schemaoffset/direct-Scene-rigid-skin 一致，fragmentdependent 留 shader |
-| 重叠 neighborhood | 共享 actuallaneintegercoord 再 conservativefootprint/losslessrow | f32phase/nonpow2直 textureoracle，center/rowmajortie/invalidveto/background-farthest/barrier；rejectedregion、separatedevice replay 后 matchedlive；[TSR |
+| 重叠 neighborhood | 共享 actuallaneintegercoord 再 conservativefootprint/losslessrow | f32phase/nonpow2直 textureoracle，center/rowmajortie/invalidveto/background-farthest/barrier；rejectedregion、separatedevice replay 后 matchedlive；见 [TSR](../../packages/render/README.md#temporal-super-resolution) |
 | staticfeature/unusedresource | compileractivegraph/static switch | program/macro/layout/binding/startup 一致，animated 仍 data |
 | counteronly 复制 fullcapacity | persistentproducer 按 declareddemand 定 storage/import/copy | 默认 detailedreadback/originalframefence/pendingmapskip/replacecleanup |
 | loading-onlysource | 成功 prepare/admit transition | freshinvalid/coldfail/recover 可见 |
@@ -347,7 +349,7 @@ many-static-light 每帧多为重建未变 snapshot；componentmutationepoch per
 | DIRECTIONAL_SHADOW_SIMPLE opt-in 仅 config 证明等价（1cascade/no blend/pcfvogel/no constantbiascamera），isSupportedVariantKey 否则 general；special 未编好用 prewarmgeneral 且 pixel equality/countfallback | 漏 prewarm CI 等12帧空图；1lightunion10.21→9.05（ablation90%），nolight8.29→7.55，MSL261→240KB |
 | shadercontainer ASCII JSON，非 Latin1（含 WGSLcomment）escape | 一字符使全 V8string 二字节；约175字符130M 容器约234MB，ASCII128MB，text+container402→280，过 Node22 512MBseed |
 
-perf 独占 slot 前先 cheapcheck：有 Harness UE 源码时查 permutation/DITHERED_LOD_TRANSITION/mobileEnvBRDFApprox/PSOprecache（64002override 取回 receiver 收益0%）；Dawn dump_shaders 查 MSL 已去 discard_fragment/_pickCascadeLayer/PCSS，仍有就不跑；freezeAt 约6秒重/典型/spike shot 定方向，kept 才 fullinterleavedAB，同 perfjob 所有 cell、只重建 changedpackage。620对1850的 spike main 多5.66ms 在 shadow receive（shadows0为1.56）。只减可比 cell：displaycapidle 降频，shadows0 union13.66反 base12.17；reference 同 programvariant，0light 选小 cluster 所以用1light；gputiming 本身57.0对60submit/s。新 Skinwrapper/recycledpage 不证 pose 不变，保留 conservative demand；logicalretained 不能初始化 replacementphysicalGPU。
+perf 独占 slot 前先 cheapcheck：参考 UE 既有设计（permutation/DITHERED_LOD_TRANSITION/mobileEnvBRDFApprox/PSOprecache；64002override 取回 receiver 收益0%）；Dawn dump_shaders 查 MSL 已去 discard_fragment/_pickCascadeLayer/PCSS，仍有就不跑；freezeAt 约6秒重/典型/spike shot 定方向，kept 才 fullinterleavedAB，同 perfjob 所有 cell、只重建 changedpackage。620对1850的 spike main 多5.66ms 在 shadow receive（shadows0为1.56）。只减可比 cell：displaycapidle 降频，shadows0 union13.66反 base12.17；reference 同 programvariant，0light 选小 cluster 所以用1light；gputiming 本身57.0对60submit/s。新 Skinwrapper/recycledpage 不证 pose 不变，保留 conservative demand；logicalretained 不能初始化 replacementphysicalGPU。
 
 ## 保持调度、物理和延迟工作
 
@@ -419,19 +421,15 @@ report 默认当前目录 packages/rhi-debug/dist/index.mjs，另安装--rhi-mod
 
 | 需要 | 参考 |
 |:--|:--|
-| baseline/clock/coldidentity/batch | Measurement |
-| gap/taskjoin/backpressure | Slow frames |
-| key/fanout/rollback/VFX/publication | CPU preparation |
-| heap/scratch/ECS/output/反例 | GC |
-| static/uniformderived/coldresource | Materials/shaders |
-| coverage/filter/shadow | Shadows |
-| native/contact/replay | Physics |
-| support/queue/stoppedtail | Destruction |
-| 小稳定 working set | Working set |
-| Fog 直接产/shadowinit/边界 | Fog/shadow |
-| allocation/lifecycle | Allocation |
-| cacheregression/cold/nativecomplete | Regression |
-| adapter/工具 | Toolbox |
+| baseline/clock/coldidentity/batch | [交付性能证据](#交付性能证据)、[Profiler 契约](../../packages/profiler/README.md) |
+| gap/taskjoin/backpressure | [保持调度、物理和延迟工作](#保持调度物理和延迟工作)、[App Worker](../../packages/app/README.md#worker-execution) |
+| key/fanout/rollback/VFX/publication | [移除 CPU 准备和集合工作](#remove-cpu-preparation-and-collection-work) |
+| heap/scratch/ECS/output/反例 | [数值分配所有权](#数值分配所有权)、[ECS memory](../../packages/ecs/README.md#numeric-memory-services) |
+| static/uniformderived/coldresource | [编译期 shader 特化](#编译期-shader-特化)、[Render 契约](../../packages/render/README.md) |
+| coverage/filter/shadow | [Render 契约](../../packages/render/README.md)、[RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| native/contact/replay | [Physics 技能](../../packages/physics/features/physics-rapier.md)、[保持调度、物理和延迟工作](#保持调度物理和延迟工作) |
+| GPU 捕获与 pass 计时 | [从捕获优化 GPU 帧](#optimize-gpu-frames-from-a-capture)、[RHI Debug](../../packages/rhi-debug/features/rhi-frame-debug.md) |
+| adapter/工具 | 下方本地脚本表（`node <skill>/scripts/<tool> --help`） |
 
 analysis/render 用 Nodebuilt-in 读 local，原名恢复用 caller 固定 TSparser。capture adapter 在 publicprojectplay，需 browser/GPU 准入，tooloutput 不资格认定 deliverygate。
 
@@ -494,10 +492,10 @@ offlineinspector 树/function/completion，Perfetto timeline。cpu query timelin
 
 completionrow→选一个→functioncontext→nodeinterval；interval 保留 canonicalsliceIndex/original-clipped/sampleRange，非 CDPindex/invocation 数。保留 SHA256/capture/clock/coverage/reconstructionaudit，unobservedunknown。进程内[scripts/cpu_query.mjs](scripts/cpu_query.mjs) selectCpuTimeline/queryCpuTimeline 可 borrow selection 共 projection，--output NEW_JSON 不覆盖。
 
-cpu 公共 playadapter 冻结 bytes、realWASD/completion，source archive 前 drainEnginepublication+physicalRender，恢复推进验证。release 支持 forgeax-cpu-profile optin 和 idleEngine recorder；CPU 案例记观察限制，非 browser 数值保证默认。GPU/GC/heap/scheduler 分开。
+cpu 公共 playadapter 冻结 bytes、realWASD/completion，source archive 前 drainEnginepublication+physicalRender，恢复推进验证。release 支持 forgeax-cpu-profile optin 和 idleEngine recorder；单个浏览器的采样频率与观察限制不能当成默认保证。GPU/GC/heap/scheduler 分开。
 
 numericreport：node <skill>/scripts/render_metric_report.mjs INPUT.json --rows-pointer /samples --unit ms --chart line --out-dir NEW_PRIVATE_DIRECTORY；CPUself 用/topSelf、label/functionName、value/selfMs；GPU/pass 用/passes、重复 durationMs/mean 和 p95。comparison 显式同 unit /baseline/p95、/candidate/p95，先查 producer 可比。这些仅 display projection 非新 acceptance/clockauthority。
 
-可复用 decision 留本入口，方法/反例归 topic，datedresult 单 scopedcase，见贡献。去 superseded，rawfail 私有；单 run 数/hostpath/quality/未实现 prototype 归 case，入口只规则。
+可复用 decision 留本入口并清理 superseded 规则；rawfail、单 run 数、hostpath、quality 及未实现 prototype 留源码之外，入口只保留可复用规则。
 
 animation 外部 sampletime，speed0仍需 poseeval；保留 event/normalize/targetupdate，只跳未变 clockwrite，经同 owner 验 pause/wrap/externaledit。fixedinputmaterialbuild 经 Packsourcefence capture 完整 WGSL/pathnamespace，显式 captureMaterialSourceSnapshot 传 cooker；不应用 live/default。transportDDC 需 productcacheproducercheck+明确 pure/sink-free policyID，cacheddeptopology 只排 work 不能 admit/skippublication。

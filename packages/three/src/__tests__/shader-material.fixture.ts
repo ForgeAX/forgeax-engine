@@ -1,5 +1,4 @@
 import * as THREE from '@forgeax/engine/three';
-import type { Renderer } from '@forgeax/engine-render';
 import { decodeImage, toRgba8 } from '@forgeax/engine-rhi-debug';
 import { expect } from 'vitest';
 
@@ -74,17 +73,24 @@ export async function verifyShaderMaterial(renderer: THREE.WebGPURenderer) {
     throw new Error('scene did not present');
   };
   const pixels = async () => {
-    const native = (Reflect.get(renderer, 'runtime') as { readonly native: Renderer }).native;
-    const requested = native.requestObservation?.(['final-display']);
-    if (requested === undefined) throw new Error('missing native output observation');
-    value(requested);
     await draw();
-    const frame = THREE.readThreeFrame(renderer);
-    if (frame === undefined) throw new Error('missing frame');
-    const capture = value(await frame.observe({ include: ['final-display'] }));
-    const image = capture.observations?.find((entry) => entry.domain === 'final-display');
-    if (image === undefined) throw new Error('missing display pixels');
-    const rgba = toRgba8(decodeImage(image.bytes, image.metadata).unwrap());
+    const directHost = Reflect.get(renderer, 'directHost') as
+      | {
+          readbackLastDisplay(): Promise<
+            { pixels: Uint8Array; width: number; height: number; format: string } | undefined
+          >;
+        }
+      | undefined;
+    const rb = await directHost?.readbackLastDisplay();
+    if (rb === undefined) throw new Error('missing display pixels');
+    const rgba = toRgba8(
+      decodeImage(rb.pixels, {
+        width: rb.width,
+        height: rb.height,
+        format: rb.format as 'rgba8unorm' | 'bgra8unorm',
+        bytesPerRow: rb.width * 4,
+      }).unwrap(),
+    );
     // Image rows run from the top.
     return (column: number, row: number) =>
       Array.from(rgba.subarray((row * SIZE + column) * 4, (row * SIZE + column) * 4 + 3));
@@ -146,9 +152,31 @@ export async function verifyShaderMaterial(renderer: THREE.WebGPURenderer) {
     at = await pixels();
     near(at(8, 8), [0, 0, 0]);
     near(at(56, 8), [137, 99, 71]);
+    // Same-material A -> B -> A edit via needsUpdate while unrelated stock draws survive.
+    shift.value.set(0, 0);
+    cover.visible = true;
+    const originalFragment = material.fragmentShader;
+    material.fragmentShader = `uniform vec3 tint; uniform float gain;
+      varying vec2 vUv; varying vec3 vNormal;
+      void main(){ vec3 swapped = vec3(tint.b, tint.g, tint.r) * gain;
+        gl_FragColor = vec4(swapped, 1.0); }`;
+    material.needsUpdate = true;
+    at = await settle((px) => (px(48, 8)[2] ?? 0) > 120 && (px(48, 8)[0] ?? 0) < 90);
+    near(at(48, 8), [71, 99, 137]);
+    near(at(4, 8), [0, 188, 0]);
+    material.fragmentShader = originalFragment;
+    material.needsUpdate = true;
+    at = await settle((px) => (px(48, 8)[0] ?? 0) > 120 && (px(48, 8)[2] ?? 0) < 90);
+    near(at(48, 8), [137, 99, 71]);
+    near(at(4, 8), [0, 188, 0]);
     // A program the compiler rejects is reported from the frame that would draw it.
     mesh.material = broken;
     await expect(settle(() => false)).rejects.toThrow(/ShaderMaterial/);
+    // Recovery: restoring a valid material resumes rendering cleanly alongside unrelated draws.
+    mesh.material = material;
+    at = await settle((px) => (px(48, 8)[0] ?? 0) > 120);
+    near(at(48, 8), [137, 99, 71]);
+    near(at(4, 8), [0, 188, 0]);
   } finally {
     geometry.dispose();
     material.dispose();

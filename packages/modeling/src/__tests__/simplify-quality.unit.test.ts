@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EDGE_SEAM } from '../mesh';
 import { type Model, model } from '../model';
+import { buildLowpoly } from '../recipes/index';
 
 function fineBox(): Model {
   const m = model();
@@ -63,7 +64,7 @@ describe('simplify slivers on a hard-edged box (M-B3)', () => {
 
   it('lowpoly to 200 faces keeps aspect p90 within 4', () => {
     const m = fineBox();
-    expect(m.lowpoly(undefined, { targetFaces: 200, quads: false }).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, { targetFaces: 200, quads: false }).status).toBe('ok');
     expect(quality(m).aspect.p90).toBeLessThanOrEqual(4);
   });
 
@@ -91,7 +92,7 @@ describe('lowpoly voxel loss report (M-B1a)', () => {
     const plate = mesh.tagIndex('plate0p', false);
     const views = store.views();
     for (const f of mesh.faces()) if (mesh.hasTag(f, plate)) views.fMaterial[f] = steel;
-    expect(m.lowpoly(undefined, VOXEL).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, VOXEL).status).toBe('ok');
     const out = m.editMesh;
     const carried = out
       .faces()
@@ -112,7 +113,7 @@ describe('lowpoly voxel loss report (M-B1a)', () => {
         seams++;
       }
     }
-    expect(m.lowpoly(undefined, VOXEL).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, VOXEL).status).toBe('ok');
     const out = m.editMesh;
     const kept = out.edges().filter((e) => ((out.eFlags[e] as number) & EDGE_SEAM) !== 0).length;
     expect(lostOf(m).seams).toBe(Math.max(0, seams - kept));
@@ -129,7 +130,7 @@ describe('lowpoly voxel loss report (M-B1a)', () => {
         flagged++;
       }
     }
-    expect(m.lowpoly(undefined, VOXEL).status).toBe('ok');
+    expect(buildLowpoly(m, undefined, VOXEL).status).toBe('ok');
     expect(lostOf(m).roles).toEqual({ detail: flagged });
   });
 });

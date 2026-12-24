@@ -6,10 +6,6 @@ import type {
 } from '@forgeax/engine-types';
 import { sha256, validateTextureGenerator } from '@forgeax/engine-types';
 import type {} from 'vitest/browser';
-import waterImpulsePack from '../../../content/assets/water/impulse-noise.pack';
-import waterSurfacePack from '../../../content/assets/water/surface-textures.pack';
-import waterVolumePack from '../../../content/assets/water/volume-noise.pack';
-import { CONTENT_SOURCE_KEYS } from '../../../content/src/ids';
 import {
   TEXTURE_GENERATOR_VERTEX_ENTRY,
   TEXTURE_GENERATOR_VERTEX_SOURCE,
@@ -17,6 +13,12 @@ import {
 import { compileShader } from '../../../shader-compiler/src/index';
 import { getCompilerFingerprint } from '../../../shader-compiler/src/naga/index';
 import { createTextureGeneratorPackCooker } from '../../../shader-compiler/src/texture-generator-cooker';
+import {
+  createWaterContentImpulseNoisePack,
+  createWaterContentSurfaceTexturesPack,
+  createWaterContentVolumeNoisePack,
+  WATER_CONTENT_SOURCE_KEYS,
+} from '../../../water/src/content';
 
 export const textureGeneratorFixtureSources = [
   [
@@ -113,8 +115,8 @@ export async function prepareDerivedTextureGeneratorPrograms(): Promise<TextureG
   };
 }
 export async function prepareWaterVolumeRecipe(): Promise<TextureGeneratorAsset> {
-  const outputs = (await waterVolumePack.build({} as never)).unwrap();
-  const texture = outputs[CONTENT_SOURCE_KEYS.waterTexture('volume-noise')];
+  const outputs = (await createWaterContentVolumeNoisePack().build({} as never)).unwrap();
+  const texture = outputs[WATER_CONTENT_SOURCE_KEYS.texture('volume-noise')];
   if (texture?.kind !== 'gpu-texture') throw new Error('Water volume must publish a GPU texture');
   const source = Object.values(outputs).find((asset) => asset.kind === 'texture-generator');
   const cooker = createTextureGeneratorPackCooker();
@@ -124,11 +126,15 @@ export async function prepareWaterVolumeRecipe(): Promise<TextureGeneratorAsset>
 }
 
 export async function prepareWaterSurfaceTextures(): Promise<Readonly<Record<string, Asset>>> {
-  return prepareWaterTexturePack((await waterSurfacePack.build({} as never)).unwrap());
+  return prepareWaterTexturePack(
+    (await createWaterContentSurfaceTexturesPack().build({} as never)).unwrap(),
+  );
 }
 
 export async function prepareWaterImpulseNoise(): Promise<Readonly<Record<string, Asset>>> {
-  return prepareWaterTexturePack((await waterImpulsePack.build({} as never)).unwrap());
+  return prepareWaterTexturePack(
+    (await createWaterContentImpulseNoisePack().build({} as never)).unwrap(),
+  );
 }
 
 async function prepareWaterTexturePack(authored: Readonly<Record<string, Asset>>) {

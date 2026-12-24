@@ -1,4 +1,5 @@
 import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { rotateMatrix, translateMatrix } from '@forgeax/engine-modeling/recipes';
 import type { SessionFactory } from '../case/record.ts';
 import { type JointHardware, type Mechanism, TRANSFORM } from './pose.ts';
 import { bone, carEnvelope, MECH } from './proportions.ts';
@@ -23,8 +24,8 @@ const RAIL = { section: 0.03, carriage: [0.05, 0.05, 0.07] as Tuple3, extra: 0.1
 
 /** Primitives are built along +Y; turn the selected faces onto a world axis. */
 export function align(m: Model, faces: ReturnType<typeof sel.all>, axis: Axis): void {
-  if (axis === 'x') m.rotate(faces, 'z', 90);
-  if (axis === 'z') m.rotate(faces, 'x', 90);
+  if (axis === 'x') m.transform(faces, rotateMatrix('z', 90));
+  if (axis === 'z') m.transform(faces, rotateMatrix('x', 90));
 }
 
 export function axisOf(v: Tuple3): Axis {
@@ -49,7 +50,7 @@ function jointBlock(session: SessionFactory, name: string, hardware: JointHardwa
   if (hardware.kind === 'spherical') {
     p.cylinder({ radiusTop: RING.radius, radiusBottom: RING.radius, height: RING.height, radialSegments: 24, label: `${name}-ring`, tag: 'bearing', material: 'bearing' });
     p.cylinder({ radiusTop: RING.bore, radiusBottom: RING.bore, height: RING.height * 2, radialSegments: 24, label: `${name}-bore` });
-    p.difference(sel.createdBy(`${name}-bore`), { label: `${name}-bored`, material: 'bearing' });
+    p.boolean('difference', sel.createdBy(`${name}-bore`), { label: `${name}-bored`, material: 'bearing' });
     p.sphere({ radius: RING.ball, widthSegments: 16, heightSegments: 10, label: `${name}-ball`, tag: 'bearing', material: 'pin' });
     // The ring, its bore walls and the ball turn together.
     align(p, sel.all(), ring);
@@ -58,18 +59,18 @@ function jointBlock(session: SessionFactory, name: string, hardware: JointHardwa
     align(p, sel.createdBy(`${name}-pin-x`), 'x');
     p.cylinder({ radiusTop: CROSS.radius, radiusBottom: CROSS.radius, height: CROSS.length, radialSegments: 12, label: `${name}-pin-z`, tag: 'cross', material: 'pin' });
     align(p, sel.createdBy(`${name}-pin-z`), 'z');
-    p.union(sel.createdBy(`${name}-pin-z`), { label: `${name}-cross`, material: 'pin' });
+    p.boolean('union', sel.createdBy(`${name}-pin-z`), { label: `${name}-cross`, material: 'pin' });
   } else {
     p.box({ size: [...CLEVIS.size], label: `${name}-clevis`, tag: 'hinge', material: 'hinge' });
     p.box({ size: [...CLEVIS.slot], center: [0, -CLEVIS.size[1] / 2 + CLEVIS.slot[1] / 2 - 0.01, 0], label: `${name}-slot` });
-    p.difference(sel.createdBy(`${name}-slot`), { label: `${name}-fork`, material: 'hinge' });
+    p.boolean('difference', sel.createdBy(`${name}-slot`), { label: `${name}-fork`, material: 'hinge' });
     p.cylinder({ radiusTop: CLEVIS.bore, radiusBottom: CLEVIS.bore, height: CLEVIS.size[0] * 1.5, radialSegments: 16, center: [0, CLEVIS.boreY, 0], label: `${name}-bore` });
-    p.rotate(sel.createdBy(`${name}-bore`), 'z', 90, [0, CLEVIS.boreY, 0]);
-    p.difference(sel.createdBy(`${name}-bore`), { label: `${name}-bored`, material: 'hinge' });
+    p.transform(sel.createdBy(`${name}-bore`), rotateMatrix('z', 90, [0, CLEVIS.boreY, 0]), { pivot: [0, CLEVIS.boreY, 0] });
+    p.boolean('difference', sel.createdBy(`${name}-bore`), { label: `${name}-bored`, material: 'hinge' });
     p.cylinder({ radiusTop: CLEVIS.pin, radiusBottom: CLEVIS.pin, height: CLEVIS.pinLength, radialSegments: 12, center: [0, CLEVIS.boreY, 0], label: `${name}-pin`, tag: 'hinge', material: 'pin' });
-    p.rotate(sel.createdBy(`${name}-pin`), 'z', 90, [0, CLEVIS.boreY, 0]);
+    p.transform(sel.createdBy(`${name}-pin`), rotateMatrix('z', 90, [0, CLEVIS.boreY, 0]), { pivot: [0, CLEVIS.boreY, 0] });
   }
-  p.translate(sel.all(), [...at]);
+  p.transform(sel.all(), translateMatrix([...at]));
   return p;
 }
 
@@ -107,7 +108,7 @@ export function buildMechHardware(session: SessionFactory = () => model()): Mode
     }
     m.checkpoint(kind);
   }
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 0.25 });
   return m;
 }
@@ -118,19 +119,19 @@ function mechanismBlock(session: SessionFactory, mech: Mechanism): Model {
   if (mech.kind === 'hinge') {
     p.cylinder({ radiusTop: KNUCKLE.radius, radiusBottom: KNUCKLE.radius, height: KNUCKLE.length, radialSegments: 16, label: `${mech.id}-knuckle`, tag: 'hinge', material: 'hinge' });
     p.cylinder({ radiusTop: KNUCKLE.bore, radiusBottom: KNUCKLE.bore, height: KNUCKLE.length * 1.5, radialSegments: 16, label: `${mech.id}-bore` });
-    p.difference(sel.createdBy(`${mech.id}-bore`), { label: `${mech.id}-bored`, material: 'hinge' });
+    p.boolean('difference', sel.createdBy(`${mech.id}-bore`), { label: `${mech.id}-bored`, material: 'hinge' });
     p.cylinder({ radiusTop: KNUCKLE.pin, radiusBottom: KNUCKLE.pin, height: KNUCKLE.pinLength, radialSegments: 12, label: `${mech.id}-pin`, tag: 'hinge', material: 'pin' });
-    if (axis !== 'y') p.rotate(sel.all(), axis === 'x' ? 'z' : 'x', 90);
+    if (axis !== 'y') p.transform(sel.all(), rotateMatrix(axis === 'x' ? 'z' : 'x', 90));
   } else {
     const length = mech.range[1] - mech.range[0] + RAIL.extra;
     p.box({ size: [RAIL.section, length, RAIL.section], label: `${mech.id}-rail`, tag: 'slide', material: 'slide' });
     p.box({ size: [...RAIL.carriage], center: [0, 0, RAIL.section / 2 + RAIL.carriage[2] / 2 + GAP], label: `${mech.id}-carriage`, tag: 'slide', material: 'hinge' });
-    if (axis !== 'y') p.rotate(sel.all(), axis === 'x' ? 'z' : 'x', 90);
+    if (axis !== 'y') p.transform(sel.all(), rotateMatrix(axis === 'x' ? 'z' : 'x', 90));
     // The rail runs from just behind the anchor along the slide direction, as the travel does.
     const ahead = (length - RAIL.extra) / 2;
-    p.translate(sel.all(), [mech.axis[0] * ahead, mech.axis[1] * ahead, mech.axis[2] * ahead]);
+    p.transform(sel.all(), [1, 0, 0, mech.axis[0] * ahead, 0, 1, 0, mech.axis[1] * ahead, 0, 0, 1, mech.axis[2] * ahead]);
   }
-  p.translate(sel.all(), [...mech.anchor]);
+  p.transform(sel.all(), translateMatrix([...mech.anchor]));
   return p;
 }
 
@@ -142,7 +143,7 @@ export function buildCarMechanisms(session: SessionFactory = () => model()): Mod
     for (const mech of TRANSFORM.mechanisms) if (mech.kind === kind) m.append(mechanismBlock(session, mech));
     m.checkpoint(`${kind}s`);
   }
-  m.markSharp(sel.edges.dihedral('>', 40));
+  m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   m.uv.project({ mode: 'box', scale: 0.25 });
   return m;
 }

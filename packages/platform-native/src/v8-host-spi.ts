@@ -6,6 +6,7 @@ import {
   type ForgeaxNativeCAbiHost,
 } from '@forgeax/engine-native-runtime/cabi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { decodeBase64ToBytes } from './media.js';
 import type {
   NativeBridgeError,
   NativeBridgeEvent,
@@ -19,7 +20,6 @@ import type {
   NativeWorkerHandle,
   NativeWorkerSpawnOptions,
 } from './spi.js';
-import { decodeBase64ToBytes } from './web-host/utils.js';
 
 export interface V8HostGlobals {
   readonly __forgeaxNative: ForgeaxNativeCAbiHost;
@@ -29,6 +29,11 @@ export interface V8HostGlobals {
     readonly platform: NativeOsPlatform;
     readonly arch: 'arm64' | 'x64';
     readonly hardwareConcurrency: number;
+    readonly observedLogicalCores?: number;
+    readonly memoryGiB?: number;
+    readonly v8Version?: string;
+    readonly osVersion?: string;
+    readonly deviceModel?: string;
     readonly nowMs: () => number;
     readonly getRandomValues: (target: Uint8Array) => Uint8Array;
     readonly spawnWorker: (
@@ -153,6 +158,17 @@ export function createV8HostSpi(
     platform: host.platform,
     arch: host.arch,
     hardwareConcurrency: host.hardwareConcurrency,
+    ...(host.observedLogicalCores ? { observedLogicalCores: host.observedLogicalCores } : {}),
+    ...(host.memoryGiB ? { memoryGiB: host.memoryGiB } : {}),
+    ...(typeof host.osVersion === 'string' && host.osVersion.length > 0
+      ? { osVersion: host.osVersion }
+      : {}),
+    ...(typeof host.deviceModel === 'string' && host.deviceModel.length > 0
+      ? { deviceModel: host.deviceModel }
+      : {}),
+    ...(typeof host.v8Version === 'string' && host.v8Version.length > 0
+      ? { v8Version: host.v8Version }
+      : {}),
 
     readAsset: (relPath) => native.ioReadAsset(relPath),
     assetExists: (relPath) => native.ioAssetExists(relPath),

@@ -1,8 +1,3 @@
-// C-405 woven fabric: plain weave and 2/2 twill from swept yarns (catmull-rom over/under paths,
-// flat elliptic sections), cut to one exact period, baked TILEABLE; applied to two banners whose
-// shape (a gentle curve) stays geometry. Coarse 8 mm yarn pitch (heavy webbing) to keep the HIGH
-// render geometry tractable.
-// usage (cwd packages/modeling): tsx examples/tg-cases/c405.mts <outRoot> [spp=4]
 import { join } from 'node:path';
 import { model, path, sel } from '@forgeax/engine-modeling';
 import { PNG } from 'pngjs';
@@ -27,10 +22,10 @@ function weave(n: number, over: (i: number, j: number) => boolean, slot: string)
     for (let j = -2; j < n + 2; j++) pts.push([(j + 0.5) * S, (i + 0.5) * S, over(i, ((j % n) + n) % n) ? -A : A]);
     m.sweep({ profile: ell, path: path.catmullRom(pts, 3), frame: 'up', up: [0, 0, 1], caps: false, material: slot, tag: `weft${i}` });
   }
-  m.planeCut({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
-  m.planeCut({ point: [0, T, 0], normal: [0, 1, 0], keep: 'negative' });
-  m.planeCut({ point: [0, 0, 0], normal: [1, 0, 0], keep: 'positive' });
-  m.planeCut({ point: [T, 0, 0], normal: [1, 0, 0], keep: 'negative' });
+  m.cutPlane({ point: [0, 0, 0], normal: [0, 1, 0], keep: 'positive' });
+  m.cutPlane({ point: [0, T, 0], normal: [0, 1, 0], keep: 'negative' });
+  m.cutPlane({ point: [0, 0, 0], normal: [1, 0, 0], keep: 'positive' });
+  m.cutPlane({ point: [T, 0, 0], normal: [1, 0, 0], keep: 'negative' });
   return m;
 }
 let t0 = performance.now();

@@ -1,3 +1,4 @@
+import { translateMatrix } from '@forgeax/engine/modeling/recipes';
 import { model, sel, type Model, type Tuple3 } from '@forgeax/engine/modeling';
 
 export interface ConvoyBinding { readonly tag: string; readonly joint: string }
@@ -13,11 +14,11 @@ export function addConvoyPart(
   for (const [index, target] of targets.entries()) {
     const part = model();
     build(part, index === 1);
-    part.tag(sel.all(), tag);
-    if (placement.structural) part.tag(sel.all(), 'structural');
+    part.attributes(sel.all(), { tag: tag });
+    if (placement.structural) part.attributes(sel.all(), { tag: 'structural' });
     if (part.poisoned !== undefined) throw part.poisoned;
     if (Array.isArray(target)) {
-      if (placement.translate !== undefined) part.translate(sel.all(), placement.translate);
+      if (placement.translate !== undefined) part.transform(sel.all(), translateMatrix(placement.translate));
       if (part.poisoned !== undefined) throw part.poisoned;
       target.push(part);
     } else target.append(part, placement.translate === undefined ? {} : { translate: placement.translate });

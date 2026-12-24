@@ -345,7 +345,9 @@ describe('uv.plan seam controls', () => {
     const make = (): Model => {
       const m = model();
       m.box({ size: [1, 1, 1], segments: [4, 4, 4] });
-      m.tag(sel.facing('+y').and(sel.inBox([-0.3, 0.4, -0.3], [0.1, 0.6, 0.1])), 'patch');
+      m.attributes(sel.facing('+y').and(sel.inBox([-0.3, 0.4, -0.3], [0.1, 0.6, 0.1])), {
+        tag: 'patch',
+      });
       return m;
     };
     const a = make();
@@ -360,7 +362,7 @@ describe('uv.plan seam controls', () => {
   it('reports seams by source in the closed order part, patch, feature, curvature', () => {
     const m = model();
     m.box({ size: [1, 1, 1], segments: [3, 3, 3] });
-    m.tag(sel.facing('+y'), 'lid');
+    m.attributes(sel.facing('+y'), { tag: 'lid' });
     const facts = info(m.uv.plan());
     const sources = facts.sources as {
       part: number;
@@ -381,7 +383,9 @@ describe('uv.plan seam controls', () => {
     const make = (): Model => {
       const m = model();
       m.box({ size: [1, 1, 1], segments: [4, 4, 4] });
-      m.tag(sel.facing('+y').and(sel.inBox([-0.3, 0.4, -0.3], [0.1, 0.6, 0.1])), 'patch');
+      m.attributes(sel.facing('+y').and(sel.inBox([-0.3, 0.4, -0.3], [0.1, 0.6, 0.1])), {
+        tag: 'patch',
+      });
       return m;
     };
     const keep = info(make().uv.plan({ hardAngle: 180, minWidth: 0 }));
@@ -408,7 +412,7 @@ describe('uv.plan seam controls', () => {
     for (const forcedX of [0, 1] as const) {
       const m = model();
       m.plane({ width: 6, height: 6, widthSegments: 6, heightSegments: 6 });
-      m.tag(sel.inBox([-0.1, -3.1, -0.1], [1.1, 3.1, 0.1]), 'strip');
+      m.attributes(sel.inBox([-0.1, -3.1, -0.1], [1.1, 3.1, 0.1]), { tag: 'strip' });
       const interior = (e: number) =>
         (m.editMesh.hFace[e * 2] as number) >= 0 && (m.editMesh.hFace[e * 2 + 1] as number) >= 0;
       const forcedEdges = column(m, forcedX).filter(interior);

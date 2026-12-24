@@ -37,6 +37,8 @@ test('release tags use v<version> for writes and retain read-only compatibility 
   const notes = engineReleaseNotes('0.8.0-dev.5.abcdef123456');
   assert.match(notes, /npm install -g @forgeax\/engine@0\.8\.0-dev\.5\.abcdef123456/);
   assert.match(notes, /npm install -g \.\/forgeax-engine-0\.8\.0-dev\.5\.abcdef123456\.tgz/);
+  assert.doesNotMatch(notes, /install offline from the release tarball/i);
+  assert.match(notes, /do not extract the `\.tgz`/i);
   assert.match(notes, /Source code \(zip\)/);
 });
 

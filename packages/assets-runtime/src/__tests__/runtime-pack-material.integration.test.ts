@@ -25,7 +25,7 @@ function material(
   const original = materialRecordFixture({ guid, generation });
   const record = {
     ...original,
-    refs: { ...original.refs, parent: dependency ? [dependency.guid] : [] },
+    refs: { ...original.refs, textures: dependency ? [dependency.guid] : [] },
   };
   const programs = record.programs;
   const artifacts = Object.fromEntries(

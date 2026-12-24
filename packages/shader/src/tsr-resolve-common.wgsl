@@ -22,9 +22,16 @@ fn tsrMitchellNetravali(d: f32) -> f32 {
 }
 
 fn tsrResolveHistory(pixel: vec2<i32>) -> vec4<f32> {
-  let historySize = vec2<f32>(textureDimensions(tsrHistory));
+  let histDim = textureDimensions(tsrHistory);
+  let outSizeSafe = max(params.outputSize, vec2<f32>(1.0));
+  if (all(histDim == vec2<u32>(outSizeSafe))) {
+    let cp = clamp(pixel, vec2<i32>(0), vec2<i32>(histDim) - vec2<i32>(1));
+    let direct = textureLoad(tsrHistory, cp, 0);
+    return clamp(select(vec4<f32>(0.0), direct, direct == direct), vec4<f32>(0.0), vec4<f32>(TSR_RESOLVE_MAX_10_BIT));
+  }
+  let historySize = vec2<f32>(histDim);
   // Position of the output pixel center in the history (DispatchThreadToHistoryPixelPos).
-  let position = (vec2<f32>(pixel) + 0.5) * historySize / params.outputSize;
+  let position = (vec2<f32>(pixel) + 0.5) * historySize / outSizeSafe;
   let topLeft = floor(position + (0.5 - 2.0)) + 0.5;
   var color = vec4<f32>(0.0);
   var weight = 0.0;
@@ -34,9 +41,11 @@ fn tsrResolveHistory(pixel: vec2<i32>) -> vec4<f32> {
     for (var y = 0; y < 4; y++) {
       let samplePosition = topLeft + vec2<f32>(f32(x), f32(y));
       let texel = clamp(vec2<i32>(floor(samplePosition)), vec2<i32>(0), vec2<i32>(historySize) - 1);
-      let sample = textureLoad(tsrHistory, texel, 0);
+      let rawSample = textureLoad(tsrHistory, texel, 0);
+      let sample = clamp(select(vec4<f32>(0.0), rawSample, rawSample == rawSample), vec4<f32>(0.0), vec4<f32>(TSR_RESOLVE_MAX_10_BIT));
       let offset = abs(samplePosition - position);
-      let w = tsrMitchellNetravali(offset.x) * tsrMitchellNetravali(offset.y) * tsrHdrWeight4(sample.rgb, params.flicker.z);
+      let w = tsrMitchellNetravali(offset.x) * tsrMitchellNetravali(offset.y) *
+        tsrHdrWeight4(sample.rgb, tsrSceneToExposed(params.flicker.z, params.preExposure.x));
       low = min(low, sample);
       high = max(high, sample);
       color += w * sample;
@@ -44,6 +53,6 @@ fn tsrResolveHistory(pixel: vec2<i32>) -> vec4<f32> {
     }
   }
   // SafeRcp: a zero weight sum yields black.
-  let resolved = select(vec4<f32>(0.0), color / weight, weight != 0.0);
+  let resolved = select(vec4<f32>(0.0), color / weight, abs(weight) > 1e-12);
   return clamp(clamp(resolved, low, high), vec4<f32>(0.0), vec4<f32>(TSR_RESOLVE_MAX_10_BIT));
 }

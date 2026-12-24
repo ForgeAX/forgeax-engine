@@ -8,11 +8,7 @@ import { createMeshBuilder } from '@forgeax/engine-geometry';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
-import { DirectionalLight } from '../../components/directional-light';
-import { MeshFilter } from '../../components/mesh-filter';
-import { MeshRenderer } from '../../components/mesh-renderer';
-import { Skylight } from '../../components/skylight';
-import { Materials } from '../../materials';
+import { DirectionalLight, Materials, MeshFilter, MeshRenderer, Skylight } from '../../index';
 import { KernelRenderHost } from '../kernel-render-host';
 import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 
@@ -41,7 +37,7 @@ describe('EcsSceneSource negative-scale mirrored winding real-GPU [dawn]', () =>
         device.addEventListener('uncapturederror', (e) => uncapturedErrors.push(e.error));
       },
     });
-    const host = KernelRenderHost.create(kernel).unwrap();
+    const host = KernelRenderHost.create(kernel, { width: 96, height: 96 }).unwrap();
     try {
       const assets = new AssetRegistry();
       const world = new World({ assets });

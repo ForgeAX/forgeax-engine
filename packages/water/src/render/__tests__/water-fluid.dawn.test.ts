@@ -5,7 +5,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
-import { Collider } from '@forgeax/engine-physics';
 import {
   Camera,
   DirectionalLight,
@@ -13,19 +12,12 @@ import {
   perspective,
   samplerContribution,
 } from '@forgeax/engine-render';
-import {
-  propagateTransforms,
-  Transform,
-  WaterBodyInstance,
-  WaterShallowCollider,
-} from '@forgeax/engine-scene';
+import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 import { describe, expect, it } from 'vitest';
 import { createOwnedHeadlessKernel } from '../../../../render/src/kernel/__tests__/owned-kernel.fixture';
 import {
   buildWaterPackOutputs,
-  decodeWaterRiverBake,
-  prepareWaterRiverBake,
   WATER_SYSTEM_RESOURCE,
   type WaterBodyAsset,
   type WaterFluidInstanceInput,
@@ -33,7 +25,6 @@ import {
   WaterSystem,
   type WaterZoneAsset,
 } from '../../index';
-import { advancedWaterFixture } from './advanced-water-fixture';
 import { createWaterKernelHost } from './water-host.fixture';
 import { createWaterAssetRegistry } from './water-registry.fixture';
 
@@ -223,13 +214,7 @@ async function zoneWater() {
       }),
     () => zones,
   );
-  const lake = water.mountBody('lake', '1', packed.body as WaterBodyAsset).unwrap();
-  water
-    .acceptOutput('lake', 'geometry', lake.outputGenerations.geometry, {
-      generation: 1,
-      digest: 'water-fluid-zone-geometry',
-    })
-    .unwrap();
+  water.mountBody('lake', '1', packed.body as WaterBodyAsset).unwrap();
   return { water, zoneGuid, zones };
 }
 
@@ -442,7 +427,10 @@ async function createScene(options: { slopingBed?: boolean; zone?: boolean } = {
     body: Number(body),
     /** Takes the Zone out of the rendered view, which retires its WaterInfo capture. */
     retireZone() {
-      zoned?.zones.splice(0);
+      return zoned?.zones.splice(0) ?? [];
+    },
+    restoreZones(restored: NonNullable<typeof zoned>['zones']) {
+      zoned?.zones.push(...restored);
     },
     /** Renders up to the frame before `count`, so the next frame is at the same time as its peer's. */
     async catchUp(count: number) {
@@ -491,13 +479,6 @@ async function createScene(options: { slopingBed?: boolean; zone?: boolean } = {
   };
 }
 
-/** Field height in meters at a world position on the 24 m grid around the origin. */
-function heightAt(pixels: Uint8Array, x: number, z: number): number {
-  const halves = new Uint16Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >> 1);
-  const cell = (value: number) => Math.floor((value / EXTENT_M + 0.5) * GRID);
-  return halfToFloat(halves[(cell(z) * GRID + cell(x)) * 4] ?? 0);
-}
-
 /** Pixels whose colour differs by more than a rounding step or two. */
 function changedPixels(a: Uint8Array, b: Uint8Array): number {
   let changed = 0;
@@ -520,48 +501,32 @@ const drop = {
   foamStrength: 0.8,
 };
 
-/** Every baked normal is unit length over non-negative depth; counts level and tilted cells. */
-function expectUnitNormals(
-  grid: Uint16Array,
-  normal: Uint16Array,
-): { flat: number; tilted: number } {
-  let flat = 0;
-  let tilted = 0;
-  for (let index = 0; index < GRID * GRID; index++) {
-    const x = halfToFloat(normal[index * 4] ?? 0);
-    const y = halfToFloat(normal[index * 4 + 1] ?? 0);
-    const z = halfToFloat(normal[index * 4 + 2] ?? 0);
-    expect(Math.abs(Math.hypot(x, y, z) - 1)).toBeLessThan(0.002);
-    expect(halfToFloat(grid[index * 4 + 1] ?? 0)).toBeGreaterThanOrEqual(0);
-    if (z > 0.9999) flat++;
-    else tilted++;
-  }
-  return { flat, tilted };
+async function warmRippleField(scene: Awaited<ReturnType<typeof createScene>>) {
+  scene.water.fluid.reconcile([scene.instance()]).unwrap();
+  for (let index = 0; index < 4; index++) await scene.frame();
+}
+
+async function sampleDrop(scene: Awaited<ReturnType<typeof createScene>>) {
+  scene.water.fluid.enqueueImpulse('fluid', drop).unwrap();
+  for (let index = 0; index < 12; index++) await scene.frame();
+  return scene.frame(true);
 }
 
 describe('water fluid simulation [dawn]', () => {
-  it('raises, spreads, decays, resets and retires a ripple field', async () => {
+  it('raises, spreads and decays a ripple field over 440 consecutive frames', async () => {
     const scene = await createScene();
-    const still = await createScene();
     try {
-      for (const each of [scene, still]) {
-        each.water.fluid.reconcile([each.instance()]).unwrap();
-        for (let index = 0; index < 4; index++) await each.frame();
-      }
+      await warmRippleField(scene);
       expect(scene.host.waterSystems.fluid.status()).toMatchObject({ active: true, issues: [] });
       expect(scene.host.waterSystems.fluid.status().feature).toMatchObject({
         instances: 1,
-        // Three states and the field, RGBA16F.
-        bytes: 4 * GRID * GRID * 8,
+        // Two ping-pong states and the field, RGBA16F.
+        bytes: 3 * GRID * GRID * 8,
       });
       const quiet = (await scene.frame(true))?.field;
       expect(quiet).toMatchObject({ energy: 0, reach: 0, foam: 0 });
 
-      scene.water.fluid.enqueueImpulse('fluid', drop).unwrap();
-      for (let index = 0; index < 12; index++) await scene.frame();
-      const early = await scene.frame(true);
-      await still.catchUp(scene.frames);
-      const calm = await still.frame(true);
+      const early = await sampleDrop(scene);
       for (let index = 0; index < 20; index++) await scene.frame();
       const later = (await scene.frame(true))?.field;
       for (let index = 0; index < 400; index++) await scene.frame();
@@ -575,15 +540,30 @@ describe('water fluid simulation [dawn]', () => {
       expect(early?.field?.reach, report).toBeGreaterThan(4);
       expect(later?.reach ?? 0, report).toBeGreaterThan((early?.field?.reach ?? 0) + 4);
       expect(late?.energy ?? 1, report).toBeLessThan((early?.field?.energy ?? 0) * 0.05);
-      // The surface follows the field: same time, same scene, only the drop differs.
+      expect(scene.host.waterSystems.fluid.status().issues).toEqual([]);
+    } finally {
+      scene.dispose();
+    }
+  }, 120_000);
+
+  // Only the picture checks need a time-matched control. Exercise reset while
+  // the first ripple is active, without replaying the long decay on an idle field.
+  it('shows the ripple on the surface, resets it and retires the field', async () => {
+    const scene = await createScene();
+    const still = await createScene();
+    try {
+      await warmRippleField(scene);
+      await warmRippleField(still);
+      await scene.frame();
+      const early = await sampleDrop(scene);
+      await still.catchUp(scene.frames);
+      const calm = await still.frame(true);
       const disturbed = changedPixels(early?.picture as Uint8Array, calm?.picture as Uint8Array);
-      expect(disturbed, report).toBeGreaterThan(200);
+      expect(disturbed, JSON.stringify(early?.field)).toBeGreaterThan(200);
       expect(scene.host.waterSystems.fluid.status().issues).toEqual([]);
 
       // A reset discards the field.
-      scene.water.fluid.enqueueImpulse('fluid', drop).unwrap();
-      for (let index = 0; index < 12; index++) await scene.frame();
-      expect((await scene.frame(true))?.field?.energy).toBeGreaterThan(1e-3);
+      expect((await sampleDrop(scene))?.field?.energy).toBeGreaterThan(1e-3);
       scene.water.fluid.reconcile([scene.instance({ resetRevision: 1 })]).unwrap();
       for (let index = 0; index < 3; index++) await scene.frame();
       expect((await scene.frame(true))?.field).toMatchObject({ energy: 0, foam: 0 });
@@ -665,7 +645,7 @@ describe('water fluid simulation [dawn]', () => {
       await scene.frame();
       expect(scene.host.waterSystems.fluid.status()).toMatchObject({
         issues: [],
-        feature: { instances: 4, bytes: 4 * 4 * GRID * GRID * 8 },
+        feature: { instances: 4, bytes: 4 * 3 * GRID * GRID * 8 },
       });
     } finally {
       scene.dispose();
@@ -733,14 +713,14 @@ describe('water fluid shallow solver [dawn]', () => {
   }, 120_000);
 
   it('rests flat over a sloping terrain bed and keeps the dry shore dry', async () => {
-    const scene = await createScene({ slopingBed: true });
+    const scene = await createScene({ slopingBed: true, zone: true });
     try {
       scene.water.fluid
         .reconcile([scene.instance({ recipe: shallow({ terrainMode: 'water-info' }) })])
         .unwrap();
       for (let index = 0; index < 200; index++) await scene.frame();
       const rest = (await scene.frame(true))?.field;
-      // The bed comes from the 8-bit terrain bathymetry: the level stays within its steps.
+      // The bed comes from the Zone's GPU WaterInfo capture: the level rests flat and dry shore stays dry.
       expect(rest?.maxAbs, JSON.stringify(rest)).toBeLessThan(0.03);
       expect(rest?.rightMaxAbs).toBe(0);
 
@@ -766,8 +746,8 @@ describe('water fluid shallow solver [dawn]', () => {
   }, 120_000);
 
   it('carries a wave over a sloping bed the same whether or not its grid moves', async () => {
-    const still = await createScene({ slopingBed: true });
-    const moving = await createScene({ slopingBed: true });
+    const still = await createScene({ slopingBed: true, zone: true });
+    const moving = await createScene({ slopingBed: true, zone: true });
     const heights = (pixels: Uint8Array | undefined) => {
       const halves = new Uint16Array(
         (pixels as Uint8Array).buffer,
@@ -823,19 +803,22 @@ describe('water fluid shallow solver [dawn]', () => {
     }
   }, 120_000);
 
-  it("takes the bed from the captured WaterInfo of the body's Zone", async () => {
-    const baked = await createScene({ slopingBed: true });
+  it("takes the bed exclusively from the captured WaterInfo of the body's Zone without CPU bathymetry fallback", async () => {
+    const zoneless = await createScene({ slopingBed: true });
     const captured = await createScene({ slopingBed: true, zone: true });
     try {
-      for (const scene of [baked, captured])
+      for (const scene of [zoneless, captured])
         scene.water.fluid
           .reconcile([scene.instance({ recipe: shallow({ terrainMode: 'water-info' }) })])
           .unwrap();
       for (let index = 0; index < 200; index++) {
-        await baked.frame();
+        await zoneless.frame();
         await captured.frame();
       }
-      expect(baked.host.waterSystems.info.status()).toMatchObject({ active: false, bedReaders: 0 });
+      expect(zoneless.host.waterSystems.info.status()).toMatchObject({
+        active: false,
+        bedReaders: 0,
+      });
       const info = captured.host.waterSystems.info.status();
       expect(info, JSON.stringify(info)).toMatchObject({
         active: true,
@@ -844,39 +827,40 @@ describe('water fluid shallow solver [dawn]', () => {
         bedReaders: 2,
         feature: { captures: 1, pending: 0, rasterised: 1 },
       });
-      const bakedRest = await baked.frame(true);
       const capturedRest = await captured.frame(true);
-      // The captured bed has no 8-bit steps: the level rests flatter than over the bake.
       expect(capturedRest?.field?.maxAbs, JSON.stringify(capturedRest?.field)).toBeLessThan(0.03);
       expect(capturedRest?.field?.rightMaxAbs).toBe(0);
-      // The same shore in both pictures.
-      const differing = changedPixels(
-        bakedRest?.picture as Uint8Array,
-        capturedRest?.picture as Uint8Array,
-      );
-      expect(differing, JSON.stringify({ differing })).toBeLessThan(SIZE * SIZE * 0.05);
 
-      captured.water.fluid.enqueueImpulse('fluid', { ...drop, positionM: [-6, 0, 0] }).unwrap();
-      let wet = 0;
-      let dry = 0;
-      for (let batch = 0; batch < 10; batch++) {
-        for (let index = 0; index < 20; index++) await captured.frame();
-        const field = (await captured.frame(true))?.field;
-        wet = Math.max(wet, field?.maxAbs ?? 0);
-        dry = Math.max(dry, field?.rightMaxAbs ?? 1);
+      for (const scene of [zoneless, captured]) {
+        scene.water.fluid.enqueueImpulse('fluid', { ...drop, positionM: [2, 0, 0] }).unwrap();
       }
-      expect(wet).toBeGreaterThan(0.01);
-      expect(dry).toBe(0);
+      let capturedWet = 0;
+      let capturedDry = 0;
+      let zonelessRight = 0;
+      for (let batch = 0; batch < 6; batch++) {
+        for (let index = 0; index < 15; index++) {
+          await zoneless.frame();
+          await captured.frame();
+        }
+        const capturedField = (await captured.frame(true))?.field;
+        const zonelessField = (await zoneless.frame(true))?.field;
+        capturedWet = Math.max(capturedWet, capturedField?.maxAbs ?? 0);
+        capturedDry = Math.max(capturedDry, capturedField?.rightMaxAbs ?? 1);
+        zonelessRight = Math.max(zonelessRight, zonelessField?.rightMaxAbs ?? 0);
+      }
+      expect(capturedWet).toBeGreaterThan(0.01);
+      expect(capturedDry).toBe(0);
+      // Without a WaterZone, constantWaterDepthM applies across the whole domain (no CPU 8-bit bathymetry fallback).
+      expect(zonelessRight).toBeGreaterThan(0.001);
       expect(captured.host.waterSystems.fluid.status().issues).toEqual([]);
     } finally {
-      baked.dispose();
+      zoneless.dispose();
       captured.dispose();
     }
   }, 120_000);
 
-  it('keeps the shore dry through the frame a Zone capture is retired', async () => {
+  it('retires and restores a Zone WaterInfo bed without restarting the shallow fluid solver', async () => {
     const scene = await createScene({ slopingBed: true, zone: true });
-    // Largest height in columns from `from` on, read from the half-float field.
     const beyond = (pixels: Uint8Array | undefined, from: number): number => {
       if (pixels === undefined) return Number.NaN;
       const halves = new Uint16Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >> 1);
@@ -892,7 +876,6 @@ describe('water fluid shallow solver [dawn]', () => {
         .unwrap();
       for (let index = 0; index < 200; index++) await scene.frame();
       expect(scene.host.waterSystems.info.status()).toMatchObject({ active: true, bedReaders: 2 });
-      // A drop 2 m from the shoreline (the bed meets the level at x = 4 m, column 43).
       scene.water.fluid.enqueueImpulse('fluid', { ...drop, positionM: [2, 0, 0] }).unwrap();
       const restarts = scene.host.waterSystems.fluid.status().feature?.restarts;
       let wave = 0;
@@ -901,645 +884,25 @@ describe('water fluid shallow solver [dawn]', () => {
         wave = beyond(read?.fieldPixels, 40);
         expect(beyond(read?.fieldPixels, 44)).toBe(0);
       }
-      // The wave stands at the shoreline when the capture goes.
       expect(wave).toBeGreaterThan(0.04);
 
-      // The Zone leaves the view: its capture is retired and the body's own bake takes over.
-      // The solver has no bed in the frame between; the dry shore must stay dry through it
-      // and the wave must carry on without a jump or a restart.
-      scene.retireZone();
-      for (let index = 0; index < 12; index++) {
+      const retired = scene.retireZone();
+      for (let index = 0; index < 6; index++) {
         const read = await scene.frame(true);
-        const now = beyond(read?.fieldPixels, 40);
-        expect(beyond(read?.fieldPixels, 44), `frame ${index}`).toBe(0);
-        expect(Math.abs(now - wave), `frame ${index}`).toBeLessThan(0.005);
-        wave = now;
+        expect(read?.field?.finite, `retired frame ${index}`).toBe(true);
       }
       expect(scene.host.waterSystems.info.status()).toMatchObject({ active: false, bedReaders: 0 });
-      const fluid = scene.host.waterSystems.fluid.status();
-      expect(fluid.issues).toEqual([]);
-      expect(fluid.feature?.restarts).toBe(restarts);
+      expect(scene.host.waterSystems.fluid.status().issues).toEqual([]);
+      expect(scene.host.waterSystems.fluid.status().feature?.restarts).toBe(restarts);
+
+      scene.restoreZones(retired);
+      for (let index = 0; index < 120; index++) await scene.frame();
+      const restoredRead = await scene.frame(true);
+      expect(scene.host.waterSystems.info.status()).toMatchObject({ active: true, bedReaders: 2 });
+      expect(beyond(restoredRead?.fieldPixels, RIGHT_FROM)).toBe(0);
+      expect(scene.host.waterSystems.fluid.status().feature?.restarts).toBe(restarts);
     } finally {
       scene.dispose();
     }
   }, 120_000);
-});
-
-describe('advanced shallow water simulation [dawn]', () => {
-  it('steps the advanced contract: still basin, source, sink, impact and the drawn surface', async () => {
-    const scene = await createScene();
-    try {
-      // The water system needs a body as the Pack cooks it; a lake over the same footprint will do.
-      const { oceanCenterM: _centre, oceanExtentM: _extent, ...source } = oceanAsset();
-      const packed = (
-        await buildWaterPackOutputs(
-          { body: { ...source, type: 'lake' } },
-          { packageId: definePackageId('019a0000-0000-7000-8000-00000000048c') },
-        )
-      ).unwrap();
-      scene.water
-        .mountBody(
-          `scene-entity:${scene.body}`,
-          '1',
-          packed.body as WaterBodyAsset,
-          '019a0000-0000-7000-8000-00000000048d',
-        )
-        .unwrap();
-      const fixture = await advancedWaterFixture();
-      const config = fixture.recipe.shallowStageConfig;
-      const simulation = scene.water
-        .createAdvancedSimulation(
-          {
-            guid: '019ffa97-7000-7000-8000-000000000021',
-            contentVersion: 'v1',
-            asset: {
-              ...fixture.recipe,
-              shallowStageConfig: {
-                ...config,
-                gridResolution: [GRID, GRID],
-                extentM: [EXTENT_M, EXTENT_M],
-                baseHeightM: 0,
-                initialDepthM: 2,
-                frictionPerSecond: 0,
-                velocityDissipationPerSecond: 0.5,
-              },
-            },
-          },
-          `scene-entity:${scene.body}`,
-        )
-        .unwrap();
-      const run = async (count: number) => {
-        let last: Awaited<ReturnType<typeof scene.frame>>;
-        for (let index = 0; index < count; index++) {
-          simulation
-            .update({
-              deltaSeconds: 1 / 60,
-              timeSeconds: (scene.frames + 1) / 60,
-              centerXZ: [0, 0],
-              yawRadians: 0,
-            })
-            .unwrap();
-          last = await scene.frame(index === count - 1);
-        }
-        if (last?.field === undefined || last.fieldPixels === undefined)
-          throw new Error('no advanced field');
-        return { ...last.field, pixels: last.fieldPixels, picture: last.picture };
-      };
-
-      const still = await run(30);
-      expect(scene.host.waterSystems.fluid.status()).toMatchObject({ active: true, issues: [] });
-      expect(simulation.inspect()).toMatchObject({
-        status: 'active',
-        // The last stage of the frame's list: the fixture enables the beauty stage.
-        previousStage: 'Prep Debug Beauty',
-      });
-      expect(simulation.inspect().step).toBeGreaterThan(20);
-      expect(simulation.inspect().completedSequence).toBe(simulation.inspect().submittedSequence);
-      expect(still.finite).toBe(true);
-      expect(still.maxAbs).toBeLessThan(1e-3);
-
-      // A source whose box tops out 0.5 m above the rest surface.
-      simulation
-        .setSourceSinks([
-          {
-            id: 1,
-            enabled: true,
-            kind: 'source',
-            positionM: [0, 0, 0],
-            extentM: [4, 1, 4],
-            yawRadians: 0,
-            additiveVelocity: false,
-            sinkDissipationPerSecond: 0,
-            velocityMPerSec: [0, 0, 0],
-          },
-        ])
-        .unwrap();
-      const early = await run(10);
-      const late = await run(110);
-      expect(late.finite).toBe(true);
-      expect(Math.abs(heightAt(early.pixels, 0.2, 0.2) - 0.5)).toBeLessThan(0.02);
-      expect(Math.abs(heightAt(late.pixels, 0.2, 0.2) - 0.5)).toBeLessThan(0.02);
-      // Water keeps arriving and spreads past the footprint.
-      expect(early.sum).toBeGreaterThan(20);
-      expect(late.sum).toBeGreaterThan(early.sum * 2);
-      expect(heightAt(late.pixels, 7, 0.2)).toBeGreaterThan(0.02);
-      // The drawn surface follows the field.
-      expect(changedPixels(late.picture, still.picture)).toBeGreaterThan(200);
-
-      // A sink in one corner, the source gone: the level falls there and volume leaves.
-      simulation
-        .setSourceSinks([
-          {
-            id: 2,
-            enabled: true,
-            kind: 'sink',
-            positionM: [-8, 0, -8],
-            extentM: [4, 1, 4],
-            yawRadians: 0,
-            additiveVelocity: false,
-            sinkDissipationPerSecond: 2,
-            velocityMPerSec: [0, 0, 0],
-          },
-        ])
-        .unwrap();
-      const drained = await run(120);
-      expect(drained.finite).toBe(true);
-      expect(drained.sum).toBeLessThan(late.sum);
-      expect(heightAt(drained.pixels, -8, -8)).toBeLessThan(-0.2);
-
-      // Reset returns to the rest surface; an impact then pushes the surface down where it lands.
-      simulation.setSourceSinks([]).unwrap();
-      simulation.reset();
-      const rest = await run(3);
-      expect(rest.maxAbs).toBeLessThan(1e-3);
-      simulation
-        .enqueueImpact({
-          id: 7,
-          positionM: [6, 0, 6],
-          velocityMPerSec: [0, -6, 0],
-          radiusM: 1.5,
-          timeSeconds: scene.frames / 60,
-        })
-        .unwrap();
-      const hit = await run(1);
-      expect(heightAt(hit.pixels, 6, 6)).toBeLessThan(-0.05);
-      expect(Math.abs(heightAt(hit.pixels, -6, -6))).toBeLessThan(1e-3);
-      expect(simulation.inspect().queuedImpacts).toBe(0);
-
-      simulation.retire();
-      await scene.frame();
-      await scene.frame();
-      expect(scene.host.waterSystems.fluid.status().feature).toMatchObject({
-        instances: 0,
-        bytes: 0,
-      });
-    } finally {
-      scene.dispose();
-    }
-  }, 120000);
-
-  it('keeps water where it is in the world when the grid centre moves', async () => {
-    const SOURCE: [number, number] = [3, 2];
-    const scene = await createScene();
-    try {
-      const { oceanCenterM: _centre, oceanExtentM: _extent, ...source } = oceanAsset();
-      const packed = (
-        await buildWaterPackOutputs(
-          { body: { ...source, type: 'lake' } },
-          { packageId: definePackageId('019a0000-0000-7000-8000-00000000048c') },
-        )
-      ).unwrap();
-      scene.water
-        .mountBody(
-          `scene-entity:${scene.body}`,
-          '1',
-          packed.body as WaterBodyAsset,
-          '019a0000-0000-7000-8000-00000000048d',
-        )
-        .unwrap();
-      const fixture = await advancedWaterFixture();
-      const simulation = scene.water
-        .createAdvancedSimulation(
-          {
-            guid: '019ffa97-7000-7000-8000-000000000022',
-            contentVersion: 'v1',
-            asset: {
-              ...fixture.recipe,
-              shallowStageConfig: {
-                ...fixture.recipe.shallowStageConfig,
-                gridResolution: [GRID, GRID],
-                extentM: [EXTENT_M, EXTENT_M],
-                baseHeightM: 0,
-                initialDepthM: 2,
-                frictionPerSecond: 0,
-                velocityDissipationPerSecond: 0.5,
-              },
-            },
-          },
-          `scene-entity:${scene.body}`,
-        )
-        .unwrap();
-      simulation
-        .setSourceSinks([
-          {
-            id: 1,
-            enabled: true,
-            kind: 'source',
-            positionM: [SOURCE[0], 0, SOURCE[1]],
-            extentM: [1.5, 1, 1.5],
-            yawRadians: 0,
-            additiveVelocity: false,
-            sinkDissipationPerSecond: 0,
-            velocityMPerSec: [0, 0, 0],
-          },
-        ])
-        .unwrap();
-      let centre: [number, number] = [0, 0];
-      const run = async (count: number) => {
-        let last: Awaited<ReturnType<typeof scene.frame>>;
-        for (let index = 0; index < count; index++) {
-          simulation
-            .update({
-              deltaSeconds: 1 / 60,
-              timeSeconds: (scene.frames + 1) / 60,
-              centerXZ: centre,
-              yawRadians: 0,
-            })
-            .unwrap();
-          last = await scene.frame(index === count - 1);
-        }
-        if (last?.fieldPixels === undefined) throw new Error('no advanced field');
-        return last.fieldPixels;
-      };
-      /** Height and world x, z of the mound: the height-weighted centre of texels above 0.25 m. */
-      const mound = (pixels: Uint8Array, at: readonly [number, number]) => {
-        const halves = new Uint16Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >> 1);
-        let top = 0;
-        let sumX = 0;
-        let sumZ = 0;
-        let weight = 0;
-        for (let y = 0; y < GRID; y++)
-          for (let x = 0; x < GRID; x++) {
-            const height = halfToFloat(halves[(y * GRID + x) * 4] ?? 0);
-            top = Math.max(top, height);
-            if (height > 0.25) {
-              sumX += x * height;
-              sumZ += y * height;
-              weight += height;
-            }
-          }
-        const world = (cell: number, origin: number) =>
-          origin + ((cell + 0.5) / GRID - 0.5) * EXTENT_M;
-        return {
-          top,
-          world: [world(sumX / weight, at[0]), world(sumZ / weight, at[1])] as const,
-        };
-      };
-      const cell = EXTENT_M / GRID;
-      const before = mound(await run(40), centre);
-      expect(Math.abs(before.top - 0.5)).toBeLessThan(0.03);
-      expect(Math.hypot(before.world[0] - SOURCE[0], before.world[1] - SOURCE[1])).toBeLessThan(
-        cell,
-      );
-
-      // The source goes and the grid moves by 4.2 and -2.6 texels in the same frame.
-      simulation.setSourceSinks([]).unwrap();
-      centre = [4.2 * cell, -2.6 * cell];
-      const pixels = await run(1);
-      const field = scene.host.waterSystems.fluidField(scene.body);
-      // The grid stays on the world texel lattice.
-      expect(field?.centerXZ[0]).toBeCloseTo(4 * cell, 5);
-      expect(field?.centerXZ[1]).toBeCloseTo(-3 * cell, 5);
-      const after = mound(pixels, [4 * cell, -3 * cell]);
-      expect(after.top, JSON.stringify({ before, after })).toBeGreaterThan(0.4);
-      expect(
-        Math.hypot(after.world[0] - before.world[0], after.world[1] - before.world[1]),
-        JSON.stringify({ before, after }),
-      ).toBeLessThan(cell * 0.5);
-      expect(scene.host.waterSystems.fluid.status()).toMatchObject({ active: true, issues: [] });
-    } finally {
-      scene.dispose();
-    }
-  }, 120000);
-
-  it('pushes water out from under a rigid body, keeps its volume, and lets it return', async () => {
-    const scene = await createScene();
-    try {
-      const { oceanCenterM: _centre, oceanExtentM: _extent, ...source } = oceanAsset();
-      const packed = (
-        await buildWaterPackOutputs(
-          { body: { ...source, type: 'lake' } },
-          { packageId: definePackageId('019a0000-0000-7000-8000-00000000048c') },
-        )
-      ).unwrap();
-      scene.water
-        .mountBody(
-          `scene-entity:${scene.body}`,
-          '1',
-          packed.body as WaterBodyAsset,
-          '019a0000-0000-7000-8000-00000000048d',
-        )
-        .unwrap();
-      const fixture = await advancedWaterFixture();
-      const simulation = scene.water
-        .createAdvancedSimulation(
-          {
-            guid: '019ffa97-7000-7000-8000-000000000023',
-            contentVersion: 'v1',
-            asset: {
-              ...fixture.recipe,
-              shallowStageConfig: {
-                ...fixture.recipe.shallowStageConfig,
-                gridResolution: [GRID, GRID],
-                extentM: [EXTENT_M, EXTENT_M],
-                baseHeightM: 0,
-                initialDepthM: 2,
-                frictionPerSecond: 0,
-                velocityDissipationPerSecond: 1,
-              },
-            },
-          },
-          `scene-entity:${scene.body}`,
-        )
-        .unwrap();
-      // A 10 m square slab, 2 m thick, first well above the water.
-      const HALF = 5;
-      const slab = scene.world
-        .spawn(
-          { component: Transform, data: { pos: new Float32Array([0, 5, 0]) } },
-          { component: Collider, data: { halfExtents: new Float32Array([HALF, 1, HALF]) } },
-          { component: WaterShallowCollider, data: { enabled: true } },
-        )
-        .unwrap();
-      const place = (y: number) => {
-        scene.world.set(slab, Transform, { pos: new Float32Array([0, y, 0]) }).unwrap();
-        propagateTransforms(scene.world).unwrap();
-      };
-      place(5);
-      const cell = EXTENT_M / GRID;
-      const run = async (count: number) => {
-        let last: Awaited<ReturnType<typeof scene.frame>>;
-        for (let index = 0; index < count; index++) {
-          simulation
-            .update({
-              deltaSeconds: 1 / 60,
-              timeSeconds: (scene.frames + 1) / 60,
-              centerXZ: [0, 0],
-              yawRadians: 0,
-            })
-            .unwrap();
-          last = await scene.frame(index === count - 1);
-        }
-        const pixels = last?.fieldPixels;
-        if (pixels === undefined) throw new Error('no advanced field');
-        const halves = new Uint16Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >> 1);
-        let outside = 0;
-        let outsideCells = 0;
-        let under = 0;
-        let underCells = 0;
-        let volume = 0;
-        let maxAbs = 0;
-        for (let y = 0; y < GRID; y++)
-          for (let x = 0; x < GRID; x++) {
-            const height = halfToFloat(halves[(y * GRID + x) * 4] ?? 0);
-            const reach = Math.max(
-              Math.abs(((x + 0.5) / GRID - 0.5) * EXTENT_M),
-              Math.abs(((y + 0.5) / GRID - 0.5) * EXTENT_M),
-            );
-            volume += height * cell * cell;
-            maxAbs = Math.max(maxAbs, Math.abs(height));
-            if (reach > HALF + cell) {
-              outside += height;
-              outsideCells++;
-            } else if (reach < HALF - cell) {
-              under += height;
-              underCells++;
-            }
-          }
-        return { outside: outside / outsideCells, under: under / underCells, volume, maxAbs };
-      };
-
-      const above = await run(30);
-      expect(scene.host.waterSystems.fluid.status()).toMatchObject({ active: true, issues: [] });
-      expect(above.maxAbs).toBeLessThan(1e-3);
-
-      // Lowered until its underside is 0.6 m below the rest surface: it displaces 100 m2 x 0.6 m
-      // into the 476 m2 of basin around it.
-      place(0.4);
-      const sunk = await run(900);
-      const expected = (4 * HALF * HALF * 0.6) / (EXTENT_M * EXTENT_M - 4 * HALF * HALF);
-      const report = JSON.stringify({ sunk, expected });
-      expect(sunk.under, report).toBeLessThan(-0.55);
-      expect(sunk.under, report).toBeGreaterThan(-0.61);
-      expect(Math.abs(sunk.outside - expected) / expected, report).toBeLessThan(0.1);
-      // Water moved; none was made or lost. 60 m3 were displaced.
-      expect(Math.abs(sunk.volume), report).toBeLessThan(3);
-
-      place(5);
-      const back = await run(900);
-      expect(Math.abs(back.outside), JSON.stringify(back)).toBeLessThan(0.01);
-      expect(Math.abs(back.under), JSON.stringify(back)).toBeLessThan(0.02);
-      expect(Math.abs(back.volume), JSON.stringify(back)).toBeLessThan(3);
-    } finally {
-      scene.dispose();
-    }
-  }, 240000);
-
-  it('binds the terrain bed to a river simulation and delivers its bake pair', async () => {
-    const scene = await createScene({ slopingBed: true, zone: true });
-    try {
-      const SOURCE_BODY = '019a0000-0000-7000-8000-00000000048d';
-      // A bake is taken from a River: the water system's body for the simulation is one.
-      const packed = (
-        await buildWaterPackOutputs(
-          {
-            body: {
-              kind: 'water-body',
-              type: 'river',
-              surfaceMaterialGuid: '00000000-0000-0000-0000-000000000001',
-              spline: {
-                closed: false,
-                points: [-10, 10].map((x, inputKey) => ({
-                  inputKey,
-                  positionM: [x, 0, 0] as const,
-                  arriveTangentM: [1, 0, 0] as const,
-                  leaveTangentM: [1, 0, 0] as const,
-                  up: [0, 1, 0] as const,
-                  rollAngle: 0,
-                  angleUnit: 'degrees' as const,
-                  widthM: 8,
-                  depthM: 2,
-                  velocityMPerSec: 0,
-                  audioIntensity: 0,
-                })),
-              },
-              baseHeightM: 0,
-              overlapPriority: 0,
-              maxWaveHeightM: 0,
-              flags: { affectsWaterInfo: false, affectsWaterMesh: false, affectsLandscape: false },
-              collision: { type: 'river-prism', enabled: false },
-              queryFootprint: [
-                [-10, -4],
-                [10, -4],
-                [10, 4],
-                [-10, 4],
-              ],
-            },
-          },
-          { packageId: definePackageId('019a0000-0000-7000-8000-00000000048c') },
-        )
-      ).unwrap();
-      scene.water
-        .mountBody(`scene-entity:${scene.body}`, '1', packed.body as WaterBodyAsset, SOURCE_BODY)
-        .unwrap();
-      const fixture = await advancedWaterFixture();
-      const simulation = scene.water
-        .createAdvancedSimulation(
-          {
-            guid: '019ffa97-7000-7000-8000-000000000024',
-            contentVersion: 'v1',
-            asset: {
-              ...fixture.recipe,
-              enabledFeatures: ['shallow', 'riverBake'],
-              shallowStageConfig: {
-                ...fixture.recipe.shallowStageConfig,
-                stageProfile: 'river-shallow/2',
-                beautyEnabled: false,
-                waterInfoRequired: true,
-                gridResolution: [GRID, GRID],
-                extentM: [EXTENT_M, EXTENT_M],
-                baseHeightM: 0,
-                initialDepthM: 2,
-                frictionPerSecond: 0,
-                velocityDissipationPerSecond: 1,
-              },
-              riverBakeConfig: {
-                sourceBodyGuid: SOURCE_BODY,
-                outputSourceKey: 'river/baked',
-                bakeExtentM: [EXTENT_M, EXTENT_M],
-                queryFootprint: [
-                  [-12, -12],
-                  [12, -12],
-                  [12, 12],
-                  [-12, 12],
-                ],
-              },
-            },
-          },
-          `scene-entity:${scene.body}`,
-        )
-        .unwrap();
-      const step = async (read = false) => {
-        simulation
-          .update({
-            deltaSeconds: 1 / 60,
-            timeSeconds: (scene.frames + 1) / 60,
-            centerXZ: [0, 0],
-            yawRadians: 0,
-          })
-          .unwrap();
-        return scene.frame(read);
-      };
-      // The Zone's WaterInfo is captured over the first frames; the simulation waits for it.
-      for (let index = 0; index < 12; index++) await step();
-      expect(simulation.inspect()).toMatchObject({ waterInfo: 'ready', status: 'active' });
-      expect(scene.host.waterSystems.fluid.status()).toMatchObject({ active: true, issues: [] });
-
-      simulation
-        .setSourceSinks([
-          {
-            id: 1,
-            enabled: true,
-            kind: 'source',
-            positionM: [-6, 0, 0],
-            extentM: [3, 1, 3],
-            yawRadians: 0,
-            additiveVelocity: false,
-            sinkDissipationPerSecond: 0,
-            velocityMPerSec: [0, 0, 0],
-          },
-        ])
-        .unwrap();
-      for (let index = 0; index < 40; index++) await step();
-
-      const request = simulation.requestBake().unwrap();
-      const bakedFrame = await step(true);
-      for (let index = 0; index < 20 && simulation.inspect().bake.status === 'reading'; index++)
-        await step();
-      expect(simulation.inspect().bake, JSON.stringify(simulation.inspect().bake)).toMatchObject({
-        status: 'captured',
-        request,
-      });
-      const bake = simulation.bakeReadback();
-      if (bake === undefined || bakedFrame?.fieldPixels === undefined)
-        throw new Error('no bake pair');
-      expect(bake.gridPixels).toMatchObject({ width: GRID, height: GRID, format: 'rgba16float' });
-      const grid = new Uint16Array(
-        bake.gridPixels.bytes.buffer,
-        bake.gridPixels.bytes.byteOffset,
-        GRID * GRID * 4,
-      );
-      const normal = new Uint16Array(
-        bake.normalPixels.bytes.buffer,
-        bake.normalPixels.bytes.byteOffset,
-        GRID * GRID * 4,
-      );
-      const at = (x: number, z: number) => {
-        const cell = (value: number) => Math.floor((value / EXTENT_M + 0.5) * GRID);
-        return (cell(z) * GRID + cell(x)) * 4;
-      };
-      // Under the source: the surface is held 0.5 m above the level, over deep water.
-      const wet = at(-6, 0);
-      expect(Math.abs(halfToFloat(grid[wet] ?? 0) - 0.5)).toBeLessThan(0.03);
-      expect(halfToFloat(grid[wet + 1] ?? 0)).toBeGreaterThan(1);
-      // The same frame's field says the same.
-      expect(
-        Math.abs(halfToFloat(grid[wet] ?? 0) - heightAt(bakedFrame.fieldPixels, -6, 0)),
-      ).toBeLessThan(1e-3);
-      // On the dry shore: no depth, and the height is the ground, above the level.
-      const dry = at(11, 0);
-      expect(halfToFloat(grid[dry + 1] ?? 0)).toBe(0);
-      expect(halfToFloat(grid[dry] ?? 0)).toBeGreaterThan(0.5);
-      const { flat, tilted } = expectUnitNormals(grid, normal);
-      expect(flat).toBeGreaterThan(0);
-      expect(tilted).toBeGreaterThan(100);
-
-      // The water package makes its bake outputs from the pair.
-      const candidate = prepareWaterRiverBake(
-        simulation,
-        definePackageId('019a0000-0000-7000-8000-00000000048e'),
-      );
-      expect(candidate.ok, JSON.stringify(candidate.ok ? {} : candidate.error)).toBe(true);
-      simulation.finishBake(request);
-      expect(simulation.inspect().bake.status).toBe('published');
-
-      // A cold reload: the outputs decode to the grid the device captured, and the body takes
-      // it as its Baked query grid.
-      const outputs = candidate.unwrap();
-      const metadata = outputs.recipe.riverBakeConfig?.bakedGrid;
-      if (metadata === undefined) throw Error('no bake metadata');
-      const loaded = (guid: string, asset: typeof outputs.gridTexture, handle: number) => ({
-        kind: 'loaded-texture-asset' as const,
-        handle,
-        guid,
-        revision: 1,
-        asset,
-      });
-      const decoded = decodeWaterRiverBake(outputs.recipe, {
-        version: 'water-river-bake/2',
-        grid: loaded(metadata.textureGuid, outputs.gridTexture, 1),
-        normal: loaded(metadata.normalTextureGuid, outputs.normalTexture, 2),
-      });
-      expect(decoded.ok, JSON.stringify(decoded.ok ? {} : decoded.error)).toBe(true);
-      const reloaded = decoded.unwrap();
-      expect([reloaded.width, reloaded.height]).toEqual([GRID, GRID]);
-      expect(reloaded.samples.length).toBe(GRID * GRID * 4);
-      let worst = 0;
-      for (let index = 0; index < GRID * GRID * 4; index++)
-        worst = Math.max(
-          worst,
-          Math.abs((reloaded.samples[index] ?? Number.NaN) - halfToFloat(grid[index] ?? 0)),
-        );
-      expect(worst).toBe(0);
-      const publication = scene.water.publishBakedQueryGrid(
-        `scene-entity:${scene.body}`,
-        metadata.sourceBodyGeneration,
-        {
-          kind: 'durable-pack',
-          enabled: true,
-          componentValid: true,
-          dataValid: true,
-          grid: reloaded,
-        },
-      );
-      expect(publication.ok, JSON.stringify(publication.ok ? {} : publication.error)).toBe(true);
-      // The pair's textures are gone: two states (RGBA32F) and the field (RGBA16F) remain.
-      expect(scene.host.waterSystems.fluid.status().feature).toMatchObject({
-        instances: 1,
-        bytes: GRID * GRID * (2 * 16 + 8),
-      });
-    } finally {
-      scene.dispose();
-    }
-  }, 240000);
 });

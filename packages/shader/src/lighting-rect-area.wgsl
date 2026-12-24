@@ -49,8 +49,8 @@ struct RectLtcSample {
 fn ltcUv(n : vec3<f32>, v : vec3<f32>, roughness : f32) -> vec2<f32> {
   let lutScale = 63.0 / 64.0;
   let lutBias = 0.5 / 64.0;
-  let nDotV = clamp(dot(n, v), 0.0, 1.0);
-  return vec2<f32>(clamp(roughness, 0.0, 1.0), sqrt(1.0 - nDotV)) * lutScale + lutBias;
+  let nDotV = saturate(dot(n, v));
+  return vec2<f32>(saturate(roughness), sqrt(1.0 - nDotV)) * lutScale + lutBias;
 }
 
 fn ltcClippedSphereFormFactor(f : vec3<f32>) -> f32 {
@@ -219,7 +219,7 @@ fn rectAreaRangeFactor(lightPos : vec3<f32>, worldPos : vec3<f32>, invRangeSquar
   let toLight = lightPos - worldPos;
   let distanceSquared = dot(toLight, toLight);
   let rangeTerm = distanceSquared * invRangeSquared;
-  let factor = clamp(1.0 - rangeTerm * rangeTerm, 0.0, 1.0);
+  let factor = saturate(1.0 - rangeTerm * rangeTerm);
   return factor * factor;
 }
 

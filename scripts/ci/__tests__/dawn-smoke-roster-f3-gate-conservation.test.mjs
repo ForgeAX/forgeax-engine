@@ -20,30 +20,25 @@ test('roster represents multiple stable gates under one package', () => {
 
 test('roster includes supplemental roots-outside gates', () => {
   const roster = readRoster();
-  assert.ok(
-    roster.entries.some(
-      (entry) =>
-        entry.classification === 'supplemental' && entry.path === 'apps/collectathon/package.json',
-    ),
-  );
-  assert.ok(
-    roster.entries.some(
-      (entry) =>
-        entry.classification === 'supplemental' &&
-        entry.path === 'apps/shadertoy/happy-blob/package.json',
-    ),
-  );
+  for (const supplementalPath of [
+    'apps/collectathon/package.json',
+    'apps/hello-multi-uv/package.json',
+    'apps/perf/10k-cubes-lights/package.json',
+    'apps/perf/shadow-stress/package.json',
+  ]) {
+    assert.ok(
+      roster.entries.some(
+        (entry) => entry.classification === 'supplemental' && entry.path === supplementalPath,
+      ),
+      `expected supplemental entry ${supplementalPath}`,
+    );
+  }
 });
 
 test('workflow keeps independent domain gates outside the sharded runner', () => {
   for (const command of [
-    'pnpm --filter @forgeax/hello-skin smoke:writeback',
     'pnpm --filter @forgeax/hello-m7-backend-recovery smoke',
-    'pnpm --filter @forgeax/hello-taa smoke:webgl2',
-    'pnpm --filter @forgeax/hello-taa smoke:rhinull',
     'pnpm --filter @forgeax/hello-taa smoke:falsify',
-    'pnpm --filter @forgeax/hello-taa smoke:performance',
-    'node apps/hello/triangle/scripts/smoke-coverage-gate.mjs',
   ]) {
     assert.match(workflow, new RegExp(command.replaceAll(/[.*+?^${}()|[\\]\\]/g, '\\$&')));
   }
@@ -51,12 +46,12 @@ test('workflow keeps independent domain gates outside the sharded runner', () =>
 
 test('workflow preserves roots-outside build and smoke gates', () => {
   for (const command of [
-    'pnpm --filter @forgeax/engine-shadertoy-happy-blob smoke',
     'pnpm --filter @forgeax/collectathon smoke',
+    'pnpm --filter @forgeax/perf-10k-cubes-lights smoke',
+    'pnpm --filter @forgeax/perf-shadow-stress smoke',
   ]) {
     assert.match(workflow, new RegExp(command.replaceAll(/[.*+?^${}()|[\\]\\]/g, '\\$&')));
   }
-  assert.doesNotMatch(workflow, /pnpm --filter @forgeax\/engine-shadertoy-happy-blob build/);
 });
 
 test('workflow-owned direct Dawn gates are not executed a second time by the sharded roster', () => {

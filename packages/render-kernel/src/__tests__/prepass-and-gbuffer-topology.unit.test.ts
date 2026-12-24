@@ -1,3 +1,16 @@
+import type {
+  KernelStandardFrameInput,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addGBufferPass,
+  buildStandardTopologyKey,
+  createForwardDirectionalShadowRouteAShaders,
+  createForwardScreenDataShaders,
+  createKernelDepthPyramidShaders,
+  createKernelHdrpAoShaders,
+  type KernelStandardGraphTopology,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { CMD_DRAW_FULLSCREEN, DRAW_FLAG_SEEDED_DEPTH, FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi } from '../contract.js';
@@ -12,13 +25,7 @@ import type {
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import {
-  addGBufferPass,
-  type KernelStandardGraphTopology,
-} from '../pipeline/standard-graph-passes.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
-import { buildStandardTopologyKey } from '../pipeline/standard-renderer-helpers.js';
-import type { KernelStandardFrameInput, KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 const GPU_TEX_COPY_SRC = 0x01;
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -151,6 +158,194 @@ function sumPassColorBytesPerPixel(info: CompiledKernelGraphInfo, passName: stri
 }
 
 describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer topology (C-P0-4..8)', () => {
+  it('separates scaled AO graphs only when the view requests Forward visibility', () => {
+    const plan = (scale: number, enabled: boolean) =>
+      buildStandardTopologyKey(
+        makeFrameInput({
+          forwardSsaoScale: scale,
+          forwardFullDepthSsao: { enabled, radius: 2, bias: 3, intensity: 0.5 },
+        }),
+        makeKeyBase(),
+        [],
+      );
+    expect(plan(0.5, true).topology.forwardSsaoScale).toBe(0.5);
+    expect(plan(0.5, true).topoKey).not.toBe(plan(1, true).topoKey);
+    expect(plan(0.25, true).topoKey).not.toBe(plan(0.5, true).topoKey);
+    expect(plan(0.5, false).topoKey).toBe(plan(1, false).topoKey);
+  });
+
+  it.each([
+    'none',
+    'route-b',
+    'route-a',
+    'inline-ssr',
+  ] as const)('resolves scaled SSAO before Forward %s without shrinking scene depth', (route) => {
+    const assets = createMockAssets();
+    const deps = {
+      depthPyramidShaders: createKernelDepthPyramidShaders(assets, true).unwrap(),
+      hdrpAoShaders: createKernelHdrpAoShaders(assets, 'rgba16float', true).unwrap(),
+      forwardRouteAShaders: createForwardDirectionalShadowRouteAShaders(assets, {
+        point: true,
+        spot: true,
+        punctual: true,
+      }).unwrap(),
+      forwardRouteBShaders: createForwardScreenDataShaders(assets).unwrap(),
+      defaultShadowSampler: 1 as SamplerId,
+    };
+    for (const scale of [1, 0.5, 0.25]) {
+      const info = compileKernelRenderPipeline(
+        createKernelStandardPipeline(
+          makeBaseTopology({
+            surfaceWidth: 257,
+            surfaceHeight: 145,
+            sampleCount: 1,
+            forwardScreenRoute: route === 'inline-ssr' ? 'none' : route,
+            forwardInlineSsr: route === 'inline-ssr',
+            forwardFullDepthSsao: route !== 'route-a',
+            forwardSsaoScale: scale,
+            ...(route === 'route-a'
+              ? {
+                  hasShadowLight: true,
+                  hasTypedShadowArrays: true,
+                  csmArrayLayers: 2,
+                  shadowAtlasDim: 1024,
+                  forwardScreenShadow: { format: 'rgba8unorm' as const, neutral: false },
+                }
+              : {}),
+          }),
+          deps,
+        ),
+        [],
+        { surfaceSize: { width: 257, height: 145 } },
+      )
+        .unwrap()
+        .inspect();
+      const names = info.passes.map((p) => p.name);
+      const raw = info.resources.find((r) => r.name === 'standard-scaled-ssao');
+      expect(info.resources.find((r) => r.name === 'standard-scene-depth')).toMatchObject({
+        width: 257,
+        height: 145,
+      });
+      if (scale === 1) {
+        expect(raw).toBeUndefined();
+        expect(names).not.toContain('ssao-upsample');
+        continue;
+      }
+      expect(raw).toMatchObject({
+        width: Math.ceil(257 * scale),
+        height: Math.ceil(145 * scale),
+        format: 'rgba8unorm',
+      });
+      expect(names.filter((n) => n === 'ssao-calc')).toHaveLength(1);
+      expect(names.indexOf('ssao-upsample')).toBeGreaterThan(names.indexOf('ssao-calc'));
+      expect(names.indexOf('ssao-upsample')).toBeLessThan(
+        names.indexOf(
+          route === 'route-a' ? 'forward-directional-shadow' : 'standard-forward-opaque',
+        ),
+      );
+      const output = info.passes.find((p) => p.name === 'ssao-upsample')?.colorAttachments?.[0]
+        ?.target;
+      expect(info.resources.find((r) => r.name === output)).toMatchObject({
+        width: 257,
+        height: 145,
+        format: 'r8unorm',
+      });
+    }
+    deps.hdrpAoShaders.dispose();
+    deps.depthPyramidShaders.dispose?.();
+  });
+
+  it('lets Forward opaque own depth until an early reader needs the complete view', () => {
+    const late = makeDecalStubFeature();
+    const plan = (forwardPrepass: 'auto' | boolean) =>
+      buildStandardTopologyKey(
+        makeFrameInput({ forwardPrepass, needOpaqueDepthSnapshot: true }),
+        makeKeyBase({ hasShadowLight: true, hasTransparent: true, hasOpaqueDepthSnapshot: true }),
+        [late],
+      );
+    const auto = plan('auto');
+    const force = plan(true);
+    expect(auto.topology.prepassMode).toBe('none');
+    expect(force.topology.prepassMode).toBe('single-sample');
+    expect(auto.topoKey).not.toBe(force.topoKey);
+    for (const topology of [
+      auto.topology,
+      makeBaseTopology({
+        forwardPrepass: 'auto',
+        hasOpaqueDepthSnapshot: true,
+        hasTransparent: true,
+      }),
+    ]) {
+      const info = compileKernelRenderPipeline(createKernelStandardPipeline(topology), [late], {
+        surfaceSize: { width: 256, height: 144 },
+      })
+        .unwrap()
+        .inspect();
+      const names = info.passes.map((p) => p.name);
+      expect(names).not.toContain('standard-scene-surface-data');
+      const opaque = names.indexOf('standard-forward-opaque');
+      expect(info.passes[opaque]?.depthAttachment?.loadOp).toBe('clear');
+      expect(names.indexOf('decal-apply')).toBeGreaterThan(opaque);
+      expect(names.indexOf('standard-opaque-depth-snapshot')).toBeGreaterThan(opaque);
+    }
+  });
+
+  it('keeps the screen projection while changing only the receiver layout', () => {
+    const frame = makeFrameInput({ forwardPrepass: 'auto' });
+    const plan = (sceneReceiver: boolean) =>
+      buildStandardTopologyKey(
+        frame,
+        makeKeyBase({ forwardScreenShadow: { format: 'r8unorm', neutral: false, sceneReceiver } }),
+        [],
+      );
+    const scene = plan(true);
+    const dedicated = plan(false);
+    expect(scene.topoKey).not.toBe(dedicated.topoKey);
+    for (const { topology } of [scene, dedicated]) {
+      expect(topology.prepassMode).toBe('single-sample');
+      expect(topology.forwardScreenRoute).toBe('route-a');
+    }
+    expect(scene.topology.forwardScreenShadow?.sceneReceiver).toBe(true);
+  });
+
+  it('plans early visibility independent of position-only vertex support', () => {
+    const auto = { forwardPrepass: 'auto' } as const;
+    const frame = makeFrameInput(auto);
+    const base = makeKeyBase({ forwardPositionOnlyDepth: false });
+    for (const [input, caps] of [
+      [frame, { ...base, hasContactShadow: true }],
+      [frame, { ...base, forwardScreenRoute: 'route-b' }],
+      [frame, { ...base, forwardScreenShadow: { format: 'r8unorm', neutral: false } }],
+      [
+        { ...frame, forwardFullDepthSsao: { enabled: true, radius: 2, bias: 1, intensity: 1 } },
+        base,
+      ],
+      [{ ...frame, forwardInlineSsr: { enabled: true } }, base],
+      [{ ...frame, forwardPrepass: true }, base],
+    ] as const) {
+      const { topology } = buildStandardTopologyKey(input, caps, []);
+      expect(topology.prepassMode).toBe('single-sample');
+      const off = buildStandardTopologyKey({ ...input, forwardPrepass: false }, caps, []);
+      expect(off.topology.prepassMode).toBe('none');
+      expect(off.topology.forwardScreenRoute).not.toBe('route-b');
+    }
+    const msaa = { ...frame, camera: { ...frame.camera, sampleCount: 4 as const } };
+    expect(buildStandardTopologyKey(msaa, makeKeyBase(), []).topology.prepassMode).toBe('none');
+    expect(
+      buildStandardTopologyKey(msaa, base, [makeDecalStubFeature()]).topology.needsMsaaDepthResolve,
+    ).toBe(true);
+    expect(
+      buildStandardTopologyKey({ ...msaa, forwardPrepass: true }, base, []).topology.prepassMode,
+    ).toBe('msaa-native');
+    expect(
+      buildStandardTopologyKey(
+        { ...frame, forwardPrepass: true },
+        { ...base, hasExternalDepthTarget: true },
+        [],
+      ).topology.prepassMode,
+    ).toBe('none');
+  });
+
   it('Mode 0 (none / forwardPrepass: false): omits prepass & depth consumers across 1x/4x/FXAA while keeping main depth clear', () => {
     for (const cfg of [
       { sampleCount: 1 as const, fxaa: false },
@@ -897,7 +1092,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
 
   it('skips un-prepassed custom masked queues (e.g. foliage cutout queue 2364) in depth prepass and clears DRAW_FLAG_SEEDED_DEPTH in opaque color pass', async () => {
     const { addUnifiedDepthPrepass, addOpaqueScenePass } = await import(
-      '../pipeline/standard-graph-passes.js'
+      '@forgeax/engine-shader/kernel-srp'
     );
     const { DRAW_FLAG_SEEDED_DEPTH } = await import('../command-stream.js');
 
@@ -910,7 +1105,6 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
       camera: { cullMask: 0xffff_ffff },
       overrideShaderId: 0,
       forwardScreenRoute: 'none',
-      forwardSunShadowActive: false,
       seededDepth: true,
       seededMaskedPrepass: false,
       hasMaterialClipping: false,
@@ -1029,4 +1223,30 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
     expect(draw2365.length).toBe(1);
     expect(((draw2365[0]?.drawFlags ?? 0) & DRAW_FLAG_SEEDED_DEPTH) !== 0).toBe(true);
   });
+});
+
+it('keys planar prefilter independently of the native UI overlay route', () => {
+  const frame = makeFrameInput();
+  const keys = new Set<string>();
+  for (const nativeUi of [undefined, 'compositor', 'texture'] as const) {
+    for (const enabled of [false, true]) {
+      const camera = {
+        ...frame.camera,
+        planarPrefilter: {
+          planeNormal: [0, 1, 0] as const,
+          planeDistance: 0,
+          prefilterRoughness: enabled ? 0.2 : 0,
+          prefilterRoughnessDistance: 100,
+        },
+      };
+      const { topoKey, topology } = buildStandardTopologyKey(
+        { ...frame, camera },
+        makeKeyBase({ directTargetOutput: true, nativeUi }),
+        [],
+      );
+      expect(topology.planarDepthPrefilter).toBe(enabled);
+      keys.add(topoKey);
+    }
+  }
+  expect(keys.size).toBe(6);
 });

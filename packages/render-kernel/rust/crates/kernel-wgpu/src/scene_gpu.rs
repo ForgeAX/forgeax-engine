@@ -88,6 +88,22 @@ fn mul_mat4_col_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     out
 }
 
+/// Resolve retained instance matrices in absolute world space before any
+/// raster-only view translation. Both raster and ray queries consume this order.
+pub(crate) fn batch_worlds<'a>(
+    parent: &'a [f32; 16],
+    batch: &'a forgeax_render_kernel_core::scene::InstanceBatch,
+) -> impl ExactSizeIterator<Item = [f32; 16]> + 'a {
+    let multiply = batch.matrices_local && !is_identity_mat4(parent);
+    batch.matrices.iter().map(move |matrix| {
+        if multiply {
+            mul_mat4_col_major(parent, matrix)
+        } else {
+            *matrix
+        }
+    })
+}
+
 /// Bytes before the first row of the scene bounds buffer: slot base, slot count, row count, and
 /// the index of the occlusion arguments' rejected-row counter record (`u32::MAX` without one).
 pub const SCENE_BOUNDS_HEADER_BYTES: usize = 16;
@@ -376,7 +392,11 @@ pub struct Scene4BglState {
     scene_light_tree_buf: wgpu::Buffer,
     scene_light_tree_cap_bytes: usize,
     skin_joints_buf: wgpu::Buffer,
+    skin_joints_buf_ver: u64,
     skin_joints_cap: usize,
+    skin_joints_generation: u64,
+    last_dirty_skin_ranges: Vec<(u32, u32)>,
+    skin_direct_dirty_this_frame: bool,
     cluster_data_buf: wgpu::Buffer,
     cluster_data_cap_words: usize,
     cluster_buf_initialized: bool,
@@ -441,6 +461,7 @@ pub struct Scene4BglState {
     depth_pos_only_scene_bg: Option<wgpu::BindGroup>,
     depth_pos_only_mat_bgs: HashMap<u32, wgpu::BindGroup>,
     forward_shadow_project_layout: Option<(wgpu::BindGroupLayout, wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
+    raw_shadow_sampler: Option<wgpu::Sampler>,
     non_filtering_sampler: Option<wgpu::Sampler>,
     forward_shadow_project_view_bgs: Vec<wgpu::BindGroup>,
     forward_shadow_project_view_bg_index: HashMap<(u32, u32, u32, u64), usize>,
@@ -509,6 +530,7 @@ impl Scene4BglState {
         forward_extras: bool,
         point_shadow: bool,
         filterable_f16: bool,
+        raw_shadow: bool,
     ) -> Self {
         let bgl_view = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kernel.4bgl.view"),
@@ -601,6 +623,7 @@ impl Scene4BglState {
             forward_extras,
             point_shadow,
             filterable_f16,
+            raw_shadow,
         );
         let bgl_mesh_scene = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kernel.4bgl.mesh-scene"),
@@ -1162,6 +1185,7 @@ impl Scene4BglState {
             cloud_shadow: None,
             cloud_shadow_tex_id: None,
         });
+        let raw_shadow_sampler = raw_shadow.then(|| scene_gpu_layouts::create_raw_shadow_sampler(device));
         let mesh_scene_bind_group = Self::make_mesh_scene_bg(
             device,
             &bgl_mesh_scene,
@@ -1170,6 +1194,7 @@ impl Scene4BglState {
             &scene_light_tree_buf,
             &default_shadow_view,
             &shadow_sampler,
+            raw_shadow_sampler.as_ref(),
             &skin_joints_buf,
             &default_env_cube_view,
             &env_cube_sampler,
@@ -1227,7 +1252,11 @@ impl Scene4BglState {
             scene_light_tree_buf,
             scene_light_tree_cap_bytes,
             skin_joints_buf,
+            skin_joints_buf_ver: 1,
             skin_joints_cap,
+            skin_joints_generation: 0,
+            last_dirty_skin_ranges: Vec::new(),
+            skin_direct_dirty_this_frame: false,
             cluster_data_buf,
             cluster_data_cap_words,
             cluster_buf_initialized: true,
@@ -1288,6 +1317,7 @@ impl Scene4BglState {
             depth_pos_only_scene_bg: None,
             depth_pos_only_mat_bgs: HashMap::new(),
             forward_shadow_project_layout: None,
+            raw_shadow_sampler,
             non_filtering_sampler: None,
             forward_shadow_project_view_bgs: Vec::new(),
             forward_shadow_project_view_bg_index: HashMap::new(),
@@ -1368,6 +1398,7 @@ impl Scene4BglState {
         light_tree_buf: &wgpu::Buffer,
         shadow_csm_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
+        raw_shadow_sampler: Option<&wgpu::Sampler>,
         skin_joints_buf: &wgpu::Buffer,
         env_cube_view: &wgpu::TextureView,
         env_cube_sampler: &wgpu::Sampler,
@@ -1492,6 +1523,12 @@ impl Scene4BglState {
                 }),
             },
         ]);
+        if let Some(raw) = raw_shadow_sampler {
+            entries.push(wgpu::BindGroupEntry {
+                binding: scene_gpu_layouts::MESH_SCENE_RAW_SHADOW_BINDING,
+                resource: wgpu::BindingResource::Sampler(raw),
+            });
+        }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kernel.4bgl.mesh-scene-bg"),
             layout,
@@ -1824,6 +1861,7 @@ impl Scene4BglState {
             &self.scene_light_tree_buf,
             csm,
             &self.shadow_sampler,
+            self.raw_shadow_sampler.as_ref(),
             &self.skin_joints_buf,
             &self.default_env_cube_view,
             &self.env_cube_sampler,
@@ -1898,6 +1936,7 @@ impl Scene4BglState {
             &self.scene_light_tree_buf,
             shadow_csm_view,
             &self.shadow_sampler,
+            self.raw_shadow_sampler.as_ref(),
             &self.skin_joints_buf,
             env_cube_view.unwrap_or(&self.default_env_cube_view),
             &self.env_cube_sampler,
@@ -2271,6 +2310,104 @@ impl Scene4BglState {
         &self.custom_mat_layouts[idx].1
     }
 
+    #[inline]
+    pub fn default_storage_buffer(&self) -> &wgpu::Buffer {
+        &self.default_storage_buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_custom_material_entry_resource<'a, FT, FC, FA, FS, FB>(
+        &'a self,
+        entry: &NativeCustomMaterialLayoutEntry,
+        bound: Option<&NativeCustomMaterialBinding>,
+        resolve_texture: &FT,
+        resolve_cube_texture: &FC,
+        resolve_array_texture: &FA,
+        resolve_sampler: &FS,
+        resolve_buffer: &FB,
+    ) -> wgpu::BindingResource<'a>
+    where
+        FT: Fn(u32) -> Option<(&'a wgpu::TextureView, wgpu::TextureFormat)>,
+        FC: Fn(u32) -> Option<&'a wgpu::TextureView>,
+        FA: Fn(u32) -> Option<&'a wgpu::TextureView>,
+        FS: Fn(u32) -> Option<&'a wgpu::Sampler>,
+        FB: Fn(u32) -> Option<&'a wgpu::Buffer>,
+    {
+        match entry.kind.as_str() {
+            "uniform-buffer" | "read-only-storage-buffer" => {
+                let b = bound.filter(|b| b.kind == "buffer");
+                let buf = b
+                    .and_then(|b| b.buffer_id)
+                    .and_then(resolve_buffer)
+                    .unwrap_or(&self.default_storage_buf);
+                let offset = b.and_then(|b| b.offset).unwrap_or(0);
+                let size = b.and_then(|b| b.size).and_then(NonZeroU64::new);
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: buf,
+                    offset,
+                    size,
+                })
+            }
+            "sampler-filtering" | "sampler-non-filtering" | "sampler-comparison" => {
+                let smp = bound
+                    .filter(|b| b.kind == "sampler")
+                    .and_then(|b| b.sampler_id)
+                    .and_then(resolve_sampler)
+                    .unwrap_or(if entry.kind == "sampler-comparison" {
+                        &self.shadow_sampler
+                    } else {
+                        &self.default_sampler
+                    });
+                wgpu::BindingResource::Sampler(smp)
+            }
+            "texture-external" => match bound
+                .filter(|b| b.kind == "external-texture")
+                .and_then(|b| b.external_id)
+                .and_then(|id| self.external_textures.get(&id))
+            {
+                Some(external) => wgpu::BindingResource::ExternalTexture(external),
+                None => wgpu::BindingResource::TextureView(&self.default_white_view),
+            },
+            _ => {
+                let tb = bound.filter(|b| b.kind == "texture");
+                let is_3d = entry.kind == "texture-3d";
+                let is_cube =
+                    entry.kind == "texture-cube" || tb.and_then(|b| b.cube_view) == Some(true);
+                let is_array = entry.kind == "texture-2d-array";
+                let is_depth = entry.kind == "texture-depth-2d";
+                let view = tb
+                    .and_then(|b| b.texture_id)
+                    .and_then(|tid| {
+                        if is_cube {
+                            resolve_cube_texture(tid)
+                        } else if is_array {
+                            resolve_array_texture(tid)
+                        } else {
+                            resolve_texture(tid).and_then(|(v, fmt)| {
+                                if is_depth && !fmt.has_depth_aspect() {
+                                    None
+                                } else {
+                                    Some(v)
+                                }
+                            })
+                        }
+                    })
+                    .unwrap_or(if is_3d {
+                        &self.default_white_3d_view
+                    } else if is_cube {
+                        &self.default_env_cube_view
+                    } else if is_array {
+                        &self.default_white_array_view
+                    } else if is_depth {
+                        &self.default_depth_2d_view
+                    } else {
+                        &self.default_white_view
+                    });
+                wgpu::BindingResource::TextureView(view)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_custom_material_bind_group_with_layout<'a, FT, FC, FA, FS, FB>(
         &'a self,
@@ -2304,83 +2441,15 @@ impl Scene4BglState {
         });
         for entry in layout_entries {
             let bound = by_slot.get(&entry.binding).copied();
-            let resource = match entry.kind.as_str() {
-                "uniform-buffer" | "read-only-storage-buffer" => {
-                    let b = bound.filter(|b| b.kind == "buffer");
-                    let buf = b
-                        .and_then(|b| b.buffer_id)
-                        .and_then(&resolve_buffer)
-                        .unwrap_or(&self.default_storage_buf);
-                    let offset = b.and_then(|b| b.offset).unwrap_or(0);
-                    let size = b.and_then(|b| b.size).and_then(NonZeroU64::new);
-                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf,
-                        offset,
-                        size,
-                    })
-                }
-                "sampler-filtering" | "sampler-non-filtering" | "sampler-comparison" => {
-                    let smp = bound
-                        .filter(|b| b.kind == "sampler")
-                        .and_then(|b| b.sampler_id)
-                        .and_then(&resolve_sampler)
-                        .unwrap_or(if entry.kind == "sampler-comparison" {
-                            &self.shadow_sampler
-                        } else {
-                            &self.default_sampler
-                        });
-                    wgpu::BindingResource::Sampler(smp)
-                }
-                "texture-external" => {
-                    // Without an imported frame the slot samples a 2D view, which WebGPU
-                    // accepts for an external-texture entry.
-                    match bound
-                        .filter(|b| b.kind == "external-texture")
-                        .and_then(|b| b.external_id)
-                        .and_then(|id| self.external_textures.get(&id))
-                    {
-                        Some(external) => wgpu::BindingResource::ExternalTexture(external),
-                        None => wgpu::BindingResource::TextureView(&self.default_white_view),
-                    }
-                }
-                _ => {
-                    let tb = bound.filter(|b| b.kind == "texture");
-                    let is_3d = entry.kind == "texture-3d";
-                    let is_cube =
-                        entry.kind == "texture-cube" || tb.and_then(|b| b.cube_view) == Some(true);
-                    let is_array = entry.kind == "texture-2d-array";
-                    let is_depth = entry.kind == "texture-depth-2d";
-                    let view = tb
-                        .and_then(|b| b.texture_id)
-                        .and_then(|tid| {
-                            if is_cube {
-                                resolve_cube_texture(tid)
-                            } else if is_array {
-                                resolve_array_texture(tid)
-                            } else {
-                                resolve_texture(tid).and_then(|(v, fmt)| {
-                                    if is_depth && !fmt.has_depth_aspect() {
-                                        None
-                                    } else {
-                                        Some(v)
-                                    }
-                                })
-                            }
-                        })
-                        .unwrap_or(if is_3d {
-                            &self.default_white_3d_view
-                        } else if is_cube {
-                            &self.default_env_cube_view
-                        } else if is_array {
-                            &self.default_white_array_view
-                        } else if is_depth {
-                            &self.default_depth_2d_view
-                        } else {
-                            &self.default_white_view
-                        });
-                    wgpu::BindingResource::TextureView(view)
-                }
-            };
+            let resource = self.resolve_custom_material_entry_resource(
+                entry,
+                bound,
+                &resolve_texture,
+                &resolve_cube_texture,
+                &resolve_array_texture,
+                &resolve_sampler,
+                &resolve_buffer,
+            );
             bg_entries.push(wgpu::BindGroupEntry {
                 binding: entry.binding,
                 resource,
@@ -2644,6 +2713,33 @@ impl Scene4BglState {
         self.bounds.as_ref().map(|bounds| &bounds.buf)
     }
 
+    pub fn scene_lights_buffer(&self) -> &wgpu::Buffer {
+        &self.scene_lights_buf
+    }
+
+    pub fn scene_light_tree_buffer(&self) -> &wgpu::Buffer {
+        &self.scene_light_tree_buf
+    }
+
+    pub fn skin_joints_buffer(&self) -> &wgpu::Buffer {
+        &self.skin_joints_buf
+    }
+
+    #[inline]
+    pub fn skin_joints_generation(&self) -> u64 {
+        self.skin_joints_generation
+    }
+
+    #[inline]
+    pub fn skin_joints_buffer_version(&self) -> u64 {
+        self.skin_joints_buf_ver
+    }
+
+    #[inline]
+    pub fn last_dirty_skin_ranges(&self) -> &[(u32, u32)] {
+        &self.last_dirty_skin_ranges
+    }
+
     /// Bytes of the world-bounds buffer; 0 while it is not enabled.
     pub fn bounds_bytes(&self) -> u64 {
         self.bounds.as_ref().map_or(0, |bounds| bounds.buf.size())
@@ -2652,6 +2748,15 @@ impl Scene4BglState {
     /// True once after a buffer that frame binding sets may name was replaced.
     pub fn take_scene_buffers_replaced(&mut self) -> bool {
         std::mem::take(&mut self.scene_buffers_replaced)
+    }
+
+    /// Resolve a live batch offset supplied by the current scene, after GPU scene sync.
+    /// The caller validates membership. This address is in group 2, not the group 3 indirection.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn batch_object_row(&self, offset: u32) -> Option<u32> {
+        let row = self.batch_region_base.checked_add(offset)?;
+        (offset < self.last_batch_identity_len && (row as usize) < self.scene_objects_cap_rows).then_some(row)
     }
 
     #[inline]
@@ -2683,11 +2788,28 @@ impl Scene4BglState {
         }
     }
 
+    /// Invalidates incremental GPU scene upload caches on abnormal batch abort so the next
+    /// frame re-uploads authoritative CPU scene state without copying uploads on normal batches
+    /// or issuing GPU writes during abort.
+    pub fn invalidate_gpu_upload_caches(&mut self) {
+        self.last_synced_object_count = usize::MAX;
+        if let Some(bounds) = self.bounds.as_mut() {
+            bounds.need_full = true;
+        }
+        self.pre_view_translation_dirty = true;
+        self.lights_buf_initialized = false;
+        self.cluster_buf_initialized = false;
+        self.last_instance_rows.clear();
+        self.last_batch_identity_len = 0;
+        self.forward_screen_sky_sh_dirty = true;
+    }
+
     /// Incrementally syncs coalesced dirty scene object rows, light table, and instance-row
     /// indirection buffer onto native GPU buffers with zero steady-state allocations.
     pub fn sync_scene_and_instances(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         staging: &mut crate::staging_ring::FrameUploadStaging,
         mut deferred_buffers: Option<&mut Vec<wgpu::Buffer>>,
         scene: &mut RetainedRenderScene,
@@ -2839,17 +2961,11 @@ impl Scene4BglState {
                 let parent_world = &transforms[parent_row];
                 let skin_slot = skin_slots[parent_row];
                 let skin_f32 = if skin_slot != 0 { skin_slot as f32 } else { 0.0 };
-                let multiply_parent = batch.matrices_local && !is_identity_mat4(parent_world);
                 let has_colors = batch.colors.len() >= batch.count as usize;
                 let n = batch.count as usize;
                 self.staging_objects.clear();
                 self.staging_objects.reserve(n);
-                for i in 0..n {
-                    let raw_world = if multiply_parent {
-                        mul_mat4_col_major(parent_world, &batch.matrices[i])
-                    } else {
-                        batch.matrices[i]
-                    };
+                for (i, raw_world) in batch_worlds(parent_world, batch).enumerate() {
                     let world = translate_world_mat4_f64(raw_world, None, self.pre_view_translation);
                     let params0 = if has_colors {
                         let c = batch.colors[i];
@@ -2902,6 +3018,7 @@ impl Scene4BglState {
                 );
                 retire_buffer(old, &mut deferred_buffers);
                 self.scene_lights_cap = cap;
+                self.scene_buffers_replaced = true;
                 mesh_scene_bg_dirty = true;
             }
             let tree_bytes = self.light_table.nodes().len();
@@ -2921,6 +3038,7 @@ impl Scene4BglState {
                 );
                 retire_buffer(old, &mut deferred_buffers);
                 self.scene_light_tree_cap_bytes = cap;
+                self.scene_buffers_replaced = true;
                 mesh_scene_bg_dirty = true;
             }
             if light_count > 0 {
@@ -2932,6 +3050,10 @@ impl Scene4BglState {
         }
 
         // Sync GPU skinning joint palette storage buffer (`@group(2) @binding(4)`).
+        if !self.skin_direct_dirty_this_frame {
+            self.last_dirty_skin_ranges.clear();
+        }
+        self.skin_direct_dirty_this_frame = false;
         let joint_len = scene.skin_joints.len();
         if joint_len > self.skin_joints_cap {
             let mut cap = self.skin_joints_cap.max(64);
@@ -2948,10 +3070,15 @@ impl Scene4BglState {
                 }),
             );
             retire_buffer(old, &mut deferred_buffers);
+            self.invalidate_forward_screen_shadow_scene_bg();
             self.skin_joints_cap = cap;
+            self.skin_joints_buf_ver = self.skin_joints_buf_ver.wrapping_add(1).max(1);
             mesh_scene_bg_dirty = true;
             if joint_len > 0 {
-                staging.push(&self.skin_joints_buf, 0, as_byte_slice(&scene.skin_joints));
+                queue.write_buffer(&self.skin_joints_buf, 0, as_byte_slice(&scene.skin_joints));
+                self.last_dirty_skin_ranges.clear();
+                self.last_dirty_skin_ranges.push((0, joint_len as u32));
+                self.skin_joints_generation = self.skin_joints_generation.wrapping_add(1).max(1);
             }
             scene.skin_dirty_ranges.clear();
         } else if !scene.skin_dirty_ranges.is_empty() && joint_len > 0 {
@@ -2959,6 +3086,7 @@ impl Scene4BglState {
             scene.skin_dirty_ranges.sort_unstable_by_key(|&(start, _)| start);
             let mut merged_start = usize::MAX;
             let mut merged_end = 0usize;
+            let mut pushed_any = false;
             for &(start, count) in &scene.skin_dirty_ranges {
                 let s = start as usize;
                 let e = s.saturating_add(count as usize).min(joint_len);
@@ -2971,22 +3099,33 @@ impl Scene4BglState {
                 } else if s <= merged_end {
                     merged_end = merged_end.max(e);
                 } else {
-                    staging.push(
+                    queue.write_buffer(
                         &self.skin_joints_buf,
                         (merged_start * 64) as u64,
                         as_byte_slice(&scene.skin_joints[merged_start..merged_end]),
                     );
+                    self.last_dirty_skin_ranges
+                        .push((merged_start as u32, (merged_end - merged_start) as u32));
+                    pushed_any = true;
                     merged_start = s;
                     merged_end = e;
                 }
             }
             if merged_start != usize::MAX && merged_start < merged_end {
-                staging.push(
+                queue.write_buffer(
                     &self.skin_joints_buf,
                     (merged_start * 64) as u64,
                     as_byte_slice(&scene.skin_joints[merged_start..merged_end]),
                 );
+                self.last_dirty_skin_ranges
+                    .push((merged_start as u32, (merged_end - merged_start) as u32));
+                pushed_any = true;
             }
+            if pushed_any {
+                self.skin_joints_generation = self.skin_joints_generation.wrapping_add(1).max(1);
+            }
+            scene.skin_dirty_ranges.clear();
+        } else if !scene.skin_dirty_ranges.is_empty() {
             scene.skin_dirty_ranges.clear();
         }
 
@@ -3121,7 +3260,9 @@ impl Scene4BglState {
                 }),
             );
             retire_buffer(old, &mut deferred_buffers);
+            self.invalidate_forward_screen_shadow_scene_bg();
             self.skin_joints_cap = cap;
+            self.skin_joints_buf_ver = self.skin_joints_buf_ver.wrapping_add(1).max(1);
             self.rebuild_mesh_scene_bind_groups(device);
         }
         let aligned_floats = joint_count * 16;
@@ -3130,5 +3271,12 @@ impl Scene4BglState {
             (slot_offset as u64) * 64,
             as_byte_slice(&joint_matrices[..aligned_floats]),
         );
+        if !self.skin_direct_dirty_this_frame {
+            self.last_dirty_skin_ranges.clear();
+            self.skin_direct_dirty_this_frame = true;
+        }
+        self.last_dirty_skin_ranges
+            .push((slot_offset, joint_count as u32));
+        self.skin_joints_generation = self.skin_joints_generation.wrapping_add(1).max(1);
     }
 }

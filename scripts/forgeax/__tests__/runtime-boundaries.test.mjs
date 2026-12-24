@@ -168,6 +168,10 @@ test('engine tool authority is limited to tool facades and its CLI binary', () =
     ],
     ['export * from "@forgeax/engine-pack/build";', 'packages/engine/dist/facades/pack/build.mjs'],
     ['import "@forgeax/engine-devkit/cli";', 'packages/engine/dist/bin/forgeax.mjs'],
+    [
+      'await import("@forgeax/engine-devkit/cli"); process.stderr.write(String(process.env.CI));',
+      'packages/engine/dist/bin/forgeax.mjs',
+    ],
   ])
     assert.deepEqual(codes(source, { file, mode: 'dist' }), [], `${file}: ${source}`);
 });

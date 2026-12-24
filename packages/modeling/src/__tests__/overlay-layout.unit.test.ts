@@ -18,8 +18,8 @@ describe('overlay vertex layout', () => {
   it('every overlay kind and analysis mesh carries the canonical layout and packs', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'body' });
-    m.markSharp(sel.edges.all());
-    m.markSeam(sel.edges.all());
+    m.attributes(sel.edges.all(), { sharp: true });
+    m.attributes(sel.edges.all(), { seam: true });
     const meshes: MeshAsset[] = OVERLAY_KINDS.map((kind) => {
       const overlay = projectOverlay(m.editMesh, kind);
       if (!overlay.ok) throw overlay.error;

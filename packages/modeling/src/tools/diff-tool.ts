@@ -1,5 +1,5 @@
-import { diffMeshes, type MeshDiff } from '@forgeax/engine-modeling';
 import type { JsonValue, ToolContribution } from '@forgeax/engine-tool-runtime';
+import { diffMeshes, type MeshDiff } from '../diff';
 import {
   CAPTURE_HEAP_ARG,
   CAPTURE_TIMEOUT_ARG,

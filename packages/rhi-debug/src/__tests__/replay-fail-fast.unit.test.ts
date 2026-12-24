@@ -26,7 +26,7 @@ function baseEvents(): Tape['events'] {
 
 function tape(events: Tape['events'] = baseEvents()): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 1 },
+    header: { rhiCaps: {}, eventCount: events.length, blobCount: 1 },
     bootstrap: [],
     events,
     blobs: [{ hash: 'sha256:payload', bytes: new Uint8Array([1, 2, 3, 4]), compression: 'none' }],

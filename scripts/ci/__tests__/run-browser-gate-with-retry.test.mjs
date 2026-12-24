@@ -374,60 +374,6 @@ test('Vitest retries only declared browser-runner instability markers', () => {
     ),
     false,
   );
-  assert.equal(
-    isRetryableOutput(
-      'vitest',
-      'packages/net/src/websocket/__tests__/endpoint-contract.browser.test.ts\n' +
-        '× browser WebSocket endpoint > Endpoint behavior contract > emits peer-disconnected event on close\n' +
-        'Error: Timed out waiting for 1 peer-disconnected event(s)',
-    ),
-    true,
-  );
-  assert.equal(
-    isRetryableOutput(
-      'vitest',
-      'packages/net/src/websocket/__tests__/endpoint-contract.browser.test.ts\n' +
-        '× browser WebSocket endpoint > Endpoint behavior contract > sends to disconnected peer returns connection-closed\n' +
-        'Error: Timed out waiting for 1 peer-disconnected event(s)',
-    ),
-    false,
-  );
-  assert.equal(
-    isRetryableOutput(
-      'vitest',
-      'packages/net/src/websocket/__tests__/endpoint-contract.browser.test.ts\n' +
-        '× browser WebSocket endpoint > Endpoint behavior contract > emits peer-disconnected event on close\n' +
-        'Error: Timed out waiting for 1 peer-connected event(s)',
-    ),
-    false,
-  );
-  assert.equal(
-    isRetryableOutput(
-      'vitest',
-      'packages/net/src/websocket/__tests__/browser-endpoint.browser.test.ts\n' +
-        '× emits peer-disconnected event on close\n' +
-        'Error: Timed out waiting for 1 peer-disconnected event(s)',
-    ),
-    false,
-  );
-  assert.equal(
-    isRetryableOutput(
-      'vitest',
-      'packages/net/src/websocket/__tests__/connector-contract.browser.test.ts\n' +
-        '× delivers ordered bytes and exposes a new PeerId after replacement\n' +
-        'Error: Timed out waiting for listener peer-disconnected event',
-    ),
-    true,
-  );
-  assert.equal(
-    isRetryableOutput(
-      'vitest',
-      'packages/net/src/websocket/__tests__/connector-contract.browser.test.ts\n' +
-        '× delivers ordered bytes and exposes a new PeerId after replacement\n' +
-        'Error: Timed out waiting for listener peer-connected event',
-    ),
-    false,
-  );
 });
 
 test('Dawn retries only an unexpected Vitest worker exit', () => {

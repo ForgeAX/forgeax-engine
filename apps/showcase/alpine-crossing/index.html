@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0c202a">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="scene.css">
+<title>雪岭特快 · ForgeAX 引擎实景</title>
+</head>
+<body>
+<svg aria-hidden="true" class="library" width="0" height="0">
+<defs>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M6 3L21 12L6 21Z" fill="currentColor" stroke="none"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path d="M6 4h4v16H6zM14 4h4v16h-4z" fill="currentColor" stroke="none"/></symbol>
+<symbol id="i-hide" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+<symbol id="i-compare" viewBox="0 0 24 24"><path d="M12 2v20M9 5H3v14h6m6 0h6V5h-6M8 9l-3 3 3 3m8-6 3 3-3 3"/></symbol>
+<symbol id="i-tune" viewBox="0 0 24 24"><path d="M3 7h11m4 0h3M3 17h3m4 0h11"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+<symbol id="i-peak" viewBox="0 0 48 40"><path d="M3 33 16 13l5 7M13 33 30 6l15 27H3M23 18l5 3 3-5 5 2"/></symbol>
+</defs></svg>
+<canvas id="world" aria-label="引擎实时渲染的雪岭铁路"></canvas>
+<div id="split" hidden>
+<canvas id="ref" aria-hidden="true"></canvas>
+<div id="edge"><b>‹ ›</b></div>
+<input type="range" id="wipe" min="0" max="100" value="50" aria-label="拖动全精度与自动选级的分界线">
+<span>全精度</span><span>自动选级</span>
+</div>
+<main id="hud" hidden>
+<header>
+<div id="title"><svg><use href="#i-peak"/></svg><div><h1>雪岭特快</h1><small>FORGEAX　/　WEBGPU</small></div></div>
+<div class="right">
+<nav id="views" aria-label="引擎视图">
+<button data-view="lit" aria-pressed="true">实景</button>
+<button data-view="visibility-triangles">三角形</button>
+<button data-view="cluster-lod-levels">层级</button>
+<button data-view="geometry-routing">路径</button>
+<button data-view="cluster-lod-clusters">簇</button>
+</nav>
+<button class="icon" id="tune" aria-controls="details" aria-label="引擎数据" title="引擎数据"><svg><use href="#i-tune"/></svg></button>
+<button class="icon" id="hide" aria-label="隐藏界面" title="隐藏界面 (H)"><svg><use href="#i-hide"/></svg></button>
+</div>
+</header>
+<div id="legend" hidden></div>
+<aside id="details" hidden>
+<div class="row"><strong>引擎帧数据</strong><button id="close" aria-label="关闭">×</button></div>
+<dl>
+<div><dt>渲染路径</dt><dd id="path">—</dd></div>
+<div><dt>水面反射</dt><dd id="water">—</dd></div>
+<div><dt>抗锯齿</dt><dd id="aa">—</dd></div>
+<div><dt>帧编号</dt><dd id="frame">—</dd></div>
+<div><dt>渲染尺寸</dt><dd id="size">—</dd></div>
+<div><dt>主视图参与实例</dt><dd id="instances">—</dd></div>
+<div><dt>主视图选中簇</dt><dd id="clusters">—</dd></div>
+<div><dt>主视图批次</dt><dd id="batches">—</dd></div>
+<div><dt>主视图溢出回退</dt><dd id="fallbacks">—</dd></div>
+</dl>
+<div class="row"><label for="resolution">渲染分辨率</label><select id="resolution"><option value="native">跟随屏幕</option><option value="sharp">高清 2×</option><option value="lean">轻量 1×</option></select></div>
+<div class="row"><label for="vb">可见性缓冲</label><input type="checkbox" id="vb"></div>
+<div class="row"><label for="error">选级目标</label><b id="target">1.5 px</b></div>
+<input type="range" id="error" min="0.5" max="16" value="1.5" step="0.5">
+<p id="notes">实景默认使用屏幕空间反射。启用可见性缓冲后改为环境反射，三角形视图会自动启用。面数与选中簇只计主视图的簇网格，来自引擎 CPU 估算。</p>
+</aside>
+<footer>
+<div class="tools">
+<div class="seg" id="modes"><button id="full">全精度</button><button id="auto" aria-pressed="true">自动选级</button></div>
+<button id="compare"><svg><use href="#i-compare"/></svg>同帧对比</button>
+<button id="drive" aria-pressed="false">漫游</button>
+<button id="reverse" aria-pressed="false" title="反向返回播放">反向</button>
+<output id="count"></output>
+</div>
+<div class="rail">
+<button id="play" class="icon" aria-label="播放"><svg><use href="#i-play"/></svg></button>
+<div id="scrub">
+<input type="range" aria-label="镜头时间" id="time" min="0" max="39.99" value="8" step="0.01">
+<div id="shots">
+<button data-t="0">湖畔</button><button data-t="8">列车</button><button data-t="15.6">桥拱</button><button data-t="23">穿桥</button><button data-t="35.8">山城</button>
+</div>
+</div>
+<output id="clock"></output>
+</div>
+</footer>
+</main>
+<button class="icon" id="show" hidden aria-label="显示界面"><svg><use href="#i-hide"/></svg></button>
+<div id="busy" hidden role="status">正在渲染</div>
+<section id="splash">
+<div class="intro"><svg><use href="#i-peak"/></svg>
+<small>FORGEAX　 /　 ALPINE CROSSING</small><h2>雪岭特快</h2>
+<div class="progress"><div id="fill"></div></div>
+<p id="status">正在启动引擎</p><button id="retry" hidden>重新加载</button></div></section>
+<script type="module" src="./main.js"></script>
+</body></html>

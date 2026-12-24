@@ -6,8 +6,8 @@ import { PhysicsWorldResource } from '@forgeax/engine-physics';
 //   (1) two guards (D-9): PhysicsWorld resource present + hasBody(player) -- the
 //       Rapier WASM loads async, so the first frames must no-op rather than throw
 //   (2) planar intent from WASD, rotated into the camera's XZ basis
-//   (3) stepCharacterMotor owns gravity, jump and landing and writes the parent
-//       Transform through PhysicsWorld.moveAndSlide
+//   (3) game-owned gravity, jump and landing write the parent Transform
+//       through PhysicsWorld.moveAndSlide
 //   (4) the grounded flag is read back as a real boolean (D-8: === true, NEVER !== 0)
 //   (5) third-person camera follows the player at a fixed orbit offset
 //
@@ -21,7 +21,7 @@ import { INPUT_SNAPSHOT_RESOURCE_KEY, InputFrameStartScan } from '@forgeax/engin
 import type { Mat4Like, Vec3 } from '@forgeax/engine-math';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import type { PhysicsWorld } from '@forgeax/engine-physics';
-import { CharacterController, stepCharacterMotor } from '@forgeax/engine-physics';
+import { CharacterController } from '@forgeax/engine-physics';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { PlayerMoveOrder } from '../system-order';
 
@@ -139,6 +139,8 @@ export function createMoveSystem(
   // Scratch vectors reused per frame (no per-frame allocation in the hot path).
   const fwd = vec3.create();
   const right = vec3.create();
+  const desired = vec3.create();
+  let verticalVelocity = 0;
 
   return defineSystem({
     sets: [PlayerMoveOrder],
@@ -169,13 +171,22 @@ export function createMoveSystem(
       const moveX = (rightX * intent.dx + basis.fwdX * -intent.dz) * MOVE_SPEED;
       const moveZ = (rightZ * intent.dx + basis.fwdZ * -intent.dz) * MOVE_SPEED;
 
-      stepCharacterMotor(
-        world,
-        pw,
-        player,
-        { velocityX: moveX, velocityZ: moveZ, jump: snap ? snap.keyboard.down(' ') : false },
-        dt,
-      );
+      const wasGrounded = readGrounded(world as unknown as WorldGetLike, player);
+      const jump = snap ? snap.keyboard.down(' ') : false;
+      if (jump && wasGrounded) {
+        verticalVelocity = JUMP_SPEED;
+      } else if (wasGrounded && verticalVelocity < 0) {
+        verticalVelocity = -0.5;
+      }
+      verticalVelocity -= GRAVITY * dt;
+      vec3.set(desired, moveX * dt, verticalVelocity * dt, moveZ * dt);
+      const applied = pw.moveAndSlide(player, desired, { deltaTime: dt });
+      const grounded = readGrounded(world as unknown as WorldGetLike, player);
+      if (grounded && verticalVelocity < 0) {
+        verticalVelocity = 0;
+      } else if (!grounded && verticalVelocity > 0 && (applied[1] ?? 0) <= 1e-4) {
+        verticalVelocity = 0;
+      }
 
       // Face the planar move direction. moveAndSlide writes back ONLY position
       // (rapier3d computeMove sets Transform.pos + grounded, never rotation), so

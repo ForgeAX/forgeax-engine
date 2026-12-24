@@ -61,7 +61,7 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>, custom:
 fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>, custom: ptr<function, VfxCustom>) {
   (*particle).velocity.y -= (0.45 + max(0.0, forgeax_vfx_parameters.intensity) * 0.1) * ctx.delta;
   vfx_integrate(ctx, particle);
-  (*custom).heat = clamp((*custom).heat + ctx.delta * 0.05, 0.0, 1.0);
+  (*custom).heat = saturate((*custom).heat + ctx.delta * 0.05);
   (*particle).material_random = (*custom).heat;
   let tail = f32((*particle).id % 8u) / 7.0;
   (*particle).color.w *= 1.0 - smoothstep(0.68, 1.0, (*particle).age / (*particle).lifetime);

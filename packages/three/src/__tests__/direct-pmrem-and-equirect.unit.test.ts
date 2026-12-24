@@ -1,6 +1,6 @@
 import { halfToFloat32, prefilterEnvironmentCubemapRgb32f } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import { bakeEquirectCubemapPayload } from '../direct/direct-texture-packing';
+import { bakeEquirectCubemapPayload } from '../assets/thin-asset-bridge';
 
 function mipHalfOffset(faceSize: number, mip: number): number {
   let off = 0;

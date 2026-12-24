@@ -1,7 +1,7 @@
 import {
   aggregateTemporalDemand,
   standardTemporalLaneAdmission,
-} from '@forgeax/engine-render/internal/temporal';
+} from './temporal-smoke-helper.mjs';
 
 const demand = aggregateTemporalDemand({ taa: true, motionBlur: true });
 const available = standardTemporalLaneAdmission({

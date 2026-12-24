@@ -1,52 +1,47 @@
-import { createWorldContext, World } from '@forgeax/engine/ecs';
-import { Path, PathFollower, pathPlugin } from '@forgeax/engine/navigation/path';
-import { GlobalTransform } from '@forgeax/engine/scene';
+import {
+  advancePathDistance,
+  createPathSample,
+  PathParameterization,
+  preparePath,
+} from '@forgeax/engine/scene/path';
 import { defineFeature } from '../../lab/feature';
 
 export default defineFeature({
-  title: 'Saved paths and world-distance following',
+  title: 'Saved paths and world-distance sampling',
   catalog: 'Saved paths and world-distance following',
   kind: 'headless',
   summary:
-    'Ordinary Scene path components prepare shared world-distance data; independent followers advance through the World fixed schedule.',
+    'Scene path data prepares shared world-distance curves; games advance distance and sample pose explicitly.',
   expect:
-    'Checks pass for two independent followers, pause, reverse and control replacement with retained distance.',
+    'Checks pass for forward and reverse world-distance stepping, clamping, looping, and curve replacement.',
   async run(checks) {
-    const world = new World();
-    const context = await createWorldContext(world, [pathPlugin()]);
-    try {
-      const path = world.spawn({ component: Path, data: { points: [0, 0, 0, 0, 0, 10] } }).unwrap();
-      const one = world.spawn({ component: PathFollower, data: { path, speed: 2 } }).unwrap();
-      const two = world
-        .spawn({ component: PathFollower, data: { path, distance: 5, speed: -2 } })
-        .unwrap();
-      for (let i = 0; i < 60; i++) world.update(1 / 60).unwrap();
-      checks.near('forward world distance', world.get(one, PathFollower).unwrap().distance, 2);
-      checks.near(
-        'reverse independent distance',
-        world.get(two, PathFollower).unwrap().distance,
-        3,
-      );
-      checks.near(
-        'propagated position',
-        world.get(one, GlobalTransform).unwrap().world[14] as number,
-        2,
-      );
-      world.set(one, PathFollower, { paused: true }).unwrap();
-      world.set(path, Path, { points: [0, 0, 0, 10, 0, 0] }).unwrap();
-      world.update(1 / 60).unwrap();
-      checks.near('paused progress retained', world.get(one, PathFollower).unwrap().distance, 2);
-      checks.near(
-        'new controls replace old preparation',
-        world.get(one, GlobalTransform).unwrap().world[12] as number,
-        2,
-      );
-    } finally {
-      await context.fiber.dispose();
+    const path = preparePath({
+      points: new Float32Array([0, 0, 0, 0, 0, 10]),
+      closed: false,
+      parameterization: PathParameterization.centripetal,
+      subdivisions: 64,
+      up: new Float32Array([0, 1, 0]),
+    }).unwrap();
+    const sample = createPathSample();
+    let d1 = 0;
+    let d2 = 5;
+    for (let i = 0; i < 60; i++) {
+      d1 = advancePathDistance(d1, 2, 1 / 60, path.length, false);
+      d2 = advancePathDistance(d2, -2, 1 / 60, path.length, false);
     }
-    checks.ok(
-      'native detach removes following',
-      !world.inspect().systems.some((s) => s.name === 'path/follow'),
-    );
+    checks.near('forward world distance', d1, 2);
+    checks.near('reverse independent distance', d2, 3);
+    path.sample(sample, d1);
+    checks.near('sampled Z position', sample.position[2] as number, 2);
+
+    const replaced = preparePath({
+      points: new Float32Array([0, 0, 0, 10, 0, 0]),
+      closed: false,
+      parameterization: PathParameterization.centripetal,
+      subdivisions: 64,
+      up: new Float32Array([0, 1, 0]),
+    }).unwrap();
+    replaced.sample(sample, d1);
+    checks.near('replaced path sampled X position', sample.position[0] as number, 2);
   },
 });

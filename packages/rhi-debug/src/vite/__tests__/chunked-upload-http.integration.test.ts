@@ -16,7 +16,7 @@ function artifact() {
     return { hash: tapeDigest(bytes), bytes, compression: 'none' as const };
   });
   const encoded = encodeTape({
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: blobs.length },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: blobs.length },
     bootstrap: [],
     events: [],
     blobs,

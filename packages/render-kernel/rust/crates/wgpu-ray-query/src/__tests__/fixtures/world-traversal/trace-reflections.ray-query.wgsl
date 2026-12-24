@@ -31,7 +31,7 @@ fn worldAlphaMetaLoad(index: u32) -> vec4u {
  return textureLoad(alphaMeta,vec2i(i32(x),i32(y)),0);
 }
 fn worldAlphaWrap(v: f32, mode: u32) -> f32 {
- if(mode==1u){return clamp(v,0.0,1.0);}
+ if(mode==1u){return saturate(v);}
  if(mode==2u){let t=fract(v*0.5)*2.0;return select(t,2.0-t,t>1.0);}
  return fract(v);
 }
@@ -271,7 +271,7 @@ fn evalCardCandidate(
  if(depth<-depthMargin||depth>1.0+depthMargin){return;}
  let uv=vec2f(dot(rel,card.u.xyz)/card.u.w,dot(rel,card.v.xyz)/card.v.w);
  if(any(uv<vec2f(0))||any(uv>vec2f(1))){
-  let edge=clamp(uv,vec2f(0),vec2f(1));
+  let edge=saturate(uv);
   if(length((uv-edge)*vec2f(card.u.w,card.v.w))>projectionMargin){return;}
  }
  let xy=clamp(uv*f32(resolution)-vec2f(0.5),vec2f(0),vec2f(f32(resolution-1u)));
@@ -513,7 +513,7 @@ struct Light { positionKind: vec4f, radiance: vec4f, directionRange: vec4f, cone
 const HIT_INV_PI = 0.318309886183790671538;
 fn hitDistanceAttenuation(dSq: f32, invRangeSq: f32, decay: f32) -> f32 {
  let safe=max(dSq,1e-4);
- let w=clamp(1.0-(safe*invRangeSq)*(safe*invRangeSq),0.0,1.0);
+ let w=saturate(1.0-(safe*invRangeSq)*(safe*invRangeSq));
  if(decay==2.0){return w*w/safe;}
  if(decay==0.0){return w*w;}
  let ld=log2(safe);
@@ -546,7 +546,7 @@ fn hitGgxBrdf(
  let visV=ndl*sqrt(ndv*ndv*(1.0-a2)+a2);
  let visL=ndv*sqrt(ndl*ndl*(1.0-a2)+a2);
  let vis=0.5/max(visV+visL,1e-5);
- let om=clamp(1.0-vdh,0.0,1.0);
+ let om=saturate(1.0-vdh);
  let om2=om*om;
  let fresnel=f0Color+(vec3f(1.0)-f0Color)*(om2*om2*om);
  let kd=(vec3f(1.0)-fresnel)*(1.0-metallic);
@@ -598,8 +598,8 @@ fn worldReflectionHitRadiance(hit: Hit, projectionMargin: f32, ray: Ray, hitLigh
  let shading=select(hit.normal.xyz,cardShading,dot(cardShading,hit.normal.xyz)>0.2);
  let baseColor=max(authoredAlbedo.xyz,vec3f(0.0));
  let roughness=clamp(authoredAlbedo.w,0.045,1.0);
- let metallic=clamp(authoredEmission.w,0.0,1.0);
- let f0Color=clamp(material.xyz,vec3f(0.0),vec3f(1.0));
+ let metallic=saturate(authoredEmission.w);
+ let f0Color=saturate(material.xyz);
  let a=roughness*roughness;let a2=max(a*a,1e-6);
  let viewDir=normalize(-ray.direction);
  let ndv=max(dot(shading,viewDir),1e-4);

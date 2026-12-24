@@ -30,5 +30,5 @@ fn impulseMip(@builtin(position) position: vec4<f32>) -> ImpulseMip {
     textureLoad(previous, origin + vec2<i32>(0, 1), 0).r +
     textureLoad(previous, origin + vec2<i32>(1, 1), 0).r
   );
-  return ImpulseMip(vec4<f32>(vec3<f32>(clamp(sharpened, 0.0, 1.0)), 1.0), average);
+  return ImpulseMip(vec4<f32>(vec3<f32>(saturate(sharpened)), 1.0), average);
 }

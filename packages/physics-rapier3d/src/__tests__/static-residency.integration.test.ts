@@ -4,13 +4,16 @@ import { createWorldContext, Disabled, type EntityHandle, World } from '@forgeax
 import { buildMeshCollision, createBoxGeometry } from '@forgeax/engine-geometry';
 import { vec3 } from '@forgeax/engine-math';
 import {
+  beginStaticPhysicsGroup,
   CharacterController,
   Collider,
   ColliderShapeValue,
+  type PhysicsWorld,
   PhysicsWorldResource,
   RigidBody,
   RigidBodyTypeValue,
   registerPhysicsComponents,
+  supportsStaticPhysicsGroups,
 } from '@forgeax/engine-physics';
 import { GlobalTransform, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
@@ -1157,6 +1160,34 @@ describeDualBackend('static-residency', () => {
     } finally {
       c.physics.dispose();
       assets.dispose();
+    }
+  });
+
+  test('exposes static-group residency through backend-neutral PhysicsWorld contract without concrete class checks', () => {
+    const c = setup();
+    try {
+      const physics: PhysicsWorld = c.physics;
+      expect(supportsStaticPhysicsGroups(physics)).toBe(true);
+      const floor = c.spawn();
+      const group = beginStaticPhysicsGroup(
+        physics,
+        c.world,
+        [{ entity: floor, participates: true }],
+        () => ok(undefined),
+      ).unwrap();
+      expect(group.prepareStep().unwrap().phase).toBe('prepared');
+      expect(group.isCurrent()).toBe(true);
+      expect(physics.inspectStaticResidency?.()).toMatchObject({
+        groups: 1,
+        residents: 1,
+        faulted: false,
+      });
+      group.accept(true, c.source([{ entity: floor, participates: true }], true)).unwrap();
+      expect(group.inspect().participation).toBe('active');
+      group.accept(false, c.source([{ entity: floor, participates: true }], false)).unwrap();
+      expect(group.retireStep().unwrap().phase).toBe('retired');
+    } finally {
+      c.physics.dispose();
     }
   });
 });

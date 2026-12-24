@@ -6,6 +6,6 @@ export default defineConfig({
   dts: false,
   clean: false,
   outDir: 'dist',
-  sourcemap: true,
+  sourcemap: false,
   outExtension: () => ({ js: '.mjs' }),
 });

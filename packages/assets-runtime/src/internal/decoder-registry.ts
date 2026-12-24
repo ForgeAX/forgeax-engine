@@ -90,6 +90,10 @@ export class DecoderRegistry {
     return this.dispatch.has(kind.kind);
   }
 
+  decoder(kind: string): AssetDecoder<unknown> | undefined {
+    return this.dispatch.get(kind)?.decoder;
+  }
+
   uses<P>(kind: string, decoder: AssetDecoder<P>): boolean {
     return this.dispatch.get(kind)?.decoder === decoder;
   }

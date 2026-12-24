@@ -50,4 +50,7 @@ export {
   translateGlslStage,
   type WebGlDialectOptions,
 } from './naga/index.js';
-export { prepareShaderProgramCompiler } from './program-template.js';
+export {
+  prepareShaderProgramCompiler,
+  prepareSourceOnlyShaderProgramCompiler,
+} from './program-template.js';

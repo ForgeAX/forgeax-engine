@@ -1,10 +1,10 @@
+import { SCENE_DATA_TEMPORAL_V1_DESCRIPTOR } from '@forgeax/engine-render';
 import {
-  SCENE_DATA_TEMPORAL_V1_DESCRIPTOR,
   TemporalFrameCoordinator,
   aggregateTemporalDemand,
   describeTemporalDemand,
   standardTemporalLaneAdmission,
-} from '@forgeax/engine-render/internal/temporal';
+} from './temporal-smoke-helper.mjs';
 import { createFeatureEvidence } from './required-evidence.mjs';
 
 const STRUCTURAL_FRAME_COUNT = 60;

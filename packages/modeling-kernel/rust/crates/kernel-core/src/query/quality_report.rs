@@ -10,18 +10,8 @@ use crate::mesh::{EditMesh, NONE};
 
 const EPSILON: f64 = 1e-9;
 
-/// Default R5 faceting thresholds matching `MESH_QUALITY_LIMITS` in `mesh-quality.ts`.
-pub const DEFAULT_ASPECT_P50: f64 = 2.0;
-pub const DEFAULT_ASPECT_P90: f64 = 4.0;
-pub const DEFAULT_OVER6: f64 = 0.02;
-pub const DEFAULT_MIN_ANGLE_P10: f64 = 20.0;
-pub const DEFAULT_BAD_VALENCE: f64 = 0.01;
-pub const DEFAULT_SIZE_RATIO_P95: f64 = 2.0;
-pub const DEFAULT_FLOW_P75: f64 = 20.0;
-pub const DEFAULT_FLOW_SKIPPED: f64 = 0.4;
-pub const DEFAULT_FLOW_BORDER_SHARE: f64 = 0.25;
-
 /// Optional threshold overrides matching `Partial<MeshQualityLimits>` in `mesh-quality.ts`.
+/// Omitted limits are not evaluated (no default judgments).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct QualityReportLimits {
     pub aspect_p50: Option<f64>,
@@ -35,54 +25,37 @@ pub struct QualityReportLimits {
     pub flow_border_share: Option<f64>,
 }
 
-/// Complete resolved quality thresholds matching `MeshQualityLimits` in `mesh-quality.ts`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Resolved caller-specified quality thresholds matching `Partial<MeshQualityLimits>` in
+/// `mesh-quality.ts`. Only limits explicitly provided by the caller are present and checked.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ResolvedQualityLimits {
-    pub aspect_p50: f64,
-    pub aspect_p90: f64,
-    pub over6: f64,
-    pub min_angle_p10: f64,
-    pub bad_valence: f64,
-    pub size_ratio_p95: f64,
-    pub flow_p75: f64,
-    pub flow_skipped: f64,
-    pub flow_border_share: f64,
-}
-
-impl Default for ResolvedQualityLimits {
-    fn default() -> Self {
-        Self {
-            aspect_p50: DEFAULT_ASPECT_P50,
-            aspect_p90: DEFAULT_ASPECT_P90,
-            over6: DEFAULT_OVER6,
-            min_angle_p10: DEFAULT_MIN_ANGLE_P10,
-            bad_valence: DEFAULT_BAD_VALENCE,
-            size_ratio_p95: DEFAULT_SIZE_RATIO_P95,
-            flow_p75: DEFAULT_FLOW_P75,
-            flow_skipped: DEFAULT_FLOW_SKIPPED,
-            flow_border_share: DEFAULT_FLOW_BORDER_SHARE,
-        }
-    }
+    pub aspect_p50: Option<f64>,
+    pub aspect_p90: Option<f64>,
+    pub over6: Option<f64>,
+    pub min_angle_p10: Option<f64>,
+    pub bad_valence: Option<f64>,
+    pub size_ratio_p95: Option<f64>,
+    pub flow_p75: Option<f64>,
+    pub flow_skipped: Option<f64>,
+    pub flow_border_share: Option<f64>,
 }
 
 impl ResolvedQualityLimits {
-    /// Merge optional overrides over defaults and validate all 9 limits are finite and `>= 0`.
+    /// Validate explicitly provided limits (each present limit must be finite and `>= 0`).
     pub fn from_partial(partial: &QualityReportLimits) -> Result<Self, QualityReportError> {
-        let merged = Self {
-            aspect_p50: partial.aspect_p50.unwrap_or(DEFAULT_ASPECT_P50),
-            aspect_p90: partial.aspect_p90.unwrap_or(DEFAULT_ASPECT_P90),
-            over6: partial.over6.unwrap_or(DEFAULT_OVER6),
-            min_angle_p10: partial.min_angle_p10.unwrap_or(DEFAULT_MIN_ANGLE_P10),
-            bad_valence: partial.bad_valence.unwrap_or(DEFAULT_BAD_VALENCE),
-            size_ratio_p95: partial.size_ratio_p95.unwrap_or(DEFAULT_SIZE_RATIO_P95),
-            flow_p75: partial.flow_p75.unwrap_or(DEFAULT_FLOW_P75),
-            flow_skipped: partial.flow_skipped.unwrap_or(DEFAULT_FLOW_SKIPPED),
-            flow_border_share: partial
-                .flow_border_share
-                .unwrap_or(DEFAULT_FLOW_BORDER_SHARE),
+        let resolved = Self {
+            aspect_p50: partial.aspect_p50,
+            aspect_p90: partial.aspect_p90,
+            over6: partial.over6,
+            min_angle_p10: partial.min_angle_p10,
+            bad_valence: partial.bad_valence,
+            size_ratio_p95: partial.size_ratio_p95,
+            flow_p75: partial.flow_p75,
+            flow_skipped: partial.flow_skipped,
+            flow_border_share: partial.flow_border_share,
         };
-        merged.validate()?;
-        Ok(merged)
+        resolved.validate()?;
+        Ok(resolved)
     }
 
     pub fn validate(&self) -> Result<(), QualityReportError> {
@@ -97,11 +70,13 @@ impl ResolvedQualityLimits {
             ("flowSkipped", self.flow_skipped),
             ("flowBorderShare", self.flow_border_share),
         ];
-        for (name, value) in fields {
-            if !(value.is_finite() && value >= 0.0) {
-                return Err(QualityReportError::InvalidLimit {
-                    name: name.to_string(),
-                });
+        for (name, opt_value) in fields {
+            if let Some(value) = opt_value {
+                if !(value.is_finite() && value >= 0.0) {
+                    return Err(QualityReportError::InvalidLimit {
+                        name: name.to_string(),
+                    });
+                }
             }
         }
         Ok(())
@@ -117,7 +92,7 @@ impl ResolvedQualityLimits {
                 ));
             }
         };
-        let mut merged = Self::default();
+        let mut resolved = Self::default();
         let mut extra_bad: Option<String> = None;
         for (key, val) in entries {
             let num = match val {
@@ -125,15 +100,15 @@ impl ResolvedQualityLimits {
                 _ => None,
             };
             match key.as_str() {
-                "aspectP50" => merged.aspect_p50 = num.unwrap_or(f64::NAN),
-                "aspectP90" => merged.aspect_p90 = num.unwrap_or(f64::NAN),
-                "over6" => merged.over6 = num.unwrap_or(f64::NAN),
-                "minAngleP10" => merged.min_angle_p10 = num.unwrap_or(f64::NAN),
-                "badValence" => merged.bad_valence = num.unwrap_or(f64::NAN),
-                "sizeRatioP95" => merged.size_ratio_p95 = num.unwrap_or(f64::NAN),
-                "flowP75" => merged.flow_p75 = num.unwrap_or(f64::NAN),
-                "flowSkipped" => merged.flow_skipped = num.unwrap_or(f64::NAN),
-                "flowBorderShare" => merged.flow_border_share = num.unwrap_or(f64::NAN),
+                "aspectP50" => resolved.aspect_p50 = Some(num.unwrap_or(f64::NAN)),
+                "aspectP90" => resolved.aspect_p90 = Some(num.unwrap_or(f64::NAN)),
+                "over6" => resolved.over6 = Some(num.unwrap_or(f64::NAN)),
+                "minAngleP10" => resolved.min_angle_p10 = Some(num.unwrap_or(f64::NAN)),
+                "badValence" => resolved.bad_valence = Some(num.unwrap_or(f64::NAN)),
+                "sizeRatioP95" => resolved.size_ratio_p95 = Some(num.unwrap_or(f64::NAN)),
+                "flowP75" => resolved.flow_p75 = Some(num.unwrap_or(f64::NAN)),
+                "flowSkipped" => resolved.flow_skipped = Some(num.unwrap_or(f64::NAN)),
+                "flowBorderShare" => resolved.flow_border_share = Some(num.unwrap_or(f64::NAN)),
                 other => {
                     if num.is_none() && extra_bad.is_none() {
                         extra_bad = Some(other.to_string());
@@ -141,26 +116,32 @@ impl ResolvedQualityLimits {
                 }
             }
         }
-        merged.validate()?;
+        resolved.validate()?;
         if let Some(name) = extra_bad {
             return Err(QualityReportError::InvalidLimit { name });
         }
-        Ok(merged)
+        Ok(resolved)
     }
 
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"aspectP50\":{},\"aspectP90\":{},\"over6\":{},\"minAngleP10\":{},\"badValence\":{},\"sizeRatioP95\":{},\"flowP75\":{},\"flowSkipped\":{},\"flowBorderShare\":{}}}",
-            fmt_f64(self.aspect_p50),
-            fmt_f64(self.aspect_p90),
-            fmt_f64(self.over6),
-            fmt_f64(self.min_angle_p10),
-            fmt_f64(self.bad_valence),
-            fmt_f64(self.size_ratio_p95),
-            fmt_f64(self.flow_p75),
-            fmt_f64(self.flow_skipped),
-            fmt_f64(self.flow_border_share),
-        )
+        let fields = [
+            ("aspectP50", self.aspect_p50),
+            ("aspectP90", self.aspect_p90),
+            ("over6", self.over6),
+            ("minAngleP10", self.min_angle_p10),
+            ("badValence", self.bad_valence),
+            ("sizeRatioP95", self.size_ratio_p95),
+            ("flowP75", self.flow_p75),
+            ("flowSkipped", self.flow_skipped),
+            ("flowBorderShare", self.flow_border_share),
+        ];
+        let mut parts = Vec::new();
+        for (name, opt_value) in fields {
+            if let Some(value) = opt_value {
+                parts.push(format!("\"{name}\":{}", fmt_f64(value)));
+            }
+        }
+        format!("{{{}}}", parts.join(","))
     }
 }
 
@@ -487,23 +468,35 @@ pub fn mesh_quality_report(
     let size_ratio = compute_size_ratios(mesh, faces, &scale);
 
     let mut failed: Vec<&'static str> = Vec::new();
-    if above_limit(aspect.p50, limits.aspect_p50) {
-        failed.push("aspectP50");
+    if let Some(lim) = limits.aspect_p50 {
+        if above_limit(aspect.p50, lim) {
+            failed.push("aspectP50");
+        }
     }
-    if above_limit(aspect.p90, limits.aspect_p90) {
-        failed.push("aspectP90");
+    if let Some(lim) = limits.aspect_p90 {
+        if above_limit(aspect.p90, lim) {
+            failed.push("aspectP90");
+        }
     }
-    if above_limit(aspect.over6, limits.over6) {
-        failed.push("over6");
+    if let Some(lim) = limits.over6 {
+        if above_limit(aspect.over6, lim) {
+            failed.push("over6");
+        }
     }
-    if above_limit(limits.min_angle_p10, min_angle.p10) {
-        failed.push("minAngleP10");
+    if let Some(lim) = limits.min_angle_p10 {
+        if above_limit(lim, min_angle.p10) {
+            failed.push("minAngleP10");
+        }
     }
-    if above_limit(valence.bad, limits.bad_valence) {
-        failed.push("badValence");
+    if let Some(lim) = limits.bad_valence {
+        if above_limit(valence.bad, lim) {
+            failed.push("badValence");
+        }
     }
-    if above_limit(size_ratio.p95, limits.size_ratio_p95) {
-        failed.push("sizeRatioP95");
+    if let Some(lim) = limits.size_ratio_p95 {
+        if above_limit(size_ratio.p95, lim) {
+            failed.push("sizeRatioP95");
+        }
     }
 
     Ok(MeshQualityReport {
@@ -943,11 +936,24 @@ mod tests {
     }
 
     #[test]
-    fn stretched_grid_fails_sliver_limits() {
+    fn stretched_grid_reports_metrics_without_default_failures_and_checks_explicit_limits() {
         let m = make_triangulated_grid(10.0, 1.0, 10, 10);
         let faces = m.faces();
-        let report = mesh_quality_report(&m, &faces, &ResolvedQualityLimits::default()).unwrap();
-        assert!(report.aspect.p90 > 6.0);
+        // Without caller limits, a stretched strip reports measurements and zero failures.
+        let unjudged = mesh_quality_report(&m, &faces, &ResolvedQualityLimits::default()).unwrap();
+        assert!(unjudged.aspect.p90 > 6.0);
+        assert!(unjudged.failed.is_empty());
+
+        // With explicit caller limits, only the explicitly requested limits are checked.
+        let explicit = ResolvedQualityLimits::from_partial(&QualityReportLimits {
+            aspect_p50: Some(2.0),
+            aspect_p90: Some(4.0),
+            over6: Some(0.02),
+            min_angle_p10: Some(20.0),
+            ..QualityReportLimits::default()
+        })
+        .unwrap();
+        let report = mesh_quality_report(&m, &faces, &explicit).unwrap();
         assert!(report.failed.contains(&"aspectP50"));
         assert!(report.failed.contains(&"aspectP90"));
         assert!(report.failed.contains(&"over6"));
@@ -955,15 +961,23 @@ mod tests {
     }
 
     #[test]
-    fn triangulated_uv_sphere_fails_bad_valence_at_poles() {
+    fn triangulated_uv_sphere_reports_pole_valence_and_checks_explicit_bad_valence_limit() {
         let mut m = EditMesh::new();
         append_sphere(&mut m, 1.0, 16, 8, [0.0; 3], Attribution::default()).unwrap();
         let all = m.faces();
         triangulate_faces(&mut m, &all).unwrap();
         let faces = m.faces();
-        let report = mesh_quality_report(&m, &faces, &ResolvedQualityLimits::default()).unwrap();
-        assert_eq!(report.valence.by_valence.get(&16), Some(&2));
-        assert!(report.valence.bad > 0.01);
+        let unjudged = mesh_quality_report(&m, &faces, &ResolvedQualityLimits::default()).unwrap();
+        assert_eq!(unjudged.valence.by_valence.get(&16), Some(&2));
+        assert!(unjudged.valence.bad > 0.01);
+        assert!(unjudged.failed.is_empty());
+
+        let explicit = ResolvedQualityLimits::from_partial(&QualityReportLimits {
+            bad_valence: Some(0.01),
+            ..QualityReportLimits::default()
+        })
+        .unwrap();
+        let report = mesh_quality_report(&m, &faces, &explicit).unwrap();
         assert!(report.failed.contains(&"badValence"));
     }
 

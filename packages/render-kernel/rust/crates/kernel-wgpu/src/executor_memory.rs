@@ -293,6 +293,18 @@ impl WgpuKernelExecutor {
         self.pool_textures.values().map(Self::tex_bytes).sum()
     }
 
+    #[inline]
+    pub fn peak_mesh_retiring_bytes(&self) -> u64 {
+        self.peak_mesh_retiring_bytes
+    }
+
+    #[inline]
+    pub(crate) fn record_mesh_retiring_bytes(&mut self, simultaneous_bytes: u64) {
+        if simultaneous_bytes > self.peak_mesh_retiring_bytes {
+            self.peak_mesh_retiring_bytes = simultaneous_bytes;
+        }
+    }
+
     pub fn last_exec_breakdown(&self) -> FrameExecBreakdown {
         self.last_exec_breakdown
     }
@@ -361,6 +373,12 @@ impl WgpuKernelExecutor {
             .sum();
         let dyn_tex_bytes: u64 = self.dynamic_textures.values().map(Self::tex_bytes).sum();
         let buf_bytes: u64 = self.buffers.values().map(|b| b.size()).sum();
+        let deferred_buf_bytes: u64 = self
+            .frame_batch
+            .deferred_destroy_buffers
+            .iter()
+            .map(|b| b.size())
+            .sum();
         let mat_bytes: u64 = self.materials.values().map(|m| m.uniform_size).sum();
         let accel_stats = self.scene_accel.stats();
         let accel_bytes = accel_stats.instance_buffer_bytes + accel_stats.triangle_buffer_bytes;
@@ -372,6 +390,7 @@ impl WgpuKernelExecutor {
             + tex_bytes
             + dyn_tex_bytes
             + buf_bytes
+            + deferred_buf_bytes
             + mat_bytes
             + accel_bytes
             + hzb_bytes
@@ -471,7 +490,7 @@ impl WgpuKernelExecutor {
             if !self.scene_accel_ever_used && self.scene_accel.stats().blas_count == 0 {
                 for mesh in self.meshes.values_mut() {
                     mesh.rt_indices = None;
-                    mesh.rt_face_normals = None;
+                    mesh.rt_triangles = None;
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -763,12 +782,13 @@ impl WgpuKernelExecutor {
     /// resolution / format transitions (e.g. dynamic renderScale 0.90 -> 0.80 or window resize)
     /// destroy all replaced/retired old pool textures, clear referencing bind groups, and drain
     /// in-flight GPU work BEFORE allocating the new-resolution render targets (eliminating the
-    /// transient 2x RT memory peak). Steady frames with unchanged pool specs do zero allocations
-    /// and zero GPU synchronization.
+    /// transient 2x RT memory peak). Without a new pool allocation, desktop native retirement
+    /// can use the normal dispatch path, which defers destruction until after submission.
     pub(crate) fn pre_reclaim_resizing_pool_textures(&mut self, phys_cmds: &[u32]) -> (usize, u64) {
         if self.pool_textures.is_empty() || phys_cmds.is_empty() {
             return (0, 0);
         }
+        let mut needs_pool_allocation = false;
         let mut stale_slots: Vec<u32> = Vec::new();
         let mut cursor = 0usize;
         while cursor < phys_cmds.len() {
@@ -810,8 +830,11 @@ impl WgpuKernelExecutor {
                         || existing.is_3d != is_3d
                         || !existing.texture.usage().contains(usage)
                     {
+                        needs_pool_allocation = true;
                         stale_slots.push(slot_id);
                     }
+                } else {
+                    needs_pool_allocation = true;
                 }
             } else if opcode == PHYS_RETIRE_POOL_TEX && word_len >= 2 {
                 let slot_id = phys_cmds[cursor + 1];
@@ -822,6 +845,16 @@ impl WgpuKernelExecutor {
             cursor += word_len;
         }
         if stale_slots.is_empty() {
+            return (0, 0);
+        }
+        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
+        // RETIRE alone does not imply a resize. Keep the original drain on mobile,
+        // WebAssembly and GL (whose mip chains have additional usage requirements).
+        if !needs_pool_allocation
+            && !is_mobile
+            && !cfg!(target_arch = "wasm32")
+            && !self.backend_name.eq_ignore_ascii_case("gl")
+        {
             return (0, 0);
         }
         self.invalidate_frame_bg_cache();
@@ -840,7 +873,6 @@ impl WgpuKernelExecutor {
             }
         }
         const SYNC_DRAIN_RESIZE_BYTES: u64 = 4 * 1024 * 1024;
-        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
         if freed_bytes >= SYNC_DRAIN_RESIZE_BYTES || (is_mobile && reclaimed_count > 0) {
             apple_autoreleasepool(|| {
                 self.poll_device_sync();

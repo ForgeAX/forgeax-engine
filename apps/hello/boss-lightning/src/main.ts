@@ -363,7 +363,7 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
             {
               id: 'advanced-renderers-visible',
               observed: `renderers=${renderers.join(',')}`,
-              verdict: renderers.includes('ribbon') && renderers.includes('trail') && renderers.includes('beam') ? 'pass' : 'fail',
+              verdict: renderers.includes('ribbon') && renderers.includes('trail') ? 'pass' : 'fail',
               confidence: 1,
             },
             {

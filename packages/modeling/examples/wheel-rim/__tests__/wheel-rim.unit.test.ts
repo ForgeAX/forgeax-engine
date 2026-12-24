@@ -111,7 +111,7 @@ describe('C-101 wheel rim (revolve, boolean spoke windows, bevels)', () => {
     const steps = attachSourceLines(recording.steps, SOURCE);
     expect(steps.length).toBeGreaterThan(sourceCalls(SOURCE).length);
     expect(steps.every((s) => s.entry.status === 'ok')).toBe(true);
-    const booleans = steps.filter((s) => ['union', 'difference'].includes(s.entry.op));
+    const booleans = steps.filter((s) => s.entry.op === 'boolean');
     expect(booleans.map((s) => s.entry.label)).toEqual(BOOLEANS);
     for (const step of booleans) {
       const info = step.entry.diagnostics?.find((d) => d.severity === 'info');

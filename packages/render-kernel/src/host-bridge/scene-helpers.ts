@@ -1,0 +1,4053 @@
+import {
+  float32ToHalf,
+  groundSolarTransmittance,
+  type KernelResourceKey,
+  type KernelStandardCameraInput,
+  type KernelStandardCustomShaderOptions,
+  type KernelStandardFrameInput,
+  type KernelStandardLightInput,
+  type KernelStandardMaterialCustomBinding,
+  type KernelStandardMaterialInput,
+  type KernelStandardSubmeshInput,
+  type KernelStandardTextureInput,
+  kernelMat4Invert,
+  kernelMat4Multiply,
+  kernelMat4OrthoReverseZ,
+  kernelMat4Perspective,
+  prefilterEnvironmentCubemapRgb32f,
+} from '@forgeax/engine-shader/kernel-srp';
+import * as T from '@forgeax/engine-types';
+import type {
+  KernelOwnedAssetApi,
+  KernelSamplerDesc,
+  RenderKernelExecutionTarget,
+} from '../contract.js';
+import { TEXTURE_FORMAT_RGBA16_FLOAT } from '../dynamic-texture.js';
+import type { RenderObjectId, TextureId } from '../handles.js';
+import { INVALID_SLAB_SLOT, SceneSlabSet, type SlabTransformFlushTarget } from '../native-slab.js';
+import type { AtmosphereSkyKernelFeatureOptions } from '../pipeline/features/atmosphere-sky-feature.js';
+import {
+  classifyOitTransparentDraw,
+  type OitTransparentIneligibleReason,
+  resolveOitWeightFormat,
+} from '../pipeline/features/oit-composite-feature.js';
+import type { ProjectedDecalDrawInput } from '../pipeline/features/projected-decal-feature.js';
+import {
+  OBJ_FLAG_RECEIVE_SHADOW,
+  type SceneDeltaWriter,
+  type UpsertObjectInput,
+} from '../scene-delta.js';
+import { resolveDirectionalShadowFilter } from './contracts/camera-and-components.js';
+import { KernelEcsDeformationSync } from './deformation-passes.js';
+import type { EcsEnvFrameBinding } from './env-sync.js';
+import {
+  entityNumFromRowId,
+  instancedRowEntityId,
+  isPrimaryEntityRowId,
+  KernelRowIdAllocator,
+} from './row-id-allocator.js';
+import { type KernelResolvedSkin, SKIN_ID_MAT4 } from './skin-palette-manager.js';
+import {
+  extractWaveEPhysicalAndSwitchFields,
+  extractWaveETextureSlots,
+  isMaskedOrHashedMaterial,
+  resolveVariantFallbackOcclusionKey,
+} from './wave-e-material-extract.js';
+export type SubsurfaceProfileEntry = Readonly<
+  Record<'id' | 'key' | 'radiusPx' | 'strength', number>
+> & { readonly profileRgb: readonly [number, number, number] };
+export function computeMeshLocalAabb(
+  mesh: T.MeshAsset,
+  verts: Float32Array,
+  stride: number,
+): Float32Array {
+  if (mesh.aabb instanceof Float32Array && mesh.aabb.length >= 6) return mesh.aabb.subarray(0, 6);
+  const n = Math.floor(verts.length / stride);
+  if (n <= 0) return new Float32Array([-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]);
+  let [x0, y0, z0, x1, y1, z1] = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < n; i++) {
+    const [x, y, z] = [
+      verts[i * stride] ?? 0,
+      verts[i * stride + 1] ?? 0,
+      verts[i * stride + 2] ?? 0,
+    ];
+    [x0, y0, z0] = [Math.min(x0, x), Math.min(y0, y), Math.min(z0, z)];
+    [x1, y1, z1] = [Math.max(x1, x), Math.max(y1, y), Math.max(z1, z)];
+  }
+  return new Float32Array([x0, y0, z0, x1, y1, z1]);
+}
+export function buildKernelSubmeshes(asset: T.MeshAsset): KernelStandardSubmeshInput[] | undefined {
+  return asset.submeshes?.length
+    ? asset.submeshes.map((s) =>
+        asset.indices?.length
+          ? { firstIndex: s.indexOffset, indexCount: s.indexCount, baseVertex: 0, vertexCount: 0 }
+          : { firstVertex: s.indexOffset, vertexCount: s.vertexCount ?? s.indexCount },
+      )
+    : undefined;
+}
+function normalizeTextureBytesAndFormat(
+  rawData: Uint8Array,
+  rawFormat: GPUTextureFormat,
+  isSrgb: boolean,
+): { readonly data: Uint8Array; readonly format: GPUTextureFormat } {
+  if (String(rawFormat).startsWith('bgra8unorm')) {
+    const sw = new Uint8Array(rawData.byteLength);
+    for (let i = 0; i < rawData.byteLength; i += 4) {
+      sw[i] = rawData[i + 2] ?? 0;
+      sw[i + 1] = rawData[i + 1] ?? 0;
+      sw[i + 2] = rawData[i] ?? 0;
+      sw[i + 3] = rawData[i + 3] ?? 255;
+    }
+    return { data: sw, format: isSrgb ? 'rgba8unorm-srgb' : 'rgba8unorm' };
+  }
+  const format = rawFormat === 'rgba8unorm' && isSrgb ? 'rgba8unorm-srgb' : rawFormat;
+  return { data: rawData, format };
+}
+function resolveTextureShapeDimensions(asset: T.TextureAsset) {
+  const sh = asset.shape as {
+    viewDimension?: string;
+    width?: number;
+    height?: number;
+    extent?: Record<string, number | undefined>;
+  };
+  const width = sh.width ?? sh.extent?.width ?? 0;
+  const height = sh.height ?? sh.extent?.height ?? 0;
+  const isCube = sh.viewDimension === 'cube';
+  const is3d = sh.viewDimension === '3d';
+  const layers = is3d
+    ? Math.max(1, sh.extent?.depth ?? 1)
+    : sh.viewDimension === '2d-array' || isCube
+      ? Math.max(1, sh.extent?.layers ?? 1)
+      : undefined;
+  return { width, height, isCube, is3d, layers };
+}
+export function decodeKernelTextureAsset(
+  key: KernelResourceKey,
+  asset: T.TextureAsset,
+): KernelStandardTextureInput | undefined {
+  const { width, height, isCube, is3d, layers } = resolveTextureShapeDimensions(asset);
+  if (width <= 0 || height <= 0 || !asset.data.byteLength) return undefined;
+  const { data, format } = normalizeTextureBytesAndFormat(
+    asset.data,
+    asset.format as GPUTextureFormat,
+    asset.colorSpace === 'srgb',
+  );
+  const mipsObj = asset as {
+    readonly mips?: { readonly kind?: string; readonly levelCount?: number };
+    readonly mipLevelCount?: number;
+  };
+  const packedMips =
+    mipsObj.mips?.kind === 'packed' ? (mipsObj.mips.levelCount ?? 1) : (mipsObj.mipLevelCount ?? 0);
+  const genMips = !is3d && mipsObj.mips?.kind === 'generate';
+  return {
+    key,
+    width,
+    height,
+    data,
+    format,
+    srgb: asset.colorSpace === 'srgb',
+    ...(is3d ? { dimension: '3d' as const } : {}),
+    ...(layers !== undefined ? { arrayLayerCount: layers } : {}),
+    ...(isCube ? { textureBindingViewDimension: 'cube' as const } : {}),
+    ...(!is3d && packedMips > 1 ? { mipLevelCount: packedMips } : {}),
+    ...(genMips ? { generateMips: true } : {}),
+  };
+}
+const COLOR_FALLBACKS = [
+  { name: 'baseColor', type: 'color' as const },
+  { name: 'emissive', type: 'vec3' as const, colorSpace: 'srgb' as const },
+  { name: 'specularColor', type: 'vec3' as const, colorSpace: 'srgb' as const },
+  { name: 'sheenColor', type: 'vec3' as const, colorSpace: 'srgb' as const },
+];
+const STRAIGHT_BLEND: GPUBlendState = {
+  color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+};
+const STD_MODULES = new Set([
+  '',
+  'forgeax::standard_surface',
+  'forgeax_material::standard_surface',
+  'forgeax::default_standard_surface',
+  'forgeax_material::default_standard_surface',
+  'forgeax::default-standard-pbr',
+  'forgeax_material::default_standard_pbr',
+]);
+export function selectForwardMaterialPass(mat: T.MaterialAsset) {
+  const ps = 'passes' in mat ? mat.passes : undefined;
+  if (!ps?.length) return undefined;
+  return (
+    ps.find(
+      (p) =>
+        p.name === 'forward' ||
+        (p.renderState?.tags as Record<string, string> | undefined)?.LightMode === 'Forward',
+    ) ?? ps[0]
+  );
+}
+export function mergeMaterialAssetChain(chain: readonly T.MaterialAsset[]): T.MaterialAsset {
+  const leaf = chain[0] as T.MaterialAsset;
+  if (chain.length <= 1) return leaf;
+  let values: Record<string, unknown> = {};
+  let { surface, passes, domain, colorSpace } = leaf;
+  const [params, byName] = [
+    [] as NonNullable<T.MaterialAsset['parameters']>[number][],
+    new Map<string, number>(),
+  ];
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const n = chain[i] as T.MaterialAsset;
+    if (n.surface !== undefined) surface = n.surface;
+    if (n.passes?.length) passes = n.passes;
+    if (n.domain !== undefined) domain = n.domain;
+    if (n.colorSpace !== undefined) colorSpace = n.colorSpace;
+    for (const p of n.parameters ?? []) {
+      const ix = byName.get(p.name);
+      if (ix !== undefined) params[ix] = p;
+      else {
+        byName.set(p.name, params.length);
+        params.push(p);
+      }
+    }
+    if (n.values) values = { ...values, ...n.values };
+  }
+  return Object.assign(
+    {},
+    leaf,
+    surface ? { surface } : {},
+    passes ? { passes } : {},
+    domain ? { domain } : {},
+    colorSpace ? { colorSpace } : {},
+    params.length ? { parameters: params } : {},
+    { values },
+  ) as T.MaterialAsset;
+}
+const radByte = (r: number) =>
+  Math.floor(Math.fround(0.5 + Math.fround(255 * Math.fround(Math.fround(r) / 12))));
+function validSubsurfaceShapeAndMask(sh: ArrayLike<number>, mask: number): boolean {
+  if (sh.length < 3 || !Number.isFinite(mask) || mask < 0 || mask > 1) return false;
+  for (let i = 0; i < 3; i++) {
+    const v = Number(sh[i]);
+    if (!Number.isFinite(v) || v < 0 || v > 12) return false;
+  }
+  return true;
+}
+export function readSubsurfaceMaterialKey(
+  mat: T.MaterialAsset,
+): Omit<SubsurfaceProfileEntry, 'id'> | 'invalid-values' | undefined {
+  if (classifyCachedMaterialOit(mat).isTransparent) return undefined;
+  const vals = (mat.values ?? {}) as Record<string, unknown>;
+  const sh = vals.profileShapeMm as ArrayLike<number> | undefined;
+  if (!sh) return undefined;
+  const mask = typeof vals.scatterMask === 'number' ? vals.scatterMask : 0;
+  if (!validSubsurfaceShapeAndMask(sh, mask)) return 'invalid-values';
+  if (mask <= 0.1) return undefined;
+  const [sr, sg, sb] = [Number(sh[0]), Number(sh[1]), Number(sh[2])];
+  const m = Math.max(sr, sg, sb);
+  const key = m > 0 ? radByte(sr) | (radByte(sg) << 8) | (radByte(sb) << 16) : 0;
+  return key === 0
+    ? undefined
+    : {
+        key,
+        radiusPx: Math.min(12, Math.max(1, m * 1.5)),
+        profileRgb: [sr / m, sg / m, sb / m],
+        strength: Math.min(1, Math.max(0.15, mask)),
+      };
+}
+export function extractMaterialSubsurface(
+  mat: T.MaterialAsset,
+): Omit<SubsurfaceProfileEntry, 'id'> | undefined {
+  const parsed = readSubsurfaceMaterialKey(mat);
+  return parsed === 'invalid-values' ? undefined : parsed;
+}
+function resolveOitMaterialShaderId(
+  fwd: ReturnType<typeof selectForwardMaterialPass>,
+): string | undefined {
+  const slot = (
+    fwd?.program as { readonly moduleSlots?: { readonly surface?: string } } | undefined
+  )?.moduleSlots?.surface;
+  if (slot !== undefined && !STD_MODULES.has(slot)) return slot;
+  const mod = fwd?.program?.module;
+  if (mod === 'forgeax_material::unlit') return 'forgeax::default-unlit';
+  if (mod === 'forgeax_material::standard' || mod === 'forgeax_material::default_standard_pbr')
+    return 'forgeax::default-standard-pbr';
+  return mod;
+}
+export function classifyCachedMaterialOit(asset: T.MaterialAsset) {
+  const fwd = selectForwardMaterialPass(asset);
+  const rs = fwd?.renderState as T.MaterialRenderState | undefined;
+  const vals = (asset.values ?? {}) as Record<string, unknown>;
+  const hasBlend = asset.passes?.some((p) => p.renderState?.blend !== undefined) === true;
+  const alphaMode = (asset as { readonly alphaMode?: string }).alphaMode ?? vals.alphaMode;
+  const bc = vals.baseColor as ArrayLike<number> | undefined;
+  const alpha =
+    typeof vals.opacity === 'number' ? vals.opacity : bc && bc.length >= 4 ? Number(bc[3]) : 1;
+  const sw = asset.staticSwitches as Readonly<Record<string, unknown>> | undefined;
+  const isTransparent =
+    (hasBlend ||
+      alphaMode === 'blend' ||
+      (!isMaskedOrHashedMaterial(sw, vals, alphaMode) && alpha < 0.99)) &&
+    alpha > 1e-3;
+  if (!isTransparent)
+    return { isTransparent: false, oitEligible: false, oitIneligibleReason: undefined };
+  const tr =
+    typeof vals.transmission === 'number' && Number.isFinite(vals.transmission)
+      ? vals.transmission
+      : 0;
+  const oit = classifyOitTransparentDraw({
+    materialShaderId: resolveOitMaterialShaderId(fwd),
+    skinned: false,
+    renderState: rs?.blend ? rs : { ...rs, blend: STRAIGHT_BLEND },
+    fragmentEntry: fwd?.program?.fragmentEntry,
+    transmission: tr,
+    refraction: vals.refraction === true || vals.transmissionTexture !== undefined,
+    domain: (asset as { readonly domain?: string }).domain,
+  });
+  return {
+    isTransparent: true,
+    oitEligible: oit.eligible,
+    oitIneligibleReason: oit.eligible ? undefined : oit.reason,
+  };
+}
+export function packMaterialScalarParams(
+  vals: Record<string, T.MaterialValue>,
+  names: readonly string[],
+  dst: Float32Array,
+): void {
+  dst.fill(0);
+  let cur = 0;
+  for (const nm of names) {
+    const v = vals[nm];
+    if (typeof v === 'number') dst[cur++] = v;
+    else if (v && typeof v === 'object' && 'length' in v) {
+      const arr = v as ArrayLike<number>;
+      const len = Math.min(4, arr.length);
+      if (len >= 3 && (cur & 3) !== 0) cur = (cur + 3) & ~3;
+      for (let i = 0; i < len && cur + i < dst.length; i++) dst[cur + i] = Number(arr[i] ?? 0);
+      cur += len;
+    }
+  }
+}
+export function linearizeMaterialValues(asset: T.MaterialAsset): Record<string, T.MaterialValue> {
+  if (!asset.values) return {};
+  const params = asset.parameters ?? [];
+  const names = new Set(params.map((e) => e.name));
+  return T.materialValuesToLinearRuntime(
+    asset.values,
+    [...params, ...COLOR_FALLBACKS.filter((e) => !names.has(e.name))],
+    asset.colorSpace,
+  ) as Record<string, T.MaterialValue>;
+}
+const isMultBlend = (
+  b:
+    | { readonly color?: { readonly srcFactor?: unknown; readonly dstFactor?: unknown } }
+    | null
+    | undefined,
+) => {
+  const [sf, df] = [b?.color?.srcFactor, b?.color?.dstFactor];
+  return (
+    (sf === 'dst' && (df === 'zero' || df === 'one-minus-src-alpha')) ||
+    (sf === 'zero' && df === 'src')
+  );
+};
+function resolveExplicitBlendFields(
+  blend: NonNullable<T.MaterialRenderState['blend']>,
+  isMasked: boolean,
+) {
+  const blendC = (
+    blend as {
+      readonly color?: { readonly srcFactor?: string; readonly dstFactor?: string };
+    }
+  )?.color;
+  const blendMode = isMultBlend(blend as never)
+    ? ('multiply' as const)
+    : blendC?.dstFactor === 'one'
+      ? ('additive' as const)
+      : blendC?.srcFactor === 'one'
+        ? ('premultiplied' as const)
+        : ('alpha' as const);
+  return {
+    transparent: true,
+    alphaMode: isMasked ? ('mask' as const) : ('blend' as const),
+    blendMode,
+    ...(blendMode === 'premultiplied' ? { premultipliedAlpha: true } : {}),
+    ...(blendC?.dstFactor === 'one' ? { additive: true } : {}),
+  };
+}
+function resolveImplicitOpaqueOrAlphaFields(
+  hasPasses: boolean,
+  isMasked: boolean,
+  alphaModeVal: unknown,
+  baseAlpha: number,
+  inTransparentQueue: boolean,
+) {
+  const transparent = inTransparentQueue || (!hasPasses && baseAlpha < 0.999);
+  const preserveAlpha =
+    alphaModeVal !== 1 && !transparent && !isMasked && hasPasses && baseAlpha < 0.999;
+  const alphaMode = isMasked
+    ? ('mask' as const)
+    : transparent
+      ? ('blend' as const)
+      : ('opaque' as const);
+  const noBlend = preserveAlpha || (inTransparentQueue && !isMasked);
+  return noBlend ? { transparent, alphaMode, noBlending: true } : { transparent, alphaMode };
+}
+function resolveDecodedBlendFields(
+  rs: T.MaterialRenderState | undefined,
+  isMed: boolean,
+  asset: T.MaterialAsset,
+  vals: Record<string, T.MaterialValue>,
+  baseAlpha: number,
+  inTransparentQueue: boolean,
+) {
+  if (isMed) {
+    return { transparent: true, alphaMode: 'blend' as const, noBlending: false, depthWrite: true };
+  }
+  const isMasked = typeof vals.alphaCutoff === 'number' && vals.alphaCutoff > 0;
+  if (rs?.blend !== undefined && rs.blend !== null) {
+    return resolveExplicitBlendFields(rs.blend, isMasked);
+  }
+  const hasPasses = Array.isArray(asset.passes) && asset.passes.length > 0;
+  return resolveImplicitOpaqueOrAlphaFields(
+    hasPasses,
+    isMasked,
+    vals.alphaMode,
+    baseAlpha,
+    inTransparentQueue,
+  );
+}
+const REVERSE_Z_COMPARE: Readonly<Record<string, GPUCompareFunction>> = {
+  less: 'greater',
+  'less-equal': 'greater-equal',
+  greater: 'less',
+  'greater-equal': 'less-equal',
+};
+function resolvePassQueue(
+  pass0: unknown,
+  rs: T.MaterialRenderState | undefined,
+): number | undefined {
+  const pq = (pass0 as { readonly queue?: unknown } | undefined)?.queue;
+  const rq = (rs as { readonly queue?: unknown } | undefined)?.queue;
+  const raw = typeof pq === 'number' ? pq : typeof rq === 'number' ? rq : undefined;
+  return raw !== undefined && raw > 0 ? raw : undefined;
+}
+function isMaterialForwardOnlyInDeferred(
+  asset: T.MaterialAsset,
+  unlit: boolean,
+  transparent: boolean,
+): boolean {
+  if (unlit || transparent || !Array.isArray(asset.passes)) return false;
+  let [hasForward, hasDeferred] = [false, false];
+  for (const p of asset.passes) {
+    const pName = p?.name?.toLowerCase();
+    const lm = (p?.renderState?.tags as Readonly<Record<string, unknown>> | undefined)?.LightMode;
+    if (pName === 'deferred' || pName === 'gbuffer' || lm === 'Deferred' || lm === 'GBuffer')
+      hasDeferred = true;
+    if (pName === 'forward' || lm === 'Forward') hasForward = true;
+  }
+  return hasForward && !hasDeferred;
+}
+function extractRenderStateDepthAndFog(
+  rs: T.MaterialRenderState | undefined,
+): Record<string, unknown> {
+  if (!rs) return {};
+  const r = rs as {
+    readonly depthCompare?: string;
+    readonly depthBias?: number;
+    readonly depthBiasSlopeScale?: number;
+    readonly depthBiasClamp?: number;
+    readonly fog?: boolean;
+  };
+  const cmp = r.depthCompare ? REVERSE_Z_COMPARE[r.depthCompare] : undefined;
+  return {
+    ...(r.depthCompare === 'always' ? { depthTest: false } : {}),
+    ...(cmp !== undefined ? { depthCompare: cmp } : {}),
+    ...(typeof r.depthBias === 'number' && r.depthBias !== 0 ? { depthBias: -r.depthBias } : {}),
+    ...(typeof r.depthBiasSlopeScale === 'number' && r.depthBiasSlopeScale !== 0
+      ? { depthBiasSlopeScale: -r.depthBiasSlopeScale }
+      : {}),
+    ...(typeof r.depthBiasClamp === 'number' && r.depthBiasClamp !== 0
+      ? { depthBiasClamp: r.depthBiasClamp }
+      : {}),
+    ...(typeof r.fog === 'boolean' ? { fog: r.fog } : {}),
+  };
+}
+function extractOptionalMaterialScalars(
+  vals: Record<string, T.MaterialValue>,
+  rs: T.MaterialRenderState | undefined,
+  q: number | undefined,
+  transmission: number,
+): Record<string, unknown> {
+  const shMm = vals.profileShapeMm as ArrayLike<number> | undefined;
+  const scMask = typeof vals.scatterMask === 'number' ? vals.scatterMask : 0;
+  return Object.assign(
+    {},
+    typeof vals.alphaCutoff === 'number' && vals.alphaCutoff > 0
+      ? {
+          alphaCutoff: vals.alphaCutoff,
+          ...(rs?.blend === undefined ? { alphaMode: 'mask' as const } : {}),
+        }
+      : {},
+    vals.alphaMode === 2 ? { premultipliedAlpha: true } : {},
+    rs?.cullMode !== undefined ? { cullMode: rs.cullMode } : {},
+    typeof rs?.depthWriteEnabled === 'boolean' ? { depthWrite: rs.depthWriteEnabled } : {},
+    typeof q === 'number' ? { queue: q } : {},
+    shMm && shMm.length >= 3 && scMask > 0
+      ? {
+          subsurfaceProfileMm: [
+            Number(shMm[0]) || 0,
+            Number(shMm[1]) || 0,
+            Number(shMm[2]) || 0,
+          ] as const,
+          subsurfaceScatterMask: scMask,
+        }
+      : {},
+    typeof vals.clearcoat === 'number' ? { clearcoat: vals.clearcoat } : {},
+    typeof vals.clearcoatRoughness === 'number'
+      ? { clearcoatRoughness: vals.clearcoatRoughness }
+      : {},
+    transmission > 0 ? { transmission } : {},
+    typeof vals.ior === 'number' ? { ior: vals.ior } : {},
+    typeof vals.toneMapped === 'boolean' ? { toneMapped: vals.toneMapped } : {},
+  );
+}
+export function isDecodedMaterialUnlit(asset: T.MaterialAsset, mod: string): boolean {
+  return (
+    (asset.surface?.model as string | undefined) === 'unlit' ||
+    mod.includes('unlit') ||
+    (mod.includes('::sprite') && !mod.includes('::sprite-lit'))
+  );
+}
+export interface TextureUvScrollSpec {
+  readonly sx: number;
+  readonly sy: number;
+  readonly ox: number;
+  readonly oy: number;
+  readonly rot: number;
+  readonly scrollX: number;
+  readonly scrollY: number;
+}
+export function primaryUvTextureCandidate(
+  values: Readonly<Record<string, T.MaterialValue | null | undefined>>,
+): T.MaterialValue | null | undefined {
+  return (
+    values.baseColorTexture ??
+    values.displacementTexture ??
+    values.normalTexture ??
+    values.bumpTexture ??
+    values.metallicRoughnessTexture ??
+    values.occlusionTexture
+  );
+}
+export function extractTextureUvScrollSpec(
+  val: T.MaterialValue | null | undefined,
+): TextureUvScrollSpec | undefined {
+  if (!val || typeof val !== 'object' || !('coordinates' in val)) return undefined;
+  const xf = (
+    val as {
+      readonly coordinates?: {
+        readonly transform?: {
+          readonly scale?: readonly [number, number];
+          readonly offset?: readonly [number, number];
+          readonly rotation?: number;
+          readonly scroll?: readonly [number, number];
+        };
+      };
+    }
+  ).coordinates?.transform;
+  const [scrollX, scrollY] = [xf?.scroll?.[0] ?? 0, xf?.scroll?.[1] ?? 0];
+  if (!xf || (scrollX === 0 && scrollY === 0)) return undefined;
+  return {
+    sx: xf.scale?.[0] ?? 1,
+    sy: xf.scale?.[1] ?? 1,
+    ox: xf.offset?.[0] ?? 0,
+    oy: xf.offset?.[1] ?? 0,
+    rot: xf.rotation ?? 0,
+    scrollX,
+    scrollY,
+  };
+}
+export function computeScrolledUvTransform(
+  spec: TextureUvScrollSpec,
+  elapsedSeconds: number,
+): readonly [number, number, number, number, number, number] {
+  const [c, s] = [Math.cos(spec.rot), Math.sin(spec.rot)];
+  return [
+    spec.sx * c,
+    spec.sx * s,
+    -spec.sy * s,
+    spec.sy * c,
+    spec.ox + spec.scrollX * elapsedSeconds,
+    spec.oy + spec.scrollY * elapsedSeconds,
+  ];
+}
+function extractStaticTextureUvTransform(
+  val: T.MaterialValue | null | undefined,
+): readonly [number, number, number, number, number, number] | undefined {
+  if (!val || typeof val !== 'object' || !('coordinates' in val)) return undefined;
+  const xf = (
+    val as {
+      readonly coordinates?: {
+        readonly transform?: {
+          readonly scale?: readonly [number, number];
+          readonly offset?: readonly [number, number];
+          readonly rotation?: number;
+        };
+      };
+    }
+  ).coordinates?.transform;
+  if (!xf) return undefined;
+  const [sx, sy, ox, oy, rot] = [
+    xf.scale?.[0] ?? 1,
+    xf.scale?.[1] ?? 1,
+    xf.offset?.[0] ?? 0,
+    xf.offset?.[1] ?? 0,
+    xf.rotation ?? 0,
+  ];
+  if (sx === 1 && sy === 1 && ox === 0 && oy === 0 && rot === 0) return undefined;
+  const [c, s] = [Math.cos(rot), Math.sin(rot)];
+  return [sx * c, sx * s, -sy * s, sy * c, ox, oy];
+}
+const MAT_CLIP_PLANES = [
+  'clippingPlaneA',
+  'clippingPlaneB',
+  'clippingPlaneC',
+  'clippingPlaneD',
+  'clippingPlaneE',
+  'clippingPlaneF',
+] as const;
+function extractMaterialClippingFields(
+  values: Readonly<Record<string, T.MaterialValue | null | undefined>>,
+): Pick<KernelStandardMaterialInput, 'clippingPlanes' | 'clippingIntersection' | 'clipShadows'> {
+  const ctrl = values.clippingControl;
+  if (!Array.isArray(ctrl) && !ArrayBuffer.isView(ctrl)) return {};
+  const seq = ctrl as ArrayLike<number>;
+  const count = Math.min(6, Math.max(0, Math.round(Number(seq[0] ?? 0))));
+  if (count === 0) return {};
+  const planes: [number, number, number, number][] = [];
+  for (let i = 0; i < count; i++) {
+    const raw = values[MAT_CLIP_PLANES[i] as string];
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      const p = raw as ArrayLike<number>;
+      planes.push([Number(p[0] ?? 0), Number(p[1] ?? 0), Number(p[2] ?? 0), Number(p[3] ?? 0)]);
+    }
+  }
+  if (!planes.length) return {};
+  return {
+    clippingPlanes: planes,
+    ...(Number(seq[1] ?? 0) > 0.5 ? { clippingIntersection: true } : {}),
+    ...(Number(seq[2] ?? 0) > 0.5 ? { clipShadows: true } : {}),
+  };
+}
+function extractNormalScaleFields(val: T.MaterialValue | null | undefined): {
+  readonly normalScale: number;
+  readonly normalScaleY?: number;
+} {
+  if (Array.isArray(val) || ArrayBuffer.isView(val)) {
+    const seq = val as ArrayLike<number>;
+    const sx = Number(seq[0] ?? 1);
+    return { normalScale: sx, normalScaleY: Number(seq[1] ?? sx) };
+  }
+  return { normalScale: readNumOrDefault(val, 1) };
+}
+function readVecOrDefault(v: unknown, def: readonly number[]): ArrayLike<number> {
+  return Array.isArray(v) || ArrayBuffer.isView(v) ? (v as ArrayLike<number>) : def;
+}
+function readNumOrDefault(v: unknown, def: number): number {
+  return typeof v === 'number' ? v : def;
+}
+function computeDecodedBaseColor(
+  bc: ArrayLike<number>,
+  blendFields: ReturnType<typeof resolveDecodedBlendFields>,
+  alphaModeVal: unknown,
+): [number, number, number, number] {
+  const a = Number(bc[3] ?? 1);
+  const unpremul =
+    'blendMode' in blendFields &&
+    blendFields.blendMode === 'premultiplied' &&
+    alphaModeVal !== 2 &&
+    a > 1e-6;
+  const invA = unpremul ? 1 / a : 1;
+  return [Number(bc[0]) * invA, Number(bc[1]) * invA, Number(bc[2]) * invA, a];
+}
+function buildOptionalShaderAndSamplerFields(
+  samplerKey: KernelResourceKey | undefined,
+  customShaderKey: KernelResourceKey | undefined,
+  extraParams: Float32Array | undefined,
+  customBindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
+): Partial<KernelStandardMaterialInput> {
+  return {
+    ...(samplerKey !== undefined ? { samplerKey } : {}),
+    ...(customShaderKey !== undefined ? { customShaderKey } : {}),
+    ...(extraParams !== undefined ? { extraParams } : {}),
+    ...(customBindings !== undefined ? { customBindings } : {}),
+  };
+}
+function resolveMaterialPassAndQueue(
+  asset: T.MaterialAsset,
+  passIndex: number | undefined,
+  transmission: number,
+) {
+  const pass0 =
+    passIndex !== undefined
+      ? 'passes' in asset
+        ? asset.passes?.[passIndex]
+        : undefined
+      : selectForwardMaterialPass(asset);
+  const rs = pass0?.renderState;
+  const mod = pass0?.program?.module ?? '';
+  const q = resolvePassQueue(pass0, rs) ?? (transmission > 0 ? 3002 : undefined);
+  const transparentQueue = (typeof q === 'number' && q >= 3000) || transmission > 0;
+  return { rs, mod, q, transparentQueue };
+}
+
+export function decodeKernelMaterialInput(params: {
+  readonly key: KernelResourceKey;
+  readonly passIndex?: number | undefined;
+  readonly asset: T.MaterialAsset;
+  readonly vals: Record<string, T.MaterialValue>;
+  readonly isMed: boolean;
+  readonly resolveTex: (v: T.MaterialValue | null | undefined) => KernelResourceKey | undefined;
+  readonly resolveSmp?:
+    | ((
+        h: T.AssetHandle | undefined,
+        texKey: KernelResourceKey,
+      ) => { readonly key?: KernelResourceKey; readonly desc?: KernelSamplerDesc } | undefined)
+    | undefined;
+  readonly samplerKey?: KernelResourceKey | undefined;
+  readonly elapsedSeconds?: number | undefined;
+  readonly customShaderKey?: KernelResourceKey | undefined;
+  readonly extraParams?: Float32Array | undefined;
+  readonly customBindings?: readonly KernelStandardMaterialCustomBinding[] | undefined;
+  readonly resolveCompactSubsurfaceProfileId?: ((key: number) => number) | undefined;
+}) {
+  const { key, asset, vals, isMed, resolveTex, samplerKey, customShaderKey, extraParams } = params;
+  const transmission = readNumOrDefault(vals.transmission, 0);
+  const { rs, mod, q, transparentQueue } = resolveMaterialPassAndQueue(
+    asset,
+    params.passIndex,
+    transmission,
+  );
+  const unlit = isDecodedMaterialUnlit(asset, mod);
+  const roughness = readNumOrDefault(vals.roughness, 0.5);
+  const bc = readVecOrDefault(vals.baseColor, [1, 1, 1, 1]);
+  const em = readVecOrDefault(vals.emissive ?? vals.emissiveColor, [0, 0, 0]);
+  const emI = readNumOrDefault(vals.emissiveIntensity, 1);
+  const mrTex =
+    resolveTex(vals.metallicRoughnessTexture) ??
+    resolveTex(vals.roughnessTexture) ??
+    resolveTex(vals.metallicTexture);
+  const blendFields = resolveDecodedBlendFields(
+    rs,
+    isMed,
+    asset,
+    vals,
+    Number(bc[3] ?? 1),
+    transparentQueue,
+  );
+  const fwdOnly = isMaterialForwardOnlyInDeferred(asset, unlit, blendFields.transparent);
+  const primaryTex = primaryUvTextureCandidate(vals);
+  const scrollSpec = extractTextureUvScrollSpec(primaryTex);
+  const uvTransform =
+    scrollSpec !== undefined
+      ? computeScrolledUvTransform(scrollSpec, params.elapsedSeconds ?? 0)
+      : extractStaticTextureUvTransform(primaryTex);
+  const baseTexKey = resolveTex(vals.baseColorTexture ?? vals.texture);
+  const effSamplerKey =
+    samplerKey ??
+    (baseTexKey !== undefined ? params.resolveSmp?.(undefined, baseTexKey)?.key : undefined);
+  const smpResolver =
+    params.resolveSmp ?? (() => (effSamplerKey !== undefined ? { key: effSamplerKey } : undefined));
+  const input: KernelStandardMaterialInput = Object.assign(
+    {
+      key,
+      baseColor: computeDecodedBaseColor(bc, blendFields, vals.alphaMode),
+      metallic: readNumOrDefault(vals.metallic, 0),
+      roughness,
+      occlusionStrength: readNumOrDefault(vals.occlusionStrength, 1),
+      flatShading: readNumOrDefault(vals.flatShading, 0) > 0.5,
+      emissive: [Number(em[0]) * emI, Number(em[1]) * emI, Number(em[2]) * emI] as [
+        number,
+        number,
+        number,
+      ],
+      unlit,
+      doubleSided: rs?.cullMode === 'none',
+      ...(fwdOnly ? { forwardOnlyInDeferred: true } : {}),
+      ...(uvTransform !== undefined ? { uvTransform } : {}),
+    },
+    extractNormalScaleFields(vals.normalScale),
+    extractMaterialClippingFields(vals),
+    blendFields,
+    extractRenderStateDepthAndFog(rs),
+    extractOptionalMaterialScalars(vals, rs, q, transmission),
+    extractWaveEPhysicalAndSwitchFields(
+      asset,
+      vals,
+      unlit,
+      params.passIndex ?? 0,
+      params.resolveCompactSubsurfaceProfileId,
+    ),
+    extractWaveETextureSlots(vals, resolveTex, smpResolver, effSamplerKey),
+    {
+      baseColorTextureKey: baseTexKey,
+      normalTextureKey: resolveTex(vals.normalTexture),
+      metallicRoughnessTextureKey: mrTex,
+      emissiveTextureKey: resolveTex(vals.emissiveTexture),
+      occlusionTextureKey: resolveVariantFallbackOcclusionKey(customShaderKey, vals, resolveTex),
+    },
+    buildOptionalShaderAndSamplerFields(
+      effSamplerKey,
+      customShaderKey,
+      extraParams,
+      params.customBindings,
+    ),
+  );
+  return { input, unlit, transmission, roughness, mod, scrollSpec };
+}
+export const isIdentityMat4At = (m: ArrayLike<number>, o: number): boolean =>
+  m[o] === 1 &&
+  m[o + 5] === 1 &&
+  m[o + 10] === 1 &&
+  m[o + 15] === 1 &&
+  m[o + 12] === 0 &&
+  m[o + 13] === 0 &&
+  m[o + 14] === 0 &&
+  m[o + 1] === 0 &&
+  m[o + 2] === 0 &&
+  m[o + 4] === 0 &&
+  m[o + 6] === 0 &&
+  m[o + 8] === 0 &&
+  m[o + 9] === 0;
+export function composeTrsMat4At(
+  pos: ArrayLike<number>,
+  quat: ArrayLike<number>,
+  sc: ArrayLike<number>,
+  out: Float32Array,
+  o: number,
+): void {
+  const [x, y, z, w] = [quat[0] ?? 0, quat[1] ?? 0, quat[2] ?? 0, quat[3] ?? 1];
+  const [sx, sy, sz] = [sc[0] ?? 1, sc[1] ?? 1, sc[2] ?? 1];
+  const [x2, y2, z2] = [x + x, y + y, z + z];
+  const [xx, xy, xz, yy, yz, zz, wx, wy, wz] = [
+    x * x2,
+    x * y2,
+    x * z2,
+    y * y2,
+    y * z2,
+    z * z2,
+    w * x2,
+    w * y2,
+    w * z2,
+  ];
+  out[o] = (1 - (yy + zz)) * sx;
+  out[o + 1] = (xy + wz) * sx;
+  out[o + 2] = (xz - wy) * sx;
+  out[o + 3] = 0;
+  out[o + 4] = (xy - wz) * sy;
+  out[o + 5] = (1 - (xx + zz)) * sy;
+  out[o + 6] = (yz + wx) * sy;
+  out[o + 7] = 0;
+  out[o + 8] = (xz + wy) * sz;
+  out[o + 9] = (yz - wx) * sz;
+  out[o + 10] = (1 - (xx + yy)) * sz;
+  out[o + 11] = 0;
+  out[o + 12] = pos[0] ?? 0;
+  out[o + 13] = pos[1] ?? 0;
+  out[o + 14] = pos[2] ?? 0;
+  out[o + 15] = 1;
+}
+export function writeKernelPoseMatrixAt(
+  gt: { readonly world?: Float32Array | ArrayLike<number> } | undefined,
+  t: Readonly<Record<'pos' | 'quat' | 'scale', ArrayLike<number>>> | undefined,
+  out: Float32Array,
+  o = 0,
+): void {
+  if (t) {
+    composeTrsMat4At(t.pos, t.quat, t.scale, out, o);
+    if (!isIdentityMat4At(out, o) || !gt?.world) return;
+  }
+  if (gt?.world) {
+    for (let i = 0; i < 16; i++) out[o + i] = gt.world[i] ?? 0;
+    return;
+  }
+  out.fill(0, o, o + 16);
+  out[o] = 1;
+  out[o + 5] = 1;
+  out[o + 10] = 1;
+  out[o + 15] = 1;
+}
+export function buildKernelCameraOptics(
+  cam: Readonly<
+    Record<'near' | 'far' | 'fov' | 'aspect' | 'left' | 'right' | 'bottom' | 'top', number>
+  > & {
+    readonly isOrtho: boolean;
+    readonly autoAspect?: boolean | undefined;
+  },
+  fallbackAspect: number,
+  hasCameraView = false,
+) {
+  const proj = new Float32Array(16);
+  const [near, far, fov] = [
+    Math.max(0.01, cam.near),
+    Math.max(cam.far, 1),
+    cam.fov > 0 ? cam.fov : Math.PI / 3,
+  ];
+  const aspect =
+    (hasCameraView ? cam.autoAspect === false : true) && cam.aspect > 0
+      ? cam.aspect
+      : fallbackAspect;
+  if (cam.isOrtho)
+    kernelMat4OrthoReverseZ(cam.left, cam.right, cam.bottom, cam.top, near, far, proj);
+  else kernelMat4Perspective(fov, aspect, near, far, proj);
+  return {
+    proj,
+    near,
+    far,
+    fov,
+    aspect,
+    projection: (cam.isOrtho ? 'orthographic' : 'perspective') as 'orthographic' | 'perspective',
+    ...(cam.isOrtho
+      ? {
+          orthoHalfWidth: Math.max(0.1, Math.abs(cam.right - cam.left) * 0.5),
+          orthoHalfHeight: Math.max(0.1, Math.abs(cam.top - cam.bottom) * 0.5),
+        }
+      : {}),
+  };
+}
+function deriveDofFocalLength(sh: number, explicitFl: number | undefined, camFov?: number): number {
+  if (explicitFl !== undefined && explicitFl > 0) return Math.fround(explicitFl);
+  if (camFov !== undefined && !(camFov > 0 && camFov < Math.PI)) return 0;
+  const fov = Math.fround(camFov ?? Math.PI / 3);
+  return Math.fround(sh / (2 * Math.tan(fov / 2)));
+}
+function validDofFrameBounds(
+  fd: number,
+  fs: number,
+  sh: number,
+  fl: number,
+  mr: number,
+  qn: number,
+  qf: number,
+): boolean {
+  if (!(mr > 0 && mr <= 32 && fl > 0 && sh > 0 && fd > fl)) return false;
+  if (!(fs >= Math.fround(0.7) && fs <= 32 && qn > 0 && qf > qn)) return false;
+  return fd >= qn && fd <= qf && Math.fround(qn / qf) > 0;
+}
+export function buildDofKernelInput(
+  dof: {
+    readonly blurSide?: number;
+    readonly quality?: number;
+    readonly focusDistance?: number;
+    readonly fStop?: number;
+    readonly sensorHeight?: number;
+    readonly focalLength?: number;
+    readonly maxRadiusPixels?: number;
+  },
+  near: number,
+  far: number,
+  w: number,
+  h: number,
+  camFov?: number,
+) {
+  const [fd, fs, sh, mr] = [
+    Math.fround(dof.focusDistance ?? 8),
+    Math.fround(dof.fStop ?? 2.8),
+    Math.fround(dof.sensorHeight ?? 0.024),
+    Math.fround(dof.maxRadiusPixels ?? 16),
+  ];
+  const [fl, qn, qf] = [
+    deriveDofFocalLength(sh, dof.focalLength, camFov),
+    Math.fround(near),
+    Math.fround(far),
+  ];
+  if (!validDofFrameBounds(fd, fs, sh, fl, mr, qn, qf)) return undefined;
+  const [outW, outH] = [Math.fround(Math.max(1, w | 0)), Math.fround(Math.max(1, h | 0))];
+  const coc = Math.fround(outH * ((fl / sh / (2 * fs)) * (fl / (fd - fl))));
+  if (!(Number.isFinite(coc) && coc > 0)) return undefined;
+  const [sideCode, qualCode] = [
+    dof.blurSide === 1 ? 1 : dof.blurSide === 2 ? 2 : 0,
+    dof.quality === 0 ? 0 : dof.quality === 2 ? 2 : 1,
+  ];
+  const ubo = new Float32Array([
+    fd,
+    fs,
+    sh,
+    fl,
+    outH,
+    mr,
+    sideCode,
+    qualCode,
+    qn,
+    qf,
+    outW,
+    0,
+    coc,
+    0,
+    0,
+    0,
+  ]);
+  return {
+    blurSide: (sideCode === 1 ? 'near' : sideCode === 2 ? 'far' : 'both') as
+      | 'far'
+      | 'near'
+      | 'both',
+    quality: (qualCode === 2 ? 'high' : qualCode === 0 ? 'low' : 'medium') as
+      | 'high'
+      | 'low'
+      | 'medium',
+    focusDistance: fd,
+    fStop: fs,
+    sensorHeight: sh,
+    focalLength: fl,
+    maxRadiusPixels: mr,
+    near: qn,
+    far: qf,
+    uboBytes: new Uint8Array(ubo.buffer),
+  };
+}
+const xlatePlane = (
+  p: readonly [number, number, number, number],
+  t: readonly [number, number, number],
+): readonly [number, number, number, number] => [
+  p[0],
+  p[1],
+  p[2],
+  p[3] - (p[0] * t[0] + p[1] * t[1] + p[2] * t[2]),
+];
+export function applyKernelPreViewTranslation(
+  cam: KernelStandardCameraInput,
+  lights: readonly KernelStandardLightInput[],
+): { camera: KernelStandardCameraInput; lights: readonly KernelStandardLightInput[] } {
+  const [cx, cy, cz] = [cam.position[0] ?? 0, cam.position[1] ?? 0, cam.position[2] ?? 0];
+  if (Math.hypot(cx, cy, cz) <= 16_384 || !cam.view || !cam.proj) return { camera: cam, lights };
+  const pvt: readonly [number, number, number] = [-cx, -cy, -cz];
+  const tv = new Float32Array(cam.view);
+  tv[12] = 0;
+  tv[13] = 0;
+  tv[14] = 0;
+  return {
+    camera: {
+      ...cam,
+      position: [0, 0, 0],
+      view: tv,
+      viewProj: kernelMat4Multiply(cam.proj, tv, new Float32Array(16)),
+      preViewTranslation: pvt,
+      ...(cam.clippingPlane ? { clippingPlane: xlatePlane(cam.clippingPlane, pvt) } : {}),
+      ...(cam.clippingPlane1 ? { clippingPlane1: xlatePlane(cam.clippingPlane1, pvt) } : {}),
+      ...(cam.clippingPlanes
+        ? { clippingPlanes: cam.clippingPlanes.map((p) => xlatePlane(p, pvt)) }
+        : {}),
+    },
+    lights: lights.map((l) =>
+      l.position
+        ? {
+            ...l,
+            position: [
+              (l.position[0] ?? 0) + pvt[0],
+              (l.position[1] ?? 0) + pvt[1],
+              (l.position[2] ?? 0) + pvt[2],
+            ] as const,
+          }
+        : l,
+    ),
+  };
+}
+export function rankKernelLocalLights(
+  lights: readonly KernelStandardLightInput[],
+  camPos: readonly [number, number, number],
+): readonly KernelStandardLightInput[] {
+  if (lights.length <= 16) return lights;
+  const score = (l: KernelStandardLightInput) => {
+    const r = typeof l.range === 'number' && Number.isFinite(l.range) ? l.range : 1e6;
+    return (
+      (l.intensity > 0 && (l.lightingChannels ?? 0xffff_ffff) !== 0 ? 0 : 1e9) +
+      (Math.hypot(
+        (l.position?.[0] ?? 0) - camPos[0],
+        (l.position?.[1] ?? 0) - camPos[1],
+        (l.position?.[2] ?? 0) - camPos[2],
+      ) -
+        Math.min(r, 1e6))
+    );
+  };
+  return [
+    ...lights.filter((l) => l.kind === 'directional'),
+    ...lights.filter((l) => l.kind !== 'directional').sort((a, b) => score(a) - score(b)),
+  ];
+}
+export function resolveDirectionalShadowTargets(
+  lights: readonly KernelStandardLightInput[],
+  camPos: readonly [number, number, number],
+): readonly KernelStandardLightInput[] {
+  if (
+    !lights.some(
+      (l) => l.kind === 'directional' && l.castShadow === true && l.shadowTarget === undefined,
+    )
+  )
+    return lights;
+  const shadowTarget: readonly [number, number, number] = [
+    Math.round((camPos[0] ?? 0) * 0.5) * 2,
+    Math.round((camPos[1] ?? 0) * 0.5) * 2,
+    Math.round((camPos[2] ?? 0) * 0.5) * 2,
+  ];
+  return lights.map((l) =>
+    l.kind === 'directional' && l.castShadow === true && l.shadowTarget === undefined
+      ? { ...l, shadowTarget }
+      : l,
+  );
+}
+export function resolveKernelHwrtCapability(kernel: RenderKernelExecutionTarget):
+  | { readonly supported: true }
+  | {
+      readonly supported: false;
+      readonly reason: 'adapter-lacks-feature' | 'backend-has-no-ray-query';
+    } {
+  const f = kernel.supportsSceneAccel;
+  const ok = typeof f === 'function' ? f.call(kernel) : f;
+  if (ok === true) return { supported: true };
+  return {
+    supported: false,
+    reason:
+      ok === false && kernel.backendKind === 'rust-wgpu-native'
+        ? 'adapter-lacks-feature'
+        : 'backend-has-no-ray-query',
+  };
+}
+export const EMPTY_OIT_INELIGIBLE: Readonly<Record<OitTransparentIneligibleReason, number>> =
+  Object.freeze({
+    opaque: 0,
+    'depth-write': 0,
+    'additive-blend': 0,
+    'multiply-blend': 0,
+    'custom-blend': 0,
+    'blend-not-eligible': 0,
+    'depth-write-enabled': 0,
+    'program-without-oit-output': 0,
+  });
+export function createSolidEnvironmentCubemap(
+  assets: KernelOwnedAssetApi,
+):
+  | { readonly textureId: TextureId; readonly mipCount: number; readonly skySh: Float32Array }
+  | undefined {
+  const [fsz, rgb, mip0] = [
+    16,
+    new Float32Array(6 * 16 * 16 * 3).fill(1),
+    new Uint8Array(6 * 16 * 16 * 8),
+  ];
+  const pref = prefilterEnvironmentCubemapRgb32f(rgb, fsz);
+  new Uint16Array(mip0.buffer).fill(float32ToHalf(1));
+  const tr = assets.createTexture(
+    { width: fsz, height: fsz, arrayLayerCount: 6, format: TEXTURE_FORMAT_RGBA16_FLOAT, usage: 6 },
+    mip0,
+  );
+  if (!tr.ok) return undefined;
+  return { textureId: tr.value, mipCount: Math.max(1, pref.mipCount), skySh: new Float32Array(27) };
+}
+const v3 = (
+  a: ArrayLike<number> | undefined,
+  x: number,
+  y: number,
+  z: number,
+  o = 0,
+): [number, number, number] => [a?.[o] ?? x, a?.[o + 1] ?? y, a?.[o + 2] ?? z];
+type AtmosphereComponentSnapshot = Omit<
+  AtmosphereSkyKernelFeatureOptions,
+  'rayleighScattering' | 'absorption' | 'backgroundOnly'
+> & {
+  readonly rayleighScattering?: ArrayLike<number>;
+  readonly absorption?: ArrayLike<number>;
+  readonly groundAlbedo?: ArrayLike<number>;
+  readonly backgroundOnly?: boolean | number;
+  readonly transmittanceMinLightElevationDegrees?: number;
+};
+
+function resolveAtmosphereBaseOptics(a: AtmosphereComponentSnapshot) {
+  const minEl = Math.max(-90, Math.min(90, a.transmittanceMinLightElevationDegrees ?? -90));
+  return {
+    mieAnisotropy: a.mieAnisotropy ?? 0.8,
+    planetRadius: a.planetRadius ?? 6_360_000,
+    atmosphereHeight: a.atmosphereHeight ?? 60_000,
+    rayleighScattering: v3(a.rayleighScattering, 5.802e-6, 13.558e-6, 33.1e-6),
+    rayleighScaleHeight: a.rayleighScaleHeight ?? 8_000,
+    mieScattering: a.mieScattering ?? 3.996e-6,
+    mieAbsorption: a.mieAbsorption ?? 0.444e-6,
+    mieScaleHeight: a.mieScaleHeight ?? 1_200,
+    absorption: v3(a.absorption, 0.65e-6, 1.881e-6, 0.085e-6),
+    absorptionPeakHeight: a.absorptionPeakHeight ?? 25_000,
+    absorptionHalfWidth: a.absorptionHalfWidth ?? 15_000,
+    multipleScattering: a.multipleScattering ?? 1,
+    transmittanceMinLightElevationDegrees: minEl,
+    aerialPerspectiveDistanceScale: a.aerialPerspectiveDistanceScale ?? 1,
+  };
+}
+
+export function buildAtmosphereSkyParams(
+  a: AtmosphereComponentSnapshot,
+  sun?: {
+    readonly towardSun: readonly [number, number, number];
+    readonly color: readonly [number, number, number];
+    readonly intensity: number;
+  },
+): {
+  readonly atmoOpts: AtmosphereSkyKernelFeatureOptions;
+  readonly aerialInput?: KernelStandardFrameInput['atmosphereAerial'];
+} {
+  const base = resolveAtmosphereBaseOptics(a);
+  const [sunDirection, sunColor, sunIntensity] = [
+    sun?.towardSun ?? ([0.4, 0.75, -0.5] as const),
+    sun?.color ?? ([1, 0.98, 0.95] as const),
+    sun?.intensity ?? 1,
+  ];
+  const bgOnly = Boolean(a.backgroundOnly);
+  const atmoOpts: AtmosphereSkyKernelFeatureOptions = {
+    ...base,
+    physical: true,
+    backgroundOnly: bgOnly,
+    turbidity: 2.2,
+    sunAngularRadius: a.sunAngularRadius ?? 0.004675,
+    aerialPerspectiveQuality: 'rgb',
+    groundColor: v3(a.groundAlbedo, 0.4, 0.4, 0.4),
+    ...(sun ? { sunDirection, sunColor, sunIntensity } : {}),
+  };
+  const groundTrans =
+    !bgOnly && sun !== undefined ? groundSolarTransmittance(base, sun.towardSun, false) : undefined;
+  const aerialInput = !bgOnly
+    ? {
+        ...base,
+        sunDirection,
+        sunColor,
+        sunIntensity,
+        exposureScale: 1,
+        fastMode: false,
+        ...(groundTrans === undefined ? {} : { groundSolarTransmittance: groundTrans }),
+      }
+    : undefined;
+  return { atmoOpts, ...(aerialInput ? { aerialInput } : {}) };
+}
+export function collectExecutedPasses(
+  passes: readonly string[],
+  planarCapturedFaces = 0,
+): readonly string[] {
+  const out: string[] = [];
+  for (let f = 0; f < planarCapturedFaces; f++) out.push(`planar-reflection-face-${f}`);
+  if (passes.some((p) => p.includes('shadow')) && !passes.includes('directional-shadow')) {
+    out.push('directional-shadow');
+  }
+  let insertedStdShadow = passes.includes('standard-shadow-depth');
+  for (const p of passes) {
+    if (!insertedStdShadow && p.startsWith('standard-shadow-')) {
+      out.push('standard-shadow-depth');
+      insertedStdShadow = true;
+    }
+    out.push(p);
+  }
+  return out;
+}
+export type { KernelStandardCustomShaderOptions };
+
+const fin = (v: unknown, fb?: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+const v3Arr = v3;
+const localShadow = (nearP: number, farP: number, inten: number, range?: number) => ({
+  castShadow: true,
+  shadowNear: nearP > 0 ? nearP : 0.5,
+  shadowDistance: range ?? (farP > 0 ? farP : 500),
+  shadowIntensity: fin(inten, 1) ?? 1,
+});
+function srcExtent(ax: number, ay: number, az: number, lenRaw: number, radRaw: number) {
+  const [r, len] = [fin(radRaw, 0) ?? 0, fin(lenRaw, 0) ?? 0];
+  const mag = len > 0 ? Math.hypot(ax, ay, az) : 0;
+  const inv = mag > 1e-6 ? (len * 0.5) / mag : 0;
+  return {
+    ...(inv > 0 ? { sourceHalfAxis: [ax * inv, ay * inv, az * inv] as const } : {}),
+    ...(r > 0 ? { sourceRadius: r } : {}),
+  };
+}
+export function resolveLightLinearColor(
+  rawColor: unknown,
+  useTemperature: unknown,
+  temperature: unknown,
+): [number, number, number] {
+  const base = v3Arr((rawColor as ArrayLike<number>) ?? [1, 1, 1], 1, 1, 1);
+  if (useTemperature !== true) return base;
+  const k = T.kelvinToLinearRgb(fin(temperature, 6500) ?? 6500);
+  return [base[0] * k[0], base[1] * k[1], base[2] * k[2]];
+}
+export function buildDirectionalLightKernelInput(
+  id: number,
+  dl: Record<string, unknown>,
+  defaultFilter?: 'pcfMobile3',
+): KernelStandardLightInput {
+  return {
+    id,
+    kind: 'directional',
+    direction: v3Arr((dl.direction as ArrayLike<number>) ?? [0, -1, 0], 0, -1, 0),
+    color: resolveLightLinearColor(dl.color, dl.useTemperature, dl.temperature),
+    intensity: Number(dl.intensity ?? 1),
+    castShadow: dl.castShadow === true,
+    perPixelAtmosphereTransmittance: dl.perPixelAtmosphereTransmittance === true,
+    cascadeCount: Math.max(1, Math.min(4, Math.round(Number(dl.cascadeCount || 1)))),
+    cascadeBlend: fin(dl.cascadeBlend, 0) ?? 0,
+    shadowDistance: Number(dl.shadowDistance) > 0 ? Number(dl.shadowDistance) : 24,
+    shadowIntensity: fin(dl.shadowIntensity, 1) ?? 1,
+    shadowBiasMode: dl.shadowBiasMode === 1 ? 'constant' : 'receiverPlane',
+    staticShadowCache: dl.staticShadowCache !== false,
+    staggerCascades: dl.staggerCascades === true,
+    contactShadowLength:
+      (fin(dl.contactShadowLength, 0) ?? 0) > 0 ? Number(dl.contactShadowLength) : 0,
+    lightingChannels:
+      dl.lightingChannels === undefined ? 0xffff_ffff : Number(dl.lightingChannels) >>> 0,
+    ...(fin(dl.splitLambda) !== undefined ? { splitLambda: Number(dl.splitLambda) } : {}),
+    ...((fin(dl.mapSize, 0) ?? 0) > 0 ? { shadowMapSize: Math.round(Number(dl.mapSize)) } : {}),
+    ...(fin(dl.depthBias) !== undefined ? { shadowBias: Number(dl.depthBias) } : {}),
+    ...(fin(dl.normalBias) !== undefined ? { shadowNormalBias: Number(dl.normalBias) } : {}),
+    ...(fin(dl.shadowFilter) !== undefined
+      ? { shadowFilter: resolveDirectionalShadowFilter(Number(dl.shadowFilter), defaultFilter) }
+      : {}),
+    ...(fin(dl.shadowAngularRadius) !== undefined
+      ? { shadowAngularRadius: Number(dl.shadowAngularRadius) }
+      : {}),
+    ...(fin(dl.maxPenumbraTexels) !== undefined
+      ? { shadowMaxPenumbraTexels: Number(dl.maxPenumbraTexels) }
+      : {}),
+  };
+}
+function buildPointShadowFields(ps: Record<string, unknown> | undefined, r: number | undefined) {
+  if (!ps) return {};
+  return {
+    ...localShadow(
+      Number(ps.nearPlane ?? 0),
+      Number(ps.farPlane ?? 0),
+      Number(ps.shadowIntensity ?? 1),
+      r,
+    ),
+    shadowBias: fin(ps.depthBias, 0.08) ?? 0.08,
+    shadowNormalBias: fin(ps.normalBias, 0.6) ?? 0.6,
+    shadowBiasMode: (ps.shadowBiasMode === 1 ? 'constant' : 'receiverPlane') as
+      | 'constant'
+      | 'receiverPlane',
+    ...(fin(ps.shadowFilter) !== undefined ? { shadowFilter: Number(ps.shadowFilter) } : {}),
+  };
+}
+export function buildPointLightKernelInput(
+  id: number,
+  m: Float32Array,
+  pl: Record<string, unknown>,
+  ps?: Record<string, unknown>,
+): KernelStandardLightInput {
+  const r = (fin(pl.range, 0) ?? 0) > 0 ? Number(pl.range) : undefined;
+  const sh = buildPointShadowFields(ps, r);
+  return {
+    id,
+    kind: 'point',
+    position: v3Arr(m, 0, 0, 0, 12),
+    color: resolveLightLinearColor(pl.color, pl.useTemperature, pl.temperature),
+    intensity: Number(pl.intensity ?? 1),
+    range: r ?? 1e9,
+    decay: fin(pl.decay, 2) ?? 2,
+    lightingChannels:
+      pl.lightingChannels === undefined ? 0xffff_ffff : Number(pl.lightingChannels) >>> 0,
+    ...srcExtent(
+      m[4] ?? 0,
+      m[5] ?? 1,
+      m[6] ?? 0,
+      Number(pl.sourceLength ?? 0),
+      Number(pl.sourceRadius ?? 0),
+    ),
+    ...sh,
+  };
+}
+function resolveSpotDirection(m: Float32Array, raw: unknown): [number, number, number] {
+  const rd = raw ? v3Arr(raw as ArrayLike<number>, 0, 0, 0) : ([0, 0, 0] as const);
+  const dl = Math.hypot(rd[0], rd[1], rd[2]);
+  if (dl > 1e-6) return [rd[0] / dl, rd[1] / dl, rd[2] / dl];
+  const [fx, fy, fz] = [-(m[8] ?? 0), -(m[9] ?? 0), -(m[10] ?? 1)];
+  const fl = Math.hypot(fx, fy, fz);
+  return fl > 1e-6 ? [fx / fl, fy / fl, fz / fl] : [0, 0, -1];
+}
+export function buildSpotLightKernelInput(
+  id: number,
+  m: Float32Array,
+  sl: Record<string, unknown>,
+  entity?: number,
+): KernelStandardLightInput {
+  const outDeg = fin(sl.outerConeDeg, 60) ?? 60;
+  const inDeg = fin(sl.innerConeDeg) !== undefined ? Math.min(Number(sl.innerConeDeg), outDeg) : 0;
+  const r = (fin(sl.range, 0) ?? 0) > 0 ? Number(sl.range) : undefined;
+  const dirN = resolveSpotDirection(m, sl.direction);
+  return {
+    id,
+    kind: 'spot',
+    volumetricShadowEntity:
+      sl.castShadow === true && sl.castVolumetricShadow === true ? entity : undefined,
+    position: v3Arr(m, 0, 0, 0, 12),
+    direction: dirN,
+    color: resolveLightLinearColor(sl.color, sl.useTemperature, sl.temperature),
+    intensity: Number(sl.intensity ?? 1),
+    range: r ?? 1e9,
+    decay: fin(sl.decay, 2) ?? 2,
+    innerConeCos: Math.cos((inDeg * Math.PI) / 180),
+    outerConeCos: Math.cos((outDeg * Math.PI) / 180),
+    lightingChannels:
+      sl.lightingChannels === undefined ? 0xffff_ffff : Number(sl.lightingChannels) >>> 0,
+    ...srcExtent(
+      dirN[0],
+      dirN[1],
+      dirN[2],
+      Number(sl.sourceLength ?? 0),
+      Number(sl.sourceRadius ?? 0),
+    ),
+    ...(sl.castShadow === true
+      ? localShadow(
+          Number(sl.nearPlane ?? 0),
+          Number(sl.farPlane ?? 0),
+          Number(sl.shadowIntensity ?? 1),
+          r,
+        )
+      : {}),
+  };
+}
+function hasPositiveRgb(v: ArrayLike<number> | undefined): v is ArrayLike<number> {
+  return Boolean(v && ((v[0] ?? 0) > 0 || (v[1] ?? 0) > 0 || (v[2] ?? 0) > 0));
+}
+export function decodeKernelSkylightInput(
+  s: {
+    readonly equirect?: unknown;
+    readonly color: ArrayLike<number>;
+    readonly groundColor?: ArrayLike<number> | undefined;
+    readonly ambientIrradiance?: ArrayLike<number> | undefined;
+    readonly intensity: number;
+  },
+  hasAtmosphere = false,
+) {
+  const [gc, amb] = [s.groundColor, s.ambientIrradiance];
+  // Physical atmosphere sky and constant ambientIrradiance fill are strictly mutually exclusive
+  // from scene extraction through render input to shader: never fold ambientIrradiance into
+  // skyColor/groundColor when Atmosphere is active (even when intensity == 0 or unbound).
+  if (hasAtmosphere) {
+    return { skyColor: [0, 0, 0] as const, groundColor: [0, 0, 0] as const, intensity: 0 };
+  }
+  if (Number(s.equirect) > 0) {
+    if (hasPositiveRgb(amb)) {
+      const rgb = [
+        Number(amb[0]) / Math.PI,
+        Number(amb[1]) / Math.PI,
+        Number(amb[2]) / Math.PI,
+      ] as const;
+      return { skyColor: rgb, groundColor: rgb, intensity: 1 };
+    }
+    return { skyColor: [0, 0, 0] as const, intensity: 0 };
+  }
+  const hasG = hasPositiveRgb(gc);
+  if (hasPositiveRgb(amb)) {
+    const eff = s.intensity > 0 ? s.intensity : 1;
+    const div = Math.PI * eff;
+    const [ar, ag, ab] = [Number(amb[0]) / div, Number(amb[1]) / div, Number(amb[2]) / div];
+    const base = s.intensity > 0 ? v3Arr(s.color, 0, 0, 0) : ([0, 0, 0] as const);
+    const gBase = hasG && s.intensity > 0 ? v3Arr(gc, 0, 0, 0) : base;
+    return {
+      skyColor: [base[0] + ar, base[1] + ag, base[2] + ab] as const,
+      groundColor: [gBase[0] + ar, gBase[1] + ag, gBase[2] + ab] as const,
+      intensity: eff,
+    };
+  }
+  return {
+    skyColor: v3Arr(s.color, 1, 1, 1),
+    ...(hasG ? { groundColor: v3Arr(gc, 0, 0, 0) } : {}),
+    intensity: s.intensity,
+  };
+}
+export function buildEmptyReflectionStatus() {
+  return {
+    planarActive: false,
+    planarCaptureCount: 0,
+    planarCapturedFacesThisFrame: 0,
+    planarWidth: 0,
+    planarHeight: 0,
+    planarTextureId: undefined as TextureId | undefined,
+    cubeCaptures: [] as readonly (Readonly<Record<'capturedFaceMask' | 'faceSize', number>> & {
+      readonly kind: string;
+      readonly textureId?: TextureId;
+      readonly entityKey?: number;
+    })[],
+    activeProbeTextureId: undefined as TextureId | undefined,
+    activeProbeCount: 0,
+    probeTable: { count: 0 },
+    pmremArrays: undefined as unknown,
+  };
+}
+export type OitSubsurfaceSyncState = Readonly<Record<'subsurfaceActive' | 'oitActive', boolean>> &
+  Readonly<
+    Record<'oitEligibleCount' | 'oitAccumulatedDrawCount' | 'oitSortedDrawCount', number>
+  > & {
+    readonly oitIneligible: Readonly<Record<OitTransparentIneligibleReason, number>>;
+    readonly oitRequestedMode: 'sorted' | 'weighted-blended';
+    readonly oitWeightFormat: 'r16float' | 'rgba16float';
+  };
+export function computeOitAndSubsurfaceSyncState(params: {
+  readonly profiles: readonly SubsurfaceProfileEntry[];
+  readonly transparentFacts: readonly {
+    readonly count: number;
+    readonly oitEligible: boolean;
+    readonly oitIneligibleReason: string | undefined;
+    readonly asset: T.MaterialAsset;
+  }[];
+  readonly wantsOit: boolean;
+  readonly r16: boolean;
+  readonly setSubsurface?: ((p: Record<string, unknown>) => void) | undefined;
+  readonly setOit?:
+    | ((p: { enabled: boolean; eligibleCount: number; r16floatRenderable: boolean }) => void)
+    | undefined;
+}): OitSubsurfaceSyncState {
+  const p0 = params.profiles[0];
+  params.setSubsurface?.(
+    p0
+      ? {
+          active: true,
+          quality: 'high',
+          compactProfiles: params.profiles.map((p) => p.key),
+          radiusPx: p0.radiusPx,
+          profileRgb: p0.profileRgb,
+          strength: p0.strength,
+        }
+      : { active: false },
+  );
+  const oitWeightFormat = resolveOitWeightFormat(params.r16);
+  let [transDraws, eligDraws] = [0, 0];
+  const inelig: Record<OitTransparentIneligibleReason, number> = { ...EMPTY_OIT_INELIGIBLE };
+  for (const f of params.transparentFacts) {
+    transDraws += f.count;
+    const cls = f.oitEligible
+      ? { eligible: true as const, reason: undefined }
+      : classifyOitTransparentDraw({
+          skinned: false,
+          renderState: f.asset.passes?.[0]?.renderState,
+          domain: f.asset.domain,
+        });
+    const reason =
+      (f.oitIneligibleReason as OitTransparentIneligibleReason | undefined) ??
+      (!cls.eligible ? cls.reason : undefined);
+    if (f.oitEligible) eligDraws += cnt(f.count);
+    else if (reason) inelig[reason] = (inelig[reason] ?? 0) + f.count;
+  }
+  function cnt(n: number) {
+    return n;
+  }
+  const subsurfaceActive = params.profiles.length > 0;
+  if (!params.wantsOit) {
+    params.setOit?.({ enabled: false, eligibleCount: 0, r16floatRenderable: params.r16 });
+    return {
+      subsurfaceActive,
+      oitActive: false,
+      oitEligibleCount: 0,
+      oitWeightFormat,
+      oitRequestedMode: 'sorted',
+      oitAccumulatedDrawCount: 0,
+      oitSortedDrawCount: transDraws,
+      oitIneligible: EMPTY_OIT_INELIGIBLE,
+    };
+  }
+  const oitActive = eligDraws > 0;
+  params.setOit?.({ enabled: oitActive, eligibleCount: eligDraws, r16floatRenderable: params.r16 });
+  return {
+    subsurfaceActive,
+    oitActive,
+    oitEligibleCount: eligDraws,
+    oitWeightFormat,
+    oitRequestedMode: 'weighted-blended',
+    oitAccumulatedDrawCount: eligDraws,
+    oitSortedDrawCount: Math.max(0, transDraws - eligDraws),
+    oitIneligible: inelig,
+  };
+}
+function extractDecalSlotUv(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || !('coordinates' in raw)) return undefined;
+  const coords = (
+    raw as {
+      readonly coordinates?: {
+        readonly physicalUvScale?: readonly [number, number];
+        readonly transform?: {
+          readonly scale?: readonly [number, number];
+          readonly offset?: readonly [number, number];
+          readonly rotation?: number;
+        };
+      };
+    }
+  ).coordinates;
+  if (!coords) return undefined;
+  return {
+    scale: coords.transform?.scale,
+    offset: coords.transform?.offset,
+    rotation: coords.transform?.rotation,
+    physicalUvScale: coords.physicalUvScale,
+  };
+}
+function decodeDecalChannelToLinear(c: number, colorSpace: 'srgb' | 'linear' | undefined): number {
+  if (colorSpace === 'linear') return c;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+function decodeDecalLinearBaseColor(
+  raw: unknown,
+  colorSpace: 'srgb' | 'linear' | undefined,
+): [number, number, number, number] {
+  const bc = (
+    Array.isArray(raw) || ArrayBuffer.isView(raw) ? raw : [1, 1, 1, 1]
+  ) as ArrayLike<number>;
+  return [
+    decodeDecalChannelToLinear(Number(bc[0] ?? 1), colorSpace),
+    decodeDecalChannelToLinear(Number(bc[1] ?? 1), colorSpace),
+    decodeDecalChannelToLinear(Number(bc[2] ?? 1), colorSpace),
+    Number(bc[3] ?? 1),
+  ];
+}
+function decodeDecalNormalScale(raw: unknown): [number, number] {
+  const ns = (Array.isArray(raw) || ArrayBuffer.isView(raw) ? raw : [1, 1]) as ArrayLike<number>;
+  return [Number(ns[0] ?? 1), Number(ns[1] ?? 1)];
+}
+export function buildProjectedDecalDrawInput(
+  trMat: Float32Array,
+  pd: {
+    readonly colorOpacity?: number;
+    readonly normalOpacity?: number;
+    readonly roughnessOpacity?: number;
+    readonly opacity?: number;
+    readonly normalThreshold?: number;
+  },
+  vals: Record<string, unknown>,
+  texId: (v: unknown) => TextureId | undefined,
+  invertMat4: (src: Float32Array, dst: Float32Array) => Float32Array,
+  colorSpace?: 'srgb' | 'linear',
+) {
+  const hasColor = vals.baseColor != null || vals.baseColorTexture != null;
+  const hasNormal = vals.normalTexture != null;
+  const hasRoughness = vals.roughness != null || vals.roughnessTexture != null;
+  const colorOpacity = hasColor ? (pd.colorOpacity ?? 1) : 0;
+  const normalOpacity = hasNormal ? (pd.normalOpacity ?? 1) : 0;
+  const roughnessOpacity = hasRoughness ? (pd.roughnessOpacity ?? 1) : 0;
+  const opacity = pd.opacity ?? 1;
+  if (opacity === 0 || (colorOpacity === 0 && normalOpacity === 0 && roughnessOpacity === 0)) {
+    return undefined;
+  }
+  const nTex = texId(vals.normalTexture);
+  return {
+    transform: trMat,
+    inverse: invertMat4(trMat, new Float32Array(16)),
+    baseColor: decodeDecalLinearBaseColor(vals.baseColor, colorSpace),
+    colorOpacity,
+    normalOpacity,
+    roughnessOpacity,
+    opacity,
+    roughness: typeof vals.roughness === 'number' ? vals.roughness : 0.5,
+    normalScale: decodeDecalNormalScale(vals.normalScale),
+    normalThreshold: pd.normalThreshold ?? 0,
+    hasNormalTexture: nTex !== undefined,
+    roughnessChannel: typeof vals.roughnessChannel === 'number' ? vals.roughnessChannel : 1,
+    alphaCutoff: typeof vals.alphaCutoff === 'number' ? vals.alphaCutoff : 0,
+    colorTextureId: texId(vals.baseColorTexture),
+    normalTextureId: nTex,
+    roughnessTextureId: texId(vals.roughnessTexture ?? vals.metallicRoughnessTexture),
+    colorUv: extractDecalSlotUv(vals.baseColorTexture),
+    normalUv: extractDecalSlotUv(vals.normalTexture),
+    roughnessUv: extractDecalSlotUv(vals.roughnessTexture),
+  };
+}
+function resolveCompositeAoFields(
+  options: Record<string, unknown>,
+  preAo:
+    | {
+        readonly enabled?: boolean | undefined;
+        readonly radius: number;
+        readonly bias?: number | undefined;
+        readonly intensity: number;
+      }
+    | undefined,
+  fwdPreDisabled: boolean,
+  supportsForwardExtras: boolean,
+) {
+  const fwdAo =
+    options.forwardFullDepthSsao ??
+    (preAo?.enabled && options.renderPath !== 'deferred' && !fwdPreDisabled && supportsForwardExtras
+      ? {
+          enabled: true,
+          radius: preAo.radius,
+          bias: preAo.bias ?? 0.025,
+          intensity: preAo.intensity,
+        }
+      : undefined);
+  const defAo =
+    options.deferredAo ??
+    (preAo?.enabled && options.renderPath === 'deferred'
+      ? { enabled: true, method: 'gtao' as const, radius: preAo.radius, intensity: preAo.intensity }
+      : undefined);
+  return {
+    ...(fwdAo ? { forwardFullDepthSsao: fwdAo } : {}),
+    ...(defAo ? { deferredAo: defAo } : {}),
+  };
+}
+function resolveMediumWaterOitFlags(params: {
+  readonly renderScale: number;
+  readonly hasSingleLayerMedium: boolean;
+  readonly hasActiveWater: boolean;
+  readonly waterUnderwater?: boolean | undefined;
+  readonly supportsScene4Bgl: boolean;
+  readonly oitActive: boolean;
+}): Record<string, unknown> {
+  return Object.assign(
+    {},
+    params.renderScale < 0.999 ? { renderScale: params.renderScale } : {},
+    params.hasSingleLayerMedium
+      ? { needOpaqueDepthSnapshot: true, hasSingleLayerMedium: true }
+      : {},
+    params.hasActiveWater
+      ? { hasWaterSlw: true, needOpaqueDepthSnapshot: params.supportsScene4Bgl }
+      : {},
+    params.waterUnderwater ? { waterUnderwater: true } : {},
+    params.oitActive ? { oitEnabled: true } : {},
+  );
+}
+function resolveCompositeForwardScreenShadow(
+  rawFss: unknown,
+  view: { readonly lightEntities?: unknown },
+): Record<string, unknown> {
+  if (!rawFss) return {};
+  return {
+    forwardScreenShadow: {
+      ...(rawFss as Record<string, unknown>),
+      ...(view.lightEntities !== undefined ? { lightEntities: view.lightEntities } : {}),
+    },
+  };
+}
+function buildCompositeModeOverrides(
+  params: Parameters<typeof buildCompositeFrameInputFromHost>[0],
+  options: Record<string, unknown>,
+  view: { readonly lightEntities?: unknown },
+): Record<string, unknown> {
+  const modeFields =
+    params.extraCompositeFields !== undefined
+      ? params.extraCompositeFields
+      : options.renderPath === 'deferred' && !params.visActive
+        ? { deferredPath: true }
+        : {};
+  return Object.assign(
+    {},
+    params.aerial ? { atmosphereAerial: params.aerial } : {},
+    params.renderScale < 0.999 ? { renderScale: params.renderScale } : {},
+    resolveCompositeForwardScreenShadow(options.forwardScreenShadow, view),
+    params.isComp ? { compositeOnly: true } : {},
+    params.forceShadow ? { shadowCastersRevision: params.frameNumber + 1 } : {},
+    params.isDirect ? { directOutput: true } : {},
+    modeFields,
+  );
+}
+export function buildCompositeFrameInputFromHost(params: {
+  readonly view: Omit<KernelStandardFrameInput, 'objects'> & {
+    readonly lightEntities?: readonly (number | undefined)[];
+  };
+  readonly cam: KernelStandardCameraInput;
+  readonly lights: readonly KernelStandardLightInput[];
+  readonly options: Record<string, unknown>;
+  readonly envBinding: EcsEnvFrameBinding;
+  readonly outPolicy: Record<string, unknown>;
+  readonly aerial: KernelStandardFrameInput['atmosphereAerial'] | undefined;
+  readonly preAo:
+    | {
+        readonly enabled?: boolean | undefined;
+        readonly radius: number;
+        readonly bias?: number | undefined;
+        readonly intensity: number;
+      }
+    | undefined;
+  readonly extraReadbacks: KernelStandardFrameInput['extraReadbacks'];
+  readonly occlusionCandidates: boolean;
+  readonly occlusionIndirect: boolean | (() => boolean) | undefined;
+  readonly mrtGBuffer: boolean;
+  readonly gbufNorm: 'view' | 'world' | 'view-packed' | undefined;
+  readonly isComp: boolean;
+  readonly isDirect: boolean;
+  readonly visActive: boolean;
+  readonly fwdPreDisabled: boolean;
+  readonly supportsForwardExtras: boolean;
+  readonly supportsScene4Bgl: boolean;
+  readonly forceShadow: boolean;
+  readonly frameNumber: number;
+  readonly renderScale: number;
+  readonly hasSingleLayerMedium: boolean;
+  readonly hasActiveWater: boolean;
+  readonly waterUnderwater?: boolean | undefined;
+  readonly oitActive: boolean;
+  readonly visibleSurface?: KernelStandardFrameInput['visibleSurface'] | undefined;
+  readonly wantsVisibleSurface?: boolean | undefined;
+  readonly stencilRef?: number | undefined;
+  readonly forwardSsaoScale?: number | undefined;
+  readonly extraCompositeFields?: Partial<KernelStandardFrameInput> | undefined;
+}): KernelStandardFrameInput {
+  const { view, cam, lights, options, preAo } = params;
+  const aoFields = resolveCompositeAoFields(
+    options,
+    preAo,
+    params.fwdPreDisabled,
+    params.supportsForwardExtras,
+  );
+  const skylight =
+    options.ibl === false && view.skylight
+      ? { ...view.skylight, irradianceOnly: true }
+      : view.skylight;
+  const passThrough: Record<string, unknown> = {};
+  if (
+    params.forwardSsaoScale !== undefined &&
+    ((aoFields.forwardFullDepthSsao as { enabled?: boolean } | undefined)?.enabled ||
+      (options.forwardScreenShadow as { ambientOcclusion?: unknown } | undefined)?.ambientOcclusion)
+  ) {
+    passThrough.forwardSsaoScale = params.forwardSsaoScale;
+  }
+  for (const k of [
+    'forwardPrepass',
+    'fixedSceneScale',
+    'sceneHdrFormat',
+    'forwardInlineSsr',
+    'maxLocalLights',
+    'clusterGrid',
+    'geometryLane',
+    'deferredSsr',
+  ]) {
+    if (options[k] !== undefined) passThrough[k] = options[k];
+  }
+  for (const k of ['compactGbuffer', 'compactGbufferChannels', 'projectedDirectionalShadow']) {
+    if (options[k] === true) passThrough[k] = true;
+  }
+  return Object.assign(
+    {},
+    view,
+    skylight ? { skylight } : {},
+    {
+      camera: params.isComp
+        ? { ...cam, cullMask: 0 }
+        : options.skipTemporal === true
+          ? { ...cam, skipTemporal: true }
+          : cam,
+      lights,
+      occlusionCandidates: params.occlusionCandidates,
+      occlusionIndirect: params.occlusionIndirect,
+      outputTextureId: options.outputTextureId,
+      outputTextureFormats: options.outputTextureFormats,
+      outputColorLayer: options.outputColorLayer,
+      hdrReadbackTicketId: options.hdrReadbackTicketId,
+      ldrReadbackTicketId: options.ldrReadbackTicketId,
+      visibleSurfaceReadbackTicketId: params.wantsVisibleSurface
+        ? options.visibleSurfaceReadbackTicketId
+        : undefined,
+      ...(params.visibleSurface !== undefined ? { visibleSurface: params.visibleSurface } : {}),
+      ...(params.stencilRef !== undefined ? { stencilRef: params.stencilRef } : {}),
+      snapshotCopies: options.snapshotCopies,
+      extraReadbacks: params.extraReadbacks,
+      mrtGBuffer: params.isDirect ? false : params.mrtGBuffer,
+      gbufferNormalMode:
+        options.compactGbuffer === true && params.gbufNorm === 'view'
+          ? 'view-packed'
+          : params.gbufNorm,
+      deltaSeconds: options.deltaSeconds,
+      elapsedSeconds: options.elapsedSeconds,
+    },
+    params.envBinding,
+    params.outPolicy,
+    passThrough,
+    buildCompositeModeOverrides(params, options, view),
+    aoFields,
+    resolveMediumWaterOitFlags(params),
+  ) as unknown as KernelStandardFrameInput;
+}
+export interface EcsFeatureSyncContext<TWorld = unknown> {
+  readonly world: TWorld;
+  readonly frameIndex: number;
+  readonly elapsedSeconds: number;
+  readonly deltaSeconds: number;
+}
+export interface EcsFeatureSyncer<TWorld = unknown> {
+  readonly id: string;
+  readonly order: number;
+  hasComponents?(world: TWorld): boolean;
+  sync(ctx: EcsFeatureSyncContext<TWorld>): void;
+  dispose?(): void;
+}
+export class EcsFeatureSyncRegistry<TWorld = unknown> {
+  private syncers: EcsFeatureSyncer<TWorld>[] = [];
+  private sorted = true;
+  register(s: EcsFeatureSyncer<TWorld>): this {
+    const i = this.syncers.findIndex((x) => x.id === s.id);
+    if (i >= 0) this.syncers[i] = s;
+    else this.syncers.push(s);
+    this.sorted = false;
+    return this;
+  }
+  unregister(id: string): boolean {
+    const i = this.syncers.findIndex((x) => x.id === id);
+    if (i < 0) return false;
+    this.syncers.splice(i, 1)[0]?.dispose?.();
+    return true;
+  }
+  get count(): number {
+    return this.syncers.length;
+  }
+  syncFrame(ctx: EcsFeatureSyncContext<TWorld>): number {
+    if (!this.sorted) {
+      this.syncers.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+      this.sorted = true;
+    }
+    let n = 0;
+    for (const s of this.syncers) {
+      if (s.hasComponents && !s.hasComponents(ctx.world)) continue;
+      s.sync(ctx);
+      n += 1;
+    }
+    return n;
+  }
+  dispose(): void {
+    for (const s of this.syncers) s.dispose?.();
+    this.syncers = [];
+    this.sorted = true;
+  }
+}
+type SnapRes<V> = { readonly ok: true; readonly value: V } | { readonly ok: false };
+export type CopyBridgeAsset = (
+  registry: object,
+  handle: T.AssetHandle,
+) => SnapRes<unknown> | undefined;
+export interface MaterialSnapshotReaderLike {
+  findByGuid?(guid: string): T.AssetHandle | undefined;
+  revision?(h: T.AssetHandle): SnapRes<number>;
+  snapshot(h: T.AssetHandle): SnapRes<{
+    read<V>(id: number): SnapRes<V>;
+    version?(id: number): SnapRes<number>;
+    dispose(): void;
+  }>;
+}
+export type CachedMaterialFacts = Readonly<Record<'handle' | 'revision', number>> &
+  Readonly<Record<'isTransparent' | 'oitEligible', boolean>> & {
+    readonly oitIneligibleReason: string | undefined;
+    readonly subsurface: Omit<SubsurfaceProfileEntry, 'id'> | undefined;
+    readonly asset: T.MaterialAsset;
+    readonly parentHandles: readonly number[];
+    readonly chainSignature: string;
+    readonly cacheKey: string | number;
+  };
+const EMPTY_PROFILES: readonly SubsurfaceProfileEntry[] = Object.freeze([]);
+export class MaterialChainSnapshotCache {
+  constructor(private readonly copyAsset?: CopyBridgeAsset) {}
+
+  private readonly entries = new Map<string | number, CachedMaterialFacts>();
+  private readonly keyByHandle = new Map<number, string | number>();
+  private readonly subsurfaceHandles = new Set<number>();
+  get size(): number {
+    return this.entries.size;
+  }
+  get subsurfaceMaterialCount(): number {
+    return this.subsurfaceHandles.size;
+  }
+  private readRaw(
+    reg: MaterialSnapshotReaderLike,
+    h: number,
+  ): { asset: T.MaterialAsset; rev: number } | undefined {
+    const handle = h as T.AssetHandle;
+    const copy = this.copyAsset?.(reg, handle);
+    if (copy !== undefined) {
+      const asset = copy.ok ? (copy.value as T.MaterialAsset) : undefined;
+      if (asset?.kind !== 'material') return undefined;
+      const revision = reg.revision?.(handle);
+      return { asset, rev: revision?.ok ? revision.value : 0 };
+    }
+    const snap = reg.snapshot(handle);
+    if (!snap.ok) return undefined;
+    try {
+      const r = snap.value.read<T.MaterialAsset>(h);
+      if (!r.ok || r.value?.kind !== 'material') return undefined;
+      const [rr, vr] = [reg.revision?.(h as T.AssetHandle), snap.value.version?.(h)];
+      return { asset: r.value, rev: rr?.ok ? rr.value : vr?.ok ? vr.value : 0 };
+    } finally {
+      snap.value.dispose();
+    }
+  }
+  readWith(
+    reg: MaterialSnapshotReaderLike | undefined,
+    handle: T.AssetHandle,
+    getCacheKey: () => string | number,
+    resolveParent: (reg: MaterialSnapshotReaderLike, p: unknown) => number | undefined,
+  ): CachedMaterialFacts | undefined {
+    const h = Number(handle);
+    if (!reg || !(h > 0)) return undefined;
+    const cacheKey = this.keyByHandle.get(h) ?? getCacheKey();
+    const [curRev, hit] = [reg.revision?.(handle), this.entries.get(cacheKey)];
+    if (hit && curRev?.ok && hit.revision === curRev.value) {
+      const ok = hit.parentHandles.every((ph) => {
+        const pr = reg.revision?.(ph as T.AssetHandle);
+        return pr?.ok && hit.chainSignature.includes(`|${ph}:${pr.value}`);
+      });
+      if (ok) return hit;
+    }
+    const leaf = this.readRaw(reg, h);
+    if (!leaf) {
+      this.evict(h);
+      return undefined;
+    }
+    const [chain, parentHandles, sig, seen] = [
+      [leaf.asset],
+      [] as number[],
+      [`${h}:${leaf.rev}`],
+      new Set([h]),
+    ];
+    let curP: unknown = (leaf.asset as { readonly parent?: unknown }).parent;
+    while (curP !== undefined && chain.length < 8) {
+      const ph = resolveParent(reg, curP);
+      if (!ph || seen.has(ph)) break;
+      seen.add(ph);
+      const pn = this.readRaw(reg, ph);
+      if (!pn) break;
+      chain.push(pn.asset);
+      parentHandles.push(ph);
+      sig.push(`${ph}:${pn.rev}`);
+      curP = (pn.asset as { readonly parent?: unknown }).parent;
+    }
+    const asset = mergeMaterialAssetChain(chain);
+    const [subsurface, oit] = [extractMaterialSubsurface(asset), classifyCachedMaterialOit(asset)];
+    const facts: CachedMaterialFacts = {
+      cacheKey,
+      handle: h,
+      revision: leaf.rev,
+      chainSignature: sig.join('|'),
+      parentHandles,
+      asset,
+      subsurface,
+      ...oit,
+    };
+    this.keyByHandle.set(h, cacheKey);
+    this.entries.set(cacheKey, facts);
+    if (subsurface) this.subsurfaceHandles.add(h);
+    else this.subsurfaceHandles.delete(h);
+    return facts;
+  }
+  collectSubsurfaceWith(
+    handles: Iterable<number>,
+    readOne: (h: T.AssetHandle) => CachedMaterialFacts | undefined,
+  ): readonly SubsurfaceProfileEntry[] {
+    const [out, seen] = [[] as SubsurfaceProfileEntry[], new Set<number>()];
+    for (const h of handles) {
+      const sub = readOne(h as T.AssetHandle)?.subsurface;
+      if (sub && !seen.has(sub.key) && out.length < 16) {
+        seen.add(sub.key);
+        out.push({ id: out.length + 1, ...sub });
+      }
+    }
+    return out.length === 0 ? EMPTY_PROFILES : out;
+  }
+  retainHandles(handles: Iterable<number>): void {
+    const keep = new Set<number>(handles);
+    for (const h of [...this.keyByHandle.keys()]) {
+      if (!keep.has(h)) this.evict(h);
+    }
+  }
+  evict(h: number): void {
+    const k = this.keyByHandle.get(h);
+    if (k !== undefined) {
+      this.entries.delete(k);
+      this.keyByHandle.delete(h);
+    }
+    this.entries.delete(h);
+    this.subsurfaceHandles.delete(h);
+  }
+  clear(): void {
+    this.entries.clear();
+    this.keyByHandle.clear();
+    this.subsurfaceHandles.clear();
+  }
+}
+export function buildFallbackKernelCamera(
+  aspect: number,
+  sawDisabled: boolean,
+  defClear: readonly [number, number, number, number],
+): KernelStandardCameraInput {
+  const proj = kernelMat4Perspective(Math.PI / 3, aspect, 0.1, 1000, new Float32Array(16));
+  const view = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -5, 1]);
+  return {
+    viewProj: kernelMat4Multiply(proj, view, new Float32Array(16)),
+    view,
+    proj,
+    ...(sawDisabled ? { cullMask: 0 } : {}),
+    position: [0, 0, 5],
+    clearColor: sawDisabled ? [0, 0, 0, 1] : defClear,
+    exposure: 1,
+    tonemap: 'aces',
+  };
+}
+export function buildSelectedViewFromCamera(cam: KernelStandardCameraInput) {
+  const vm = cam.view;
+  return {
+    position: new Float32Array(cam.position),
+    right: new Float32Array(
+      vm && vm.length >= 16 ? [vm[0] ?? 1, vm[4] ?? 0, vm[8] ?? 0] : [1, 0, 0],
+    ),
+    up: new Float32Array(vm && vm.length >= 16 ? [vm[1] ?? 0, vm[5] ?? 1, vm[9] ?? 0] : [0, 1, 0]),
+    viewProjection: new Float32Array(cam.viewProj),
+    cullMask: cam.cullMask ?? 0xffff_ffff,
+  };
+}
+export function buildViewportOrLitCameraInput(params: {
+  readonly viewCam: KernelStandardCameraInput;
+  readonly visActive: boolean;
+  readonly clusterOrVisMode?: boolean | undefined;
+  readonly hasTrans: boolean;
+  readonly hasRoughTrans: boolean;
+  readonly hasLodTransition?: boolean | undefined;
+  readonly unlitOnly: boolean;
+  readonly outputColorSpace: 'srgb' | 'display-p3' | undefined;
+  readonly outPolicy: Record<string, unknown>;
+  readonly barrel?:
+    | Record<'strength' | 'centerX' | 'centerY' | 'aspect' | 'radiusSquared', number>
+    | undefined;
+  readonly surfaceMipBias: number | undefined;
+}): KernelStandardCameraInput {
+  let cam: KernelStandardCameraInput = params.visActive
+    ? {
+        ...params.viewCam,
+        tonemap: 'none',
+        exposure: 1,
+        bloom: undefined,
+        localExposure: undefined,
+        outputEffects: undefined,
+        ...(params.clusterOrVisMode === true ? { sampleCount: 1 as const } : {}),
+        outputColorSpace: params.outputColorSpace,
+      }
+    : {
+        ...params.viewCam,
+        ...(params.hasTrans
+          ? {
+              hasTransmission: true,
+              hasRoughTransmission: params.hasRoughTrans,
+              transparentQueueCount: 3,
+              transmissionPreEnd: 0,
+              transmissionBackEnd: 0,
+            }
+          : {}),
+        ...(params.hasLodTransition ? { hasLodTransition: true } : {}),
+        ...(params.unlitOnly ? { skipAmbientOcclusion: true } : {}),
+        outputColorSpace: params.outputColorSpace,
+        ...params.outPolicy,
+        ...(params.viewCam.lensFlare
+          ? {
+              lensFlare: {
+                ...params.viewCam.lensFlare,
+                portable: params.outPolicy.outputContract === 'standard-output-v1',
+              },
+            }
+          : {}),
+        outputEffects: {
+          ...params.viewCam.outputEffects,
+          straightAlphaOutput: true,
+        },
+      };
+  if (params.surfaceMipBias !== undefined && Number.isFinite(params.surfaceMipBias)) {
+    cam = { ...cam, surfaceMipBias: params.surfaceMipBias };
+  }
+  return cam;
+}
+export * from './lod-tracker.js';
+export * from './skin-palette-manager.js';
+export type SlabRenderableDesc = Readonly<Record<'entityId' | 'meshHandle', number>> &
+  Partial<Record<'parentEntityId' | 'skinSlot' | 'flags', number>> & {
+    readonly materialHandles: readonly number[];
+  };
+export type SlabRenderableEntry = Readonly<
+  Record<'entityId' | 'objectId' | 'transformSlot', number>
+> &
+  Record<'meshHandle' | 'skinSlot' | 'flags', number> & { materialHandles: number[] };
+export type SlabBridgeSyncStats = Readonly<
+  Record<
+    'liveEntities' | 'propagatedTransforms' | 'flushedTransforms' | 'activeFeatureSyncers',
+    number
+  >
+>;
+type SlabLiveMaterialSlot = Readonly<Record<'materialHandle' | 'paramCount', number>> & {
+  readonly scratch: Float32Array;
+  readonly timeOnly: boolean;
+  lastRevision: number;
+};
+const EMPTY_NUM_SET: ReadonlySet<number> = new Set();
+export class SlabMaterialReverseIndex {
+  constructor(private readonly map: Map<number, Set<number>>) {}
+  get materialCount(): number {
+    return this.map.size;
+  }
+  materials(): IterableIterator<number> {
+    return this.map.keys();
+  }
+  usersOfAnySlot(materialKey: number): ReadonlySet<number> {
+    return this.map.get(materialKey) ?? EMPTY_NUM_SET;
+  }
+}
+export class SlabRenderableIndex<TWorld = unknown> {
+  readonly slabs = new SceneSlabSet();
+  readonly features = new EcsFeatureSyncRegistry<TWorld>();
+  readonly materialUse: SlabMaterialReverseIndex;
+  readonly deformation = new KernelEcsDeformationSync();
+  protected readonly entities = new Map<number, SlabRenderableEntry>();
+  protected readonly meshToEntities = new Map<number, Set<number>>();
+  protected readonly materialToEntities = new Map<number, Set<number>>();
+  protected readonly liveMaterialSlots = new Map<number, SlabLiveMaterialSlot>();
+  protected nextObjectId = 1;
+  protected frameIndex = 0;
+  constructor() {
+    this.materialUse = new SlabMaterialReverseIndex(this.materialToEntities);
+  }
+  get entityCount(): number {
+    return this.entities.size;
+  }
+  registerFeature(s: EcsFeatureSyncer<TWorld>): this {
+    this.features.register(s);
+    return this;
+  }
+  protected indexAsset(map: Map<number, Set<number>>, h: number, eId: number): void {
+    let s = map.get(h);
+    if (!s) {
+      s = new Set();
+      map.set(h, s);
+    }
+    s.add(eId);
+  }
+  protected unindexAsset(map: Map<number, Set<number>>, h: number, eId: number): void {
+    const s = map.get(h);
+    if (!s) return;
+    s.delete(eId);
+    if (!s.size) map.delete(h);
+  }
+  protected indexKernelAssets(eId: number, meshKey: number, matKeys: readonly number[]): void {
+    const prev = this.entities.get(eId);
+    if (prev) {
+      this.unindexAsset(this.meshToEntities, prev.meshHandle, eId);
+      for (const m of prev.materialHandles) this.unindexAsset(this.materialToEntities, m, eId);
+      prev.meshHandle = meshKey;
+      prev.materialHandles = [...matKeys];
+    } else {
+      this.entities.set(eId, {
+        entityId: eId,
+        objectId: 0,
+        transformSlot: 0,
+        meshHandle: meshKey,
+        materialHandles: [...matKeys],
+        skinSlot: 0,
+        flags: 1,
+      });
+    }
+    this.indexAsset(this.meshToEntities, meshKey, eId);
+    for (const m of matKeys) if (m > 0) this.indexAsset(this.materialToEntities, m, eId);
+  }
+  upsertEntity(desc: SlabRenderableDesc): SlabRenderableEntry {
+    const ex = this.entities.get(desc.entityId);
+    const pSlot =
+      desc.parentEntityId !== undefined
+        ? (this.entities.get(desc.parentEntityId)?.transformSlot ?? INVALID_SLAB_SLOT)
+        : INVALID_SLAB_SLOT;
+    if (!ex) {
+      const [objectId, transformSlot] = [
+        this.nextObjectId++,
+        this.slabs.allocTransformSlot(this.nextObjectId - 1, pSlot),
+      ];
+      const entry: SlabRenderableEntry = {
+        entityId: desc.entityId,
+        objectId,
+        transformSlot,
+        meshHandle: desc.meshHandle,
+        materialHandles: [...desc.materialHandles],
+        skinSlot: desc.skinSlot ?? 0,
+        flags: desc.flags ?? 1,
+      };
+      this.entities.set(desc.entityId, entry);
+      this.indexAsset(this.meshToEntities, entry.meshHandle, entry.entityId);
+      for (const m of entry.materialHandles)
+        this.indexAsset(this.materialToEntities, m, entry.entityId);
+      return entry;
+    }
+    if (ex.meshHandle !== desc.meshHandle) {
+      this.unindexAsset(this.meshToEntities, ex.meshHandle, desc.entityId);
+      ex.meshHandle = desc.meshHandle;
+      this.indexAsset(this.meshToEntities, ex.meshHandle, desc.entityId);
+    }
+    if (
+      ex.materialHandles.length !== desc.materialHandles.length ||
+      desc.materialHandles.some((m, i) => ex.materialHandles[i] !== m)
+    ) {
+      for (const m of ex.materialHandles)
+        this.unindexAsset(this.materialToEntities, m, desc.entityId);
+      ex.materialHandles = [...desc.materialHandles];
+      for (const m of ex.materialHandles)
+        this.indexAsset(this.materialToEntities, m, desc.entityId);
+    }
+    ex.skinSlot = desc.skinSlot ?? ex.skinSlot;
+    ex.flags = desc.flags ?? ex.flags;
+    this.slabs.setParent(ex.transformSlot, pSlot);
+    return ex;
+  }
+  removeEntity(entityId: number): boolean {
+    const ex = this.entities.get(entityId);
+    if (!ex) return false;
+    this.unindexAsset(this.meshToEntities, ex.meshHandle, entityId);
+    for (const m of ex.materialHandles) this.unindexAsset(this.materialToEntities, m, entityId);
+    this.slabs.freeTransformSlot(ex.transformSlot);
+    this.entities.delete(entityId);
+    return true;
+  }
+  setLocalTrs(
+    eId: number,
+    px: number,
+    py: number,
+    pz: number,
+    rx = 0,
+    ry = 0,
+    rz = 0,
+    rw = 1,
+    sx = 1,
+    sy = 1,
+    sz = 1,
+  ): boolean {
+    const ex = this.entities.get(eId);
+    if (!ex) return false;
+    this.slabs.setLocalTrs(ex.transformSlot, px, py, pz, rx, ry, rz, rw, sx, sy, sz);
+    return true;
+  }
+  collectEntitiesUsingMesh(h: number, out: Set<number>): number {
+    const s = this.meshToEntities.get(h);
+    if (!s) return 0;
+    for (const e of s) out.add(e);
+    return s.size;
+  }
+  collectEntitiesUsingMaterial(h: number, out: Set<number>): number {
+    const s = this.materialToEntities.get(h);
+    if (!s) return 0;
+    for (const e of s) out.add(e);
+    return s.size;
+  }
+  registerLiveMaterial(materialHandle: number, paramCount: number, timeOnly = false): void {
+    this.liveMaterialSlots.set(materialHandle, {
+      materialHandle,
+      paramCount,
+      scratch: new Float32Array(paramCount),
+      timeOnly,
+      lastRevision: -1,
+    });
+  }
+  syncLiveMaterials(
+    readRev: (h: number) => number,
+    pack: (h: number, dst: Float32Array) => boolean,
+    upload: (h: number, d: Float32Array) => void,
+  ): number {
+    let n = 0;
+    for (const s of this.liveMaterialSlots.values()) {
+      if (s.timeOnly) continue;
+      const rev = readRev(s.materialHandle);
+      if (rev === s.lastRevision) continue;
+      if (pack(s.materialHandle, s.scratch)) {
+        upload(s.materialHandle, s.scratch);
+        n += 1;
+      }
+      s.lastRevision = rev;
+    }
+    return n;
+  }
+  syncFrame(
+    world: TWorld,
+    flushTarget: SlabTransformFlushTarget,
+    elapsedSeconds: number,
+    deltaSeconds: number,
+  ): SlabBridgeSyncStats {
+    this.frameIndex += 1;
+    const [propagatedTransforms, flushedTransforms] = [
+      this.slabs.propagateHierarchy(),
+      this.slabs.flushDirtyGlobals(flushTarget),
+    ];
+    const activeFeatureSyncers = this.features.syncFrame({
+      world,
+      frameIndex: this.frameIndex,
+      elapsedSeconds,
+      deltaSeconds,
+    });
+    return {
+      liveEntities: this.entities.size,
+      propagatedTransforms,
+      flushedTransforms,
+      activeFeatureSyncers,
+    };
+  }
+  protected disposeSlabIndex(freeAll: boolean): void {
+    this.features.dispose();
+    for (const e of this.entities.values()) {
+      if (e.transformSlot > 0 || freeAll) {
+        try {
+          this.slabs.freeTransformSlot(e.transformSlot);
+        } catch {}
+      }
+    }
+    this.entities.clear();
+    this.meshToEntities.clear();
+    this.materialToEntities.clear();
+    this.liveMaterialSlots.clear();
+  }
+}
+export type KernelRenderWorldBaseOptions = Readonly<Record<'width' | 'height', number>> & {
+  readonly readbackTicketId?: number | undefined;
+  readonly hdrReadbackTicketId?: number | undefined;
+  readonly ldrReadbackTicketId?: number | undefined;
+  readonly visibleSurfaceReadbackTicketId?: number | undefined;
+  readonly outputColorLayer?: number | undefined;
+  readonly deviceGeneration?: number | undefined;
+  readonly deltaSeconds?: number | undefined;
+  readonly elapsedSeconds?: number | undefined;
+  readonly frameId?: number | undefined;
+  readonly maxLocalLights?: number | undefined;
+  readonly surfaceMipBias?: number | undefined;
+  readonly renderScale?: number | undefined;
+  readonly fixedSceneScale?: boolean | undefined;
+  readonly compositeOnly?: boolean | undefined;
+  readonly skipTemporal?: boolean | undefined;
+  readonly visibleSurface?: boolean | undefined;
+  readonly forwardPrepass?: KernelStandardFrameInput['forwardPrepass'];
+  readonly directOutput?: boolean | undefined;
+  readonly mrtGBuffer?: boolean | undefined;
+  readonly compactGbuffer?: boolean | undefined;
+  readonly compactGbufferChannels?: boolean | undefined;
+  readonly clusterLod?:
+    | boolean
+    | import('@forgeax/engine-shader/kernel-srp').ClusterLodFrameOptions
+    | undefined;
+  readonly geometryRoutingReadbackTicketId?: number | undefined;
+  readonly geometryRoutingDebug?: boolean | undefined;
+  readonly clusterLodDebug?: boolean | undefined;
+  readonly virtualShadowMap?:
+    | boolean
+    | import('@forgeax/engine-shader/kernel-srp').VirtualShadowMapOptions
+    | undefined;
+  readonly visibilityBuffer?: boolean | undefined;
+  readonly visibilityBufferShadeMode?: 'surface' | 'fixed-value' | undefined;
+  readonly visibilityForceManualIndexRaster?: boolean | undefined;
+  readonly visibilityHitReadbackTicketId?: number | undefined;
+  readonly visibilityMaskReadbackTicketId?: number | undefined;
+  readonly visibilityGbufferReadbackTickets?: readonly [number, number, number, number] | undefined;
+  readonly projectedDirectionalShadow?: boolean | undefined;
+  readonly hwrtDirectionalShadow?: boolean | undefined;
+  readonly contactShadows?: boolean | undefined;
+  readonly ibl?: boolean | undefined;
+  readonly portableOutputContract?: boolean | undefined;
+  readonly outputDither?: boolean | undefined;
+  readonly premultipliedAlpha?: boolean | undefined;
+  readonly deferredAo?: Record<string, unknown> | undefined;
+  readonly forwardScreenShadow?: Record<string, unknown> | undefined;
+  readonly snapshotCopies?: KernelStandardFrameInput['snapshotCopies'] | undefined;
+  readonly extraReadbacks?: KernelStandardFrameInput['extraReadbacks'] | undefined;
+  readonly lightFunctionCameraPositions?:
+    | readonly (readonly [number, number, number])[]
+    | undefined;
+  readonly forwardInlineSsr?:
+    | (Readonly<Record<'maxDistance' | 'thickness' | 'maxRoughness', number>> & {
+        readonly enabled: boolean;
+        readonly historyVersion?: number | undefined;
+      })
+    | undefined;
+  readonly forwardFullDepthSsao?:
+    | (Readonly<Record<'radius' | 'bias' | 'intensity', number>> & { readonly enabled: boolean })
+    | undefined;
+  readonly deferredSsr?:
+    | {
+        readonly enabled: boolean;
+        readonly maxDistance?: number | undefined;
+        readonly thickness?: number | undefined;
+        readonly maxRoughness?: number | undefined;
+        readonly resolutionScale?: number | undefined;
+      }
+    | undefined;
+  readonly outputContract?: 'standard-output-v1' | 'standard-output-v2' | undefined;
+  readonly skybox?: KernelStandardFrameInput['skybox'] | undefined;
+  readonly outputTextureId?: KernelStandardFrameInput['outputTextureId'] | undefined;
+  readonly outputTextureFormats?: readonly GPUTextureFormat[] | undefined;
+  readonly userData?: unknown;
+  readonly viewIdentity?: string | undefined;
+  readonly renderPath?: 'auto' | 'forward' | 'deferred' | undefined;
+  readonly clusterGrid?: KernelStandardFrameInput['clusterGrid'] | undefined;
+  readonly subsurfaceQuality?: 'low' | 'high' | undefined;
+  readonly sceneHdrFormat?: 'rgba16float' | 'rg11b10ufloat' | undefined;
+  readonly geometryLane?: 'automatic' | 'direct' | undefined;
+  readonly gbufferNormalMode?: 'view' | 'world' | 'view-packed' | undefined;
+  readonly extraLights?: readonly KernelStandardLightInput[] | undefined;
+  readonly outputColorSpace?: 'srgb' | 'display-p3' | undefined;
+};
+function applyBloomPostField(
+  out: Record<string, unknown>,
+  post: boolean,
+  cam: {
+    readonly bloom: number;
+    readonly bloomThreshold: number;
+    readonly bloomIntensity: number;
+    readonly bloomRadius: number;
+    readonly bloomSmoothWidth?: number | undefined;
+    readonly bloomQuality?: unknown;
+  },
+  bloomEnabledCode: number,
+): void {
+  if (!post || cam.bloom !== bloomEnabledCode) return;
+  if (Number.isFinite(cam.bloomIntensity) && cam.bloomIntensity <= 0) return;
+  out.bloom = {
+    enabled: true as const,
+    threshold: cam.bloomThreshold,
+    intensity: cam.bloomIntensity,
+    radius: cam.bloomRadius,
+    ...(fin(cam.bloomSmoothWidth) !== undefined ? { smoothWidth: cam.bloomSmoothWidth } : {}),
+    ...(cam.bloomQuality !== undefined ? { quality: cam.bloomQuality } : {}),
+  };
+}
+export function buildCameraBasePostInput(
+  cam: {
+    readonly near: number;
+    readonly far: number;
+    readonly fov?: number | undefined;
+    readonly isOrtho?: boolean | undefined;
+    readonly exposure: number;
+    readonly bloom: number;
+    readonly bloomThreshold: number;
+    readonly bloomIntensity: number;
+    readonly bloomRadius: number;
+    readonly exposureMode: number;
+    readonly compensationEv: number;
+    readonly temperature: number;
+    readonly tint: number;
+    readonly rangeEv?: ArrayLike<number> | undefined;
+    readonly rates?: ArrayLike<number> | undefined;
+    readonly bloomSmoothWidth?: number | undefined;
+    readonly bloomQuality?: unknown;
+    readonly postProcessing?: boolean | undefined;
+    readonly colorLut?: unknown;
+    readonly colorLutStrength?: unknown;
+  },
+  mb:
+    | {
+        readonly shutterAngle: number;
+        readonly maxRadiusPixels: number;
+        readonly sampleCount: number;
+        readonly targetFps: number;
+      }
+    | undefined,
+  dof: Parameters<typeof buildDofKernelInput>[0] | undefined,
+  w: number,
+  h: number,
+  bloomEnabledCode: number,
+  autoCode: number,
+  autoUeCode: number,
+): Record<string, unknown> {
+  const [post, out] = [cam.postProcessing !== false, {} as Record<string, unknown>];
+  applyBloomPostField(out, post, cam, bloomEnabledCode);
+  if (cam.exposureMode === autoCode || cam.exposureMode === autoUeCode) {
+    out.autoExposure = {
+      mode: cam.exposureMode === autoUeCode ? 'ue-eye-adaptation' : 'auto',
+      fallback: cam.exposure > 0 ? cam.exposure : 1,
+      compensationEv: fin(cam.compensationEv, 0) ?? 0,
+      rangeEv: [cam.rangeEv?.[0] ?? -8, cam.rangeEv?.[1] ?? 8],
+      rates: [cam.rates?.[0] ?? 3, cam.rates?.[1] ?? 1],
+    };
+  }
+  if (post && mb && mb.shutterAngle > 0 && mb.maxRadiusPixels > 0) {
+    out.motionBlur = {
+      shutterAngle: mb.shutterAngle,
+      maxRadiusPixels: mb.maxRadiusPixels,
+      sampleCount: mb.sampleCount,
+      targetFps: mb.targetFps,
+      deltaSeconds: 1 / 60,
+    };
+  }
+  if (post && dof && !cam.isOrtho) {
+    const builtDof = buildDofKernelInput(dof, cam.near, cam.far, w, h, cam.fov);
+    if (builtDof) out.depthOfField = builtDof;
+  }
+  applyWhiteBalancePostField(out, cam);
+  applyColorLutPostField(out, post, cam);
+  return out;
+}
+function applyWhiteBalancePostField(
+  out: Record<string, unknown>,
+  cam: { readonly temperature: number; readonly tint: number },
+): void {
+  const temp = Number.isFinite(cam.temperature) ? cam.temperature : 6504;
+  const tint = Number.isFinite(cam.tint) ? cam.tint : 0;
+  if (temp !== 6504 || tint !== 0) {
+    out.outputEffects = { temperature: temp, tint };
+  }
+}
+function applyColorLutPostField(
+  out: Record<string, unknown>,
+  post: boolean,
+  cam: { readonly colorLut?: unknown; readonly colorLutStrength?: unknown },
+): void {
+  if (!post) return;
+  const rawLut = typeof cam.colorLut === 'number' ? cam.colorLut : 0;
+  const rawStr = fin(cam.colorLutStrength, 1) ?? 1;
+  if (rawLut > 0 && rawStr > 0) {
+    out.colorLutHandle = rawLut;
+    out.colorLutStrength = rawStr;
+  }
+}
+export interface WaterSubsystemsStatus {
+  readonly waterAdvancedActive: boolean;
+  readonly waterUnderwaterActive: boolean;
+  readonly waterUnderwaterPostActive: boolean;
+  readonly waterLevel: number;
+  readonly waterBodies: number;
+  readonly waterBodiesDropped: number;
+}
+interface CloudFeatureInspectionLike {
+  readonly active?: boolean;
+  readonly medium?: string;
+  readonly historyUsed?: boolean;
+  readonly phase?: number;
+  readonly frames?: number;
+  readonly historyResets?: number;
+  readonly lastResetReasons?: readonly string[];
+}
+function buildCloudMode0Status(cf: CloudFeatureInspectionLike | undefined) {
+  if (!cf?.active) return undefined;
+  const frames = cf.frames ?? 0;
+  const phase = cf.phase ?? frames & 3;
+  return {
+    viewId: 'cloud:kernel',
+    materialIdentity: cf.medium ?? 'procedural',
+    historyValid: cf.historyUsed === true,
+    preparedPhase: phase,
+    acceptedFrame: frames,
+    acceptedPhase: phase,
+    resetReasons: cf.lastResetReasons ?? ((cf.historyResets ?? 0) > 0 ? ['history-reset'] : []),
+  };
+}
+export function buildKernelSubsystemsStatus<
+  TCloud extends { readonly active: boolean; readonly feature?: unknown },
+>(
+  water: number | WaterSubsystemsStatus,
+  cloud: TCloud,
+  oitState: OitSubsurfaceSyncState,
+  autowireFlags?: {
+    readonly pcssActive?: boolean;
+    readonly lightShaftsActive?: boolean;
+    readonly msaaSampleCount?: 1 | 4;
+  },
+) {
+  const ws: WaterSubsystemsStatus =
+    typeof water === 'number'
+      ? {
+          waterAdvancedActive: water > 0,
+          waterUnderwaterActive: false,
+          waterUnderwaterPostActive: false,
+          waterLevel: 0,
+          waterBodies: water,
+          waterBodiesDropped: 0,
+        }
+      : water;
+  const cloudMode0 = buildCloudMode0Status(cloud.feature as CloudFeatureInspectionLike | undefined);
+  return {
+    ...ws,
+    volumetricCloudActive: cloud.active,
+    volumetricCloud: cloud,
+    ...oitState,
+    oitTriangleCount: 0,
+    stereoActive: false,
+    stereoLayout: 0 as 0 | 1 | 2,
+    pcssActive: autowireFlags?.pcssActive === true,
+    lightShaftsActive: autowireFlags?.lightShaftsActive === true,
+    msaaSampleCount: (autowireFlags?.msaaSampleCount ?? 1) as 1 | 4,
+    cloudMode0,
+  };
+}
+function deindexStripVertices(
+  vertices: Float32Array,
+  stride: number,
+  indices: Uint16Array | Uint32Array,
+): Float32Array {
+  const vCount = Math.floor(vertices.length / stride);
+  const out = new Float32Array(indices.length * stride);
+  for (let i = 0; i < indices.length; i++) {
+    const srcIdx = Math.min(Math.max(0, indices[i] ?? 0), Math.max(0, vCount - 1));
+    const srcOff = srcIdx * stride;
+    const dstOff = i * stride;
+    for (let k = 0; k < stride; k++) out[dstOff + k] = vertices[srcOff + k] ?? 0;
+  }
+  return out;
+}
+function resolveAssetBridgeFirstTopology(
+  asset: T.MeshAsset,
+): 'triangle-list' | 'line-list' | 'line-strip' | 'point-list' | 'triangle-strip' | undefined {
+  const t = asset.submeshes?.[0]?.topology;
+  return t === 'triangle-list' ||
+    t === 'line-list' ||
+    t === 'line-strip' ||
+    t === 'point-list' ||
+    t === 'triangle-strip'
+    ? t
+    : undefined;
+}
+function buildAssetBridgeSubmeshMetas(
+  asset: T.MeshAsset,
+  b: { readonly vertices: Float32Array; readonly skinned: boolean },
+) {
+  const indexed = Boolean(asset.indices && asset.indices.length > 0);
+  if (asset.submeshes?.length) {
+    return asset.submeshes.map((s, i) => ({
+      firstIndex: s.indexOffset,
+      indexCount: s.indexCount,
+      ...(s.materialSlot === undefined ? {} : { materialSlotIndex: s.materialSlot }),
+      indexed,
+      firstElement: s.indexOffset,
+      elementCount: indexed ? s.indexCount : s.vertexCount,
+      materialSlot: s.materialSlot ?? i,
+    }));
+  }
+  const stride = b.skinned ? 14 : 12;
+  const elementCount = indexed
+    ? (asset.indices?.length ?? 0)
+    : Math.floor((b.vertices.length ?? 0) / stride);
+  return [
+    {
+      firstIndex: 0,
+      indexCount: elementCount,
+      indexed,
+      firstElement: 0,
+      elementCount,
+      materialSlot: 0,
+    },
+  ];
+}
+function extractDefaultMaterialSlots(
+  asset: T.MeshAsset,
+): (T.AssetHandle | undefined)[] | undefined {
+  if (!asset.materialSlots?.length) return undefined;
+  return asset.materialSlots.map((sl) =>
+    typeof sl.defaultMaterial === 'number' ? (sl.defaultMaterial as T.AssetHandle) : undefined,
+  );
+}
+function buildAssetBridgeSplitStreamFields(
+  allowSplit: boolean,
+  b: {
+    readonly splitVertexData?: Float32Array;
+    readonly vertexStreams?: readonly import('../contract.js').KernelMeshVertexStreamDesc[];
+    readonly packedFiveStreams?: { readonly vertexLayoutId: number; readonly bufferUsage: number };
+  },
+): {
+  readonly splitVertexData?: Float32Array;
+  readonly vertexStreams?: readonly import('../contract.js').KernelMeshVertexStreamDesc[];
+  readonly vertexLayoutId?: number;
+  readonly vertexBufferUsage?: number;
+} {
+  if (!allowSplit || !b.splitVertexData || !b.vertexStreams) return {};
+  return {
+    splitVertexData: b.splitVertexData,
+    vertexStreams: b.vertexStreams,
+    ...(b.packedFiveStreams
+      ? {
+          vertexLayoutId: b.packedFiveStreams.vertexLayoutId,
+          vertexBufferUsage: b.packedFiveStreams.bufferUsage,
+        }
+      : {}),
+  };
+}
+function assembleAssetBridgeKernelMeshInput(
+  key: KernelResourceKey,
+  asset: T.MeshAsset,
+  vertices: Float32Array,
+  indices: Uint16Array | Uint32Array | undefined,
+  firstTopo: GPUPrimitiveTopology | undefined,
+  submeshes:
+    | ReturnType<typeof buildKernelSubmeshes>
+    | { firstVertex: number; vertexCount: number }[]
+    | undefined,
+  skinned: boolean,
+  a: Float32Array,
+  split: ReturnType<typeof buildAssetBridgeSplitStreamFields>,
+) {
+  return {
+    key,
+    vertices,
+    ...(indices ? { indices } : {}),
+    ...(firstTopo ? { topology: firstTopo } : {}),
+    ...(submeshes ? { submeshes } : {}),
+    ...(asset.cardLayout ? { cardLayout: asset.cardLayout } : {}),
+    skinned,
+    boundsMin: [a[0] ?? -0.5, a[1] ?? -0.5, a[2] ?? -0.5] as [number, number, number],
+    boundsMax: [a[3] ?? 0.5, a[4] ?? 0.5, a[5] ?? 0.5] as [number, number, number],
+    ...split,
+  };
+}
+export function buildAssetBridgeMeshInput(
+  key: KernelResourceKey,
+  asset: T.MeshAsset,
+  b: {
+    readonly vertices: Float32Array;
+    readonly skinned: boolean;
+    readonly splitVertexData?: Float32Array;
+    readonly vertexStreams?: readonly import('../contract.js').KernelMeshVertexStreamDesc[];
+    readonly packedFiveStreams?: { readonly vertexLayoutId: number; readonly bufferUsage: number };
+  },
+  supportsSplit: boolean,
+) {
+  const stride = b.skinned ? 20 : 12;
+  const firstTopo = resolveAssetBridgeFirstTopology(asset);
+  const rawIndices = asset.indices?.length ? asset.indices : undefined;
+  const isIndexedStrip =
+    rawIndices !== undefined && (firstTopo === 'line-strip' || firstTopo === 'triangle-strip');
+  const vertices = isIndexedStrip
+    ? deindexStripVertices(b.vertices, stride, rawIndices)
+    : b.vertices;
+  const indices = isIndexedStrip ? undefined : rawIndices;
+  const submeshes = isIndexedStrip
+    ? asset.submeshes?.map((s) => ({ firstVertex: s.indexOffset, vertexCount: s.indexCount }))
+    : buildKernelSubmeshes(asset);
+  const a = computeMeshLocalAabb(asset, b.vertices, stride);
+  const split = buildAssetBridgeSplitStreamFields(!isIndexedStrip && supportsSplit, b);
+  return {
+    aabb: a,
+    subMetas: buildAssetBridgeSubmeshMetas(asset, b),
+    defMats: extractDefaultMaterialSlots(asset),
+    meshInput: assembleAssetBridgeKernelMeshInput(
+      key,
+      asset,
+      vertices,
+      indices,
+      firstTopo,
+      submeshes,
+      b.skinned,
+      a,
+      split,
+    ),
+  };
+}
+export function buildSamplerDescFromAsset(sp: T.SamplerAsset) {
+  return {
+    ...(sp.addressModeU ? { addressModeU: sp.addressModeU } : {}),
+    ...(sp.addressModeV ? { addressModeV: sp.addressModeV } : {}),
+    ...(sp.magFilter ? { magFilter: sp.magFilter } : {}),
+    ...(sp.minFilter ? { minFilter: sp.minFilter } : {}),
+    ...(sp.mipmapFilter ? { mipmapFilter: sp.mipmapFilter } : {}),
+  };
+}
+export function buildCameraClipPlanesInput(
+  clip:
+    | {
+        readonly planes: readonly (readonly [number, number, number, number])[];
+        readonly intersection?: boolean;
+        readonly caps?: boolean;
+        readonly clipShadows?: boolean;
+      }
+    | undefined,
+) {
+  return !clip?.planes.length
+    ? {}
+    : {
+        ...(clip.planes[0] ? { clippingPlane: clip.planes[0] } : {}),
+        ...(clip.planes[1] ? { clippingPlane1: clip.planes[1] } : {}),
+        clippingPlanes: clip.planes,
+        ...(clip.intersection ? { clipIntersection: true } : {}),
+        ...(clip.caps ? { clipCaps: true } : {}),
+        ...(clip.clipShadows === false ? { clipShadows: false } : {}),
+      };
+}
+export type KernelObjectTint = readonly [number, number, number, number];
+const MIN_TINT_ALPHA = 1 / 1024;
+export function kernelObjectTint(
+  tint: ArrayLike<number> | undefined,
+): KernelObjectTint | undefined {
+  if (tint === undefined || tint.length < 4) return undefined;
+  const [r, g, b, a] = [tint[0] as number, tint[1] as number, tint[2] as number, tint[3] as number];
+  if (r === 1 && g === 1 && b === 1 && a === 1) return undefined;
+  return [r > 0 ? r : 0, g > 0 ? g : 0, b > 0 ? b : 0, a > MIN_TINT_ALPHA ? a : MIN_TINT_ALPHA];
+}
+export interface CachedSkeletonEntry {
+  readonly revision: number;
+  readonly jointCount?: number | undefined;
+  readonly inverseBindMatrices: Float32Array;
+  readonly shadowCapsules?: T.SkeletonAsset['shadowCapsules'] | undefined;
+}
+export function readCachedSkeletonAsset(
+  cache: Map<number, CachedSkeletonEntry>,
+  reg:
+    | {
+        revision?(h: T.AssetHandle): { readonly ok: boolean; readonly value?: number };
+        snapshot?(h: T.AssetHandle): {
+          readonly ok: boolean;
+          readonly value?: {
+            read<V>(id: number): { readonly ok: boolean; readonly value?: V };
+            dispose(): void;
+          };
+        };
+      }
+    | undefined,
+  skH: T.AssetHandle,
+  skeletonId: number,
+  skRev: number,
+): CachedSkeletonEntry | undefined {
+  const hit = cache.get(skeletonId);
+  if (hit && hit.revision === skRev) return hit;
+  const sn = reg?.snapshot?.(skH);
+  if (!sn?.ok || !sn.value) return hit;
+  try {
+    const r = sn.value.read<T.SkeletonAsset>(skeletonId);
+    if (
+      !r.ok ||
+      r.value?.kind !== 'skeleton' ||
+      r.value.jointCount <= 0 ||
+      r.value.inverseBindMatrices.length < r.value.jointCount * 16
+    )
+      return undefined;
+    const next: CachedSkeletonEntry = {
+      revision: skRev,
+      jointCount: r.value.jointCount,
+      inverseBindMatrices: r.value.inverseBindMatrices,
+      shadowCapsules: r.value.shadowCapsules,
+    };
+    cache.set(skeletonId, next);
+    return next;
+  } finally {
+    sn.value.dispose();
+  }
+}
+export function resolveExtractSubmeshMaterialKeys(
+  worldAssets:
+    | { read?(h: unknown): { readonly ok: boolean; readonly value?: unknown } }
+    | undefined,
+  meshHandle: unknown,
+  rawMaterials: ArrayLike<unknown>,
+): readonly KernelResourceKey[] {
+  const mr = worldAssets?.read?.(meshHandle);
+  const mesh = mr?.ok
+    ? (mr.value as { readonly submeshes?: readonly unknown[] } | undefined)
+    : undefined;
+  const subCount = mesh?.submeshes?.length ? mesh.submeshes.length : rawMaterials.length;
+  if (subCount <= 0) return [];
+  if (rawMaterials.length === 0) return Array.from({ length: subCount }, () => '__default__');
+  return Array.from({ length: subCount }, (_, s) => {
+    const mk = Number(rawMaterials[s] ?? rawMaterials[0] ?? 0);
+    return mk > 0 ? mk : 0;
+  });
+}
+export function resolveObjectLightingChannels(channels: number | undefined): number {
+  return channels === undefined ? 0xffff_ffff : channels >>> 0;
+}
+export function buildInstanceRowWorlds(
+  baseWorld: Float32Array,
+  transforms: Float32Array | undefined,
+  count: number,
+): Float32Array[] {
+  if (!transforms) return Array.from({ length: count }, () => baseWorld);
+  return Array.from({ length: count }, (_, c) => {
+    const out = new Float32Array(16);
+    kernelMat4Multiply(baseWorld, transforms.subarray(c * 16, c * 16 + 16), out);
+    return out;
+  });
+}
+export { entityNumFromRowId, instancedRowEntityId, isPrimaryEntityRowId, KernelRowIdAllocator };
+export interface SpatialInstanceChunk {
+  count: number;
+  startOffset: number;
+  matrices: Float32Array;
+  boundsMin: [number, number, number];
+  boundsMax: [number, number, number];
+  hasBounds: boolean;
+  boundsDirty: boolean;
+}
+export interface SpatialInstancePlan {
+  chunkCount: number;
+  packedMatrices: Float32Array;
+  readonly chunks: readonly SpatialInstanceChunk[];
+}
+interface BoxCenterExtent {
+  readonly lcx: number;
+  readonly lcy: number;
+  readonly lcz: number;
+  readonly lex: number;
+  readonly ley: number;
+  readonly lez: number;
+  readonly diag: number;
+}
+function resolveMeshBoxCenterExtent(aabb?: ArrayLike<number>): BoxCenterExtent {
+  const x0 = Number(aabb?.[0] ?? -0.5);
+  const y0 = Number(aabb?.[1] ?? -0.5);
+  const z0 = Number(aabb?.[2] ?? -0.5);
+  const x1 = Number(aabb?.[3] ?? 0.5);
+  const y1 = Number(aabb?.[4] ?? 0.5);
+  const z1 = Number(aabb?.[5] ?? 0.5);
+  const lex = Math.max(0.01, (x1 - x0) * 0.5);
+  const ley = Math.max(0.01, (y1 - y0) * 0.5);
+  const lez = Math.max(0.01, (z1 - z0) * 0.5);
+  return {
+    lcx: (x0 + x1) * 0.5,
+    lcy: (y0 + y1) * 0.5,
+    lcz: (z0 + z1) * 0.5,
+    lex,
+    ley,
+    lez,
+    diag: Math.max(0.5, lex * 2, ley * 2, lez * 2),
+  };
+}
+function accumulateInstanceAabb(
+  m: Float32Array,
+  o: number,
+  box: BoxCenterExtent,
+  dst: Float32Array,
+  bOff: number,
+): void {
+  const m0 = m[o] as number;
+  const m1 = m[o + 1] as number;
+  const m2 = m[o + 2] as number;
+  const m4 = m[o + 4] as number;
+  const m5 = m[o + 5] as number;
+  const m6 = m[o + 6] as number;
+  const m8 = m[o + 8] as number;
+  const m9 = m[o + 9] as number;
+  const m10 = m[o + 10] as number;
+  const wcx = m0 * box.lcx + m4 * box.lcy + m8 * box.lcz + (m[o + 12] as number);
+  const wcy = m1 * box.lcx + m5 * box.lcy + m9 * box.lcz + (m[o + 13] as number);
+  const wcz = m2 * box.lcx + m6 * box.lcy + m10 * box.lcz + (m[o + 14] as number);
+  const wex = Math.abs(m0) * box.lex + Math.abs(m4) * box.ley + Math.abs(m8) * box.lez;
+  const wey = Math.abs(m1) * box.lex + Math.abs(m5) * box.ley + Math.abs(m9) * box.lez;
+  const wez = Math.abs(m2) * box.lex + Math.abs(m6) * box.ley + Math.abs(m10) * box.lez;
+  dst[bOff] = Math.min(dst[bOff] as number, wcx - wex);
+  dst[bOff + 1] = Math.min(dst[bOff + 1] as number, wcy - wey);
+  dst[bOff + 2] = Math.min(dst[bOff + 2] as number, wcz - wez);
+  dst[bOff + 3] = Math.max(dst[bOff + 3] as number, wcx + wex);
+  dst[bOff + 4] = Math.max(dst[bOff + 4] as number, wcy + wey);
+  dst[bOff + 5] = Math.max(dst[bOff + 5] as number, wcz + wez);
+}
+function commitChunkBounds(
+  chunk: SpatialInstanceChunk,
+  raw: Float32Array,
+  bOff: number,
+  pad: number,
+  forceDirty: boolean,
+): void {
+  const x0 = raw[bOff] as number;
+  const y0 = raw[bOff + 1] as number;
+  const z0 = raw[bOff + 2] as number;
+  const x1 = raw[bOff + 3] as number;
+  const y1 = raw[bOff + 4] as number;
+  const z1 = raw[bOff + 5] as number;
+  const outside =
+    !chunk.hasBounds ||
+    x0 < chunk.boundsMin[0] ||
+    y0 < chunk.boundsMin[1] ||
+    z0 < chunk.boundsMin[2] ||
+    x1 > chunk.boundsMax[0] ||
+    y1 > chunk.boundsMax[1] ||
+    z1 > chunk.boundsMax[2];
+  if (forceDirty || outside) {
+    chunk.boundsMin = [x0 - pad, y0 - pad, z0 - pad];
+    chunk.boundsMax = [x1 + pad, y1 + pad, z1 + pad];
+    chunk.hasBounds = true;
+    chunk.boundsDirty = true;
+  } else {
+    chunk.boundsDirty = false;
+  }
+}
+function initBoundsScratch(buf: Float32Array, count: number): void {
+  for (let c = 0; c < count; c++) {
+    const o = c * 6;
+    buf[o] = buf[o + 1] = buf[o + 2] = Number.POSITIVE_INFINITY;
+    buf[o + 3] = buf[o + 4] = buf[o + 5] = Number.NEGATIVE_INFINITY;
+  }
+}
+function spatialSectorIndex(dx: number, dy: number, dz: number, horizontal: boolean): number {
+  const b0 = dx >= 0 ? 4 : 0;
+  if (horizontal) {
+    return b0 | (dz >= 0 ? 2 : 0) | (Math.abs(dx) >= Math.abs(dz) ? 1 : 0);
+  }
+  return b0 | (dy >= 0 ? 2 : 0) | (dz >= 0 ? 1 : 0);
+}
+function measureTranslationSpan(transforms: Float32Array, n: number, out6: Float32Array): void {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < n; i++) {
+    const o = i * 16;
+    const tx = transforms[o + 12] as number;
+    const ty = transforms[o + 13] as number;
+    const tz = transforms[o + 14] as number;
+    minX = Math.min(minX, tx);
+    minY = Math.min(minY, ty);
+    minZ = Math.min(minZ, tz);
+    maxX = Math.max(maxX, tx);
+    maxY = Math.max(maxY, ty);
+    maxZ = Math.max(maxZ, tz);
+  }
+  out6[0] = minX;
+  out6[1] = minY;
+  out6[2] = minZ;
+  out6[3] = maxX;
+  out6[4] = maxY;
+  out6[5] = maxZ;
+}
+export class SpatialInstancePartitioner {
+  private readonly rowIds: KernelRowIdAllocator;
+  constructor(rowIds = new KernelRowIdAllocator()) {
+    this.rowIds = rowIds;
+  }
+  private readonly plans = new Map<number, SpatialInstancePlan>();
+  get size(): number {
+    return this.plans.size;
+  }
+  private bucketScratch = new Uint8Array(256);
+  private readonly counts = new Int32Array(8);
+  private readonly offsets = new Int32Array(8);
+  private readonly cursors = new Int32Array(8);
+  private readonly bucketToChunk = new Int32Array(8);
+  private readonly boundsScratch = new Float32Array(48);
+  private readonly spanScratch = new Float32Array(6);
+  get(eNum: number): SpatialInstancePlan | undefined {
+    return this.plans.get(eNum);
+  }
+  delete(eNum: number): void {
+    this.plans.delete(eNum);
+  }
+  clear(): void {
+    this.plans.clear();
+  }
+  private ensurePlan(eNum: number, neededFloats: number): SpatialInstancePlan {
+    let plan = this.plans.get(eNum);
+    if (!plan) {
+      const chunks: SpatialInstanceChunk[] = [];
+      for (let i = 0; i < 8; i++) {
+        chunks.push({
+          count: 0,
+          startOffset: -1,
+          matrices: new Float32Array(0),
+          boundsMin: [-0.5, -0.5, -0.5],
+          boundsMax: [0.5, 0.5, 0.5],
+          hasBounds: false,
+          boundsDirty: true,
+        });
+      }
+      plan = { chunkCount: 0, packedMatrices: new Float32Array(neededFloats), chunks };
+      this.plans.set(eNum, plan);
+    } else if (plan.packedMatrices.length < neededFloats) {
+      plan.packedMatrices = new Float32Array(neededFloats);
+      for (const ch of plan.chunks) ch.startOffset = -1;
+    }
+    return plan;
+  }
+  update(
+    eNum: number,
+    transforms: Float32Array,
+    meshAabb?: ArrayLike<number>,
+  ): SpatialInstancePlan {
+    const n = Math.floor(transforms.length / 16);
+    const plan = this.ensurePlan(eNum, n > 32 ? n * 16 : 0);
+    const prevChunks = plan.chunkCount;
+    if (n <= 0) {
+      plan.chunkCount = 0;
+      return plan;
+    }
+    const box = resolveMeshBoxCenterExtent(meshAabb);
+    measureTranslationSpan(transforms, n, this.spanScratch);
+    const sx = (this.spanScratch[3] as number) - (this.spanScratch[0] as number);
+    const sy = (this.spanScratch[4] as number) - (this.spanScratch[1] as number);
+    const sz = (this.spanScratch[5] as number) - (this.spanScratch[2] as number);
+    if (n <= 32 || Math.max(sx, sy, sz) <= Math.max(6, box.diag * 4)) {
+      return this.buildSingleChunk(plan, transforms, n, box, prevChunks !== 1);
+    }
+    const active = this.classifyBuckets(
+      transforms,
+      n,
+      ((this.spanScratch[0] as number) + (this.spanScratch[3] as number)) * 0.5,
+      ((this.spanScratch[1] as number) + (this.spanScratch[4] as number)) * 0.5,
+      ((this.spanScratch[2] as number) + (this.spanScratch[5] as number)) * 0.5,
+      sy < 0.35 * Math.max(sx, sz),
+    );
+    return this.scatterChunks(plan, transforms, n, box, active, prevChunks !== active);
+  }
+  private buildSingleChunk(
+    plan: SpatialInstancePlan,
+    transforms: Float32Array,
+    n: number,
+    box: BoxCenterExtent,
+    countChanged: boolean,
+  ): SpatialInstancePlan {
+    initBoundsScratch(this.boundsScratch, 1);
+    for (let i = 0; i < n; i++)
+      accumulateInstanceAabb(transforms, i * 16, box, this.boundsScratch, 0);
+    const ch = plan.chunks[0] as SpatialInstanceChunk;
+    ch.count = n;
+    ch.startOffset = -1;
+    ch.matrices = transforms.length === n * 16 ? transforms : transforms.subarray(0, n * 16);
+    commitChunkBounds(ch, this.boundsScratch, 0, 0.1, countChanged);
+    plan.chunkCount = 1;
+    return plan;
+  }
+  private classifyBuckets(
+    transforms: Float32Array,
+    n: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    horizontal: boolean,
+  ): number {
+    if (this.bucketScratch.length < n) this.bucketScratch = new Uint8Array(n);
+    const buckets = this.bucketScratch;
+    this.counts.fill(0);
+    for (let i = 0; i < n; i++) {
+      const o = i * 16;
+      const b = spatialSectorIndex(
+        (transforms[o + 12] as number) - cx,
+        (transforms[o + 13] as number) - cy,
+        (transforms[o + 14] as number) - cz,
+        horizontal,
+      );
+      buckets[i] = b;
+      this.counts[b] = (this.counts[b] as number) + 1;
+    }
+    let active = 0;
+    let running = 0;
+    for (let b = 0; b < 8; b++) {
+      const cnt = this.counts[b] as number;
+      if (cnt > 0) {
+        this.bucketToChunk[b] = active;
+        this.offsets[active] = running;
+        this.cursors[active] = running;
+        running += cnt;
+        active += 1;
+      } else {
+        this.bucketToChunk[b] = -1;
+      }
+    }
+    return active;
+  }
+  private scatterChunks(
+    plan: SpatialInstancePlan,
+    transforms: Float32Array,
+    n: number,
+    box: BoxCenterExtent,
+    active: number,
+    countChanged: boolean,
+  ): SpatialInstancePlan {
+    initBoundsScratch(this.boundsScratch, active);
+    const dst = plan.packedMatrices;
+    const buckets = this.bucketScratch;
+    for (let i = 0; i < n; i++) {
+      const c = this.bucketToChunk[buckets[i] as number] as number;
+      const slot = this.cursors[c] as number;
+      this.cursors[c] = slot + 1;
+      const srcOff = i * 16;
+      const dstOff = slot * 16;
+      for (let k = 0; k < 16; k++) dst[dstOff + k] = transforms[srcOff + k] as number;
+      accumulateInstanceAabb(transforms, srcOff, box, this.boundsScratch, c * 6);
+    }
+    for (let c = 0; c < active; c++) {
+      const start = this.offsets[c] as number;
+      const cnt = (this.cursors[c] as number) - start;
+      const ch = plan.chunks[c] as SpatialInstanceChunk;
+      if (ch.startOffset !== start || ch.count !== cnt || ch.matrices.buffer !== dst.buffer) {
+        ch.matrices = dst.subarray(start * 16, (start + cnt) * 16);
+        ch.startOffset = start;
+      }
+      ch.count = cnt;
+      commitChunkBounds(ch, this.boundsScratch, c * 6, 0.25, countChanged);
+    }
+    plan.chunkCount = active;
+    return plan;
+  }
+  flushToDelta(
+    source: {
+      getObjectId(entityId: number): number | undefined;
+      getObjectByObjectId(objectId: number):
+        | (UpsertObjectInput & {
+            localBoundsMin?: readonly [number, number, number] | undefined;
+            localBoundsMax?: readonly [number, number, number] | undefined;
+            objFlags: number;
+          })
+        | undefined;
+    },
+    pending: ReadonlySet<number>,
+    trackedSubmeshes: ReadonlyMap<number, number>,
+    writer: SceneDeltaWriter,
+  ): void {
+    if (pending.size === 0) return;
+    let boundsUpserts: UpsertObjectInput[] | undefined;
+    for (const eNum of pending) {
+      const subs = trackedSubmeshes.get(eNum) ?? 0;
+      if (subs <= 0) continue;
+      const plan = this.plans.get(eNum);
+      if (!plan || plan.chunkCount <= 0) {
+        this.clearEntityBatches(source, eNum, subs, writer);
+        continue;
+      }
+      boundsUpserts = this.writePlanChunks(source, eNum, subs, plan, writer, boundsUpserts);
+    }
+    if (boundsUpserts !== undefined) writer.upsertObjects(boundsUpserts);
+  }
+  private clearEntityBatches(
+    source: { getObjectId(entityId: number): number | undefined },
+    eNum: number,
+    subs: number,
+    writer: SceneDeltaWriter,
+  ): void {
+    for (let s = 0; s < subs; s++) {
+      const rid = this.rowIds.get(eNum, s, 0);
+      const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
+      if (objId > 0) writer.setInstances({ objectId: objId as RenderObjectId, instanceCount: 0 });
+    }
+  }
+  private writePlanChunks(
+    source: Parameters<SpatialInstancePartitioner['flushToDelta']>[0],
+    eNum: number,
+    subs: number,
+    plan: SpatialInstancePlan,
+    writer: SceneDeltaWriter,
+    boundsUpserts: UpsertObjectInput[] | undefined,
+  ): UpsertObjectInput[] | undefined {
+    let out = boundsUpserts;
+    for (let c = 0; c < plan.chunkCount; c++) {
+      const ch = plan.chunks[c] as SpatialInstanceChunk;
+      for (let s = 0; s < subs; s++) {
+        const rid = this.rowIds.get(eNum, s, c);
+        const objId = rid !== undefined ? (source.getObjectId(rid) ?? 0) : 0;
+        if (!(objId > 0)) continue;
+        const rec = source.getObjectByObjectId(objId);
+        if (rec && (ch.boundsDirty || rec.localBoundsMin !== ch.boundsMin)) {
+          rec.localBoundsMin = ch.boundsMin;
+          rec.localBoundsMax = ch.boundsMax;
+          out ??= [];
+          out.push(rec);
+        }
+        const noRecv = rec !== undefined && (rec.objFlags & OBJ_FLAG_RECEIVE_SHADOW) === 0;
+        writer.setInstances({
+          objectId: objId as RenderObjectId,
+          instanceCount: ch.count,
+          paramZ: noRecv ? -1 : 0,
+          matrices: ch.matrices,
+        });
+      }
+      ch.boundsDirty = false;
+    }
+    return out;
+  }
+  releaseRows(
+    eNum: number,
+    prevSubs: number,
+    prevChunks: number,
+    keepSubs: number,
+    keepChunks: number,
+    removed: number[],
+    onExtraRowRemoved: (rowId: number) => void,
+  ): void {
+    for (let c = 0; c < prevChunks; c++) {
+      for (let s = 0; s < prevSubs; s++) {
+        if (c < keepChunks && s < keepSubs) continue;
+        const isPrimary = s === 0 && c === 0;
+        const rowId = this.rowIds.release(eNum, s, c);
+        if (rowId !== undefined) {
+          removed.push(rowId);
+          if (!isPrimary) onExtraRowRemoved(rowId);
+        }
+      }
+    }
+  }
+}
+export interface ShadowDeviceContextLike {
+  readonly backend?: string | undefined;
+  readonly capability?: string | undefined;
+}
+export interface ShadowProjectionProgramLike {
+  readonly specializationKey?: string | undefined;
+  readonly address?: string | undefined;
+  readonly context?:
+    | { readonly backend?: string | undefined; readonly capability?: string | undefined }
+    | undefined;
+}
+export interface ShadowMaterialArtifactLike {
+  readonly source?: string | undefined;
+  readonly program?: { readonly source?: string | undefined } | undefined;
+  readonly bytes?: Uint8Array | undefined;
+  readonly metadata?:
+    | {
+        readonly templateIdentity?: string | undefined;
+        readonly module?: string | undefined;
+        readonly backend?: string | undefined;
+        readonly capability?: string | undefined;
+      }
+    | undefined;
+}
+export interface ShadowRegistryReaderLike {
+  getMaterialProjection?(key: number):
+    | {
+        readonly ok?: boolean;
+        readonly value?: {
+          readonly specializationKey?: string;
+          readonly passes?: readonly {
+            readonly name?: string;
+            readonly module?: string;
+            readonly vertexEntry?: string;
+            readonly programs?: readonly ShadowProjectionProgramLike[];
+          }[];
+        };
+        readonly specializationKey?: string;
+        readonly passes?: readonly {
+          readonly name?: string;
+          readonly module?: string;
+          readonly vertexEntry?: string;
+          readonly programs?: readonly ShadowProjectionProgramLike[];
+        }[];
+      }
+    | undefined;
+  getMaterialProjectionForPayload?(asset: unknown):
+    | {
+        readonly specializationKey?: string;
+        readonly passes?: readonly {
+          readonly name?: string;
+          readonly module?: string;
+          readonly vertexEntry?: string;
+          readonly programs?: readonly ShadowProjectionProgramLike[];
+        }[];
+      }
+    | undefined;
+  getMaterialArtifact?(key: string): ShadowMaterialArtifactLike | undefined;
+  shaderRegistry?: {
+    findMaterialArtifact?: (
+      id: string,
+      mode?: string,
+    ) => { readonly ok?: boolean; readonly value?: ShadowMaterialArtifactLike } | undefined;
+    materialArtifact?: (id: string) => ShadowMaterialArtifactLike | undefined;
+    materialShaderIdentifiers?: () => Iterable<string> | undefined;
+  };
+}
+export interface ResolvedShadowCasterArtifact {
+  readonly key: string;
+  readonly source: string;
+  readonly vertexEntry: string;
+}
+function readShadowArt(
+  reg: ShadowRegistryReaderLike,
+  id: string,
+): ShadowMaterialArtifactLike | undefined {
+  const direct = reg.getMaterialArtifact?.(id);
+  if (direct !== undefined) return direct;
+  const found = reg.shaderRegistry?.findMaterialArtifact?.(id, 'optional');
+  if (found?.ok === true && found.value !== undefined) return found.value;
+  return reg.shaderRegistry?.materialArtifact?.(id);
+}
+function readShadowSrc(art: ShadowMaterialArtifactLike | undefined): string | undefined {
+  if (!art) return undefined;
+  if (typeof art.source === 'string' && art.source.length > 0) return art.source;
+  if (typeof art.program?.source === 'string' && art.program.source.length > 0)
+    return art.program.source;
+  return art.bytes instanceof Uint8Array && art.bytes.byteLength > 0
+    ? new TextDecoder().decode(art.bytes)
+    : undefined;
+}
+function shadowCompilesOn(ctx: ShadowDeviceContextLike, dev: ShadowDeviceContextLike): boolean {
+  if (dev.capability === 'uniform-fallback')
+    return ctx.backend === dev.backend && ctx.capability === 'uniform-fallback';
+  return ctx.backend !== 'webgl2';
+}
+function cookedShadowArt(
+  reg: ShadowRegistryReaderLike,
+  id: string,
+  entry: string | undefined,
+): ResolvedShadowCasterArtifact | undefined {
+  const source = readShadowSrc(readShadowArt(reg, id));
+  if (!source) return undefined;
+  const vertexEntry =
+    typeof entry === 'string' && entry.length > 0
+      ? entry
+      : (/@vertex\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(source)?.[1] ?? 'vs_main');
+  return { key: id, source, vertexEntry };
+}
+function pickShadowProgram(
+  progs: readonly ShadowProjectionProgramLike[] | undefined,
+  dev: ShadowDeviceContextLike,
+): string | undefined {
+  const fit = progs?.filter(
+    (p) => typeof p.specializationKey === 'string' && shadowCompilesOn(p.context ?? {}, dev),
+  );
+  if (!fit || fit.length === 0) return undefined;
+  const dir = (p: ShadowProjectionProgramLike) => p.address === undefined || p.address === 'direct';
+  return (fit.find((p) => p.context?.backend === dev.backend && dir(p)) ?? fit.find(dir) ?? fit[0])
+    ?.specializationKey;
+}
+function scanInstalledShadowArt(
+  reg: ShadowRegistryReaderLike,
+  tpl: string | undefined,
+  mod: string | undefined,
+  entry: string | undefined,
+  dev: ShadowDeviceContextLike,
+): ResolvedShadowCasterArtifact | undefined {
+  const ids = reg.shaderRegistry?.materialShaderIdentifiers?.();
+  if (!tpl || !mod || !ids) return undefined;
+  let fb: ResolvedShadowCasterArtifact | undefined;
+  for (const id of ids) {
+    const meta = readShadowArt(reg, id)?.metadata;
+    if (meta?.templateIdentity !== tpl || meta.module !== mod) continue;
+    const backend = meta.backend ?? 'webgpu';
+    if (!shadowCompilesOn({ backend, capability: meta.capability }, dev)) continue;
+    const cand = cookedShadowArt(reg, id, entry);
+    if (!cand) continue;
+    if (backend === dev.backend) return cand;
+    fb ??= cand;
+  }
+  return fb;
+}
+function readShadowProjection(reg: ShadowRegistryReaderLike, key: number, asset: unknown) {
+  const direct = reg.getMaterialProjectionForPayload?.(asset);
+  if (direct !== undefined) return direct;
+  const raw = reg.getMaterialProjection?.(key);
+  if (raw === undefined) return undefined;
+  if (typeof raw.ok === 'boolean') return raw.ok ? raw.value : undefined;
+  return raw;
+}
+export function resolveDeviceCookedShadowCaster(
+  reg: ShadowRegistryReaderLike | undefined,
+  key: number,
+  asset: {
+    readonly surface?: unknown;
+    readonly passes?: readonly {
+      readonly name?: string;
+      readonly renderState?: { readonly tags?: Record<string, unknown> };
+      readonly program?: { readonly module?: string; readonly vertexEntry?: string };
+    }[];
+  },
+  dev: ShadowDeviceContextLike,
+  selectExact?: (
+    proj: unknown,
+    passName: string,
+  ) => { readonly specializationKey?: string; readonly entry?: string } | undefined,
+): ResolvedShadowCasterArtifact | undefined {
+  if (!reg) return undefined;
+  const sp = Array.isArray(asset.passes)
+    ? asset.passes.find(
+        (p) => p.name === 'ShadowCaster' || p.renderState?.tags?.LightMode === 'ShadowCaster',
+      )
+    : undefined;
+  if (!sp && asset.surface === undefined) return undefined;
+  const proj = readShadowProjection(reg, key, asset);
+  const pp = proj?.passes?.find(
+    (p) => p.name === 'ShadowCaster' || (sp !== undefined && p.name === sp.name),
+  );
+  if (!sp && !pp) return undefined;
+  const entry = sp?.program?.vertexEntry ?? pp?.vertexEntry;
+  const pref = pickShadowProgram(pp?.programs, dev);
+  if (pref !== undefined) {
+    const listed = cookedShadowArt(reg, pref, entry);
+    if (listed) return listed;
+  }
+  if (proj && pp && selectExact) {
+    const sel = selectExact(proj, pp.name ?? 'ShadowCaster');
+    if (sel?.specializationKey) {
+      const exact = cookedShadowArt(reg, sel.specializationKey, sel.entry ?? entry);
+      if (exact) return exact;
+    }
+  }
+  return scanInstalledShadowArt(
+    reg,
+    proj?.specializationKey,
+    pp?.module ?? sp?.program?.module,
+    entry,
+    dev,
+  );
+}
+const WGSL_ATTR_TYPES: Readonly<
+  Record<string, { readonly format: GPUVertexFormat; readonly byteSize: number }>
+> = {
+  vec4f: { format: 'float32x4', byteSize: 16 },
+  'vec4<f32>': { format: 'float32x4', byteSize: 16 },
+  vec3f: { format: 'float32x3', byteSize: 12 },
+  'vec3<f32>': { format: 'float32x3', byteSize: 12 },
+  vec2f: { format: 'float32x2', byteSize: 8 },
+  'vec2<f32>': { format: 'float32x2', byteSize: 8 },
+  f32: { format: 'float32', byteSize: 4 },
+  vec4u: { format: 'uint32x4', byteSize: 16 },
+  'vec4<u32>': { format: 'uint32x4', byteSize: 16 },
+  vec3u: { format: 'uint32x3', byteSize: 12 },
+  'vec3<u32>': { format: 'uint32x3', byteSize: 12 },
+  vec2u: { format: 'uint32x2', byteSize: 8 },
+  'vec2<u32>': { format: 'uint32x2', byteSize: 8 },
+  u32: { format: 'uint32', byteSize: 4 },
+  vec4i: { format: 'sint32x4', byteSize: 16 },
+  'vec4<i32>': { format: 'sint32x4', byteSize: 16 },
+  vec3i: { format: 'sint32x3', byteSize: 12 },
+  'vec3<i32>': { format: 'sint32x3', byteSize: 12 },
+  vec2i: { format: 'sint32x2', byteSize: 8 },
+  'vec2<i32>': { format: 'sint32x2', byteSize: 8 },
+  i32: { format: 'sint32', byteSize: 4 },
+};
+export function deriveShadowVertexBufferLayouts(
+  wgsl: string,
+  vertexEntry: string,
+): readonly GPUVertexBufferLayout[] {
+  const esc = vertexEntry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const head = new RegExp(`@vertex\\s+fn\\s+${esc}\\s*\\(([^)]*)\\)`).exec(wgsl);
+  const found = new Map<number, { readonly format: GPUVertexFormat; readonly byteSize: number }>();
+  const scan = (txt: string) => {
+    for (const m of txt.matchAll(
+      /@location\s*\(\s*(\d+)\s*\)\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*([A-Za-z0-9_<> ]+)/g,
+    )) {
+      const info = WGSL_ATTR_TYPES[(m[2] ?? '').replace(/\s+/g, '')];
+      if (info && !found.has(Number(m[1]))) found.set(Number(m[1]), info);
+    }
+  };
+  if (head?.[1]) {
+    scan(head[1]);
+    for (const m of head[1].matchAll(/:\s*([A-Za-z_][A-Za-z0-9_]*)/g)) {
+      const st = new RegExp(`\\bstruct\\s+${m[1]}\\s*\\{([^}]*)\\}`).exec(wgsl);
+      if (st?.[1]) scan(st[1]);
+    }
+  }
+  if (!found.size)
+    return [
+      {
+        arrayStride: 12,
+        stepMode: 'vertex',
+        attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+      },
+    ];
+  let offset = 0;
+  const attributes = [...found.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([shaderLocation, info]) => {
+      const attr: GPUVertexAttribute = { shaderLocation, offset, format: info.format };
+      offset += info.byteSize;
+      return attr;
+    });
+  return [{ arrayStride: offset, stepMode: 'vertex', attributes }];
+}
+export type GraphTargetCaptureReadbackValidation =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code:
+        | 'capture-readback-length'
+        | 'capture-readback-untouched-sentinel'
+        | 'capture-readback-empty'
+        | 'capture-readback-non-finite';
+    };
+export function validateGraphTargetCaptureReadback(input: {
+  readonly format: 'rgba8unorm' | 'rgba16float';
+  readonly bytes: Uint8Array;
+  readonly expectedByteLength: number;
+  readonly sentinel?: Uint8Array;
+  readonly allowZero?: boolean;
+}): GraphTargetCaptureReadbackValidation {
+  const { bytes, expectedByteLength, sentinel, allowZero = false } = input;
+  if (bytes.byteLength !== expectedByteLength)
+    return { ok: false, code: 'capture-readback-length' };
+  if (sentinel?.every((v, i) => bytes[i] === v))
+    return { ok: false, code: 'capture-readback-untouched-sentinel' };
+  if (!allowZero && bytes.every((v) => v === 0))
+    return { ok: false, code: 'capture-readback-empty' };
+  if (input.format === 'rgba8unorm') return { ok: true };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let i = 0;
+  for (; i + 3 < bytes.byteLength; i += 4) {
+    const w = view.getUint32(i, true);
+    if ((w & 0x7c00) === 0x7c00 || (w & 0x7c000000) === 0x7c000000)
+      return { ok: false, code: 'capture-readback-non-finite' };
+  }
+  if (i + 1 < bytes.byteLength && (view.getUint16(i, true) & 0x7c00) === 0x7c00)
+    return { ok: false, code: 'capture-readback-non-finite' };
+  return { ok: true };
+}
+export function buildKernelTerrainHeightfieldMesh(
+  asset: T.TerrainAsset,
+  periodOverride?: number,
+): {
+  readonly vertices: Float32Array;
+  readonly indices: Uint32Array;
+  readonly boundsMin: readonly [number, number, number];
+  readonly boundsMax: readonly [number, number, number];
+} {
+  const [cols, rows, sp] = [
+    Math.max(2, asset.columns),
+    Math.max(2, asset.rows),
+    asset.spacing > 0 ? asset.spacing : 1,
+  ];
+  const period = periodOverride !== undefined && periodOverride > 0 ? periodOverride : sp;
+  const vertices = new Float32Array(cols * rows * 12);
+  let [minY, maxY] = [Infinity, -Infinity];
+  for (let rz = 0; rz < rows; rz++) {
+    for (let cx = 0; cx < cols; cx++) {
+      const idx = rz * cols + cx;
+      const hv = asset.heights[idx] ?? 0;
+      const [x, z] = [cx * sp, rz * sp];
+      if (hv < minY) minY = hv;
+      if (hv > maxY) maxY = hv;
+      const hL = asset.heights[rz * cols + Math.max(0, cx - 1)] ?? hv;
+      const hR = asset.heights[rz * cols + Math.min(cols - 1, cx + 1)] ?? hv;
+      const hD = asset.heights[Math.max(0, rz - 1) * cols + cx] ?? hv;
+      const hU = asset.heights[Math.min(rows - 1, rz + 1) * cols + cx] ?? hv;
+      const [nx, ny, nz] = [hL - hR, 2 * sp, hD - hU];
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      vertices.set(
+        [x, hv, z, nx / nl, ny / nl, nz / nl, x / period, z / period, 1, 0, 0, 1],
+        idx * 12,
+      );
+    }
+  }
+  const indices = new Uint32Array((cols - 1) * (rows - 1) * 6);
+  let ii = 0;
+  for (let rz = 0; rz < rows - 1; rz++) {
+    for (let cx = 0; cx < cols - 1; cx++) {
+      const a = rz * cols + cx;
+      const c = a + cols;
+      indices.set([a, c, a + 1, a + 1, c, c + 1], ii);
+      ii += 6;
+    }
+  }
+  return {
+    vertices,
+    indices,
+    boundsMin: [0, Number.isFinite(minY) ? minY : -1, 0],
+    boundsMax: [(cols - 1) * sp, Number.isFinite(maxY) ? maxY : 1, (rows - 1) * sp],
+  };
+}
+export function computeRenderMaterialContextShape(
+  caps: { readonly backendKind: string; readonly storageBuffer: boolean },
+  limits?: Readonly<{ maxSampledTexturesPerShaderStage?: number }>,
+  visibleSurface = false,
+) {
+  const backend =
+    caps.backendKind === 'null'
+      ? 'webgpu'
+      : caps.backendKind === 'wgpu-webgl2'
+        ? 'webgl2'
+        : caps.backendKind;
+  const maxTex = limits?.maxSampledTexturesPerShaderStage;
+  const capability = !caps.storageBuffer
+    ? 'uniform-fallback'
+    : maxTex === undefined || maxTex >= 24
+      ? 'storage-buffer-atmosphere'
+      : maxTex >= 23
+        ? 'storage-buffer'
+        : maxTex >= 21
+          ? 'storage-buffer-projector'
+          : 'storage-buffer-minimum';
+  return Object.freeze({
+    materialContext: Object.freeze({
+      backend,
+      capability,
+      pipeline: 'forward' as const,
+      geometry: 'mesh' as const,
+      pass: 'forward' as const,
+      profile: 'forgeax-material-wgsl-v1' as const,
+      toolchain: 'naga-oil' as const,
+      instrumentation: 'none' as const,
+      ...(visibleSurface ? { visibleSurface: true as const } : {}),
+    }),
+  });
+}
+export function renderTextureSourceKey(source: T.RenderTextureSourceToken): string {
+  return `${source.owner}:${source.id}${source.source === 'feature' && source.name !== undefined ? `:${source.name}` : ''}`;
+}
+export function isRenderTextureSourceToken(value: unknown): value is T.RenderTextureSourceToken {
+  if (typeof value !== 'object' || value === null) return false;
+  const source = value as Partial<T.RenderTextureSourceToken>;
+  return (
+    source.kind === 'render-texture-source' &&
+    typeof source.owner === 'string' &&
+    source.owner.length > 0 &&
+    Number.isSafeInteger(source.id) &&
+    (source.id ?? 0) > 0 &&
+    (source.source === 'target' ||
+      source.source === 'canvas' ||
+      source.source === 'external' ||
+      source.source === 'feature') &&
+    (source.name === undefined ||
+      (source.source === 'feature' && typeof source.name === 'string' && source.name.length > 0))
+  );
+}
+export interface CanvasTextureSource extends T.RenderTextureSourceToken {
+  readonly source: 'canvas';
+}
+export function isCanvasTextureSource(source: unknown): source is CanvasTextureSource {
+  return isRenderTextureSourceToken(source) && source.source === 'canvas';
+}
+export function extractCanvasTextureSource(value: unknown): CanvasTextureSource | undefined {
+  if (isCanvasTextureSource(value)) return value;
+  if (value && typeof value === 'object' && 'source' in value) {
+    const inner = (value as { readonly source?: unknown }).source;
+    if (isCanvasTextureSource(inner)) return inner;
+  }
+  return undefined;
+}
+export interface KernelCanvasTextureState {
+  readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+  readonly flipY: boolean;
+  readonly lifetime: AbortController;
+  snapshot?:
+    | { readonly width: number; readonly height: number; readonly frame: VideoFrame }
+    | undefined;
+  version: number;
+}
+const canvasSourceSlots = new Map<
+  string,
+  { readonly state: KernelCanvasTextureState | undefined }
+>();
+export function registerCanvasTextureSlot(
+  owner: string,
+  slot: { readonly state: KernelCanvasTextureState | undefined },
+): void {
+  canvasSourceSlots.set(owner, slot);
+}
+export function unregisterCanvasTextureSlot(owner: string): void {
+  canvasSourceSlots.delete(owner);
+}
+export function readCanvasTextureState(
+  source: CanvasTextureSource,
+): KernelCanvasTextureState | undefined {
+  return canvasSourceSlots.get(source.owner)?.state;
+}
+export type ExternalTextureInput =
+  | { readonly kind: 'gpu-texture'; readonly texture: GPUTexture }
+  | { readonly kind: 'video'; readonly source: HTMLVideoElement | VideoFrame };
+export type ExternalTextureKind = ExternalTextureInput['kind'];
+export interface ExternalTextureSource extends T.RenderTextureSourceToken {
+  readonly source: 'external';
+}
+export function isExternalTextureSource(source: unknown): source is ExternalTextureSource {
+  return isRenderTextureSourceToken(source) && source.source === 'external';
+}
+export const DEFAULT_KERNEL_MATERIAL_KEY = '__forgeax_ecs_default_standard__';
+export const DEFAULT_KERNEL_MATERIAL_MIRRORED_KEY = '__forgeax_ecs_default_standard_mirrored__';
+export function isMirroredWorldMatrix(m: ArrayLike<number>, offset = 0): boolean {
+  const [m0, m1, m2] = [m[offset] ?? 1, m[offset + 1] ?? 0, m[offset + 2] ?? 0];
+  const [m4, m5, m6] = [m[offset + 4] ?? 0, m[offset + 5] ?? 1, m[offset + 6] ?? 0];
+  const [m8, m9, m10] = [m[offset + 8] ?? 0, m[offset + 9] ?? 0, m[offset + 10] ?? 1];
+  const det = m0 * (m5 * m10 - m6 * m9) - m4 * (m1 * m10 - m2 * m9) + m8 * (m1 * m6 - m2 * m5);
+  return det < 0;
+}
+function buildSkinObjectFields(
+  hasSkin: boolean,
+  skin: KernelResolvedSkin,
+): Partial<import('@forgeax/engine-shader/kernel-srp').KernelStandardRenderObjectInput> {
+  if (!hasSkin) return {};
+  return {
+    ...(skin.skinSlot > 0 ? { skinSlot: skin.skinSlot } : {}),
+    ...(skin.skinKey !== undefined ? { skinKey: skin.skinKey } : {}),
+    ...(skin.skinInLocalSpace ? { skinInLocalSpace: true } : {}),
+  };
+}
+export function appendBridgeSubmeshUpserts(params: {
+  readonly rowIds: KernelRowIdAllocator;
+  readonly eNum: number;
+  readonly effMesh: KernelResourceKey;
+  readonly matKeys: readonly KernelResourceKey[];
+  readonly worldMatrix: Float32Array;
+  readonly cpuInst: Float32Array | undefined;
+  readonly nextChunks: number;
+  readonly skin: KernelResolvedSkin;
+  readonly castShadow: boolean;
+  readonly slotCastsShadow?: ((slotIdx: number) => boolean) | undefined;
+  readonly receiveShadow: boolean;
+  readonly frustumCulled: boolean;
+  readonly hasGpuOverride: boolean;
+  readonly renderLayers: number;
+  readonly lightingChannels: number | undefined;
+  readonly tint: ArrayLike<number> | undefined;
+  readonly layerValue: number;
+  readonly baseMirrored?: boolean | undefined;
+  readonly nonSurface?: boolean | undefined;
+  readonly resolveMirroredMatKeys?:
+    | ((mirrored: boolean) => readonly KernelResourceKey[])
+    | undefined;
+  readonly resolveSubmeshMeshKey?: ((subIdx: number) => KernelResourceKey) | undefined;
+  readonly resolveExtraPassMatKeys?:
+    | ((subIdx: number) => readonly KernelResourceKey[] | undefined)
+    | undefined;
+  readonly upserts: import('@forgeax/engine-shader/kernel-srp').KernelStandardRenderObjectInput[];
+}): number {
+  const { eNum, skin, nextChunks } = params;
+  const hasSkin = skin.skinSlot > 0 || skin.skinKey !== undefined;
+  const skinFields = buildSkinObjectFields(hasSkin, skin);
+  const objWorld = hasSkin && !skin.useEntityWorld ? SKIN_ID_MAT4 : params.worldMatrix;
+  const rowWorlds = buildInstanceRowWorlds(objWorld, params.cpuInst, nextChunks);
+  const tint = kernelObjectTint(params.tint);
+  const lightingChannels = resolveObjectLightingChannels(params.lightingChannels);
+  const culled = params.frustumCulled && !hasSkin && !params.hasGpuOverride;
+  const renderOrder = Math.max(0, Math.min(65535, Math.trunc(params.layerValue) + 32768));
+  const layerMask = params.renderLayers >>> 0 || 1;
+  let altMats: readonly KernelResourceKey[] | undefined;
+  const pickRowMat = (s: number, rowWorld: Float32Array, baseMk: KernelResourceKey) => {
+    if (params.nonSurface || !params.resolveMirroredMatKeys || params.cpuInst === undefined)
+      return baseMk;
+    if (isMirroredWorldMatrix(rowWorld) === Boolean(params.baseMirrored)) return baseMk;
+    altMats ??= params.resolveMirroredMatKeys(!params.baseMirrored);
+    return altMats[s] ?? baseMk;
+  };
+  let emitted = 0;
+  for (let s = 0; s < params.matKeys.length; s++) {
+    const mk = params.matKeys[s];
+    if (!mk) continue;
+    const slotCast = params.castShadow && (params.slotCastsShadow?.(s) ?? true);
+    const passMks = [mk, ...(params.resolveExtraPassMatKeys?.(s) ?? [])];
+    const subMeshKey = params.resolveSubmeshMeshKey?.(s) ?? params.effMesh;
+    for (let p = 0; p < passMks.length; p++) {
+      const pMk = passMks[p];
+      if (!pMk) continue;
+      for (let c = 0; c < nextChunks; c++) {
+        const rw = rowWorlds[c] as Float32Array;
+        params.upserts.push({
+          entityId: params.rowIds.ensure(eNum, emitted, c),
+          meshKey: subMeshKey,
+          submeshIndex: s,
+          materialKey: p === 0 ? pickRowMat(s, rw, pMk) : pMk,
+          worldMatrix: rw,
+          visible: true,
+          castShadow: p === 0 && slotCast,
+          receiveShadow: params.receiveShadow,
+          frustumCulled: culled,
+          layerMask,
+          lightingChannels,
+          tint,
+          renderOrder,
+          ...skinFields,
+        });
+      }
+      emitted += 1;
+    }
+  }
+  return emitted;
+}
+function extractNormalizedFrustumPlanes64(
+  m: ArrayLike<number> | undefined,
+  out: Float64Array,
+): boolean {
+  if (!m || m.length < 16) return false;
+  const [m0, m1, m2, m3] = [Number(m[0]), Number(m[1]), Number(m[2]), Number(m[3])];
+  const [m4, m5, m6, m7] = [Number(m[4]), Number(m[5]), Number(m[6]), Number(m[7])];
+  const [m8, m9, m10, m11] = [Number(m[8]), Number(m[9]), Number(m[10]), Number(m[11])];
+  const [m12, m13, m14, m15] = [Number(m[12]), Number(m[13]), Number(m[14]), Number(m[15])];
+  const raw = [
+    [m3 + m0, m7 + m4, m11 + m8, m15 + m12],
+    [m3 - m0, m7 - m4, m11 - m8, m15 - m12],
+    [m3 + m1, m7 + m5, m11 + m9, m15 + m13],
+    [m3 - m1, m7 - m5, m11 - m9, m15 - m13],
+    [m2, m6, m10, m14],
+    [m3 - m2, m7 - m6, m11 - m10, m15 - m14],
+  ] as const;
+  for (let i = 0; i < 6; i++) {
+    const p = raw[i] as readonly [number, number, number, number];
+    const len = Math.hypot(p[0], p[1], p[2]);
+    if (!(len > 1e-12)) return false;
+    const inv = 1 / len;
+    out[i * 4] = p[0] * inv;
+    out[i * 4 + 1] = p[1] * inv;
+    out[i * 4 + 2] = p[2] * inv;
+    out[i * 4 + 3] = p[3] * inv;
+  }
+  return true;
+}
+function punctualLightIntersectsFrustum64(
+  l: KernelStandardLightInput,
+  planes: Float64Array,
+): boolean {
+  if (l.kind === 'directional' || !l.position) return true;
+  const r = l.range;
+  if (typeof r !== 'number' || !Number.isFinite(r) || r <= 0 || r >= 1e7) return true;
+  const [px, py, pz] = [l.position[0] ?? 0, l.position[1] ?? 0, l.position[2] ?? 0];
+  for (let i = 0; i < 24; i += 4) {
+    const dist =
+      (planes[i] as number) * px +
+      (planes[i + 1] as number) * py +
+      (planes[i + 2] as number) * pz +
+      (planes[i + 3] as number);
+    if (dist < -r) return false;
+  }
+  return true;
+}
+export function cullFinitePunctualLightsByFrustum(
+  lights: readonly KernelStandardLightInput[],
+  viewProj: ArrayLike<number> | undefined,
+  planesScratch: Float64Array,
+  indexedLights?: ReadonlySet<number>,
+): readonly KernelStandardLightInput[] {
+  if (lights.length <= 8 || !extractNormalizedFrustumPlanes64(viewProj, planesScratch)) {
+    return lights;
+  }
+  let firstCullable = 0;
+  if (indexedLights?.size) {
+    for (let i = lights.length - 1; i >= 0; i--) {
+      if (indexedLights.has((lights[i] as KernelStandardLightInput).id)) {
+        firstCullable = i + 1;
+        break;
+      }
+    }
+  }
+  let culled: KernelStandardLightInput[] | undefined;
+  for (let i = firstCullable; i < lights.length; i++) {
+    const l = lights[i] as KernelStandardLightInput;
+    const keep = punctualLightIntersectsFrustum64(l, planesScratch);
+    if (!keep && culled === undefined) {
+      culled = lights.slice(0, i);
+    } else if (keep && culled !== undefined) {
+      culled.push(l);
+    }
+  }
+  return culled ?? lights;
+}
+export function collectKernelProjectedDecalInputs(params: {
+  readonly world: {
+    readonly components: { resolve(name: string): unknown };
+    query(s: unknown): {
+      readonly ok: boolean;
+      readonly value: {
+        forEach(
+          fn: (r: {
+            readonly entity: unknown;
+            get<T = Record<string, unknown>>(c: unknown): T;
+          }) => void,
+        ): void;
+      };
+    };
+  };
+  readonly comps: {
+    readonly ProjectedDecal: { readonly name: string };
+    readonly Transform: unknown;
+    readonly GlobalTransform: unknown;
+  };
+  readonly isHidden: (entity: unknown) => boolean;
+  readonly readMaterialAsset: (
+    matHandle: number,
+  ) => { readonly values?: Record<string, unknown>; readonly colorSpace?: string } | undefined;
+  readonly resolveTexId: (texVal: unknown, matHandle: number) => TextureId | undefined;
+}): ProjectedDecalDrawInput[] {
+  const dc =
+    params.world.components.resolve(params.comps.ProjectedDecal.name) ??
+    params.comps.ProjectedDecal;
+  const q = params.world.query({
+    read: [dc],
+    optional: [params.comps.Transform, params.comps.GlobalTransform],
+  });
+  if (!q.ok) return [];
+  const rows: {
+    readonly order: number;
+    readonly entity: number;
+    readonly input: ProjectedDecalDrawInput;
+  }[] = [];
+  q.value.forEach((row) => {
+    if (params.isHidden(row.entity)) return;
+    const pd = row.get(dc);
+    if ((pd.opacity ?? 1) === 0) return;
+    const matHandle = Number(pd.material);
+    const asset = matHandle > 0 ? params.readMaterialAsset(matHandle) : undefined;
+    if (!asset) return;
+    const trMat = new Float32Array(16);
+    writeKernelPoseMatrixAt(
+      row.get(params.comps.GlobalTransform),
+      row.get(params.comps.Transform),
+      trMat,
+      0,
+    );
+    const built = buildProjectedDecalDrawInput(
+      trMat,
+      pd,
+      (asset.values ?? {}) as Record<string, unknown>,
+      (v) => params.resolveTexId(v, matHandle),
+      kernelMat4Invert,
+      asset.colorSpace as never,
+    );
+    if (built)
+      rows.push({ order: Number(pd.order ?? 0), entity: Number(row.entity), input: built });
+  });
+  rows.sort((a, b) => a.order - b.order || a.entity - b.entity);
+  return rows.map((r) => r.input);
+}

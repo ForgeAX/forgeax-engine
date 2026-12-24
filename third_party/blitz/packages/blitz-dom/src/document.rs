@@ -808,8 +808,8 @@ impl BaseDocument {
             return Vec::new();
         };
         if !node
-            .attr(local_name!("type"))
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+            .element_data()
+            .is_some_and(|el| el.normalized_input_type() == Some("radio"))
         {
             return Vec::new();
         }
@@ -821,10 +821,8 @@ impl BaseDocument {
         TreeTraverser::new_with_root(self, node.tree_root_id())
             .filter(|id| {
                 let peer = &self.nodes[*id];
-                peer.data.is_element_with_tag_name(&local_name!("input"))
-                    && peer
-                        .attr(local_name!("type"))
-                        .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+                peer.element_data()
+                    .is_some_and(|el| el.normalized_input_type() == Some("radio"))
                     && peer.attr(local_name!("name")) == Some(name)
                     && self.form_owner(*id) == form
             })
@@ -4177,8 +4175,7 @@ impl BaseDocument {
     fn is_number_input(&self, node_id: NodeId) -> bool {
         self.get_node(node_id)
             .and_then(|node| node.element_data())
-            .and_then(|element| element.attr(local_name!("type")))
-            .is_some_and(|value| value.eq_ignore_ascii_case("number"))
+            .is_some_and(|element| element.normalized_input_type() == Some("number"))
     }
 
     /// Native editors retain an incomplete draft, while HTML's number value
@@ -4353,7 +4350,23 @@ impl BaseDocument {
         let hit = self.hit(x, y)?;
         let hit_node = self.get_node(hit.node_id)?;
         let inline_root = hit_node.inline_root_ancestor()?;
-        let byte_offset = inline_root.text_offset_at_point(hit.x, hit.y)?;
+        let (content_x, content_y) = if hit.is_text {
+            (hit.x, hit.y)
+        } else if hit.node_id == inline_root.id {
+            let layout = inline_root.final_layout();
+            (
+                hit.x - (layout.padding.left + layout.border.left),
+                hit.y - (layout.padding.top + layout.border.top),
+            )
+        } else {
+            let root_pos = inline_root.absolute_position(0.0, 0.0);
+            let layout = inline_root.final_layout();
+            (
+                x - root_pos.x - (layout.padding.left + layout.border.left),
+                y - root_pos.y - (layout.padding.top + layout.border.top),
+            )
+        };
+        let byte_offset = inline_root.text_offset_at_point(content_x, content_y)?;
         Some((inline_root.id, byte_offset))
     }
 
@@ -4830,6 +4843,291 @@ mod hover_state_tests {
         assert!(!doc.hover_node_is_text);
         assert_eq!(doc.get_hover_node_id(), Some(container));
         assert_eq!(doc.get_cursor(), Some(CursorIcon::Default));
+    }
+
+    /// Regression test: points inside an inline-root container's top/bottom
+    /// padding or below the last line must hit the container itself (`is_text:
+    /// false`), not an inline child `<span>` (Parley's `Cluster::from_point_exact`
+    /// clamps out-of-range `y` to the first/last line).
+    #[test]
+    fn inline_hit_test_respects_vertical_padding_and_font_box() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let container = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:300px;padding:16px 12px;height:80px;font-size:12px")],
+        );
+        let big = mutator.create_element(qual_name!("span", html), vec![style("font-size:32px")]);
+        let big_text = mutator.create_text_node("Big");
+        let small = mutator.create_element(qual_name!("span", html), vec![style("font-size:12px")]);
+        let small_text = mutator.create_text_node("small");
+        mutator.append_children(big, &[big_text]);
+        mutator.append_children(small, &[small_text]);
+        mutator.append_children(container, &[big, small]);
+        mutator.append_children(body, &[container]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        let small_rects = doc.node_client_rects(small);
+        let Some(small_rect) = small_rects.first().copied() else {
+            eprintln!("skipping: no usable font (span has no rects)");
+            return;
+        };
+        if small_rect.width <= 0.0 {
+            eprintln!("skipping: no usable font (span width is 0)");
+            return;
+        }
+
+        // Top padding (y = 8.0 < padding-top 16.0) above `big`: must hit container, not `big`.
+        let top_pad_hit = doc.hit(20.0, 8.0).expect("expected hit in top padding");
+        assert_eq!(top_pad_hit.node_id, container);
+        assert!(!top_pad_hit.is_text);
+
+        // Empty space below the text (y = 95.0 inside container's box): must hit container.
+        let bottom_hit = doc.hit(20.0, 95.0).expect("expected hit below text");
+        assert_eq!(bottom_hit.node_id, container);
+        assert!(!bottom_hit.is_text);
+
+        // Upper area of the 32px line box directly above the 12px `small` span:
+        // must hit container, not `small`.
+        let small_mid_x = (small_rect.x + small_rect.width * 0.5) as f32;
+        let above_small_hit = doc
+            .hit(small_mid_x, 18.0)
+            .expect("expected hit above small span");
+        assert_eq!(above_small_hit.node_id, container);
+        assert!(!above_small_hit.is_text);
+
+        // Near the bottom of the line box where `small`'s glyphs sit: must hit `small`.
+        let on_small_y = (small_rect.y + small_rect.height - 6.0) as f32;
+        let on_small_hit = doc
+            .hit(small_mid_x, on_small_y)
+            .expect("expected hit on small span");
+        assert_eq!(on_small_hit.node_id, small);
+        assert!(on_small_hit.is_text);
+    }
+
+    /// CSS Backgrounds & Borders Level 3 §5.3: points outside a box's rounded
+    /// border edge must not hit that element and must fall through to its parent.
+    #[test]
+    fn border_radius_excludes_clipped_corner_from_hit_test() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let parent = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:200px;height:200px")],
+        );
+        let circle = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:100px;height:100px;border-radius:50%")],
+        );
+        mutator.append_children(parent, &[circle]);
+        mutator.append_children(body, &[parent]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        // Top-left corner (5, 5) lies outside the r=50 circle: falls through to parent.
+        let corner = doc.hit(5.0, 5.0).expect("expected hit at corner");
+        assert_eq!(corner.node_id, parent);
+
+        // Center (50, 50) and interior (20, 20) lie inside the circle.
+        assert_eq!(doc.hit(50.0, 50.0).unwrap().node_id, circle);
+        assert_eq!(doc.hit(20.0, 20.0).unwrap().node_id, circle);
+    }
+
+    /// CSS Backgrounds & Borders Level 3 §5.3: `overflow: hidden` with
+    /// `border-radius` clips descendant hit testing to the rounded padding box.
+    #[test]
+    fn overflow_hidden_with_border_radius_clips_descendant_hit_test() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let parent = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:200px;height:200px")],
+        );
+        let clip_box = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:100px;height:100px;border-radius:50%;overflow:hidden")],
+        );
+        let child = mutator.create_element(
+            qual_name!("div", html),
+            vec![style("width:100px;height:100px")],
+        );
+        mutator.append_children(clip_box, &[child]);
+        mutator.append_children(parent, &[clip_box]);
+        mutator.append_children(body, &[parent]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        // Clipped corner (5, 5) must not hit `child` or `clip_box`; falls through to `parent`.
+        assert_eq!(doc.hit(5.0, 5.0).unwrap().node_id, parent);
+        // Interior (50, 50) hits `child`.
+        assert_eq!(doc.hit(50.0, 50.0).unwrap().node_id, child);
+    }
+
+    /// CSS Lists Level 3 §3.2: an outside `::marker` box belongs to its `<li>`
+    /// for hit testing, so clicking the outside marker hits the `<li>` rather
+    /// than falling through to the parent `<ol>`/`<ul>`.
+    #[test]
+    fn outside_list_marker_hits_list_item() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let style = |value: &str| Attribute {
+            name: qual_name!("style"),
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(qual_name!("body", html), vec![style("margin:0")]);
+        let ol = mutator.create_element(
+            qual_name!("ol", html),
+            vec![style("margin:0;padding-left:40px")],
+        );
+        let li = mutator.create_element(qual_name!("li", html), vec![]);
+        let text = mutator.create_text_node("First item");
+        mutator.append_children(li, &[text]);
+        mutator.append_children(ol, &[li]);
+        mutator.append_children(body, &[ol]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        let marker_rect = doc.nodes[li]
+            .outside_list_marker_rect()
+            .expect("expected outside list marker rect");
+        let li_pos = doc.nodes[li].absolute_position(0.0, 0.0);
+        let hit_x = li_pos.x + ((marker_rect.x0 + marker_rect.x1) * 0.5) as f32;
+        let hit_y = li_pos.y + ((marker_rect.y0 + marker_rect.y1) * 0.5) as f32;
+        assert!(hit_x < li_pos.x, "marker center must be left of li border box");
+
+        let hit = doc.hit(hit_x, hit_y).expect("expected hit on outside marker");
+        assert_eq!(hit.node_id, li);
+    }
+
+    /// Regression test: in-flow inline-box children (such as `<input type="radio">`
+    /// and `<input type="checkbox">`) inside a padded/bordered inline-root container
+    /// already have border-box-relative `layout.location`. `Node::hit_inner` must
+    /// not subtract `padding + border` before recursing into `paint_children`,
+    /// otherwise hit testing shifts inline-box children by `+(padding + border)`.
+    #[test]
+    fn padded_inline_root_hits_inline_box_children_without_offset() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let attr = |name: crate::QualName, value: &str| Attribute {
+            name,
+            value: value.to_string(),
+        };
+
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html", html), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body", html),
+            vec![attr(qual_name!("style"), "margin:0")],
+        );
+        let card = mutator.create_element(
+            qual_name!("div", html),
+            vec![attr(
+                qual_name!("style"),
+                "width:240px;padding:12px 16px;border:4px solid #000;box-sizing:border-box;",
+            )],
+        );
+        let radio = mutator.create_element(
+            qual_name!("input", html),
+            vec![attr(qual_name!("type"), "radio")],
+        );
+        let label = mutator.create_text_node(" Choice ");
+        let checkbox = mutator.create_element(
+            qual_name!("input", html),
+            vec![attr(qual_name!("type"), "checkbox")],
+        );
+        let trailing = mutator.create_text_node(" End");
+        mutator.append_children(card, &[radio, label, checkbox, trailing]);
+        mutator.append_children(body, &[card]);
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+
+        doc.resolve(0.0);
+
+        let radio_rect = doc
+            .get_client_bounding_rect(radio)
+            .expect("radio rect should exist");
+        let checkbox_rect = doc
+            .get_client_bounding_rect(checkbox)
+            .expect("checkbox rect should exist");
+
+        // Center of radio must hit radio (not card).
+        let rx = (radio_rect.x + radio_rect.width * 0.5) as f32;
+        let ry = (radio_rect.y + radio_rect.height * 0.5) as f32;
+        let radio_hit = doc.hit(rx, ry).expect("expected hit on radio center");
+        assert_eq!(radio_hit.node_id, radio);
+
+        // Center of checkbox must hit checkbox.
+        let cx = (checkbox_rect.x + checkbox_rect.width * 0.5) as f32;
+        let cy = (checkbox_rect.y + checkbox_rect.height * 0.5) as f32;
+        let checkbox_hit = doc.hit(cx, cy).expect("expected hit on checkbox center");
+        assert_eq!(checkbox_hit.node_id, checkbox);
+
+        // Point shifted by +(padding + border) = (+20, +16) from radio center must NOT hit radio.
+        let shifted = doc.hit(rx + 20.0, ry + 16.0);
+        assert_ne!(shifted.map(|h| h.node_id), Some(radio));
+
+        // Text selection / find_text_position must still resolve on both text and card whitespace.
+        let text_mid_x = ((radio_rect.x + radio_rect.width + checkbox_rect.x) * 0.5) as f32;
+        let text_pos = doc.find_text_position(text_mid_x, ry);
+        assert_eq!(text_pos.map(|(id, _)| id), Some(card));
+        let ws_pos = doc.find_text_position(210.0, ry);
+        assert_eq!(ws_pos.map(|(id, _)| id), Some(card));
     }
 }
 

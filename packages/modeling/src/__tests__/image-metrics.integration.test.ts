@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   type ColorImage,
@@ -11,13 +9,6 @@ import {
   srgbToLab,
   ssim,
 } from '../tools/image-metrics';
-import { flip } from './helpers/flip';
-
-/**
- * Verification metrics against published reference values (implemented from the
- * papers, validated against their data): CIEDE2000 on the 34 published pairs and
- * FLIP on a published reference pair when it is available.
- */
 
 /** Published CIEDE2000 pairs: L1 a1 b1 L2 a2 b2 and the published Delta E00. */
 const SHARMA_2005: readonly (readonly number[])[] = [
@@ -133,41 +124,6 @@ describe('SSIM', () => {
     const test = image(64, 64, (x, y) => (x < 32 ? [x / 63, y / 63, 0.5] : [1 - x / 63, 0, 0]));
     expect(ssim(gradient, test, half).mean).toBeGreaterThan(ssim(gradient, test).mean);
   });
-});
-
-describe('LDR FLIP', () => {
-  it('is 0 on identical images and grows with the difference', () => {
-    expect(flip(gradient, gradient).mean).toBe(0);
-    const means = [0.02, 0.1, 0.4].map((n) => flip(gradient, noisy(n)).mean);
-    expect(means[0]).toBeLessThan(means[1] as number);
-    expect(means[1]).toBeLessThan(means[2] as number);
-  });
-
-  it('maps the green-blue distance (its normalizer) to 1 and stays in [0, 1]', () => {
-    const green = image(32, 32, () => [0, 1, 0]);
-    const blue = image(32, 32, () => [0, 0, 1]);
-    const result = flip(green, blue);
-    expect(result.mean).toBeCloseTo(1, 6);
-    expect(Math.max(...result.map)).toBeLessThanOrEqual(1);
-    expect(Math.min(...flip(gradient, noisy(0.3)).map)).toBeGreaterThanOrEqual(0);
-  });
-
-  // NVlabs/flip images/reference.png and test.png (not committed); the repository's
-  // test expects an LDR mean of 0.159693 at the default 67.02 pixels per degree.
-  const dir = process.env.FORGEAX_FLIP_REFERENCE_DIR ?? '/tmp/b20s3-flip';
-  const available = existsSync(join(dir, 'reference.png')) && existsSync(join(dir, 'test.png'));
-  it.skipIf(!available)(
-    'matches the published mean of the reference pair to 1e-5',
-    () => {
-      const read = (name: string) => readPng(new Uint8Array(readFileSync(join(dir, name)))).image;
-      const reference = read('reference.png');
-      const test = read('test.png');
-      expect(Math.abs(flip(reference, test).mean - 0.159693)).toBeLessThan(1e-5);
-      // Falsifier: the comparison is sensitive; another viewing distance misses it.
-      expect(Math.abs(flip(reference, test, { ppd: 40 }).mean - 0.159693)).toBeGreaterThan(1e-3);
-    },
-    60_000,
-  );
 });
 
 describe('shimmer and heatmaps', () => {

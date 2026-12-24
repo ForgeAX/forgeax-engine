@@ -24,7 +24,7 @@ function parts(tagOf: (part: 'a' | 'b') => string): { low: Model; high: Model } 
   const low = model();
   low.box({ size: [0.0975, 0.02, 0.1], center: [-0.05125, 0, 0], tag: tagOf('a') });
   low.box({ size: [0.0975, 0.04, 0.1], center: [0.05125, 0.01, 0], tag: tagOf('b') });
-  low.markSharp(sel.edges.dihedral('>', 40));
+  low.attributes(sel.edges.dihedral('>', 40), { sharp: true });
   low.uv.auto({ resolution: RES, padding: 4 });
   const high = model();
   high.box({ size: [0.0975, 0.02, 0.1], center: [-0.05125, 0, 0], tag: tagOf('a') });
@@ -55,7 +55,8 @@ describe('Model.bakeGroups', () => {
   }, () => {
     const hand = parts((p) => `bake:${p}`);
     const auto = parts((p) => p);
-    for (const m of [auto.low, auto.high]) expect(m.bakeGroups(MAP).status).toBe('ok');
+    for (const m of [auto.low, auto.high])
+      expect(m.attributes(sel.all(), { bakeGroups: MAP }).status).toBe('ok');
     const want = bake(hand.low, hand.high);
     const got = bake(auto.low, auto.high);
     expect(got.provenance.groups.map((g) => g.id)).toEqual(['a', 'b']);
@@ -68,8 +69,8 @@ describe('Model.bakeGroups', () => {
   }, () => {
     const hand = parts((p) => `bake:${p}`);
     const auto = parts((p) => p);
-    expect(auto.low.bakeGroups(SWAPPED).status).toBe('ok');
-    expect(auto.high.bakeGroups(MAP).status).toBe('ok');
+    expect(auto.low.attributes(sel.all(), { bakeGroups: SWAPPED }).status).toBe('ok');
+    expect(auto.high.attributes(sel.all(), { bakeGroups: MAP }).status).toBe('ok');
     const cage = { cage: { offset: 0.01, maxRay: 0.04 } };
     const want = bake(hand.low, hand.high, cage);
     const wrong = bake(auto.low, auto.high, cage);
@@ -84,12 +85,14 @@ describe('Model.bakeGroups', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'house' });
     m.box({ size: [1, 1, 1], center: [3, 0, 0], tag: 'pin' });
-    const r = m.bakeGroups({
-      parts: [
-        { tag: 'house', group: 'trim', where: sel.inBox([-1, 0.4, -1], [1, 1, 1]) },
-        'house',
-        { tag: 'pin', group: 'house' },
-      ],
+    const r = m.attributes(sel.all(), {
+      bakeGroups: {
+        parts: [
+          { tag: 'house', group: 'trim', where: sel.inBox([-1, 0.4, -1], [1, 1, 1]) },
+          'house',
+          { tag: 'pin', group: 'house' },
+        ],
+      },
     });
     expect(r.status).toBe('ok');
     const trim = m.editMesh.tagIndex('bake:trim', false);
@@ -105,22 +108,26 @@ describe('Model.bakeGroups', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'a' });
     m.box({ size: [1, 1, 1], center: [3, 0, 0], tag: 'b' });
-    m.tag(sel.tag('a'), 'bake:custom');
-    m.markRole(sel.tag('b'), 'tool');
-    const r = m.bakeGroups({ parts: ['a', 'b', 'missing'] });
+    m.attributes(sel.tag('a'), { tag: 'bake:custom' });
+    m.attributes(sel.tag('b'), { role: 'tool' });
+    const r = m.attributes(sel.all(), { bakeGroups: { parts: ['a', 'b', 'missing'] } });
     expect(r.status).toBe('ok');
     expect(m.editMesh.tagIndex('bake:a', false)).toBe(-1);
     expect(m.editMesh.tagIndex('bake:b', false)).toBe(-1);
     const warn = r.diagnostics?.find((d) => d.message.startsWith('bakeGroups'));
     expect(warn?.detail).toMatchObject({ empty: ['a', 'b', 'missing'] });
-    const again = m.bakeGroups({ parts: ['a'], roles: ['form', 'detail', 'tool'] });
+    const again = m.attributes(sel.all(), {
+      bakeGroups: { parts: ['a'], roles: ['form', 'detail', 'tool'] },
+    });
     expect(again.status).toBe('ok');
     const none = model();
     none.box({ size: [1, 1, 1], tag: 'a' });
-    expect(none.bakeGroups({ parts: [] }).status).toBe('failed');
+    expect(none.attributes(sel.all(), { bakeGroups: { parts: [] } }).status).toBe('failed');
     const bare = model();
     bare.box({ size: [1, 1, 1], tag: 'a' });
-    expect(bare.bakeGroups({ parts: ['a'], prefix: '' }).status).toBe('failed');
+    expect(bare.attributes(sel.all(), { bakeGroups: { parts: ['a'], prefix: '' } }).status).toBe(
+      'failed',
+    );
   });
 });
 
@@ -137,7 +144,7 @@ describe('idMap', () => {
 
   function layout(map: BakeGroupsOptions) {
     const { low } = parts((p) => p);
-    low.bakeGroups(map);
+    low.attributes(sel.all(), { bakeGroups: map });
     return low;
   }
 
@@ -184,7 +191,7 @@ describe('idMap', () => {
   it('falsifier: a mesh without uv0 or with an unset corner is a precondition Result, never a throw', () => {
     const bare = model();
     bare.box({ size: [1, 1, 1], tag: 'a' });
-    bare.bakeGroups({ parts: ['a'] });
+    bare.attributes(sel.all(), { bakeGroups: { parts: ['a'] } });
     for (const size of [1, 64, 4096, 4097]) {
       const r = idMap(bare.editMesh, { size });
       expect(r.ok).toBe(false);
@@ -208,7 +215,7 @@ describe('idMap', () => {
 
   it('falsifier: ungrouped faces stay transparent instead of taking the first group color', () => {
     const { low } = parts((p) => p);
-    low.bakeGroups({ parts: ['a'] });
+    low.attributes(sel.all(), { bakeGroups: { parts: ['a'] } });
     const out = idMap(low.editMesh, { size: RES });
     if (!out.ok) throw out.error;
     expect(out.value.groups.map((g) => [g.id, g.faces])).toEqual([['a', 6]]);

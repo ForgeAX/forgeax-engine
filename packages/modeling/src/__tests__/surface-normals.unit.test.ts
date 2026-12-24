@@ -110,7 +110,7 @@ describe("finish normals { mode: 'surface' }", () => {
       halves.map((surface, k) => ({ name: `half${k}`, surface })),
       0.004,
     );
-    m.translate(sel.tag('half1'), [0, 0, 0.01]);
+    m.transform(sel.tag('half1'), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.01]);
     expect(m.poisoned).toBeUndefined();
     const exact = m.toMesh({ normals: { mode: 'surface' } });
     const weighted = m.toMesh({ normals: { mode: 'weighted' } });
@@ -155,14 +155,14 @@ describe("finish normals { mode: 'surface' }", () => {
       if (!x.ok) throw x.error;
       return x.value.report.exactNormals;
     };
-    expect(exactAt(0)).toEqual([8, 8]);
+    expect(exactAt(0)).toEqual([6, 6]);
     // A 90 degree crease left smooth: the seam vertices take the weighted mean, not exact.
-    expect(exactAt(90)).toEqual([4, 8]);
+    expect(exactAt(90)).toEqual([4, 6]);
   });
 
   it('reports when a transform leaves every vertex off its recorded patch', () => {
     const m = build([{ name: 'barrel', surface: cylinder(0.3, 0, 0.2) }], 0.002);
-    m.translate(sel.all(), [0.1, 0, 0]);
+    m.transform(sel.all(), [1, 0, 0, 0.1, 0, 1, 0, 0, 0, 0, 1, 0]);
     const x = m.toMesh({ normals: { mode: 'surface' } });
     if (!x.ok) throw x.error;
     expect(x.value.report.exactNormals?.[0]).toBe(0);
@@ -338,7 +338,7 @@ describe("finish normals { mode: 'surface' }", () => {
     // 1e-6 beside a degenerate one (the limit). Every exact normal is within 0.5 degree.
     const n = exact.value.mesh.attributes.normal as Float32Array;
     const nw = weighted.value.mesh.attributes.normal as Float32Array;
-    const uv = exact.value.mesh.attributes.uv1 as Float32Array;
+    const dom = exact.value.sidecar.vertexDomain as Float32Array;
     const normalAt = (s: number, t: number): Tuple3 => {
       const d = surfaceDerivatives(surface, s, t, 1);
       const [a, b] = [(d[1] as Tuple3[])[0] as Tuple3, (d[0] as Tuple3[])[1] as Tuple3];
@@ -355,8 +355,8 @@ describe("finish normals { mode: 'surface' }", () => {
     for (let i = 0; i < n.length / 3; i++) {
       if ([0, 1, 2].every((k) => n[3 * i + k] === nw[3 * i + k])) continue;
       checked++;
-      const s = uv[2 * i] as number;
-      const t = Math.min(1 - 1e-6, Math.max(1e-6, uv[2 * i + 1] as number));
+      const s = dom[3 * i + 1] as number;
+      const t = Math.min(1 - 1e-6, Math.max(1e-6, dom[3 * i + 2] as number));
       const r = normalAt(s === 0.5 ? s + 1e-6 : s, t);
       const c = Math.abs(
         r[0] * (n[3 * i] as number) +

@@ -2,7 +2,6 @@
   "game": [
     "app",
     "assets-runtime",
-    "content",
     "ecs",
     "geometry",
     "input",
@@ -17,10 +16,7 @@
     "animation",
     "audio",
     "modeling",
-    "navigation",
-    "net",
     "physics",
-    "physics-rapier2d",
     "physics-rapier3d",
     "terrain",
     "ui",
@@ -33,15 +29,10 @@
       "animation",
       "audio",
       "physics",
-      "physics-rapier2d",
       "physics-rapier3d"
     ],
     "assets-runtime": [
-      "terrain",
-      "ui"
-    ],
-    "content": [
-      "water"
+      "terrain"
     ],
     "render": [
       "physics",
@@ -50,7 +41,6 @@
     "runtime": [
       "animation",
       "audio",
-      "navigation",
       "physics",
       "terrain",
       "vfx"

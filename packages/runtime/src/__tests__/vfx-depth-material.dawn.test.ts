@@ -5,7 +5,7 @@ import { particleDepthLayouts, verifyFeatureDepthMaterial } from './feature-dept
 // has a bounded process lifetime under the Dawn runner's file isolation.
 const layouts = [
   { ...particleDepthLayouts[0], particleKind: 'billboard' },
-  ...(['ribbon', 'trail', 'beam'] as const).map((particleKind) => ({
+  ...(['ribbon', 'trail'] as const).map((particleKind) => ({
     ...particleDepthLayouts[1],
     particleKind,
   })),
@@ -31,7 +31,7 @@ it.each(lightweight ? lightweightMaterialCases : completeMaterialCases)(
   120_000,
 );
 it.each(
-  (lightweight ? layouts.filter((layout) => layout.particleKind === 'beam') : layouts).map(
+  (lightweight ? layouts.filter((layout) => layout.particleKind === 'trail') : layouts).map(
     (layout) => ({ ...layout, view: true, missing: 'none' as const, inputLane: 3 }),
   ),
 )(

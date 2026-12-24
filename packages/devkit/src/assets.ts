@@ -1,15 +1,23 @@
-import { randomUUID } from 'node:crypto';
-import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { basename, dirname, extname, relative, resolve } from 'node:path';
 import { decodeDocumentText } from '@forgeax/engine-codec';
 import { runCliFbx } from '@forgeax/engine-fbx/cli-fbx';
 import { bakeFont } from '@forgeax/engine-font/cli-font';
 import { runCliGltf } from '@forgeax/engine-gltf/cli-gltf';
-import { createSceneAssetOutputProducer, directPackCookInput } from '@forgeax/engine-import';
+import {
+  createSceneAssetOutputProducer,
+  createScriptablePackProductCache,
+  createStandardAssetOutputProducerRegistry,
+  directPackCookInput,
+  type ScriptablePackBuildProductCache,
+} from '@forgeax/engine-import';
 import { importMeshFile } from '@forgeax/engine-mesh-io';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
 import { createFileSystemPackAuthoringGateway } from '@forgeax/engine-pack/build';
 import { inspectOfflineAsset } from '@forgeax/engine-pack/cli-asset';
+import { defaultBuildCacheRoot } from '@forgeax/engine-pack/ddc';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import {
@@ -21,12 +29,14 @@ import {
 import { validateMeta } from '@forgeax/engine-pack/schema';
 import {
   executePackBuild,
+  type PackOutputMap,
   projectDirectPackJson,
   projectScriptablePackSceneComponents,
   resolvePackParameterValues,
 } from '@forgeax/engine-pack/source';
 import {
   createLazyScriptablePackDefinition,
+  createPersistentScriptablePackMetadataCache,
   createScriptablePackModuleExecutorPool,
   createScriptablePackSourceSnapshot,
   type ScriptablePackModuleExecutorPool,
@@ -41,7 +51,8 @@ import { err, isValidAssetGuidString, ok, type SceneAsset } from '@forgeax/engin
 import { createParticleCodeNativeCookerFromRoots } from '@forgeax/engine-vfx-compiler';
 import { createDefaultCloudCookers } from './cloud-cookers.js';
 import { verifyDist } from './dist.js';
-import { projectEngineSourceOptions } from './engine-binding.js';
+import { readEngineBuildCache } from './engine-authoring.js';
+import { enginePackageRuntimeIdentity, projectEngineSourceOptions } from './engine-binding.js';
 import { isFilesystemPathWithin } from './filesystem-path.js';
 import { DEFAULT_IMPORTERS } from './importers.js';
 import { commandError, readProjectFacts } from './project.js';
@@ -395,6 +406,28 @@ interface AssetCheckFailure {
   message: string;
 }
 
+const assetsRequire = createRequire(import.meta.url);
+
+async function checkMetadataCacheNamespace(projectRoot: string): Promise<string> {
+  const hash = createHash('sha256').update('pack-metadata-cache:v1\0');
+  const devkitId = await enginePackageRuntimeIdentity(
+    dirname(assetsRequire.resolve('@forgeax/engine-devkit/package.json')),
+  ).catch(() => 'unknown-devkit');
+  hash.update(devkitId).update('\0').update(projectRoot).update('\0');
+  for (const name of ['package.json', 'pnpm-lock.yaml', 'package-lock.json', 'bun.lock']) {
+    try {
+      hash
+        .update(name)
+        .update('\0')
+        .update(await readFile(resolve(projectRoot, name)))
+        .update('\0');
+    } catch {
+      // Optional lockfiles may be absent.
+    }
+  }
+  return hash.digest('hex');
+}
+
 async function checkScriptableScenePack(
   declaration: ScriptablePackSourceDeclaration,
   pack: string,
@@ -402,6 +435,7 @@ async function checkScriptableScenePack(
     readonly sourceSnapshot: ScriptablePackSourceSnapshot;
     readonly executors: ScriptablePackModuleExecutorPool;
     readonly packageBinding?: ScriptablePackPackageBinding;
+    readonly productCache?: ScriptablePackBuildProductCache;
   },
 ): Promise<{
   readonly checked: number;
@@ -426,29 +460,49 @@ async function checkScriptableScenePack(
       failures: [{ pack, key: '<parameters>', kind: 'pack', message: messageOf(values.error) }],
     };
   }
-  let blocked = false;
-  const built = await executePackBuild(definition, {
-    packageId: definition.packageId,
-    async readByGuid() {
-      blocked = true;
-      return err({ code: 'project-check-read-deferred' });
-    },
-    ...(values === undefined ? {} : { values: values.value }),
-  });
-  if (blocked) return { checked: 0, skipped: true, failures: [] };
-  if (!built.ok) {
-    return {
-      checked: 0,
-      skipped: false,
-      failures: [{ pack, key: '<build>', kind: 'pack', message: messageOf(built.error) }],
-    };
+  let outputs: PackOutputMap | undefined;
+  if (host.productCache !== undefined) {
+    const cached = await host.productCache.read(
+      {
+        definition,
+        sourcePath: declaration.sourcePath,
+        sourceClosure: declaration.sourceClosure,
+        publicationGeneration: 1,
+      },
+      async () => undefined,
+    );
+    if (cached !== undefined) {
+      outputs = Object.fromEntries(
+        cached.stagedOutputs.map((output) => [output.sourceKey, output.asset]),
+      ) as PackOutputMap;
+    }
+  }
+  if (outputs === undefined) {
+    let blocked = false;
+    const built = await executePackBuild(definition, {
+      packageId: definition.packageId,
+      async readByGuid() {
+        blocked = true;
+        return err({ code: 'project-check-read-deferred' });
+      },
+      ...(values === undefined ? {} : { values: values.value }),
+    });
+    if (blocked) return { checked: 0, skipped: true, failures: [] };
+    if (!built.ok) {
+      return {
+        checked: 0,
+        skipped: false,
+        failures: [{ pack, key: '<build>', kind: 'pack', message: messageOf(built.error) }],
+      };
+    }
+    outputs = built.value;
   }
   const sceneProducer = createSceneAssetOutputProducer(
     projectScriptablePackSceneComponents(definition.sceneComponents),
   );
   const failures: AssetCheckFailure[] = [];
   let checked = 0;
-  for (const [sourceKey, output] of Object.entries(built.value)) {
+  for (const [sourceKey, output] of Object.entries(outputs)) {
     if (output.kind !== 'scene' || !('entities' in output)) continue;
     const guid = AssetGuid.format(AssetGuid.derive(definition.packageId, sourceKey));
     const produced = await sceneProducer.produce({
@@ -465,12 +519,70 @@ async function checkScriptableScenePack(
   return { checked, skipped: checked === 0 && failures.length === 0, failures };
 }
 
+async function runScriptableSceneChecks(
+  projectRoot: string,
+  inventory: ScanInventory,
+  sortedPaths: readonly string[],
+  options: {
+    readonly sourceSnapshot?: ScriptablePackSourceSnapshot;
+    readonly productCache?: ScriptablePackBuildProductCache;
+  },
+): Promise<Map<string, Awaited<ReturnType<typeof checkScriptableScenePack>>>> {
+  const scriptableEntries: Array<{
+    readonly declaration: ScriptablePackSourceDeclaration;
+    readonly pack: string;
+  }> = [];
+  for (const path of sortedPaths) {
+    const declaration = inventory.declarations.get(path);
+    if (declaration?.format === 'pack.ts' && declaration.definition.plugins !== true) {
+      scriptableEntries.push({ declaration, pack: relative(projectRoot, path) });
+    }
+  }
+  const resultsByPath = new Map<string, Awaited<ReturnType<typeof checkScriptableScenePack>>>();
+  if (scriptableEntries.length === 0) return resultsByPath;
+  const engineOptions = await projectEngineSourceOptions(projectRoot);
+  const batchSize = Math.min(4, scriptableEntries.length);
+  const executors = createScriptablePackModuleExecutorPool({
+    maxWorkers: batchSize,
+    maxTasksPerWorker: 16,
+  });
+  try {
+    const scriptableHost = {
+      sourceSnapshot: options.sourceSnapshot ?? createScriptablePackSourceSnapshot(),
+      executors,
+      ...(engineOptions.packageBinding === undefined
+        ? {}
+        : { packageBinding: engineOptions.packageBinding }),
+      ...(options.productCache === undefined ? {} : { productCache: options.productCache }),
+    };
+    for (let start = 0; start < scriptableEntries.length; start += batchSize) {
+      const batch = scriptableEntries.slice(start, start + batchSize);
+      const results = await Promise.all(
+        batch.map(
+          async (entry) =>
+            [
+              entry.declaration.sourcePath,
+              await checkScriptableScenePack(entry.declaration, entry.pack, scriptableHost),
+            ] as const,
+        ),
+      );
+      for (const [sourcePath, report] of results) resultsByPath.set(sourcePath, report);
+    }
+  } finally {
+    await executors.dispose();
+  }
+  return resultsByPath;
+}
+
 /** Dry-cook direct declarations and validate ScriptablePack scene outputs offline. */
 export async function checkProjectAssets(
   projectRoot: string,
   roots: readonly string[],
   inventory: ScanInventory,
-  options: { readonly sourceSnapshot?: ScriptablePackSourceSnapshot } = {},
+  options: {
+    readonly sourceSnapshot?: ScriptablePackSourceSnapshot;
+    readonly productCache?: ScriptablePackBuildProductCache;
+  } = {},
 ) {
   const cookers = new Map<string, NativeCooker>(
     createDefaultCloudCookers().map((cooker) => [cooker.key, cooker]),
@@ -483,82 +595,115 @@ export async function checkProjectAssets(
   const skipped: string[] = [];
   const failures: AssetCheckFailure[] = [];
   let checked = 0;
-  let executors: ScriptablePackModuleExecutorPool | undefined;
-  let scriptableHost:
-    | {
-        readonly sourceSnapshot: ScriptablePackSourceSnapshot;
-        readonly executors: ScriptablePackModuleExecutorPool;
-        readonly packageBinding?: ScriptablePackPackageBinding;
+  const sortedPaths = [...inventory.declarations.keys()]
+    .sort()
+    .filter((path) => roots.some((root) => isFilesystemPathWithin(root, path)));
+  const scriptableResults = await runScriptableSceneChecks(
+    projectRoot,
+    inventory,
+    sortedPaths,
+    options,
+  );
+  for (const path of sortedPaths) {
+    const declaration = inventory.declarations.get(path);
+    const pack = relative(projectRoot, path);
+    if (declaration?.format === 'pack.ts') {
+      if (declaration.definition.plugins === true) {
+        skipped.push(pack);
+        continue;
       }
-    | undefined;
-  try {
-    for (const path of [...inventory.declarations.keys()].sort()) {
-      if (!roots.some((root) => isFilesystemPathWithin(root, path))) continue;
-      const declaration = inventory.declarations.get(path);
-      const pack = relative(projectRoot, path);
-      if (declaration?.format === 'pack.ts') {
-        if (declaration.definition.plugins === true) {
-          skipped.push(pack);
-          continue;
-        }
-        if (scriptableHost === undefined) {
-          const engineOptions = await projectEngineSourceOptions(projectRoot);
-          executors = createScriptablePackModuleExecutorPool({
-            maxWorkers: 1,
-            maxTasksPerWorker: 16,
-          });
-          scriptableHost = {
-            sourceSnapshot: options.sourceSnapshot ?? createScriptablePackSourceSnapshot(),
-            executors,
-            ...(engineOptions.packageBinding === undefined
-              ? {}
-              : { packageBinding: engineOptions.packageBinding }),
-          };
-        }
-        const report = await checkScriptableScenePack(declaration, pack, scriptableHost);
+      const report = scriptableResults.get(declaration.sourcePath);
+      if (report !== undefined) {
         checked += report.checked;
         failures.push(...report.failures);
         if (report.skipped) skipped.push(pack);
-        continue;
       }
-      if (declaration?.format !== 'pack.json' || declaration.value.format !== 'direct') continue;
-      for (const asset of projectDirectPackJson(declaration.value).assets) {
-        try {
-          let cooker = cookers.get(asset.kind);
-          if (cooker === undefined) {
-            cooker = factories.get(asset.kind)?.();
-            if (cooker === undefined) continue;
-            cookers.set(asset.kind, cooker);
-          }
-          await cooker.cook(directPackCookInput(asset, path));
-          checked++;
-        } catch (cause) {
-          failures.push({
-            pack,
-            key: asset.sourceKey,
-            kind: asset.kind,
-            message: messageOf(cause),
-          });
+      continue;
+    }
+    if (declaration?.format !== 'pack.json' || declaration.value.format !== 'direct') continue;
+    for (const asset of projectDirectPackJson(declaration.value).assets) {
+      try {
+        let cooker = cookers.get(asset.kind);
+        if (cooker === undefined) {
+          cooker = factories.get(asset.kind)?.();
+          if (cooker === undefined) continue;
+          cookers.set(asset.kind, cooker);
         }
+        await cooker.cook(directPackCookInput(asset, path));
+        checked++;
+      } catch (cause) {
+        failures.push({
+          pack,
+          key: asset.sourceKey,
+          kind: asset.kind,
+          message: messageOf(cause),
+        });
       }
     }
-  } finally {
-    await executors?.dispose();
   }
   return { checked, skipped, failures };
 }
 
 export async function checkProjectSources(facts: ProjectFacts) {
   try {
-    const sourceSnapshot = createScriptablePackSourceSnapshot();
-    const scanned = await scanProjectSources(facts, projectSourceRoots(facts), { sourceSnapshot });
+    const realProjectRoot = await realpath(facts.root);
+    const buildCacheRoot = defaultBuildCacheRoot(facts.root, process.env.FORGEAX_BUILD_CACHE_DIR);
+    const persistentMetadata = createPersistentScriptablePackMetadataCache({
+      filePath: resolve(buildCacheRoot, 'pack-metadata-v1.json'),
+      namespace: await checkMetadataCacheNamespace(realProjectRoot),
+    });
+    const sourceSnapshot = createScriptablePackSourceSnapshot({
+      metadataCache: persistentMetadata,
+    });
+    const sourceRoots = projectSourceRoots(facts);
+    const scanned = await scanProjectSources(facts, sourceRoots, { sourceSnapshot });
+    persistentMetadata.flush();
     if (!scanned.ok) return rejectCommand(projectSourceFailure(scanned.error));
     const roots = facts.assetRoots.map((root) => resolve(facts.root, root));
+    const hasScriptableScenePacks = [...scanned.value.declarations.values()].some(
+      (declaration) =>
+        declaration.format === 'pack.ts' &&
+        declaration.definition.plugins !== true &&
+        roots.some((root) => isFilesystemPathWithin(root, declaration.sourcePath)),
+    );
+    let productCache: ScriptablePackBuildProductCache | undefined;
+    if (hasScriptableScenePacks) {
+      const outputVersions = createStandardAssetOutputProducerRegistry(
+        [...scanned.value.declarations.values()].flatMap((declaration) =>
+          declaration.format === 'pack.ts'
+            ? projectScriptablePackSceneComponents(declaration.definition.sceneComponents)
+            : [],
+        ),
+      ).versions();
+      const buildCacheSeedRoot = await readEngineBuildCache(facts.root);
+      const existingSourceRoots = (
+        await Promise.all(
+          sourceRoots.map(async (root) =>
+            (await stat(root).catch(() => undefined)) ? root : undefined,
+          ),
+        )
+      ).filter((root): root is string => root !== undefined);
+      productCache = await createScriptablePackProductCache({
+        root: buildCacheRoot,
+        ...(buildCacheSeedRoot === undefined ? {} : { seedRoot: buildCacheSeedRoot }),
+        identityRoot: facts.root,
+        outputVersions,
+        cookers: [
+          createMaterialPackCooker(existingSourceRoots),
+          createTextureGeneratorPackCooker(existingSourceRoots),
+          createParticleCodeNativeCookerFromRoots(existingSourceRoots),
+          ...createDefaultCloudCookers(undefined, existingSourceRoots),
+        ],
+      });
+    }
     const { checked, skipped, failures } = await checkProjectAssets(
       facts.root,
       roots,
       scanned.value,
-      { sourceSnapshot },
+      {
+        sourceSnapshot,
+        ...(productCache === undefined ? {} : { productCache }),
+      },
     );
     if (failures.length > 0)
       return fail(

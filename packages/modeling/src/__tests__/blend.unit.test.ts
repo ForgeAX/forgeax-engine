@@ -165,12 +165,6 @@ describe('surface blend', () => {
     const blends = [{ between: ['hood', 'fender'] as const, radius: 0.003, name: 'shoulder' }];
     const m = model();
     const report = m.surface({ patches, blends, chord: 0.0005 });
-    if (report.status !== 'ok')
-      console.log(
-        'POISON',
-        m.poisoned?.message,
-        JSON.stringify((m.poisoned as { detail?: unknown } | undefined)?.detail)?.slice(0, 900),
-      );
     expect(report.status).toBe('ok');
     const surfaces = m.diagnostics().surfaces;
     expect(surfaces.map((s) => s.name)).toEqual(['hood', 'fender', 'shoulder']);
@@ -185,18 +179,22 @@ describe('surface blend', () => {
     expect(check.vertices - check.edges + check.faces).toBe(1);
     const quality = m.validate({ surfaceQuality: true });
     expect(quality.issues.filter((i) => i.code === 'surface-quality')).toEqual([]);
-    // The cells along the seams are edge flow's own `trim` group (never `support`): the band's
-    // isoparms are pinned to the faces' crossings of the outlines, so they are clean halves of
-    // grid cells; a tighter bound makes them a finding.
-    const flow = checkEdgeFlow(m.editMesh, []);
+    // Explicitly select the trim-tagged seam cells and verify their measured aspect and size ratio.
+    const snap = m.readSnapshot();
+    const trimFaces = sel.tag('trim').evaluate(snap);
+    expect(trimFaces.length).toBeGreaterThan(0);
+    const flow = checkEdgeFlow(snap, [], {
+      faces: trimFaces,
+      maxAspect: 8,
+      maxSizeRatio: 4,
+    });
     if (!flow.ok) throw flow.error;
-    const { trim } = flow.value;
-    expect(trim.faces).toBeGreaterThan(0);
-    expect(trim.aspect.over).toBe(0);
-    expect(trim.sizeRatio.over).toBe(0);
-    const tight = checkEdgeFlow(m.editMesh, [], { maxTrimAspect: 1.5 });
+    expect(flow.value.faces).toBe(trimFaces.length);
+    expect(flow.value.aspect.over).toBe(0);
+    expect(flow.value.sizeRatio.over).toBe(0);
+    const tight = checkEdgeFlow(snap, [], { faces: trimFaces, maxAspect: 1.5 });
     if (!tight.ok) throw tight.error;
-    expect(tight.value.issues.map((i) => i.code)).toContain('trim-aspect');
+    expect(tight.value.issues.map((i) => i.code)).toContain('aspect');
     // Falsifier: the same trimmed faces and blend without the shared call's trim conformity
     // (tessellated apart) leave the seams with T-junctions.
     const resolved = resolveBlends(patches, blends);
@@ -250,24 +248,6 @@ describe('surface blend', () => {
       blends: [{ between: ['hood', 'fender'], radius: 0.003 }],
       chord: 0.001,
     });
-    if (domainTrim.status !== 'ok')
-      console.log(
-        'POISON',
-        domain.poisoned?.message,
-        JSON.stringify((domain.poisoned as { detail?: unknown } | undefined)?.detail)?.slice(
-          0,
-          900,
-        ),
-      );
-    if (domainTrim.status !== 'ok')
-      console.log(
-        'POISON',
-        domain.poisoned?.message,
-        JSON.stringify((domain.poisoned as { detail?: unknown } | undefined)?.detail)?.slice(
-          0,
-          600,
-        ),
-      );
     expect(domainTrim.status).toBe('ok');
     expect(domain.validate().issues.filter((i) => i.severity !== 'info')).toEqual([]);
     const viewTrim = model();
@@ -765,16 +745,6 @@ describe('blend trims composed with other trims', () => {
     // The overlapping trims are recorded as their union: one outline per half.
     expect(surfaces[0]?.trims).toHaveLength(1);
     const check = m.validate();
-    for (const i of check.issues)
-      if (i.code === 't-junction')
-        console.log(
-          'TJ',
-          JSON.stringify(
-            ((i.detail as { vertices?: number[] }).vertices ?? []).map((v: number) =>
-              m.editMesh.position(v),
-            ),
-          ),
-        );
     expect(check.issues.filter((i) => i.severity !== 'info').map((i) => i.code)).toEqual([]);
     // Every open vertex of the front half (left of the cut in the domain: y > 0) beside the
     // shut line lies on it (y = gap / 2), right up to the contact curve: the gap stays

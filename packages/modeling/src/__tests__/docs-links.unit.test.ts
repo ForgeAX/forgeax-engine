@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const DOCS = [
   'README.md',
+  ...readdirSync(join(ROOT, 'knowledge')).map((f) => join('knowledge', f)),
   ...readdirSync(join(ROOT, 'reference')).map((f) => `reference/${f}`),
   ...readdirSync(join(ROOT, 'examples'))
     .filter((f) => f.endsWith('.md'))

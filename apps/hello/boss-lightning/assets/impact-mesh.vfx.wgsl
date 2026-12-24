@@ -31,7 +31,7 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   if ((*particle).position.y < -0.76) {
     (*particle).alive = 0u;
   }
-  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let life = saturate((*particle).age / (*particle).lifetime);
   let size = mix(0.14, 0.02, life);
   (*particle).sprite_size = vec2<f32>(size, size);
   (*particle).mesh_scale = vec3<f32>(size, size * 0.55, size);

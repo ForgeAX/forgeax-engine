@@ -3,14 +3,19 @@ import type Node from 'three/src/nodes/core/Node.js';
 import type { Struct } from 'three/src/nodes/core/StructNode.js';
 import type { BufferAttribute, Material } from 'three/src/Three.Core.js';
 import * as upstream from 'three/src/Three.TSL.js';
-import type { MaterialReferenceNode } from './node-code';
-import type { ComputeNode, StorageArrayElementNode, StorageBufferNode } from './node-compute';
-import type { ReferenceNode, UserDataNode } from './reference-nodes';
-import type { StorageBufferAttribute, StorageInstancedBufferAttribute } from './storage-attributes';
+import type {
+  ComputeNode,
+  MaterialReferenceNode,
+  ReferenceNode,
+  StorageArrayElementNode,
+  StorageBufferAttribute,
+  StorageBufferNode,
+  StorageInstancedBufferAttribute,
+  UserDataNode,
+} from './node-patches';
 
 export * from 'three/src/Three.TSL.js';
 
-// Keep upstream function identities while exposing the facade's node result types.
 export const compute = upstream.compute as unknown as (
   node: Node,
   count: number | number[],
@@ -34,13 +39,11 @@ export const storageElement = upstream.storageElement as unknown as <T = unknown
   node: StorageBufferNode<T>,
   index: Node | number,
 ) => StorageArrayElementNode<T>;
-
 export const materialReference = upstream.materialReference as unknown as <T extends string>(
   property: string,
   type: T,
   material?: Material | null,
 ) => MaterialReferenceNode<T>;
-
 export const reference = upstream.reference as unknown as <T extends string, O = object>(
   property: string,
   type: T,

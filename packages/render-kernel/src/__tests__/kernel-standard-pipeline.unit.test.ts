@@ -998,7 +998,12 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
 
   it('rechecks the active backend on recovery without polling stats for each material', () => {
     let backendName = 'Vulkan';
-    const stats = vi.fn(() => ({ backendName, rayQuery: backendName === 'Vulkan' }));
+    let adapterDriverInfo = '';
+    const stats = vi.fn(() => ({
+      backendName,
+      adapterDriverInfo,
+      rayQuery: backendName === 'Vulkan',
+    }));
     const kernel = new NativeRenderKernel(
       { nativeKernelVersion: () => 'test' } as ConstructorParameters<typeof NativeRenderKernel>[0],
       2,
@@ -1008,19 +1013,34 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       >[3],
     );
     expect(kernel.prefersSpecializedOpaquePbr).toBe(true);
+    expect(kernel.supportsUniformShadowGather).toBe(true);
     expect(kernel.hasSceneReflectionBindings).toBe(false);
     expect(kernel.supportsSceneAccel).toBe(true);
     expect(stats).toHaveBeenCalledTimes(1);
     backendName = 'Gl';
     kernel.recoverDevice().unwrap();
     expect(kernel.prefersSpecializedOpaquePbr).toBe(false);
+    expect(kernel.supportsUniformShadowGather).toBe(false);
     expect(kernel.supportsSceneAccel).toBe(false);
     expect(stats).toHaveBeenCalledTimes(2);
+    for (const [version, supported] of [
+      ['OpenGL ES 3.0', false],
+      ['OpenGL ES 3.1 vendor', true],
+      ['OpenGL ES 3.2 vendor', true],
+      ['3.3 Core Profile', false],
+      ['4.1 Core Profile', true],
+    ] as const) {
+      adapterDriverInfo = version;
+      kernel.recoverDevice().unwrap();
+      expect(kernel.supportsUniformShadowGather, version).toBe(supported);
+      expect(kernel.prefersSpecializedOpaquePbr).toBe(false);
+    }
     stats.mockImplementationOnce(() => {
       throw new Error('adapter unavailable');
     });
     kernel.recoverDevice().unwrap();
     expect(kernel.prefersSpecializedOpaquePbr).toBe(false);
+    expect(kernel.supportsUniformShadowGather).toBe(false);
     expect(kernel.supportsSceneAccel).toBe(false);
   });
 
@@ -1125,21 +1145,27 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     expect(registered.some((r) => r.label.includes('deferred'))).toBe(false);
     expect(registered.some((r) => r.label.includes('uniform-pbr'))).toBe(false);
 
-    // A layer toggle on the same material must change programs, then reuse the first one.
+    // Clearcoat fits the GBuffer. A generic opaque program keeps its material
+    // and updates the coverage, while a specialized program changes variants.
     const material = { key: 'changing-layers', baseColor: [1, 1, 1, 1] as const, roughness: 0.82 };
-    renderer.ensureMaterial(material).unwrap();
-    renderer.ensureMaterial({ ...material, clearcoat: 0.6 }).unwrap();
-    renderer.ensureMaterial(material).unwrap();
-    const [plain, full] = materialPrograms;
+    const baseId = renderer.ensureMaterial(material).unwrap();
+    const layeredId = renderer.ensureMaterial({ ...material, clearcoat: 0.6 }).unwrap();
+    expect(renderer.getMaterialRecord(material.key)?.input.clearcoat).toBe(0.6);
+    const restoredId = renderer.ensureMaterial(material).unwrap();
+    expect(renderer.getMaterialRecord(material.key)?.input.clearcoat).toBeUndefined();
+    const plain = materialPrograms[baseId - 1];
+    const full = materialPrograms[layeredId - 1];
     expect(plain).toBeGreaterThan(0);
+    expect(full).toBeGreaterThan(0);
     expect(plain === full).toBe(!specialize);
-    expect(materialPrograms).toEqual([plain, full, plain]);
-    expect(passConstants).toEqual([specialize, specialize, specialize]);
+    expect(materialPrograms[restoredId - 1]).toBe(plain);
+    expect(materialPrograms).toEqual(specialize ? [plain, full, plain] : [plain]);
+    expect(passConstants).toEqual(specialize ? [true, true, true] : [false]);
     for (const id of materialPrograms) {
       const source = programSource.get(id) ?? '';
       expect(source.includes('override fx_pass_variant: u32 = 0u;')).toBe(specialize);
       expect(source.includes('fx_pass_variant & 7u')).toBe(specialize);
-      expect(source.includes('(fx_pass_variant & 48u) == 48u')).toBe(specialize);
+      expect(source.includes('(fx_pass_variant & 56u) >= 40u')).toBe(specialize);
       expect(source.includes('_light_variant & 8u')).toBe(specialize);
       expect(source.includes('_light_variant & 16u')).toBe(specialize);
       expect(source.includes('_light_variant & 32u')).toBe(specialize);
@@ -1158,13 +1184,16 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
 
     // The pass does not change. Only the declared layer changes the opaque
     // program. Animating coverage within the same layer must reuse it.
+    const forcedStart = materialPrograms.length;
     const forced = { ...material, key: 'forced', forwardOnlyInDeferred: true };
     const coated = { ...forced, clearcoatEnabled: true, clearcoat: 0 };
     renderer.ensureMaterial(forced).unwrap();
     const coatedId = renderer.ensureMaterial(coated).unwrap();
     expect(renderer.ensureMaterial({ ...coated, clearcoat: 0.8 }).unwrap()).toBe(coatedId);
     renderer.ensureMaterial(forced).unwrap();
-    expect(materialPrograms.slice(3)).toEqual(specialize ? [plain, full, plain] : [plain]);
+    expect(materialPrograms.slice(forcedStart)).toEqual(
+      specialize ? [plain, full, plain] : [plain],
+    );
 
     // Raster state must preserve the selected shader, even for two materials
     // with identical bias values. Check the registered WGSL, not just its name.
@@ -1306,7 +1335,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     expectFlat(flatUniform);
     expect(parent.uniformProgram('opaque', 0, undefined, 8, true, true)).toBe(flatUniform);
     expect(parent.uniformProgram('opaque', 0, undefined, 8, true, false)).toBe(mobile);
-    expect(source(mobile)).toContain('let filter_profile = 8u;');
+    expect(source(mobile)).not.toContain('fb_shadow_dir_pcss(');
     expect(source(mobile)).toContain('mobile_csm_pcf3(suv * dims_px');
     expect(source(mobile)).not.toContain('textureGather(');
     expect(source(vogel)).not.toContain('mobile_csm_pcf3(');
@@ -1369,7 +1398,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       expect(wgsl).toContain('_light_variant & 16u');
       expect(wgsl).toContain('_light_variant & 32u');
       expect(wgsl).toContain('fx_pass_variant & 7u');
-      expect(wgsl).toContain('((fx_pass_variant & 56u) != 56u) && u_view.ssr_params.x');
+      expect(wgsl).toMatch(/!\(.*fx_pass_variant.*\) && u_view\.ssr_params\.x/);
       expect(wgsl.match(/if \(skip_scene_captures\(\)\)/g)).toHaveLength(2);
       expect(wgsl).toMatch(/fn skip_scene_captures\(\) -> bool \{ return .*fx_pass_variant/);
     }

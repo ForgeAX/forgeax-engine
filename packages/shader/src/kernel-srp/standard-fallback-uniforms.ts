@@ -1,9 +1,22 @@
-import { MOBILE_PCF3 } from '../kernel/forward-pass-variant.js';
+import {
+  MOBILE_PCF3,
+  UNIFORM_GATHER_CSM,
+  UNIFORM_NO_SCREEN_MASKS,
+  UNIFORM_PER_PIXEL_SUN,
+  uniformCascadeFlags,
+} from '../kernel/forward-pass-variant.js';
+import {
+  UNIFORM_PBR_FLAG_INLINE_SSR,
+  UNIFORM_PBR_FLAG_NO_LOCAL,
+  UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
+  UNIFORM_PBR_FLAG_RECT_AREA_LTC,
+} from '../kernel/shared-pbr-wgsl.js';
 import { usesMobileBrdf } from '../kernel/standard-material-slots.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
+import { writeCascadeScales } from './cascade-projection.js';
 import type { KernelClusterFallbackTextureMeta } from './cluster-lighting.js';
-import { partitionForwardLightRows } from './forward-light-rows.js';
-import type { FrameSubmitReceipt } from './kernel-interfaces.js';
+import { applyGroundSunIlluminance, partitionForwardLightRows } from './forward-light-rows.js';
+import type { FrameSubmitReceipt, KernelGraphTextureHandle } from './kernel-interfaces.js';
 import type { MeshId, SamplerId, TextureId } from './kernel-primitives.js';
 import { hasPositiveLightRadiance, kernelMat4Invert } from './math.js';
 import { packDirectOutputUniform } from './output-effects.js';
@@ -11,6 +24,7 @@ import {
   fogModeToCode,
   KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
   KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  type KernelViewUniform,
   materialMipBias,
   writeFogUniform,
 } from './shared-shaders.js';
@@ -23,18 +37,68 @@ import type {
   KernelStandardFrameInput,
   KernelStandardLightInput,
   KernelStandardMaterialInput,
+  KernelStandardPipelineFrame,
   KernelStandardRenderObjectInput,
   KernelUniformFallbackDraw,
 } from './types.js';
 
+export function resolveUniformPbrFeatureFlags(
+  frame: KernelStandardPipelineFrame,
+  transparent: boolean,
+  forwardHzb?: KernelGraphTextureHandle,
+  ssrHistoryRead?: KernelGraphTextureHandle,
+  contactMask?: KernelGraphTextureHandle,
+  forwardSsaoMask?: KernelGraphTextureHandle,
+): number {
+  const ssr =
+    !transparent && forwardHzb !== undefined && ssrHistoryRead !== undefined
+      ? UNIFORM_PBR_FLAG_INLINE_SSR
+      : 0;
+  const planar =
+    frame.planarReflectionTextureId !== undefined && frame.planarReflectionTextureId !== 0
+      ? UNIFORM_PBR_FLAG_PLANAR_REFLECTION
+      : 0;
+  const ltc = frame.hasRectAreaLights === true ? UNIFORM_PBR_FLAG_RECT_AREA_LTC : 0;
+  const noLocal =
+    !transparent && frame.lights?.every((light) => light.kind === 'directional')
+      ? UNIFORM_PBR_FLAG_NO_LOCAL
+      : 0;
+  const csm = transparent ? 0 : uniformCascadeFlags(frame.forwardPrimaryCascades);
+  const gather =
+    frame.forwardPrimaryCascades !== 0 && frame.uniformShadowGatherSampler !== undefined
+      ? UNIFORM_GATHER_CSM
+      : 0;
+  const sun = frame.uniformPerPixelSun ? UNIFORM_PER_PIXEL_SUN : 0;
+  // Follow actual pass inputs. Route B also uses the contact slot for packed decals.
+  // Hosts with fixed fallback shaders must retain the full layout.
+  const masks =
+    !transparent &&
+    contactMask === undefined &&
+    forwardSsaoMask === undefined &&
+    frame.forwardScreenRoute !== 'route-b' &&
+    frame.getUniformPbrShader !== undefined &&
+    frame.getFallbackBiasedShader !== undefined
+      ? UNIFORM_NO_SCREEN_MASKS
+      : 0;
+  return ssr | planar | ltc | noLocal | csm | gather | sun | masks;
+}
+
 export const MAX_FALLBACK_LIGHTS = 32;
+const FALLBACK_LIGHTS_OFFSET = 136;
+const FALLBACK_LIGHT_FLOATS = 16;
+const PER_PIXEL_SUN_FLAG = 2;
+
+function fallbackLightOffset(row: number): number {
+  return FALLBACK_LIGHTS_OFFSET + row * FALLBACK_LIGHT_FLOATS;
+}
 // view_proj(16) + 7 vec4(28) + cascade_vp[4](64) + cascade_atlas_rect[4](16)
 // + cascade_splits(4) + shadow_meta(4) + shadow_params(4)
 // + 32 lights(512) + 32 light_channels vec4<u32>(128) + atmo_aerial[7](28)
 // + view_mat(16) + cluster_grid(4) + cluster_near_far_log_vp(4) + cluster_tex_meta(4)
 // + direct_output_params(4) + ssr_prev_view_proj(16) + ssr_params(4) + ssr_proj_meta(4)
 // + shadow_pcss_params(4)
-export const FALLBACK_SCENE_ATMO_OFFSET = 136 + MAX_FALLBACK_LIGHTS * 20;
+export const FALLBACK_SCENE_ATMO_OFFSET =
+  fallbackLightOffset(MAX_FALLBACK_LIGHTS) + MAX_FALLBACK_LIGHTS * 4;
 export const FALLBACK_SCENE_CLUSTER_OFFSET = FALLBACK_SCENE_ATMO_OFFSET + 28;
 export const FALLBACK_SCENE_DIRECT_OFFSET = FALLBACK_SCENE_CLUSTER_OFFSET + 28;
 export const FALLBACK_SCENE_SSR_OFFSET = FALLBACK_SCENE_DIRECT_OFFSET + 4;
@@ -260,7 +324,7 @@ function packFallbackLightChannelRow(
   channelsU32[index * 4 + 1] = atlasSlot !== undefined ? (atlasSlot + 1) >>> 0 : 0;
   channelsU32[index * 4 + 2] = localSlot !== undefined ? localSlot >>> 0 : 0;
   channelsU32[index * 4 + 3] = 0;
-  out[136 + index * 16 + 15] = atlasSlot !== undefined ? (lt.shadowIntensity ?? 1.0) : 0;
+  out[fallbackLightOffset(index) + 15] = atlasSlot !== undefined ? (lt.shadowIntensity ?? 1.0) : 0;
 }
 
 const UNIFORM_DIRECTION_ROWS = new Uint32Array(MAX_FALLBACK_LIGHTS);
@@ -274,7 +338,7 @@ function packFallbackLightRows(
 ): number {
   const channelsU32 = new Uint32Array(
     out.buffer,
-    out.byteOffset + (136 + MAX_FALLBACK_LIGHTS * 16) * 4,
+    out.byteOffset + fallbackLightOffset(MAX_FALLBACK_LIGHTS) * 4,
     MAX_FALLBACK_LIGHTS * 4,
   );
   // The uniform table has a fixed row budget. Reserve the primary before
@@ -309,7 +373,7 @@ function packFallbackLightRows(
       i < dirCount ? UNIFORM_DIRECTION_ROWS[i] : UNIFORM_LOCAL_ROWS[i - dirCount]
     ) as number;
     const lt = lights[source] as KernelStandardLightInput;
-    packFallbackLight(out, 136 + i * 16, lt);
+    packFallbackLight(out, fallbackLightOffset(i), lt);
     const atlasSlotRaw = SPOT_ATLAS_SLOT_SCRATCH[source] ?? -1;
     const localSlotRaw = SPOT_LOCAL_SLOT_SCRATCH[source] ?? -1;
     packFallbackLightChannelRow(
@@ -380,6 +444,8 @@ export interface FallbackShadowUniformInput {
   readonly hasForwardSsaoMask?: boolean | undefined;
   readonly externalOpaqueFog?: boolean | undefined;
   readonly solarTransmittance?: boolean | undefined;
+  /** The view already resolved the sun and atmosphere, including underwater suppression. */
+  readonly packedView?: KernelViewUniform;
   readonly surfaceMipBias?: number | undefined;
   readonly outputDither?: boolean | undefined;
   readonly premultipliedAlpha?: boolean | undefined;
@@ -532,30 +598,54 @@ export function packFallbackSceneUniform(
     input.maxLocalLights ?? MAX_FALLBACK_LIGHTS,
     shadow?.spotShadowSlots,
   );
-  const sun = packAtmosphereAerialUniform(
-    out,
-    FALLBACK_SCENE_ATMO_OFFSET,
-    input.atmosphereAerial,
-    shadow?.solarTransmittance === true ? input.lights : undefined,
-  );
-  // Both uniform and clustered loops address directional ordinals, not scene indices.
-  const solarRow = sun < 0 ? -1 : UNIFORM_DIRECTION_ROWS.indexOf(sun, 0);
+  const perPixelSolarRow = packFallbackAtmosphereAndSolarRow(out, input, shadow, directions);
 
   packFallbackClusterUniform(out, input.camera.view, shadow?.clusterMeta, directions);
   packFallbackDirectOutputUniform(out, input, shadow);
   packFallbackSsrUniform(out, input.camera, shadow);
-  packFallbackShadowPcssParams(
-    out,
-    input,
-    shadow,
-    solarRow >= 0 && solarRow < directions ? solarRow : 0,
-  );
+  packFallbackShadowPcssParams(out, input, shadow, perPixelSolarRow);
   packFallbackTranslatedWorldOrigin(out, input.camera.preViewTranslation);
+}
+
+function packFallbackAtmosphereAndSolarRow(
+  out: Float32Array,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  shadow: FallbackShadowUniformInput | undefined,
+  directions: number,
+): number {
+  const view = shadow?.packedView;
+  if (view) out.set(view.atmosphere, FALLBACK_SCENE_ATMO_OFFSET);
+  const sun =
+    view?.atmosphereSunIndex ??
+    packAtmosphereAerialUniform(
+      out,
+      FALLBACK_SCENE_ATMO_OFFSET,
+      input.waterUnderwater ? undefined : input.atmosphereAerial,
+      shadow?.solarTransmittance === false ? undefined : input.lights,
+    );
+  // The two layouts have independent admission limits. Never address another
+  // light when a sun was not admitted to the small uniform table.
+  const directRow = sun < 0 ? -1 : UNIFORM_DIRECTION_ROWS.indexOf(sun);
+  const admitted = directRow >= 0 && directRow < directions;
+  if (admitted)
+    applyGroundSunIlluminance(
+      out,
+      fallbackLightOffset(directRow) + 8,
+      out,
+      FALLBACK_SCENE_ATMO_OFFSET,
+    );
+  const solarRow = shadow?.clusterMeta?.active
+    ? (shadow.clusterMeta.sunDirectionRow ?? -1)
+    : admitted
+      ? directRow
+      : -1;
+  return (out[FALLBACK_SCENE_ATMO_OFFSET + 25] ?? -1) < 0 ? solarRow : -1;
 }
 
 function packFallbackCascadeAtlasMatrices(
   out: Float32Array,
   shadow: FallbackShadowUniformInput,
+  dirCascadeCount: number,
   totalSlots: number,
   cols: number,
   rows: number,
@@ -571,6 +661,11 @@ function packFallbackCascadeAtlasMatrices(
       out[vpOff] = out[vpOff + 5] = out[vpOff + 10] = out[vpOff + 15] = 1;
     }
     const rectOff = 108 + c * 4;
+    if (c < dirCascadeCount) {
+      // Directional depth layers use xyz for per-cascade scales. Spot layers own w.
+      writeCascadeScales(out, vpOff, rectOff);
+      continue;
+    }
     out[rectOff] = (c % cols) * invCols;
     out[rectOff + 1] = Math.floor(c / cols) * invRows;
     out[rectOff + 2] = invCols;
@@ -591,6 +686,7 @@ function packFallbackCascadeAtlasUniform(
     packFallbackCascadeAtlasMatrices(
       out,
       shadow,
+      dirCascadeCount,
       totalSlots,
       Math.max(1, shadow.atlasCols ?? 1),
       Math.max(1, shadow.atlasRows ?? 1),
@@ -710,6 +806,11 @@ function packFallbackDirectOutputUniform(
   });
 }
 
+/** The source variant and directional ordinal come from the same packed view. */
+export function fallbackUsesPerPixelSun(scene: Float32Array): boolean {
+  return ((scene[FALLBACK_SCENE_PCSS_OFFSET + 2] ?? 0) & PER_PIXEL_SUN_FLAG) !== 0;
+}
+
 function packFallbackShadowPcssParams(
   out: Float32Array,
   input: Omit<KernelStandardFrameInput, 'objects'>,
@@ -731,8 +832,9 @@ function packFallbackShadowPcssParams(
       ? pcssLight.shadowMaxPenumbraTexels
       : 4.0;
   const extOpaqueFog = shadow?.externalOpaqueFog === true;
-  const solarTrans = shadow?.solarTransmittance === true;
-  const extraFlags = (extOpaqueFog ? 1 : 0) | (solarTrans ? 2 | (solarRow << 2) : 0);
+  const solarTrans = solarRow >= 0;
+  const extraFlags =
+    (extOpaqueFog ? 1 : 0) | (solarTrans ? PER_PIXEL_SUN_FLAG | (solarRow << 2) : 0);
   const rawMipBias = shadow?.surfaceMipBias ?? input.surfaceMipBias ?? input.camera.surfaceMipBias;
   const mipBias = materialMipBias(rawMipBias);
   out[pcssOff] =

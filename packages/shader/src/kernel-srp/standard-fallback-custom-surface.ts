@@ -1,4 +1,5 @@
 import { PIPELINE_WGSL_ASSETS } from '../kernel/pipeline-wgsl-assets.js';
+import { UNIFORM_PBR_PROGRAM_MASK } from '../kernel/shared-pbr-wgsl.js';
 import type {
   KernelAssetApi,
   KernelBindGroupLayoutEntry,
@@ -58,7 +59,7 @@ export function resolveEffectiveCustomSurfaceVariantFlags(
   spec: KernelUniformFallbackSurfaceSpec | undefined,
   variantFlags: number,
 ): number {
-  let flags = variantFlags & UNIFORM_PBR_FLAGS_ALL;
+  let flags = variantFlags & UNIFORM_PBR_PROGRAM_MASK;
   const customTexCount = spec?.customTextures?.length ?? 0;
   if (customTexCount <= 0) return flags;
   if (

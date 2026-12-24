@@ -58,11 +58,10 @@ __FX_TPL_0__
 __FX_TPL_34__
 @group(0) @binding(3) var<uniform> u_scene: FallbackSceneUniform;
 @group(0) @binding(8) var t_shadow_csm: texture_depth_2d_array;
-@group(0) @binding(9) var s_shadow: sampler_comparison;
-@group(0) @binding(10) var t_contact_mask: texture_2d<f32>;__FX_TPL_1__
+__FX_CONTACT_BINDING____FX_TPL_1__
 @group(0) @binding(12) var t_env_cube: texture_cube<f32>;
 @group(0) @binding(13) var t_cluster_data: texture_2d<u32>;__FX_TPL_2__
-@group(0) @binding(15) var t_ssao_mask: texture_2d<f32>;
+__FX_SSAO_BINDING__
 @group(0) @binding(22) var t_shadow_spot: texture_depth_2d_array;__FX_TPL_3____FX_TPL_4____FX_TPL_5__
 
 struct VsOut {

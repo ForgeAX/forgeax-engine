@@ -1053,7 +1053,6 @@ pub fn compile_wgsl_to_separate_spirv(
         extended_lighting,
         forward_extras,
         point_shadow,
-        true, // Vulkan specialized Forward programs may gather raw CSM depths.
     );
     if !forward_extras || !point_shadow {
         let uses_omitted_group2_binding = module.global_variables.iter().any(|(_, var)| {
@@ -1595,13 +1594,10 @@ fn fs_main() -> @location(0) vec4<f32> {
             g2
         };
 
-        // Verify SSOT Group 2 layout is dense (0..len) so compressed slots equal WGSL bindings.
-        for (slot, &wgsl_binding) in crate::scene_gpu::MESH_SCENE_BGL_BINDINGS.iter().enumerate() {
-            assert_eq!(
-                wgsl_binding, slot as u32,
-                "Group 2 binding table must stay dense for Vulkan PASSTHROUGH_SHADERS"
-            );
-        }
+        // WGSL slots 29 and 30 predate the raw shadow sampler at 28.
+        // Vulkan compacts in layout order, so preserve their dense indices.
+        let expected: Vec<u32> = (0..=27).chain([29, 30, 28]).collect();
+        assert_eq!(crate::scene_gpu::MESH_SCENE_BGL_BINDINGS, expected);
 
         let vs_g2 = collect_group2_bindings(&compiled.vs_words);
         assert_eq!(vs_g2, vec![0, 1, 4]);

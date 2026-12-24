@@ -1275,7 +1275,7 @@ export class NativeRenderKernel {
   readonly supportsForwardExtras: boolean;
   readonly supportsExtendedLighting: boolean;
   private sceneAccelSupported = false;
-  private deviceCaps = { textureAtomic64: false };
+  private deviceCaps = { textureAtomic64: false, uniformShadowGather: false };
   private specializeOpaquePbr = false;
   private enabledShaderF16 = false;
   get supportsShaderF16(): boolean {
@@ -1987,6 +1987,10 @@ export class NativeRenderKernel {
     return this.deviceCaps.textureAtomic64;
   }
 
+  get supportsUniformShadowGather(): boolean {
+    return this.deviceCaps.uniformShadowGather;
+  }
+
   get prefersSpecializedOpaquePbr(): boolean {
     return this.specializeOpaquePbr;
   }
@@ -1998,12 +2002,21 @@ export class NativeRenderKernel {
       this.sceneAccelSupported = stats?.rayQuery === true;
       this.enabledShaderF16 = stats?.shaderF16 === true;
       this.deviceCaps.textureAtomic64 = stats?.textureAtomic64 === true;
+      // The GL adapter reports GL_VERSION. Only ES 3.1+ and desktop GL 4+
+      // expose textureGather as a core operation.
+      this.deviceCaps.uniformShadowGather =
+        stats?.backendName === 'Vulkan' ||
+        stats?.backendName === 'Metal' ||
+        stats?.backendName === 'Dx12' ||
+        (stats?.backendName === 'Gl' &&
+          /^(?:OpenGL ES 3\.[12]\b|(?:OpenGL )?4\.\d)/.test(stats.adapterDriverInfo ?? ''));
       // The smaller fragment program is profitable on native Vulkan. Keep
       // the shared program on other backends until they show a net benefit.
       this.specializeOpaquePbr = this.supportsScene4Bgl && stats?.backendName === 'Vulkan';
     } catch {
       this.sceneAccelSupported = false;
       this.deviceCaps.textureAtomic64 = false;
+      this.deviceCaps.uniformShadowGather = false;
       this.specializeOpaquePbr = false;
       this.enabledShaderF16 = false;
     }

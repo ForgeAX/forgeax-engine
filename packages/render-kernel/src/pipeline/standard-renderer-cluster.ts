@@ -10,6 +10,7 @@ import type {
   KernelStandardFrameInput,
   KernelStandardLightInput,
   KernelUniformFallbackDraw,
+  KernelViewUniform,
   OpaqueFogShaderCache,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
@@ -71,13 +72,14 @@ export class StandardClusterLightingController {
   uploadFallbackTexture(
     lights: readonly KernelStandardLightInput[],
     spotShadowSlots?: readonly { readonly lightIndex: number; readonly slot: number }[],
+    view?: KernelViewUniform,
   ): KernelClusterFallbackTextureMeta {
     const active = this.clusterLighting.getStats().active;
     if (!active && this.fallbackClusterTexId !== undefined && this.fallbackClusterZeroSeeded) {
       this.lastFallbackClusterWriteBytes = 0;
       return this.clusterLighting.getFallbackTextureMeta();
     }
-    const meta = this.clusterLighting.packFallbackTexture(lights, spotShadowSlots);
+    const meta = this.clusterLighting.packFallbackTexture(lights, spotShadowSlots, view);
     const usedRows = Math.max(1, meta.height);
     const allocRows = Math.max(this.fallbackClusterAllocatedRows, usedRows);
     const rowBytes = KERNEL_CLUSTER_TEXTURE_WIDTH * 16;

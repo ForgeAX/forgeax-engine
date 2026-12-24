@@ -2,6 +2,23 @@ import { isDirectionalShadowCaster } from './math.js';
 import type { KernelStandardLightInput } from './types.js';
 
 /**
+ * Only the selected sun's private direct-light row is writable here. Negative
+ * red requests evaluation at the shaded position. Zero is valid extinction.
+ */
+export function applyGroundSunIlluminance(
+  rows: Float32Array,
+  rgb: number,
+  atmosphere: Float32Array,
+  offset = 0,
+): void {
+  const red = atmosphere[offset + 25] ?? -1;
+  if (red < 0) return;
+  rows[rgb] = (rows[rgb] ?? 0) * red;
+  rows[rgb + 1] = (rows[rgb + 1] ?? 0) * (atmosphere[offset + 26] ?? 0);
+  rows[rgb + 2] = (rows[rgb + 2] ?? 0) * (atmosphere[offset + 27] ?? 0);
+}
+
+/**
  * Keep scene slots intact for shadows, channels, profiles and projected textures.
  * The first shadow-casting sun leads the directional list. Otherwise preserve the
  * first directional as primary. No local budget applies to a directional.

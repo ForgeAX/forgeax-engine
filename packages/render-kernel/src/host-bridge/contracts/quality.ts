@@ -75,13 +75,13 @@ export function renderProfileForRequirements(
 }
 
 export type RenderQualityLevel = 'low' | 'medium' | 'high';
-type GlobalIlluminationQualityLevel = 'off' | RenderQualityLevel;
+type OptionalQualityLevel = 'off' | RenderQualityLevel;
 export interface RenderQualityGroups {
   readonly resolution: RenderQualityLevel;
-  readonly shadows: RenderQualityLevel;
+  readonly shadows: OptionalQualityLevel;
   readonly ambientOcclusion: RenderQualityLevel;
   readonly reflections: RenderQualityLevel;
-  readonly globalIllumination: GlobalIlluminationQualityLevel;
+  readonly globalIllumination: OptionalQualityLevel;
   readonly volumetrics: RenderQualityLevel;
   readonly textures: RenderQualityLevel;
   readonly shading: RenderQualityLevel;
@@ -92,7 +92,9 @@ export interface RenderQualityBudgets {
   /** Fixed scene pixel budget, independent of the display and overlay. */
   readonly sceneShortSide?: number;
   readonly resolutionScale: number;
+  /** A resolved zero budget disables dynamic light maps. A size limit of zero remains unbounded. */
   readonly shadowMapSize: number;
+  /** Maximum directional cascades. Zero disables CSM without removing direct light. */
   readonly shadowCascades: number;
   /** Applied only to directional lights whose filter is auto. */
   readonly defaultDirectionalShadowFilter?: 'pcfMobile3';
@@ -141,15 +143,15 @@ export function resolveRenderQualityBudgets(
   limits?: RenderQualityLimits,
 ): RenderQualityBudgets {
   const resolution = levelIndex(groups.resolution);
-  const shadow = levelIndex(groups.shadows);
+  const shadow = groups.shadows === 'off' ? 0 : levelIndex(groups.shadows) + 1;
   const reflection = levelIndex(groups.reflections);
   const volume = levelIndex(groups.volumetrics);
   const shading = levelIndex(groups.shading);
   const renderPipelineCapacity: 2 | 3 = resolution === 2 && shading === 2 ? 3 : 2;
   const budget: RenderQualityBudgets = Object.freeze({
     resolutionScale: [0.5, 0.75, 1][resolution] ?? 1,
-    shadowMapSize: [512, 1024, 2048][shadow] ?? 2048,
-    shadowCascades: [1, 2, 4][shadow] ?? 4,
+    shadowMapSize: [0, 512, 1024, 2048][shadow] ?? 2048,
+    shadowCascades: [0, 1, 2, 4][shadow] ?? 4,
     ambientOcclusion: Object.freeze({
       quality: groups.ambientOcclusion,
       resolutionScale: groups.ambientOcclusion === 'high' ? 1 : 0.5,
@@ -174,7 +176,7 @@ export function resolveRenderQualityBudgets(
     limit === undefined || limit === 0 ? value : value === 0 ? limit : Math.min(value, limit);
   return Object.freeze({
     resolutionScale: bound(budget.resolutionScale, limits.resolutionScale),
-    shadowMapSize: shadowBound(budget.shadowMapSize, limits.shadowMapSize),
+    shadowMapSize: bound(budget.shadowMapSize, limits.shadowMapSize || undefined),
     shadowCascades: bound(budget.shadowCascades, limits.shadowCascades),
     ambientOcclusion: Object.freeze({
       quality: minLevel(budget.ambientOcclusion.quality, limits.ambientOcclusion?.quality),
@@ -196,6 +198,11 @@ export function resolveRenderQualityBudgets(
       ? (budget.renderPipelineCapacity ?? 3)
       : Math.min(budget.renderPipelineCapacity ?? 3, limits.renderPipelineCapacity)) as 2 | 3 | 4,
   });
+}
+
+/** The AO group is a ceiling on both profile and camera requests, including Forward GTAO via SSAO. */
+export function qualityAllowsAmbientOcclusion(quality: RenderQualityBudgets | undefined): boolean {
+  return quality?.ambientOcclusion.quality !== 'low';
 }
 
 /** Preserve authored AO appearance and algorithm; only bound its declared work. */
@@ -273,6 +280,25 @@ function defaultAntialiasForQuality(source: RenderProfile, shading: RenderQualit
   return ANTIALIAS_NONE;
 }
 
+function ambientOcclusionEnabledForQuality(
+  source: RenderProfile,
+  quality: RenderQualityBudgets,
+  mobileForward: boolean,
+): boolean {
+  return (
+    source.ambientOcclusion.enabled &&
+    qualityAllowsAmbientOcclusion(quality) &&
+    source.directOutput !== true &&
+    !(mobileForward && source.forwardPrepass === false)
+  );
+}
+
+function contactShadowsOverrideForQuality(
+  shadows: RenderQualityGroups['shadows'],
+): { readonly contactShadows: false } | Record<string, never> {
+  return shadows === 'off' || shadows === 'low' ? { contactShadows: false } : {};
+}
+
 /** The native profile is derived from current author inputs, never the preceding tier. */
 export function renderProfileForQuality(
   authored: RenderProfile | undefined,
@@ -295,13 +321,10 @@ export function renderProfileForQuality(
   const gi = source.gi;
   const lowForward =
     source.renderPath === 'forward' && groups.shading === 'low' && groups.resolution === 'low';
-  const aoEnabled =
-    source.ambientOcclusion.enabled &&
-    (mobileForward || quality.ambientOcclusion.quality !== 'low') &&
-    source.directOutput !== true &&
-    !(mobileForward && source.forwardPrepass === false);
+  const aoEnabled = ambientOcclusionEnabledForQuality(source, quality, mobileForward);
   return {
     ...source,
+    ...contactShadowsOverrideForQuality(groups.shadows),
     ...(mobileAtmosphere
       ? {
           atmosphere: mobileAtmosphereSettings(source),
@@ -333,7 +356,7 @@ export function renderProfileForQuality(
 
 function resolveGiQuality(
   gi: NonNullable<RenderProfile['gi']>,
-  level: GlobalIlluminationQualityLevel,
+  level: OptionalQualityLevel,
 ): NonNullable<RenderProfile['gi']> {
   if (level === 'off') return { mode: 'off' };
   if (level === 'high' || gi.mode === 'off') return gi;
@@ -393,7 +416,7 @@ export function validateRenderQualityBudgets(
     (value.fastAerialDepth !== undefined && value.fastAerialDepth !== 4) ||
     (value.defaultDirectionalShadowFilter !== undefined &&
       value.defaultDirectionalShadowFilter !== 'pcfMobile3') ||
-    !isIntIn(value.shadowCascades, 1, 4)
+    !isIntIn(value.shadowCascades, 0, 4)
   )
     return 'Render quality has invalid resolution or shadow budgets';
   return validateSamplingBudgets(value);

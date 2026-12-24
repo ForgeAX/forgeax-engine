@@ -471,8 +471,7 @@ pub struct Scene4BglState {
     depth_pos_only_scene_bg: Option<wgpu::BindGroup>,
     depth_pos_only_mat_bgs: HashMap<u32, wgpu::BindGroup>,
     forward_shadow_project_layout: Option<(wgpu::BindGroupLayout, wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
-    raw_shadow_sampler: Option<wgpu::Sampler>,
-    non_filtering_sampler: Option<wgpu::Sampler>,
+    raw_shadow_sampler: wgpu::Sampler,
     forward_shadow_project_view_bgs: Vec<wgpu::BindGroup>,
     forward_shadow_project_view_bg_index: HashMap<(u32, u32, u32, u64), usize>,
     forward_shadow_project_depth_bgs: Vec<wgpu::BindGroup>,
@@ -540,7 +539,6 @@ impl Scene4BglState {
         forward_extras: bool,
         point_shadow: bool,
         filterable_f16: bool,
-        raw_shadow: bool,
     ) -> Self {
         let bgl_view = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kernel.4bgl.view"),
@@ -633,7 +631,6 @@ impl Scene4BglState {
             forward_extras,
             point_shadow,
             filterable_f16,
-            raw_shadow,
         );
         let bgl_mesh_scene = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kernel.4bgl.mesh-scene"),
@@ -1203,7 +1200,7 @@ impl Scene4BglState {
             cloud_shadow: None,
             cloud_shadow_tex_id: None,
         });
-        let raw_shadow_sampler = raw_shadow.then(|| scene_gpu_layouts::create_raw_shadow_sampler(device));
+        let raw_shadow_sampler = scene_gpu_layouts::create_raw_shadow_sampler(device);
         let mesh_scene_bind_group = Self::make_mesh_scene_bg(
             device,
             &bgl_mesh_scene,
@@ -1212,7 +1209,7 @@ impl Scene4BglState {
             &scene_light_tree_buf,
             &default_shadow_view,
             &shadow_sampler,
-            raw_shadow_sampler.as_ref(),
+            &raw_shadow_sampler,
             &skin_joints_buf,
             &default_env_cube_view,
             &env_cube_sampler,
@@ -1343,7 +1340,6 @@ impl Scene4BglState {
             depth_pos_only_mat_bgs: HashMap::new(),
             forward_shadow_project_layout: None,
             raw_shadow_sampler,
-            non_filtering_sampler: None,
             forward_shadow_project_view_bgs: Vec::new(),
             forward_shadow_project_view_bg_index: HashMap::new(),
             forward_shadow_project_depth_bgs: Vec::new(),
@@ -1423,7 +1419,7 @@ impl Scene4BglState {
         light_tree_buf: &wgpu::Buffer,
         shadow_csm_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
-        raw_shadow_sampler: Option<&wgpu::Sampler>,
+        raw_shadow_sampler: &wgpu::Sampler,
         skin_joints_buf: &wgpu::Buffer,
         env_cube_view: &wgpu::TextureView,
         env_cube_sampler: &wgpu::Sampler,
@@ -1560,12 +1556,10 @@ impl Scene4BglState {
                 resource: wgpu::BindingResource::TextureView(volumetric_fog_3d_view),
             });
         }
-        if let Some(raw) = raw_shadow_sampler {
-            entries.push(wgpu::BindGroupEntry {
-                binding: scene_gpu_layouts::MESH_SCENE_RAW_SHADOW_BINDING,
-                resource: wgpu::BindingResource::Sampler(raw),
-            });
-        }
+        entries.push(wgpu::BindGroupEntry {
+            binding: scene_gpu_layouts::MESH_SCENE_RAW_SHADOW_BINDING,
+            resource: wgpu::BindingResource::Sampler(raw_shadow_sampler),
+        });
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kernel.4bgl.mesh-scene-bg"),
             layout,
@@ -1898,7 +1892,7 @@ impl Scene4BglState {
             &self.scene_light_tree_buf,
             csm,
             &self.shadow_sampler,
-            self.raw_shadow_sampler.as_ref(),
+            &self.raw_shadow_sampler,
             &self.skin_joints_buf,
             &self.default_env_cube_view,
             &self.env_cube_sampler,
@@ -1976,7 +1970,7 @@ impl Scene4BglState {
             &self.scene_light_tree_buf,
             shadow_csm_view,
             &self.shadow_sampler,
-            self.raw_shadow_sampler.as_ref(),
+            &self.raw_shadow_sampler,
             &self.skin_joints_buf,
             env_cube_view.unwrap_or(&self.default_env_cube_view),
             &self.env_cube_sampler,

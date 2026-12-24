@@ -103,7 +103,7 @@ describe('UE 5.8.1 atmospheric height-fog parity & PCSS sub-texel filtering', ()
 
     for (const key of [
       'pbr/shared/shadow-dir-point-compare',
-      'lighting/ltc-planar/fb-calc-receiver-plane-gradient',
+      'lighting/ltc-planar/fb-dir-pcss',
     ] as const) {
       const wgsl = PIPELINE_WGSL_ASSETS[key];
       expect(wgsl).not.toContain('let base_texel = vec2<i32>(floor(origin_px))');

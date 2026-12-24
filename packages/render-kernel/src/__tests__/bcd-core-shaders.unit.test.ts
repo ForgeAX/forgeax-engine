@@ -361,7 +361,7 @@ describe('Stream BCD Core Shaders: Route A/B Fused Forward Screen Pass & Unfogge
     );
 
     expect(WGSL_KERNEL_UNIFORM_PBR).toContain(`${KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG}u`);
-    expect(WGSL_KERNEL_UNIFORM_PBR).toContain('fb_eval_solar_transmittance(');
+    expect(WGSL_KERNEL_UNIFORM_PBR).not.toContain('fb_eval_solar_transmittance(');
     expect(WGSL_KERNEL_UNIFORM_PBR_UNFOGGED).toContain(
       'let external_opaque_fog = !is_transparent;',
     );

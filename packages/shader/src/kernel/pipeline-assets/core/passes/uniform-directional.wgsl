@@ -10,7 +10,6 @@
     }
     if ((lt_channels & u_draw.light_meta.x) != 0u) {
       var atten = 1.0;
-      var solar_trans = vec3<f32>(1.0);
       let ld_len = length(lt.direction_intensity.xyz);
       let l_dir = select(vec3<f32>(0.0, 1.0, 0.0), -lt.direction_intensity.xyz / ld_len, ld_len > 1e-5);
       if (li == 0u) {
@@ -19,9 +18,7 @@
         }
 __FX_TPL_0__
       }
-      if (li == (fb_extra_flags >> 2u) && ((fb_filter_flags & __FX_TPL_1__u) != 0u || (fb_extra_flags & 2u) != 0u)) {
-        solar_trans = fb_eval_solar_transmittance(in.world_pos, l_dir);
-      }
-      let radiance = lt.color_outer_cos.rgb * lt.direction_intensity.w * atten * solar_trans;
+      var radiance = lt.color_outer_cos.rgb * lt.direction_intensity.w * atten;
+__FX_SOLAR__
       direct = direct + __FX_TPL_2__ * radiance;
     }

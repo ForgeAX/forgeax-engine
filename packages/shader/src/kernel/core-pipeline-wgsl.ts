@@ -3,6 +3,7 @@ import {
   linkForwardPass,
   mobileForwardBrdf,
   type SceneShaderSource,
+  uniformUsesScreenMasks,
 } from './forward-pass-variant.js';
 import { FORWARD_CAPTURE_FUNCS_WGSL } from './ltc-planar-wgsl.js';
 import {
@@ -69,7 +70,6 @@ import {
   kernelPbrDirectLighting,
   kernelPbrLighting,
   kernelPbrVertex,
-  kernelSolarTransmittanceWgsl,
   kernelUniformDirectLighting,
   kernelUniformFallbackReverseZShadowWgsl,
   kernelWgslApplyFog,
@@ -84,6 +84,7 @@ import {
   UNIFORM_PBR_FLAG_RECT_AREA_LTC,
   UNIFORM_PBR_FLAGS_ALL,
   UNIFORM_PBR_FLAGS_OIT_ALL,
+  uniformSolarIntegration,
   WGSL_FORWARD_SCREEN_DATA_BASEPASS_HELPERS,
 } from './shared-pbr-wgsl.js';
 
@@ -2195,6 +2196,60 @@ function uniformMaterialReads(options: KernelUniformPbrOptions, standardOnly: bo
   return { defaultOpaque, reads, normalSpread };
 }
 
+function uniformPbrSections(
+  defaultOpaque: boolean,
+  standardOnly: boolean,
+  mobileBrdf: boolean,
+  screenMasks: boolean,
+  fsSetup: ReturnType<typeof buildUniformPbrForwardScreenSetup>,
+) {
+  return {
+    dfg: mobileBrdf ? 'mobile_env_dfg(roughness, ndotv)' : 'dfgFromTerms(fb_dfg)',
+    dfgSetup: mobileBrdf
+      ? 'let fb_ms_comp = vec3<f32>(1.0);'
+      : 'let fb_dfg = directDfgTerms(roughness, ndotv); let fb_ms_comp = pbr_comp_from_energy(f0, fb_dfg.energy);',
+    alphaHash: defaultOpaque
+      ? ''
+      : `  let _fb_ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
+  let _fb_ah_t = alphaHashThreshold(in.local_pos, _fb_ah_deriv);`,
+    drawBase: defaultOpaque
+      ? `  var base = tex.rgb * u_draw.albedo.rgb;
+  let alpha = saturate(eff_tex_a * u_draw.albedo.a);
+  const is_transparent = false;`
+      : PIPELINE_WGSL_ASSETS['core/uniform-material-base'],
+    lightBegin: defaultOpaque
+      ? `  let fb_exposure = u_scene.camera_pos_exposure.w;
+  var lit_raw: vec3<f32>;
+  {`
+      : `  let fb_direct_flags = u32(max(u_scene.direct_output_params.w, 0.0) + 0.5);
+  let fb_skip_tm = (mat_flags & 262144u) != 0u && u_scene.direct_output_params.x >= 0.5 && (fb_direct_flags & 8u) != 0u;
+  let fb_exposure = select(u_scene.camera_pos_exposure.w, 1.0, fb_skip_tm);
+  var lit_raw = base * fb_exposure;
+  if (!is_unlit) {`,
+    output: defaultOpaque
+      ? `  var hdr = lit_raw;
+  if (!external_opaque_fog) {
+    hdr = fb_apply_fog(lit_raw, in.world_pos, false);
+  }
+  return kernel_encode_direct_output_rgba(kernel_sanitize_hdr(hdr), alpha, u_scene.direct_output_params, in.pos.xy);`
+      : PIPELINE_WGSL_ASSETS['core/uniform-material-output'],
+    contactBinding: screenMasks
+      ? '@group(0) @binding(10) var t_contact_mask: texture_2d<f32>;'
+      : '',
+    ssaoBinding: screenMasks ? '@group(0) @binding(15) var t_ssao_mask: texture_2d<f32>;' : '',
+    screenAo: screenMasks ? fsSetup.screenAoWgsl : '',
+    contactVis: screenMasks ? fsSetup.contactVisWgsl : '',
+    brdfWgsl: standardOnly ? KERNEL_WGSL_PBR_BRDF_STANDARD : KERNEL_WGSL_PBR_BRDF,
+    irid: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-iridescence'],
+    physParams: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-parameters'],
+    physNormal: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-normal'],
+    physIndirect: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-indirect'],
+    directBrdf: standardOnly
+      ? 'eval_pbr_brdf_standard(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm)'
+      : 'eval_physical_brdf(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, metallic, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm, fb_clearcoat, fb_cc_rough, fb_sheen, fb_sheen_color, fb_sheen_rough, 0.0, fb_aniso, fb_aniso_t, fb_aniso_b, l_dir, vec4<f32>(0.0))',
+  };
+}
+
 /**
  * Uniform-buffer 3D PBR shader requiring zero storage buffers (WebGL2 WASM & GLES 3.2):
  * - Reverse-Z 2-typed-array shadows (`t_shadow_csm`, `t_shadow_spot`) with GLES manual compare & `-viewZ` CSM selection
@@ -2210,12 +2265,15 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
   const ltcManualBilinear = options.ltcManualBilinear === true;
   const routeB = options.forwardScreenMode === 'route-b';
   const unfoggedOpaque = options.unfoggedOpaque === true;
+  const featureFlags = options.featureFlags ?? 0;
+  const solar = uniformSolarIntegration(featureFlags);
   const opt = buildUniformPbrOptionalSections(
     options.featureFlags ?? UNIFORM_PBR_FLAGS_ALL,
     ltcManualBilinear,
   );
   const vsSetup = buildUniformPbrVertexSetup(skinned, instanced);
   const fsSetup = buildUniformPbrForwardScreenSetup(routeB);
+  const screenMasks = uniformUsesScreenMasks(featureFlags);
   const standardOnly = options.standardPbrOnly === true;
   const { defaultOpaque, reads, normalSpread } = uniformMaterialReads(options, standardOnly);
   const sampling = standardSamplingHelpers(reads, 'u_draw', false);
@@ -2224,54 +2282,20 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
     : `(((fb_filter_flags & ${KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG}u) != 0u || (fb_extra_flags & 1u) != 0u) && !is_transparent)`;
   const locals =
     ((options.featureFlags ?? UNIFORM_PBR_FLAGS_ALL) & UNIFORM_PBR_FLAG_NO_LOCAL) === 0;
+  const s = uniformPbrSections(
+    defaultOpaque,
+    standardOnly,
+    options.mobileBrdf === true,
+    screenMasks,
+    fsSetup,
+  );
   const body = PIPELINE_WGSL_ASSETS['core/passes/ext-opaque-fog-expr']
-    .replaceAll(
-      '__FX_UNIFORM_DFG__',
-      options.mobileBrdf ? 'mobile_env_dfg(roughness, ndotv)' : 'dfgFromTerms(fb_dfg)',
-    )
-    .replaceAll(
-      '__FX_UNIFORM_DFG_SETUP__',
-      options.mobileBrdf
-        ? 'let fb_ms_comp = vec3<f32>(1.0);'
-        : 'let fb_dfg = directDfgTerms(roughness, ndotv); let fb_ms_comp = pbr_comp_from_energy(f0, fb_dfg.energy);',
-    )
-    .replaceAll(
-      '__FX_ALPHA_HASH__',
-      defaultOpaque
-        ? ''
-        : `  let _fb_ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
-  let _fb_ah_t = alphaHashThreshold(in.local_pos, _fb_ah_deriv);`,
-    )
-    .replaceAll(
-      '__FX_DRAW_BASE__',
-      defaultOpaque
-        ? `  var base = tex.rgb * u_draw.albedo.rgb;
-  let alpha = saturate(eff_tex_a * u_draw.albedo.a);
-  const is_transparent = false;`
-        : PIPELINE_WGSL_ASSETS['core/uniform-material-base'],
-    )
-    .replaceAll(
-      '__FX_LIGHT_BEGIN__',
-      defaultOpaque
-        ? `  let fb_exposure = u_scene.camera_pos_exposure.w;
-  var lit_raw: vec3<f32>;
-  {`
-        : `  let fb_direct_flags = u32(max(u_scene.direct_output_params.w, 0.0) + 0.5);
-  let fb_skip_tm = (mat_flags & 262144u) != 0u && u_scene.direct_output_params.x >= 0.5 && (fb_direct_flags & 8u) != 0u;
-  let fb_exposure = select(u_scene.camera_pos_exposure.w, 1.0, fb_skip_tm);
-  var lit_raw = base * fb_exposure;
-  if (!is_unlit) {`,
-    )
-    .replaceAll(
-      '__FX_OUTPUT__',
-      defaultOpaque
-        ? `  var hdr = lit_raw;
-  if (!external_opaque_fog) {
-    hdr = fb_apply_fog(lit_raw, in.world_pos, false);
-  }
-  return kernel_encode_direct_output_rgba(kernel_sanitize_hdr(hdr), alpha, u_scene.direct_output_params, in.pos.xy);`
-        : PIPELINE_WGSL_ASSETS['core/uniform-material-output'],
-    )
+    .replaceAll('__FX_UNIFORM_DFG__', s.dfg)
+    .replaceAll('__FX_UNIFORM_DFG_SETUP__', s.dfgSetup)
+    .replaceAll('__FX_ALPHA_HASH__', s.alphaHash)
+    .replaceAll('__FX_DRAW_BASE__', s.drawBase)
+    .replaceAll('__FX_LIGHT_BEGIN__', s.lightBegin)
+    .replaceAll('__FX_OUTPUT__', s.output)
     .replaceAll('__FX_TPL_0__', String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL))
     .replaceAll('__FX_TPL_1__', String(vsSetup.skinBinding))
     .replaceAll('__FX_TPL_2__', String(opt.hzbBinding))
@@ -2294,25 +2318,24 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
         ? ''
         : kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial'),
     )
-    .replaceAll(
-      '__FX_TPL_17__',
-      String(kernelSolarTransmittanceWgsl('u_scene', 'fb_eval_solar_transmittance')),
-    )
+    .replaceAll('__FX_TPL_17__', solar?.functions ?? '')
     .replaceAll('__FX_TPL_18__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
-    .replaceAll(
-      '__FX_TPL_19__',
-      standardOnly ? KERNEL_WGSL_PBR_BRDF_STANDARD : KERNEL_WGSL_PBR_BRDF,
-    )
+    .replaceAll('__FX_TPL_19__', s.brdfWgsl)
     .replaceAll('__FX_TPL_20__', String(opt.ltcHelper))
     .replaceAll('__FX_TPL_21__', String(opt.planarHelper))
     .replaceAll('__FX_TPL_22__', String(fsSetup.helperWgsl))
-    .replaceAll('__FX_TPL_23__', kernelUniformFallbackReverseZShadowWgsl(options.shadowFilter))
+    .replaceAll(
+      '__FX_TPL_23__',
+      kernelUniformFallbackReverseZShadowWgsl(options.shadowFilter, featureFlags),
+    )
     .replaceAll('__FX_TPL_24__', String(opt.ssrHelper))
     .replaceAll('__FX_TPL_25__', String(fsSetup.fsName))
     .replaceAll('__FX_TPL_26__', String(extOpaqueFogExpr))
     .replaceAll('__FX_TPL_27__', String(fsSetup.preBrdfDecalWgsl))
-    .replaceAll('__FX_TPL_28__', String(fsSetup.screenAoWgsl))
-    .replaceAll('__FX_TPL_29__', String(fsSetup.contactVisWgsl))
+    .replaceAll('__FX_CONTACT_BINDING__', s.contactBinding)
+    .replaceAll('__FX_SSAO_BINDING__', s.ssaoBinding)
+    .replaceAll('__FX_TPL_28__', s.screenAo)
+    .replaceAll('__FX_TPL_29__', s.contactVis)
     .replaceAll('__FX_TPL_32__', String(opt.ssrEval))
     .replaceAll('__FX_TPL_33__', String(opt.planarEval))
     .replaceAll('__FX_TPL_34__', standardPbrTextureBindings(options.textureMask, true))
@@ -2327,31 +2350,18 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
       '__FX_TPL_44__',
       standardNormalBasis(options.flatShading, 'mat_flags', defaultOpaque),
     )
-    .replaceAll(
-      '__FX_TPL_39__',
-      standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-iridescence'],
-    )
-    .replaceAll(
-      '__FX_TPL_40__',
-      standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-parameters'],
-    )
-    .replaceAll(
-      '__FX_TPL_41__',
-      standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-normal'],
-    )
-    .replaceAll(
-      '__FX_TPL_42__',
-      standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-indirect'],
-    )
+    .replaceAll('__FX_TPL_39__', s.irid)
+    .replaceAll('__FX_TPL_40__', s.physParams)
+    .replaceAll('__FX_TPL_41__', s.physNormal)
+    .replaceAll('__FX_TPL_42__', s.physIndirect)
     .replaceAll(
       '__FX_TPL_43__',
       kernelUniformDirectLighting({
+        solar,
         locals,
-        contact: true,
+        contact: screenMasks,
         ltc: opt.ltcEval,
-        brdf: standardOnly
-          ? 'eval_pbr_brdf_standard(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm)'
-          : 'eval_physical_brdf(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, metallic, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm, fb_clearcoat, fb_cc_rough, fb_sheen, fb_sheen_color, fb_sheen_rough, 0.0, fb_aniso, fb_aniso_t, fb_aniso_b, l_dir, vec4<f32>(0.0))',
+        brdf: s.directBrdf,
       }),
     );
   return options.mobileBrdf ? mobileForwardBrdf(body) : body;

@@ -913,6 +913,12 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   private resolveWorldDefaultAntialias(override: number | undefined): number | undefined {
     return override ?? this.defaultAntialias;
   }
+  private shouldDisableAutowireGtao(options: KernelRenderWorldOptions): boolean {
+    return (
+      !K.qualityAllowsAmbientOcclusion(this.qualityBudgets) ||
+      options.forwardFullDepthSsao?.enabled === true
+    );
+  }
   // Callers that project this method with ReturnType keep the ordinary
   // synchronous contract. A pending receipt requires an explicit opt-in.
   renderWorld(
@@ -975,7 +981,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
           {
             disablePrepassEffects: fwdPreDisabled,
             disableSsr: options.forwardInlineSsr?.enabled === true,
-            disableGtao: options.forwardFullDepthSsao?.enabled === true,
+            disableGtao: this.shouldDisableAutowireGtao(options),
             defaultAntialias,
           },
         );

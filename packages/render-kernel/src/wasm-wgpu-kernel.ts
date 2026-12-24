@@ -899,6 +899,11 @@ export class WasmWgpuRenderKernel
     );
   }
 
+  get supportsUniformShadowGather(): boolean {
+    // The browser supplies a GPUDevice for WebGPU only. WebGL2 exposes ESSL 3.00.
+    return this.ownedDevice !== undefined;
+  }
+
   get supportsShaderF16(): boolean {
     if (this.disposed || this.rawPoisoned) return false;
     const device = this.raw.native_device?.() as GPUDevice | undefined;

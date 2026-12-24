@@ -7,7 +7,10 @@ ForgeAX RenderKernel V1 binary ABI:
 - Binary `SceneDelta` (`FXK1`) incremental scene, transform, skin, light, material
   parameter, and `DynamicTextureId` revision synchronization.
 - Fixed 4-BGL layout contract (`[view, material, mesh-array, instances]`) with
-  128-bit integer `PsoKey` lookup.
+  128-bit integer `PsoKey` lookup. Mesh scene layouts append the non-filtering
+  depth sampler at group 2, binding 28, preserving Vulkan descriptor order.
+  Uniform receivers reuse group 0, binding 9 for [mobile shadow filtering](../render/features/cascaded-shadows.md)
+  and include the sampler type in the layout key.
 - Synchronous `cull()` returning a frame-scoped `CullId` and lightweight summary.
 - Bounded, indexed opaque Scene4Bgl batches retain the mesh-local box in an
   optional 24-byte tail of `OP_SET_INSTANCES`. For compatible main and shadow
@@ -147,6 +150,10 @@ completed result. It may trail the frame being submitted.
 
 ### Forward ambient occlusion
 
+An effective Low AO budget vetoes screen-space AO before graph selection,
+including an enabled camera component. Removing the ceiling lets authored
+requests take effect again. Material occlusion stays independent.
+
 The effective AO scale participates in the Forward graph key only for views
 using AO. A scale below one selects a reduced visibility pass and a full-size
 resolve before opaque lighting or directional shadow composition. The resolved
@@ -164,6 +171,16 @@ Both synchronous and pipelined submissions stage changed indices in the scene
 delta. A camera edit can change the grid even when no lights changed. Only an
 accepted delta advances the comparison copy. A rejected delta owns a snapshot
 for retry, so rebuilding the next view cannot mutate its pending indices.
+
+### Shadow quality
+
+A resolved shadow map budget of zero disables dynamic shadow casting and
+contact shadows for the view. It preserves direct lighting and the authored
+light rows. With shadows enabled, the directional cascade limit is one for
+Low, two for Medium and four for High. Low also suppresses directional
+contact shadows without clearing the light's requested length. A zero
+cascade limit alone disables the directional shadow map and leaves local
+shadows available.
 
 ### Native screen UI
 

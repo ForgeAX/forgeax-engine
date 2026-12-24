@@ -139,7 +139,7 @@ describe('Directional PCSS numeric oracle', () => {
     for (const rel of [
       'kernel/pipeline-assets/lighting/ltc-planar/raw-csm-helpers.wgsl',
       'kernel/pipeline-assets/pbr/shared/shadow-dir-point-compare.wgsl',
-      'kernel/pipeline-assets/lighting/ltc-planar/fb-calc-receiver-plane-gradient.wgsl',
+      'kernel/pipeline-assets/lighting/ltc-planar/fb-dir-pcss.wgsl',
     ]) {
       const src = readFileSync(`${shaderRoot}/${rel}`, 'utf8');
       expect(src, rel).toContain('let raw_radius = select(2.0, 3.0, profile == 5u);');

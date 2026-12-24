@@ -166,8 +166,17 @@ export function writeFogUniform(
   out[offset + 8] = unitWeight(fog?.maxOpacity ?? 1);
 }
 
+export const VIEW_ATMOSPHERE_OFFSET = 420;
+export const VIEW_SHADOW_PCSS_OFFSET = 476;
+
 /** CPU writer for the shared prefix of both ViewUniform shader layouts. */
 export class KernelViewUniform {
+  /** Shared with the uniform receiver. The sky carries outer-space radiance. */
+  readonly atmosphere: Float32Array;
+  get atmosphereSunIndex(): number {
+    return this.f32[VIEW_SHADOW_PCSS_OFFSET + 3] ?? -1;
+  }
+
   readonly f32: Float32Array;
   readonly u32: Uint32Array;
   readonly bytes: Uint8Array;
@@ -175,6 +184,7 @@ export class KernelViewUniform {
   constructor(byteLength = 2048) {
     const buffer = new ArrayBuffer(byteLength);
     this.f32 = new Float32Array(buffer);
+    this.atmosphere = this.f32.subarray(VIEW_ATMOSPHERE_OFFSET, VIEW_ATMOSPHERE_OFFSET + 28);
     this.u32 = new Uint32Array(buffer);
     this.bytes = new Uint8Array(buffer);
   }

@@ -4,8 +4,10 @@ import {
   DirectionalLight,
   type FrameReceipt,
   type Renderer,
+  type RenderProfile,
   ShadowParticipation,
 } from '@forgeax/engine-render';
+import { renderProfileForQuality } from '@forgeax/engine-render-kernel';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
@@ -38,8 +40,12 @@ export async function verifyForwardContactShadow(
   const unsubscribe = renderer.subscribe((event) => {
     if (event.kind === 'error') errors.push(event.error);
   });
+  const applyProfile = (next: RenderProfile) => {
+    const result = renderer.setProfile(next);
+    if (!result.ok) throw result.error;
+  };
   const profile = { ...renderer.inspect().profile, renderPath: 'forward' as const };
-  renderer.setProfile(profile).unwrap();
+  applyProfile(profile);
   const draw = async () => {
     world.update(1 / 60).unwrap();
     propagateTransforms(world).unwrap();
@@ -47,8 +53,9 @@ export async function verifyForwardContactShadow(
       source: lease.value,
     });
   };
-  const sample = async (name: string, length: number) => {
-    world.set(scene.sun, DirectionalLight, { contactShadowLength: length }).unwrap();
+  const sample = async (name: string, length?: number) => {
+    if (length !== undefined)
+      world.set(scene.sun, DirectionalLight, { contactShadowLength: length }).unwrap();
     for (let frame = 0; frame < 60; frame++) await draw();
     const capture = await captureForwardGtaoLinearHdr(renderer, draw);
     expect(capture).toMatchObject({
@@ -96,10 +103,10 @@ export async function verifyForwardContactShadow(
     expect(sumX / count, JSON.stringify(facts)).toBeLessThan(CONTACT_SHADOW_SIZE / 2);
     expect(lightSide, JSON.stringify(facts)).toBe(0);
     expect(farField, JSON.stringify(facts)).toBeLessThan(0.005);
-    renderer.setProfile({ ...profile, contactShadows: false }).unwrap();
+    applyProfile({ ...profile, contactShadows: false });
     expect(delta(off, await sample('profile-disabled', 0.5))).toBeLessThan(0.001);
     expect(world.get(scene.sun, DirectionalLight).unwrap().contactShadowLength).toBe(0.5);
-    renderer.setProfile(profile).unwrap();
+    applyProfile(profile);
     expect(delta(on, await sample('on-repeat', 0.5))).toBeLessThan(0.001);
     for (const entity of [scene.ground, scene.cube])
       world
@@ -116,6 +123,50 @@ export async function verifyForwardContactShadow(
       aoOn = await sample('ao-on', 0.5);
     expect(delta(aoOff, aoOn)).toBeGreaterThan(0.05);
     expect(renderer.inspect().standardLighting?.ambientOcclusion?.status).toBe('active');
+    // Keep both ECS requests live while the quality groups change. The other
+    // groups stay high so every capture has the same pixel grid and material.
+    const withMasks = (level: 'low' | 'medium') =>
+      renderProfileForQuality(
+        {
+          ...profile,
+          forwardPrepass: 'auto',
+          contactShadows: true,
+          ambientOcclusion: { enabled: true, method: 'ssao' },
+        },
+        {
+          resolution: 'high',
+          shading: 'high',
+          shadows: level,
+          ambientOcclusion: level,
+          globalIllumination: 'high',
+          reflections: 'high',
+          textures: 'high',
+          volumetrics: 'high',
+        },
+        undefined,
+        undefined,
+        true,
+      );
+    const low = withMasks('low');
+    const medium = withMasks('medium');
+    applyProfile(low);
+    const lowPixels = await sample('low-masks');
+    const lowInspection = renderer.inspect();
+    expect(lowInspection.standardLighting?.ambientOcclusion?.status).toBe('off');
+    expect(lowInspection.output.graphPassNames.join(' ')).not.toMatch(
+      /ssao|gtao|contact-(mask|shadow)/i,
+    );
+    const lowError = delta(off, lowPixels);
+    expect(lowError).toBeLessThan(0.005);
+    expect(world.get(scene.camera, AmbientOcclusion).unwrap().enabled).toBe(true);
+    expect(world.get(scene.sun, DirectionalLight).unwrap().contactShadowLength).toBe(0.5);
+    applyProfile(medium);
+    const mediumPixels = await sample('medium-masks');
+    const mediumInspection = renderer.inspect();
+    expect(mediumInspection.standardLighting?.ambientOcclusion?.status).toBe('active');
+    const contactDelta = delta(mediumPixels, await sample('medium-no-contact', 0));
+    expect(contactDelta).toBeGreaterThan(0.05);
+    applyProfile(profile);
     world.removeComponent(scene.camera, AmbientOcclusion).unwrap();
     world.set(scene.sun, DirectionalLight, { color: [0, 0, 0] }).unwrap();
     const ambientOff = await sample('ambient-off', 0),
@@ -130,7 +181,15 @@ export async function verifyForwardContactShadow(
     const emissiveOff = await sample('emissive-off', 0);
     expect(delta(emissiveOff, await sample('emissive-on', 0.5))).toBeLessThan(0.001);
     expect(delta(emissiveOff, await sample('restored-off', 0))).toBeLessThan(0.001);
-    return facts;
+    return {
+      ...facts,
+      qualitySwitch: {
+        lowPasses: lowInspection.output.graphPassNames,
+        mediumPasses: mediumInspection.output.graphPassNames,
+        lowError,
+        contactDelta,
+      },
+    };
   } catch (cause) {
     await onFailure?.(draw, cause);
     throw cause;

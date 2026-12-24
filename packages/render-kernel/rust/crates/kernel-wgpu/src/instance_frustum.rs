@@ -339,7 +339,7 @@ fn translated_batch_keeps_absolute_rows_per_view() {
     {
         return;
     }
-    let mut scene = Scene4BglState::new(device, queue, false, false, false, false, false);
+    let mut scene = Scene4BglState::new(device, queue, false, false, false, false);
     scene.get_or_create_visible_surface_layout_index(device, None);
     scene.ensure_visible_surface_instances_bg(device);
     scene.instance_frustum = Some(Box::default());

@@ -936,11 +936,20 @@ it.each([
         preAoClusterWork?.observation,
         'missing pre-AO Cluster transport observation',
       );
-      const offRecording = recorder.captureFrame();
-      value(await recorder.frameBoundary());
-      await drawWithFinalDisplayDemand();
-      value(await recorder.frameBoundary());
-      const offModel = buildFrameModel(value(decodeTape(value(await offRecording).bytes)));
+      const captureUnmaskedPipelines = async () => {
+        const recording = recorder.captureFrame();
+        value(await recorder.frameBoundary());
+        await drawWithFinalDisplayDemand();
+        value(await recorder.frameBoundary());
+        const model = buildFrameModel(value(decodeTape(value(await recording).bytes)));
+        for (const work of mainOpaqueWorks(model)) {
+          const slots = work.bindings.filter((b) => b.groupIndex === 0).map((b) => b.binding);
+          expect(slots).not.toContain(10);
+          expect(slots).not.toContain(15);
+        }
+        return mainOpaquePipelines(model);
+      };
+      const unmasked = await captureUnmaskedPipelines();
       world
         .addComponent(camera, {
           component: AmbientOcclusion,
@@ -1150,7 +1159,10 @@ it.each([
         pipeline.shaders.some(({ entryPoint }) => entryPoint === 'fs_ssao_full_depth'),
       )?.attachments?.colorViewHandleIds[0];
       expect(aoOutput).toBeDefined();
-      expect(mainOpaquePipelines(frameModel)).toEqual(mainOpaquePipelines(offModel));
+      // Only mask presence changes the layout. Light edits must reuse the active pipelines.
+      const masked = mainOpaquePipelines(frameModel);
+      for (const pipeline of masked) expect(unmasked.has(pipeline)).toBe(false);
+      expect(mainOpaquePipelines(stableFrameModel)).toEqual(masked);
       for (const work of mainOpaqueWorks(frameModel)) {
         expect(work.bindings).toContainEqual(
           expect.objectContaining({ groupIndex: 0, binding: 15, resourceId: aoOutput }),
@@ -1221,6 +1233,7 @@ it.each([
       ).toBe(0);
       const disabledAoInspection = renderer.inspect().standardLighting?.ambientOcclusion;
       expect(disabledAoInspection?.status).toBe('off');
+      expect(await captureUnmaskedPipelines()).toEqual(unmasked);
       const disabledAoGraphPassNames = [...renderer.inspect().output.graphPassNames];
       for (const passName of [
         'ssao-calc',
@@ -1286,7 +1299,7 @@ it.each([
           },
           metrics: {
             lightingComparison: failureComparisonEvidence,
-            receiver: { aoOutput, pipelineIds: [...mainOpaquePipelines(frameModel)] },
+            receiver: { aoOutput, pipelineIds: [...masked], unmaskedPipelineIds: [...unmasked] },
             maximumDelta: displayDelta.maximum,
             changedPixels: displayDelta.changed,
           },

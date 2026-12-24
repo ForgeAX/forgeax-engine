@@ -10,6 +10,7 @@ import {
   buildCustomShaderPipelineOptions,
   computeRectShadowMatrixReverseZ,
   computeSpotShadowMatrixReverseZ,
+  isDirectionalShadowCaster,
   type KernelCustomDeferredGbufferQueue,
   type KernelResourceKey,
   type KernelStandardCompositeFrameInput,
@@ -475,9 +476,7 @@ export function isSecondaryDirectionalShadowCaster(
   index: number,
   primaryDirIdx: number,
 ): boolean {
-  return (
-    l.kind === 'directional' && index !== primaryDirIdx && l.castShadow === true && l.intensity > 0
-  );
+  return index !== primaryDirIdx && isDirectionalShadowCaster(l);
 }
 
 export function computeLocalPerspectiveShadowMatrix(

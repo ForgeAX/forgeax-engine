@@ -174,6 +174,8 @@ bitflags::bitflags! {
         /// coordinates to avoid the precision loss of the (0, 1) to (-1, 1)
         /// conversion. This does not change the output Y adjustment.
         const ZERO_TO_ONE_DEPTH = 0x40;
+        /// Read array elements from the uniform block without a local array copy.
+        const DIRECT_UNIFORM_ARRAY_LOADS = 0x80;
     }
 }
 

@@ -15,11 +15,13 @@ import {
   serializePipelinedCullsJson,
 } from '../desktop/core.js';
 import {
+  createNativeRenderKernel,
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
 } from '../desktop/index.js';
 import { kernelErr, ok } from '../errors.js';
 import { KernelTransformSlab, SceneDeltaWriter } from '../index.js';
+import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import { KernelScenePublication, OP_SET_CLUSTER_DATA } from '../scene-delta.js';
 
 function makeCamera() {
@@ -226,9 +228,19 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
       }
     });
 
-    it('settles display history only on a real reply and keeps readbacks synchronous', async () => {
-      const session = createNativeStandardSceneRenderer({ headless: true }).unwrap();
-      const { renderer, kernel } = session;
+    it.each([
+      true,
+      false,
+    ])('settles queued displays on replies and keeps readbacks synchronous (scene4Bgl=%s)', async (scene4Bgl) => {
+      const kernel = createNativeRenderKernel().unwrap();
+      if (!scene4Bgl) {
+        Object.defineProperties(kernel, {
+          supportsScene4Bgl: { value: false },
+          supportsForwardExtras: { value: false },
+          supportsCompute: { value: false },
+        });
+      }
+      const renderer = KernelStandardSceneRenderer.create(kernel, { headless: true }).unwrap();
       const submitted = vi.fn();
       const discarded = vi.fn();
       const poll = vi.fn((wait: boolean) =>
@@ -250,6 +262,7 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
           .unwrap();
         const input = { width: 16, height: 16, camera: makeCamera() };
         const frame = renderer.renderCompositeFrame(input, true).unwrap();
+        if (!scene4Bgl) expect(enqueue).toHaveBeenCalledWith(expect.anything(), []);
         if (!('finish' in frame)) throw new Error('Display frame was not queued');
         expect(frame.finish(false)).toBeUndefined();
         expect(discarded).not.toHaveBeenCalled();
@@ -271,7 +284,8 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
         expect(submitted).toHaveBeenCalledTimes(2);
         expect(enqueue).toHaveBeenCalledTimes(1);
       } finally {
-        session.dispose();
+        renderer.dispose();
+        kernel.dispose();
       }
     });
 

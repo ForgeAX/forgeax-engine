@@ -1036,11 +1036,15 @@ pub(super) fn copy_buffer_to_buffer(
     if !destination_offset.is_multiple_of(wgt::COPY_BUFFER_ALIGNMENT) {
         return Err(TransferError::UnalignedBufferOffset(destination_offset).into());
     }
-    if !state
-        .device
-        .downlevel
-        .flags
-        .contains(wgt::DownlevelFlags::UNRESTRICTED_INDEX_BUFFER)
+    // WebGL keeps index and non-index buffers distinct, but the GL queue
+    // stages copies between the two roles. Mixed usages on one buffer are
+    // still validated at buffer creation.
+    if state.device.backend() != wgt::Backend::Gl
+        && !state
+            .device
+            .downlevel
+            .flags
+            .contains(wgt::DownlevelFlags::UNRESTRICTED_INDEX_BUFFER)
         && (src_buffer.usage.contains(BufferUsages::INDEX)
             || dst_buffer.usage.contains(BufferUsages::INDEX))
     {

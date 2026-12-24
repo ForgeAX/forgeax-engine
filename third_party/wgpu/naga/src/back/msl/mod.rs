@@ -836,7 +836,7 @@ pub fn supported_capabilities() -> crate::valid::Capabilities {
         // No FLOAT64
         | Caps::PRIMITIVE_INDEX
         | Caps::TEXTURE_AND_SAMPLER_BINDING_ARRAY
-        // No BUFFER_BINDING_ARRAY
+        | Caps::BUFFER_BINDING_ARRAY
         | Caps::STORAGE_TEXTURE_BINDING_ARRAY
         | Caps::STORAGE_BUFFER_BINDING_ARRAY
         | Caps::CLIP_DISTANCES

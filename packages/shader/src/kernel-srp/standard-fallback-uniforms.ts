@@ -1,8 +1,10 @@
 import {
   MOBILE_PCF3,
   UNIFORM_GATHER_CSM,
+  UNIFORM_NO_CLIP,
   UNIFORM_NO_SCREEN_MASKS,
   UNIFORM_PER_PIXEL_SUN,
+  UNIFORM_PRIMARY_ONLY,
   UNIFORM_SCENE_COLOR_ONLY,
   uniformCascadeFlags,
 } from '../kernel/forward-pass-variant.js';
@@ -16,7 +18,11 @@ import { usesMobileBrdf } from '../kernel/standard-material-slots.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 import { writeCascadeScales } from './cascade-projection.js';
 import type { KernelClusterFallbackTextureMeta } from './cluster-lighting.js';
-import { applyGroundSunIlluminance, partitionForwardLightRows } from './forward-light-rows.js';
+import {
+  applyGroundSunIlluminance,
+  hasOnlyPrimaryDirectional,
+  partitionForwardLightRows,
+} from './forward-light-rows.js';
 import type { FrameSubmitReceipt, KernelGraphTextureHandle } from './kernel-interfaces.js';
 import type { MeshId, SamplerId, TextureId } from './kernel-primitives.js';
 import { hasPositiveLightRadiance, kernelMat4Invert } from './math.js';
@@ -43,6 +49,12 @@ import type {
   KernelUniformFallbackDraw,
 } from './types.js';
 
+function uniformViewClipFlags(camera: KernelStandardPipelineFrame['camera']): number {
+  if (!camera || camera.clippingPlane !== undefined || camera.clippingPlane1 !== undefined)
+    return 0;
+  return camera.clippingPlanes?.length ? 0 : UNIFORM_NO_CLIP;
+}
+
 function resolveOpaqueUniformMaskAndOutputFlags(
   frame: KernelStandardPipelineFrame,
   contactMask?: KernelGraphTextureHandle,
@@ -59,7 +71,12 @@ function resolveOpaqueUniformMaskAndOutputFlags(
       ? UNIFORM_NO_SCREEN_MASKS
       : 0;
   const output = frame.uniformSceneColorOnly ? UNIFORM_SCENE_COLOR_ONLY : 0;
-  return masks | output;
+  return masks | output | uniformViewClipFlags(frame.camera);
+}
+
+function uniformLightFlags(lights: KernelStandardPipelineFrame['lights']): number {
+  if (hasOnlyPrimaryDirectional(lights)) return UNIFORM_PBR_FLAG_NO_LOCAL | UNIFORM_PRIMARY_ONLY;
+  return lights?.every((light) => light.kind === 'directional') ? UNIFORM_PBR_FLAG_NO_LOCAL : 0;
 }
 
 export function resolveUniformPbrFeatureFlags(
@@ -79,10 +96,7 @@ export function resolveUniformPbrFeatureFlags(
       ? UNIFORM_PBR_FLAG_PLANAR_REFLECTION
       : 0;
   const ltc = frame.hasRectAreaLights === true ? UNIFORM_PBR_FLAG_RECT_AREA_LTC : 0;
-  const noLocal =
-    !transparent && frame.lights?.every((light) => light.kind === 'directional')
-      ? UNIFORM_PBR_FLAG_NO_LOCAL
-      : 0;
+  const lighting = transparent ? 0 : uniformLightFlags(frame.lights);
   const csm = transparent ? 0 : uniformCascadeFlags(frame.forwardPrimaryCascades);
   const gather =
     frame.forwardPrimaryCascades !== 0 && frame.uniformShadowGatherSampler !== undefined
@@ -92,7 +106,7 @@ export function resolveUniformPbrFeatureFlags(
   const opaqueExtras = transparent
     ? 0
     : resolveOpaqueUniformMaskAndOutputFlags(frame, contactMask, forwardSsaoMask);
-  return ssr | planar | ltc | noLocal | csm | gather | sun | opaqueExtras;
+  return ssr | planar | ltc | lighting | csm | gather | sun | opaqueExtras;
 }
 
 export const MAX_FALLBACK_LIGHTS = 32;

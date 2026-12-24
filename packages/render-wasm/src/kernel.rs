@@ -1464,6 +1464,21 @@ impl WasmWgpuRenderKernel {
         self.cmd_buf.len()
     }
 
+    /// Mesh, material and queue triples from explicit loading requests. The frame
+    /// just submitted supplies the target formats, never a guessed canvas format.
+    pub fn prewarm_surface_pipelines(&mut self, words: &[u32]) -> u32 {
+        let bindings = words.chunks_exact(3).filter_map(|row| {
+            let queue = u16::try_from(row[2]).ok()?;
+            Some((row[0], row[1], queue))
+        });
+        self.executor.prewarm_surface_bindings(
+            &self.core.scene,
+            &mut self.core.pso_table,
+            bindings,
+            false,
+        )
+    }
+
     /// Executes `RenderKernelCore::submit_frame` + `WgpuKernelExecutor::sync_scene_gpu_buffers`
     /// + `WgpuKernelExecutor::execute_physical_stream_with_target` in a single WASM call.
     pub fn submit_frame_words(

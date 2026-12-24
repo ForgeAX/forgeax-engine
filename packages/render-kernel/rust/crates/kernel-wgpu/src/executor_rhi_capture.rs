@@ -139,7 +139,7 @@ mod tests {
                 rt.begin_frame(frame_id, 16, 16).unwrap();
                 rt.submit_frame_sync(vec![], vec![]).unwrap()
             } else {
-                rt.enqueue_frame(frame_id, 16, 16, vec![], vec![], vec![])
+                rt.enqueue_frame(frame_id, 16, 16, None, vec![], vec![], vec![])
                     .unwrap();
                 rt.finish_frame(true).unwrap().unwrap()
             };

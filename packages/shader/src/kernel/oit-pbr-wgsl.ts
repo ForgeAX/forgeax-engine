@@ -284,6 +284,7 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
         brdf: 'eval_pbr_brdf(n, v, l_dir, base, f0, 1.0, roughness, metallic, ndotv)',
         ltc: opt.ltcEval,
         contact: false,
+        extraDirectionals: true,
         locals: true,
       }),
     )

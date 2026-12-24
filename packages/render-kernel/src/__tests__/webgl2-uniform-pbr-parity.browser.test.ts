@@ -232,6 +232,26 @@ describe('Wave E WebGL2 Uniform PBR Parity [wgpu-webgl2]', () => {
       expect(samplePixel(clippedPx, SIZE, 14, 24)[0]).toBeLessThan(5);
       expect(samplePixel(clippedPx, SIZE, 34, 24)[0]).toBeGreaterThan(25);
 
+      // The view plane is gone. Add a plane to just the material, then remove
+      // it again on the same key. Either stale program changes a visible pixel.
+      const planeMaterial = { ...bare, key: 'material-clip' };
+      renderer.ensureMaterial(planeMaterial).unwrap();
+      const beforeClip = await renderMat(planeMaterial.key, 8640);
+      const unclippedLeft = samplePixel(beforeClip, SIZE, 14, 24);
+      const unclippedRight = samplePixel(beforeClip, SIZE, 34, 24);
+      expect(unclippedLeft[0]).toBeGreaterThan(25);
+      expect(unclippedRight[0]).toBeGreaterThan(25);
+      renderer
+        .ensureMaterial({ ...planeMaterial, clippingPlanes: [new Float32Array([-1, 0, 0, 0])] })
+        .unwrap();
+      const withClip = await renderMat(planeMaterial.key, 8641);
+      expect(samplePixel(withClip, SIZE, 14, 24)).toEqual(unclippedLeft);
+      expect(samplePixel(withClip, SIZE, 34, 24)[0]).toBeLessThan(5);
+      renderer.ensureMaterial(planeMaterial).unwrap();
+      const restored = await renderMat(planeMaterial.key, 8642);
+      expect(samplePixel(restored, SIZE, 14, 24)).toEqual(unclippedLeft);
+      expect(samplePixel(restored, SIZE, 34, 24)).toEqual(unclippedRight);
+
       // A single material keeps its identity while its actual bindings change.
       // Poison colors expose stale programs, white fallbacks and wrong alpha channels.
       for (const [key, rgba] of [

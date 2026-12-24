@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0xdf21935e1a283569
+// ABI_HASH: 0x31bb05006a874002
 
 #ifndef FORGEAX_NATIVE_H
 #define FORGEAX_NATIVE_H
@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define FORGEAX_NATIVE_ABI_VERSION 2u
-#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0xdf21935e1a283569)
+#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x31bb05006a874002)
 
 typedef struct ForgeaxByteSlice {
   const uint8_t* ptr;
@@ -75,7 +75,7 @@ int32_t forgeax_kernel_commit_scene_delta(uint64_t kernel, ForgeaxByteSlice byte
 int32_t forgeax_kernel_begin_frame(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height);
 int32_t forgeax_kernel_cull_json(uint64_t kernel, ForgeaxByteSlice view_proj_bytes, double cam_x, double cam_y, double cam_z, uint32_t layer_mask, uint32_t flags, double lod_bias, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_submit_frame_sync_json(uint64_t kernel, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes, ForgeaxOwnedBytes* out_value);
-int32_t forgeax_kernel_enqueue_frame(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height, ForgeaxByteSlice culls_bytes, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes);
+int32_t forgeax_kernel_enqueue_frame(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height, ForgeaxByteSlice culls_bytes, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes, ForgeaxByteSlice delta_bytes);
 int32_t forgeax_kernel_finish_frame_json(uint64_t kernel, uint8_t wait, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_submit_pipelined_frame_async(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height, ForgeaxByteSlice delta_bytes, ForgeaxByteSlice culls_bytes, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes, uint64_t* out_value);
 int32_t forgeax_kernel_readback_pool_texture(uint64_t kernel, uint32_t slot_id, ForgeaxOwnedBytes* out_value);

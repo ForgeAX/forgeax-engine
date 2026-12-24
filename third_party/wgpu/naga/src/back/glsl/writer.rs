@@ -8,6 +8,10 @@ mod depth_load_tests;
 #[path = "coordinate_space_tests.rs"]
 mod coordinate_space_tests;
 
+#[cfg(all(test, feature = "wgsl-in"))]
+#[path = "uniform_array_tests.rs"]
+mod uniform_array_tests;
+
 /// Writer responsible for all code generation.
 #[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct Writer<'a, W> {
@@ -1752,7 +1756,21 @@ impl<'a, W: Write> Writer<'a, W> {
             // This is where we can generate intermediate constants for some expression types.
             Statement::Emit(ref range) => {
                 for handle in range.clone() {
-                    let ptr_class = ctx.resolve_type(handle, &self.module.types).pointer_space();
+                    let ty = ctx.resolve_type(handle, &self.module.types);
+                    // A uniform is immutable during the invocation. Some GLES drivers
+                    // miscompile a local array initialized from a uniform block.
+                    if matches!(*ty, TypeInner::Array { .. })
+                        && self
+                            .options
+                            .writer_flags
+                            .contains(WriterFlags::DIRECT_UNIFORM_ARRAY_LOADS)
+                        && matches!(ctx.expressions[handle], crate::Expression::Load { pointer }
+                            if ctx.resolve_type(pointer, &self.module.types).pointer_space()
+                                == Some(crate::AddressSpace::Uniform))
+                    {
+                        continue;
+                    }
+                    let ptr_class = ty.pointer_space();
                     let expr_name = if ptr_class.is_some() {
                         // GLSL can't save a pointer-valued expression in a variable,
                         // but we shouldn't ever need to: they should never be named expressions,

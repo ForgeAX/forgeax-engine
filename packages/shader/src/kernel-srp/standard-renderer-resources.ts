@@ -239,6 +239,9 @@ export function topologyToMeshCode(topology: KernelStandardMeshInput['topology']
 }
 
 export interface CachedMeshRecord {
+  readonly uniformUvStream?:
+    | import('./kernel-interfaces.js').KernelMeshVertexStreamDesc
+    | undefined;
   readonly meshId: MeshId;
   readonly skinned: boolean;
   readonly indexCount: number;

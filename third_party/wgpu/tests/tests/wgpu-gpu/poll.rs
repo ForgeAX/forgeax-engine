@@ -93,10 +93,8 @@ static WAIT: GpuTestConfiguration = GpuTestConfiguration::new()
 /// previously hang waiting for `MTLCommandBufferStatus::Completed`, when the actual status
 /// was the terminal `MTLCommandBufferStatus::Error`.
 ///
-/// At present this test expects no hang. <https://github.com/gfx-rs/wgpu/issues/9545>
-/// proposes propagating the failure by losing the device. If that is implemented, this test
-/// should be updated accordingly. Care may be needed to avoid flakiness in cases where no
-/// termination occurs.
+/// Either the dispatch completes or Metal terminates it and reports device loss
+/// (see <https://github.com/gfx-rs/wgpu/issues/9545>). Both must end the wait.
 #[gpu_test]
 static WAIT_INDEFINITELY_LONG_RUNNING: GpuTestConfiguration = GpuTestConfiguration::new()
     .parameters(
@@ -183,12 +181,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         ctx.queue.submit(Some(encoder.finish()));
 
-        // TODO(https://github.com/gfx-rs/wgpu/issues/9545): `wgpu` should raise an error
-        // for the terminated command buffer (e.g. lose the device), and this test should
-        // check for the expected error. Care may be needed to avoid flakiness in cases
-        // where no termination occurs.
-
-        ctx.async_poll(PollType::wait_indefinitely()).await.unwrap();
+        // The test harness panics on device loss. Only this intentional
+        // watchdog workload can legitimately trigger that callback during poll.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ctx.device.poll(PollType::wait_indefinitely())
+        }));
+        match result {
+            Ok(status) => assert!(status.unwrap().wait_finished()),
+            Err(payload) => {
+                if payload.downcast_ref::<String>().map(String::as_str)
+                    != Some("Device lost: Device is lost")
+                {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
     });
 
 #[gpu_test]

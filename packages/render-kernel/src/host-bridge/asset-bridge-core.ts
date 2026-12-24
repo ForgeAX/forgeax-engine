@@ -965,9 +965,12 @@ export class KernelAssetBridgeCore {
     skinned: boolean,
     useSplit: boolean,
   ) {
-    const mask = meshStreamUvMask(input.vertexStreams);
+    const tail = input.uniformUvTail;
+    const streams = tail ? [tail.stream] : input.vertexStreams;
+    const mask = meshStreamUvMask(streams);
     if (mask) this.meshUvMasks.set(key, mask);
     else this.meshUvMasks.delete(key);
+    if (tail) return { splitActive: false, uploadVertices: tail.data, vertexStreams: streams };
     // A conventional skinned row stays interleaved even with a UV tail.
     const splitActive =
       useSplit && !skinned && Boolean(input.splitVertexData && input.vertexStreams?.length);
@@ -1119,7 +1122,13 @@ export class KernelAssetBridgeCore {
     }
     if (needReupsert) this.source.removeMesh(key);
     const packed = this.hooks.packMeshVertices(root, false);
-    const built = buildAssetBridgeMeshInput(key, root, packed, split);
+    const built = buildAssetBridgeMeshInput(
+      key,
+      root,
+      packed,
+      split,
+      this.source.supportsScene4Bgl === false,
+    );
     this.recordFullMeshUpload(key, rev, root, packed, built, split, false);
     this.meshMeta.clusterLod.add(key);
     return { ok: true, needReupsert };
@@ -1137,7 +1146,13 @@ export class KernelAssetBridgeCore {
       uploadAsset.attributes.tangentFrame !== undefined &&
       WGSL_KERNEL_4BGL_PBR.includes('@location(14)');
     const packed = this.hooks.packMeshVertices(uploadAsset, tf32);
-    const built = buildAssetBridgeMeshInput(key, uploadAsset, packed, useSplit);
+    const built = buildAssetBridgeMeshInput(
+      key,
+      uploadAsset,
+      packed,
+      useSplit,
+      this.source.supportsScene4Bgl === false,
+    );
     if (!this.source.ensureMesh(built.meshInput).ok) return { ok: false, needReupsert: false };
     this.syncUploadedClusterLod(key, clExpanded?.tables);
     this.recordFullMeshUpload(key, rev, uploadAsset, packed, built, useSplit, tf32);

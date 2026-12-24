@@ -112,3 +112,50 @@ it('shares the WebGL2 texture budget between six surface layers and authored cor
     expect(program.code).toContain('var alpha_cutoff =');
   }
 });
+
+it('keys the uniform Surface by UV layout but reuses the shader for different row counts', () => {
+  type Args = Parameters<typeof getOrRegisterFallbackBiasedOrCustomShader>;
+  type Register = Args[1]['assets']['registerShaderProgram'];
+  const programs: Parameters<Register>[0][] = [];
+  const host = {
+    hdrFormat: 'rgba16float',
+    float16Filterable: true,
+    assets: {
+      registerShaderProgram(program: Parameters<Register>[0]) {
+        programs.push(program);
+        return { ok: true, value: programs.length };
+      },
+    },
+  } as unknown as Args[1];
+  const cache: Args[0] = new Map();
+  const shader = (offset: number, locations: number[]) =>
+    getOrRegisterFallbackBiasedOrCustomShader(cache, host, {
+      customSurface: {
+        key: 'uv3',
+        meshUvChannels: [3],
+        extraVec4Count: 1,
+        helperWgsl: '',
+        fsSurfaceWgsl: '',
+      },
+      uniformUvStream: {
+        offset,
+        arrayStride: locations.length * 8,
+        attributes: locations.map((shaderLocation, i) => ({
+          shaderLocation,
+          offset: i * 8,
+          format: 'float32x2',
+        })),
+      },
+    } as unknown as Args[2]);
+  expect(shader(96, [8])).toBe(1);
+  expect(shader(960, [8])).toBe(1);
+  expect(shader(96, [6, 8])).toBe(2);
+  expect(shader(96, [8, 9])).toBe(3);
+  expect(programs[1]?.vertexBufferLayouts?.[1]).toMatchObject({
+    arrayStride: 16,
+    attributes: [
+      { offset: 0, shaderLocation: 6 },
+      { offset: 8, shaderLocation: 8 },
+    ],
+  });
+});

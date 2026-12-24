@@ -935,7 +935,9 @@ function patchInterleavedVerticesInPlace(
   }
   const rowIntervals = mergeAllAttributeIntervals(attributeIntervals);
   const dirty: MeshByteRange[] = [];
-  if (skinned && state.vertexStreams?.[0]?.arrayStride === 80) {
+  // The interleaved uniform fallback and legacy skinned buffers both carry
+  // auxiliary UVs immediately after the last complete base row.
+  if (state.vertexStreams?.some((s) => s.offset === state.signature.vertexCount * rowBytes)) {
     packedBytes += patchSplitExtraUvsSection(
       target,
       state.signature.vertexCount * rowStride,

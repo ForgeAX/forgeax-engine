@@ -21,8 +21,9 @@ consts = "consts"
 lod = "lod"
 metalness = "metalness"
 
-# A DXC command line argument
+# DXC command line arguments
 Fo = "Fo"
+Ges = "Ges"
 
 # Abbreviation of Structured Exception Handling
 SEH = "SEH"

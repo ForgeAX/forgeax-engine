@@ -14,14 +14,31 @@ binding-array corrections, capability-gated SM 6.10 hit-vertex return and option
 Agility factory configuration. Texture tracking preserves the first child usage
 when a parent first admits a subresource, independently of its final usage.
 It does not include the draft Metal Ray Query fixes.
+Metal bounds dynamic buffer binding array indices by the binding layout. It
+uses the selected buffer's byte length for runtime arrays inside that buffer.
+On desktop GL 4.3 and later, storage views of multi-mip textures share the
+underlying storage and isolate their mip range from sampled texture state.
+GL assigns slots in layout entry order. Reflection uses the GLSL binding map,
+and the program key retains the actual binding numbers and slots. A sparse
+layout costs space proportional to its entry count.
+
 Browser and WeChat `render-wasm` use the same pinned wgpu 30 source as native hosts.
 Its WebGL repair preserves copies across index/non-index buffer roles with a bounded
 CPU byte transfer where WebGL forbids direct `copyBufferSubData`. Same-role and
-native copies retain the driver copy path. This is a buffer-copy fallback, not a
-CPU mirror of rendering resources.
+native copies retain the driver copy path. The copy path preserves WebGL's
+restriction on combining index and vertex usages within a single buffer.
 The same GLES source reads cubemap faces and mip levels through framebuffer
 attachments. RHI snapshots must retain their actual bytes; unsupported copy
 targets must not silently return a zero-filled staging buffer.
+
+Android GLES specializes a uniform struct argument only when all reachable
+calls supply the same binding and each use is a field read or a forwarded
+argument that can also be removed. Naga rewrites the validated IR, compacts it
+and validates again. The Android GLSL writer reads uniform array elements
+directly to avoid local array copies. Mixed bindings, modified values and
+storage snapshots keep their value semantics. Other backends use the ordinary
+pipeline constant and writer paths.
+
 The GLSL writer supports load-only depth shaders and non-comparison depth globals
 with ordinary samplers; independent comparison globals retain shadow samplers.
 GLES supplies nearest depth/stencil texture defaults. Loading an image that also

@@ -20,7 +20,7 @@ import {
   propagateTransforms,
   Transform,
 } from '@forgeax/engine-scene';
-import type { AssetHandle } from '@forgeax/engine-types';
+import type { AssetHandle, MaterialAsset } from '@forgeax/engine-types';
 import { isSingleLayerMediumMaterialAsset } from '../cloud/syncer/medium-surface-wgsl';
 import {
   CapsuleShadow,
@@ -51,6 +51,11 @@ import {
   extractWorldViewToKernel,
   resolveEntityWorldMatrix,
 } from './view-extract';
+
+type VelocityPrograms = Map<
+  MaterialAsset,
+  ReturnType<EcsAssetBridge['resolveCustomVelocityProgram']>
+>;
 
 export type { EcsFeatureSyncContext, EcsFeatureSyncer } from '@forgeax/engine-render-kernel';
 export { EcsFeatureSyncRegistry } from '@forgeax/engine-render-kernel';
@@ -494,6 +499,9 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     if (instanceViewProj) this.instancePlanes ??= new Float32Array(24);
     const planes = instanceViewProj ? this.instancePlanes : undefined;
     if (planes && instanceViewProj) K.extractFrustumPlanes(instanceViewProj, planes);
+    // Shader imports can change between collections without a material revision.
+    // Share both hits and misses only during this synchronous traversal.
+    let programs: VelocityPrograms | undefined;
     return this.rows.collectVelocityDraws(
       this.entities,
       (eNum) => {
@@ -528,8 +536,9 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
           }
         : undefined,
       ab && assets && reg
-        ? (eNum, entry, mode) =>
-            this.resolveEntityCustomVelocity(
+        ? (eNum, entry, mode) => {
+            programs ??= new Map();
+            return this.resolveEntityCustomVelocity(
               world,
               reg,
               ab,
@@ -538,7 +547,9 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
               eNum,
               entry,
               mode,
-            )
+              programs,
+            );
+          }
         : undefined,
       activeClusterLodEnabled && ab
         ? (eNum, entry) =>
@@ -666,15 +677,19 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     eNum: number,
     entry: K.SlabRenderableEntry,
     mode: 'rigid' | 'skinned',
+    programs: VelocityPrograms,
   ): K.VelocityCustomSurfaceResolution | undefined {
     const matH = entry.materialHandles[0] ?? 0;
-    const facts = matH > 0 ? ab.materialCache.read(world, matH as AssetHandle) : undefined;
+    const asset = matH > 0 ? ab.materialCache.read(world, matH as AssetHandle)?.asset : undefined;
+    if (asset && !programs.has(asset)) {
+      programs.set(asset, ab.resolveCustomVelocityProgram(reg, asset));
+    }
     return K.resolveBridgeEntityCustomVelocity({
       customVel: this.customVel,
       reg,
       expandClusterLodMesh: ab.expandClusterLodMesh,
-      prog: ab.resolveCustomVelocityProgram(reg, facts?.asset),
-      cachedValues: facts?.asset.values,
+      prog: asset ? programs.get(asset) : undefined,
+      cachedValues: asset?.values,
       assets,
       supportsCompute,
       eNum,
@@ -985,13 +1000,14 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
     this.ensureSlabChain(world, slabs, entity);
     const skin = this.resolveSkinBinding(world, slabs, entity);
     const isSkinned = skin.skinSlot > 0 || skin.skinKey !== undefined;
-    const [sp, lr, ir, gt, tr] = [
-      world.get(entity, ShadowParticipation),
-      world.get(entity, Layer),
-      world.get(entity, Instances),
-      world.get(entity, GlobalTransform),
-      world.get(entity, Transform),
-    ];
+    const read = world[worldRead];
+    const cast = read.getFieldValue(entity, ShadowParticipation, 'cast');
+    const layer = read.getFieldValue(entity, Layer, 'value');
+    const ir = world.hasComponent(entity, Instances)
+      ? world.get(entity, Instances)
+      : { ok: false as const };
+    const gt = world.get(entity, GlobalTransform);
+    const tr = world.get(entity, Transform);
     const worldMatrix = resolveEntityWorldMatrix(
       world,
       entity,
@@ -1022,10 +1038,7 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       rawMatKeys,
       worldMatrix,
     );
-    const castShadow =
-      !nonSurface &&
-      !this.capsuleTracker.isSuppressed(eNum) &&
-      (sp.ok ? sp.value.cast !== false : true);
+    const castShadow = !nonSurface && !this.capsuleTracker.isSuppressed(eNum) && cast !== 0;
     this.rows.emitEntity({
       eNum,
       meshKey,
@@ -1041,14 +1054,14 @@ export class EcsSceneBridge<TWorld = World> extends K.SlabRenderableIndex<TWorld
       slotCastsShadow: (s) =>
         (rawMatKeys[s] ?? 0) === 0 ||
         (this.assetBridge?.materialHasShadowCasterPass(rawMatKeys[s] ?? 0) ?? true),
-      receiveShadow: sp.ok ? sp.value.receive !== false : true,
+      receiveShadow: read.getFieldValue(entity, ShadowParticipation, 'receive') !== 0,
       frustumCulled: rr.value.frustumCulled !== false,
       rayTracingFarField: rr.value.rayTracingFarField === true,
       rayTracingMinLod: Math.max(0, Math.trunc(rr.value.rayTracingMinLod ?? 0)),
       renderLayers: rr.value.renderLayers,
       lightingChannels: rr.value.lightingChannels,
       tint: rr.value.tint,
-      layerValue: lr.ok ? (lr.value.value ?? 0) : 0,
+      layerValue: layer ?? 0,
       mirrored,
       nonSurface,
       resolveMirroredMatKeys: (m) =>

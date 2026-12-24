@@ -2362,6 +2362,7 @@ function encodeFallbackDraws(
     }
     pass.setBindGroup(0, batch.binding);
     pass.setVertexBuffer(0, draw.meshId);
+    if (draw.uniformUvStream) pass.setVertexBuffer(1, draw.meshId, draw.uniformUvStream.offset);
     if (draw.indexCount > 0) {
       pass.setIndexBuffer(draw.meshId, draw.isUint32Index);
       pass.drawIndexed(draw.indexCount, batch.instanceCount, draw.firstIndex, draw.baseVertex, 0);

@@ -42,6 +42,7 @@ import {
   KernelRowIdAllocator,
 } from './row-id-allocator.js';
 import { type KernelResolvedSkin, SKIN_ID_MAT4 } from './skin-palette-manager.js';
+import { interleavedUvTail } from './vertex-streams.js';
 import {
   extractWaveEPhysicalAndSwitchFields,
   extractWaveETextureSlots,
@@ -2843,7 +2844,9 @@ function assembleAssetBridgeKernelMeshInput(
     | undefined,
   skinned: boolean,
   a: Float32Array,
-  split: ReturnType<typeof buildAssetBridgeSplitStreamFields>,
+  split: ReturnType<typeof buildAssetBridgeSplitStreamFields> & {
+    readonly uniformUvTail?: ReturnType<typeof interleavedUvTail>;
+  },
 ) {
   return {
     key,
@@ -2869,6 +2872,7 @@ export function buildAssetBridgeMeshInput(
     readonly packedFiveStreams?: { readonly vertexLayoutId: number; readonly bufferUsage: number };
   },
   supportsSplit: boolean,
+  uniformFallback = false,
 ) {
   const stride = b.skinned ? 20 : 12;
   const firstTopo = resolveAssetBridgeFirstTopology(asset);
@@ -2883,7 +2887,10 @@ export function buildAssetBridgeMeshInput(
     ? asset.submeshes?.map((s) => ({ firstVertex: s.indexOffset, vertexCount: s.indexCount }))
     : buildKernelSubmeshes(asset);
   const a = computeMeshLocalAabb(asset, b.vertices, stride);
-  const split = buildAssetBridgeSplitStreamFields(!isIndexedStrip && supportsSplit, b);
+  const split =
+    uniformFallback && !isIndexedStrip
+      ? { uniformUvTail: interleavedUvTail(vertices, b) }
+      : buildAssetBridgeSplitStreamFields(!isIndexedStrip && supportsSplit, b);
   return {
     aabb: a,
     subMetas: buildAssetBridgeSubmeshMetas(asset, b),

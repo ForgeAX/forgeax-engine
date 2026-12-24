@@ -24,11 +24,11 @@ struct GpuCardData {
   rot0_origin_x: vec4<f32>,
   rot1_origin_y: vec4<f32>,
   rot2_origin_z: vec4<f32>,
-  // xyz=mc_origin, w=bitcast<f32>(packed_axes[0:8] | (dir_index[16:19]) | (has_pages << 24))
+  // xyz=mc_origin, w=bitcast<f32>(packed_axes[0:8] | hires_px[9:14] | dir_index[16:19] | (has_pages << 24) | (far_field << 25) | hires_py[26:31])
   mc_origin_axes: vec4<f32>,
   // xyz=mc_extent (scaled mesh-card local extent), w=avg_texel_size_m
   mc_extent_texel: vec4<f32>,
-  // x=size_in_pages_x|(size_in_pages_y<<16), y=page_table_offset, z=bias_x|(bias_y<<8)|(0xFFFF<<16), w=scene_row
+  // x=size_in_pages_x|(size_in_pages_y<<16), y=page_table_offset, z=bias_x|(bias_y<<8)|(channels<<16), w=hires_page_table_offset
   page_meta: vec4<u32>,
 };
 
@@ -126,6 +126,40 @@ fn sc_decode_card_normal_world(card: GpuCardData, raw_rg: vec2<f32>) -> vec3<f32
   return select(vec3<f32>(0.0, 1.0, 0.0), wn / l, l > 1e-5);
 }
 
+fn sc_res_level_to_pages(res_lvl: u32) -> u32 {
+  return select(1u, 1u << (res_lvl - 7u), res_lvl > 7u);
+}
+
+fn sc_resolve_page_table(
+  card: GpuCardData,
+  packed_meta: u32,
+  clamped_uv: vec2<f32>,
+  locked_pages: vec2<u32>,
+) -> vec2<u32> {
+  let pt_len = arrayLength(&s_page_table);
+  let hires_px = (packed_meta >> 9u) & 0x3fu;
+  let hires_py = (packed_meta >> 26u) & 0x3fu;
+  let hires_pt_off = card.page_meta.w;
+  if (hires_px > 0u && hires_py > 0u && hires_pt_off != 0xffffffffu) {
+    let h_coord = clamped_uv * vec2<f32>(f32(hires_px), f32(hires_py));
+    let h_page = min(vec2<u32>(floor(h_coord)), vec2<u32>(hires_px - 1u, hires_py - 1u));
+    let h_idx = hires_pt_off + h_page.x + h_page.y * hires_px;
+    if (h_idx < pt_len) {
+      let h_pt = s_page_table[h_idx];
+      if (((h_pt.x >> 24u) & 0xfu) >= 3u && ((h_pt.x >> 28u) & 0xfu) >= 3u) {
+        return h_pt;
+      }
+    }
+  }
+  let l_coord = clamped_uv * vec2<f32>(f32(locked_pages.x), f32(locked_pages.y));
+  let l_page = min(vec2<u32>(floor(l_coord)), locked_pages - vec2<u32>(1u));
+  let l_idx = card.page_meta.y + l_page.x + l_page.y * locked_pages.x;
+  if (l_idx < pt_len) {
+    return s_page_table[l_idx];
+  }
+  return vec2<u32>(0u);
+}
+
 fn sample_lumen_card_surface(
   card: GpuCardData,
   mc_pos: vec3<f32>,
@@ -168,23 +202,27 @@ fn sample_lumen_card_surface(
     return res;
   }
   let clamped_uv = clamp(card_uv, vec2<f32>(0.0), vec2<f32>(0.999999));
-  let v_coord = clamped_uv * vec2<f32>(f32(pages_x), f32(pages_y));
-  let v_page = min(vec2<u32>(floor(v_coord)), vec2<u32>(pages_x - 1u, pages_y - 1u));
-  let pt_idx = card.page_meta.y + v_page.x + v_page.y * pages_x;
-  let pt = s_page_table[pt_idx];
-  let res_x = 1u << ((pt.x >> 24u) & 0xfu);
-  let res_y = 1u << ((pt.x >> 28u) & 0xfu);
-  if (res_x < 8u || res_y < 8u) {
+  let pt = sc_resolve_page_table(card, packed_meta, clamped_uv, vec2<u32>(pages_x, pages_y));
+  let res_lvl_x = (pt.x >> 24u) & 0xfu;
+  let res_lvl_y = (pt.x >> 28u) & 0xfu;
+  if (res_lvl_x < 3u || res_lvl_y < 3u) {
     res.status = SC_VIS_UNCACHED;
     return res;
   }
+  let res_x = 1u << res_lvl_x;
+  let res_y = 1u << res_lvl_y;
 
+  let eff_pages = vec2<u32>(sc_res_level_to_pages(res_lvl_x), sc_res_level_to_pages(res_lvl_y));
+  let v_coord = clamped_uv * vec2<f32>(eff_pages);
+  let v_page = min(vec2<u32>(floor(v_coord)), eff_pages - vec2<u32>(1u));
   let bias_px = vec2<f32>(f32((pt.x & 0xfffu) * 8u), f32(((pt.x >> 12u) & 0xfffu) * 8u));
   let scale_px = vec2<f32>(f32(min(res_x, 128u)), f32(min(res_y, 128u)));
   let page_uv = fract(v_coord);
-  // Anti-bleed clamp matching UE LumenSurfaceCacheSampling.ush
+  // UE 5.9.0 LumenSurfaceCacheSampling.ush:134-142: 0.5-texel interior page border remap + anti-bleed clamp.
+  let min_uv_border = select(vec2<f32>(0.5), vec2<f32>(0.0), v_page == vec2<u32>(0u));
+  let max_uv_border = select(vec2<f32>(0.5), vec2<f32>(0.0), v_page + vec2<u32>(1u) == eff_pages);
   let coord_in_page = clamp(
-    page_uv * scale_px,
+    page_uv * (scale_px - min_uv_border - max_uv_border) + min_uv_border,
     vec2<f32>(0.5),
     scale_px - vec2<f32>(0.5 + 1.0 / 512.0),
   );
@@ -260,7 +298,7 @@ fn sample_lumen_card_surface(
     res.status = SC_VIS_VALID;
     res.best_card_uv = clamped_uv;
     res.best_texel_coord = (vec2<f32>(v_page) + page_uv) * scale_px;
-    res.best_page_res = vec2<f32>(f32(pages_x), f32(pages_y)) * scale_px;
+    res.best_page_res = vec2<f32>(eff_pages) * scale_px;
   } else if (!saw_valid) {
     res.status = SC_VIS_MISSING;
   }

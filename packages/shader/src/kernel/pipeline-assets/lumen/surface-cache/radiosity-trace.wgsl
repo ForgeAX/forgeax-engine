@@ -30,6 +30,7 @@ struct ScDirectUniforms {
   solar_transmittance: vec4<f32>,
   solar_meta: vec4<u32>,
   local_dirty_sphere: vec4<f32>,
+  far_field_params: vec4<f32>,
 };
 
 struct ScCardTile {
@@ -62,11 +63,19 @@ struct ScCardTile {
 @group(0) @binding(18) var<storage, read_write> s_rad_trace_rad: array<vec4<f32>>;
 @group(0) @binding(19) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
 @group(0) @binding(20) var s_rt_rep: sampler;
+@group(0) @binding(21) var far_field_tlas: acceleration_structure;
+@group(0) @binding(22) var<storage, read> far_field_rt_instances: array<SceneRtInstance>;
 
 const RAD_RT_TEX_TABLE_SIZE: u32 = 4096u;
 const RAD_RT_MAT_ALPHA_MASKED: u32 = 1u << 1u;
 const RAD_RT_MAT_FLIP_Y_BASE: u32 = 1u << 4u;
 const RAD_RT_MAT_HAS_ALPHA_TEX: u32 = 1u << 6u;
+// Naga RayFlag::CULL_BACK_FACING = 0x10 (SPIR-V CullBackFacingTrianglesKHR / HLSL RAY_FLAG_CULL_BACK_FACING_TRIANGLES).
+const RAD_RAY_FLAG_CULL_BACK_FACING: u32 = 0x10u;
+// UE 5.9.0 LumenHardwareRayTracingCommon.ush:651,1203 & LumenRadiosityHardwareRayTracing.usf:104.
+const RAD_SKIP_BACK_FACE_HIT_DIST: f32 = 0.05;
+const RAD_SKIP_TWO_SIDED_HIT_DIST: f32 = 0.01;
+const RAD_MIN_TRACE_DIST_SAMPLE_SC: f32 = 0.10;
 
 fn rad_rt_mirror_coord(c: f32) -> f32 {
   return 1.0 - abs(fract(c * 0.5) * 2.0 - 1.0);
@@ -220,6 +229,124 @@ fn rad_transform_normal(world: mat4x4<f32>, ln: vec3<f32>) -> vec3<f32> {
   return select(vec3<f32>(0.0, 1.0, 0.0), wn / l, l > 1e-6);
 }
 
+fn rad_trace_near_field(
+  origin: vec3<f32>,
+  dir: vec3<f32>,
+  tmin: f32,
+  tmax: f32,
+  tri_len: u32,
+) -> RayIntersection {
+  var rq: ray_query;
+  rayQueryInitialize(
+    &rq,
+    scene_tlas,
+    RayDesc(RAD_RAY_FLAG_CULL_BACK_FACING, 0x03u, tmin, tmax, origin, dir),
+  );
+  var steps = 0u;
+  while (rayQueryProceed(&rq)) {
+    steps += 1u;
+    if (steps > 12u) {
+      rayQueryConfirmIntersection(&rq);
+      break;
+    }
+    let cand = rayQueryGetCandidateIntersection(&rq);
+    if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+      if (rad_rt_eval_alpha(cand.instance_custom_data, cand.primitive_index, cand.barycentrics, tri_len)) {
+        rayQueryConfirmIntersection(&rq);
+      }
+    }
+  }
+  return rayQueryGetCommittedIntersection(&rq);
+}
+
+fn rad_compute_self_intersection_skip(
+  hit: RayIntersection,
+  ray_dir: vec3<f32>,
+  tri_len: u32,
+) -> f32 {
+  if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE || hit.instance_custom_data >= arrayLength(&rt_instances)) {
+    return -1.0;
+  }
+  let inst = rt_instances[hit.instance_custom_data];
+  let is_double_sided = (inst.geom.z & 1u) != 0u;
+  if (is_double_sided) {
+    if (hit.t < RAD_SKIP_TWO_SIDED_HIT_DIST) {
+      return hit.t + 0.01;
+    }
+    return -1.0;
+  }
+  var is_backface = !hit.front_face;
+  if (!is_backface && hit.primitive_index < inst.geom.y && (inst.geom.x + hit.primitive_index) < tri_len) {
+    let tri = rt_triangles[inst.geom.x + hit.primitive_index];
+    let face_wn = rad_transform_normal(inst.world, oct_unpack_snorm2x16(tri.w2.y));
+    is_backface = dot(face_wn, ray_dir) > 0.0;
+  }
+  if (is_backface && hit.t < RAD_SKIP_BACK_FACE_HIT_DIST) {
+    return RAD_SKIP_BACK_FACE_HIT_DIST;
+  }
+  return -1.0;
+}
+
+fn rad_eval_hit_radiance(
+  inst: SceneRtInstance,
+  prim_idx: u32,
+  hit_pos: vec3<f32>,
+  ray_dir: vec3<f32>,
+  hit_t: f32,
+  tri_len: u32,
+  front_face: bool,
+) -> vec3<f32> {
+  // UE 5.9.0 LumenHardwareRayTracingCommon.ush:651: prevent self-intersection GI feedback loop.
+  if (hit_t < RAD_MIN_TRACE_DIST_SAMPLE_SC) {
+    return vec3<f32>(0.0);
+  }
+  let tri_off = inst.geom.x;
+  let tri_cnt = inst.geom.y;
+  let is_double_sided = (inst.geom.z & 1u) != 0u;
+  var face_wn = -ray_dir;
+  var has_tri = false;
+  if (prim_idx < tri_cnt && (tri_off + prim_idx) < tri_len) {
+    let tri = rt_triangles[tri_off + prim_idx];
+    face_wn = rad_transform_normal(inst.world, oct_unpack_snorm2x16(tri.w2.y));
+    has_tri = true;
+  }
+  let is_backface = select(!front_face, dot(face_wn, ray_dir) > 0.0, has_tri);
+  if (is_backface && !is_double_sided) {
+    return vec3<f32>(0.0);
+  }
+  if (is_backface) {
+    face_wn = -face_wn;
+  }
+  let mc_idx = inst.tex_slots.w;
+  // UE 5.9.0 LumenSurfaceCacheSampling.ush:278: un-expose Surface Cache FinalLighting by
+  // OneOverCachedLightingPreExposure (`u_sc_dir.tuning.x`) so Radiosity operates in linear
+  // world radiance before `radiosity-integrate.wgsl` re-applies `cached_pre_exposure`.
+  let inv_pre_exp = select(1.0, u_sc_dir.tuning.x, u_sc_dir.tuning.x > 0.0);
+  let sc = sample_lumen_mesh_cards_final_ex(mc_idx, hit_pos, face_wn, inv_pre_exp);
+  if (sc.valid) {
+    return sc.radiance;
+  }
+  return max(inst.emissive_metallic.rgb, vec3<f32>(0.0));
+}
+
+fn rad_trace_far_field(
+  origin: vec3<f32>,
+  dir: vec3<f32>,
+  tmin: f32,
+  tmax: f32,
+  occlusion_only: bool,
+) -> RayIntersection {
+  var rq: ray_query;
+  let flags = select(
+    RAD_RAY_FLAG_CULL_BACK_FACING | 0x01u,
+    RAD_RAY_FLAG_CULL_BACK_FACING | 0x05u,
+    occlusion_only,
+  );
+  rayQueryInitialize(&rq, far_field_tlas, RayDesc(flags, 0x03u, tmin, tmax, origin, dir));
+  rayQueryProceed(&rq);
+  return rayQueryGetCommittedIntersection(&rq);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
@@ -309,76 +436,76 @@ fn cs_main(
   }
 
   let ray_dir = rad_hemisphere_dir(wn, rx, ry, frame_idx);
-  // UE 5.8.1 LumenRadiosityHardwareRayTracing: small normal bias to clear R16F card depth quantization without punching through 0.15m walls.
+  // UE 5.9.0 LumenRadiosityHardwareRayTracing: small normal bias to clear R16F card depth quantization without punching through 0.15m walls.
   let card_ext = rad_card_local_extent(card);
   let bias = clamp(card_ext.z * 0.002, 0.008, 0.025);
   let ray_origin = wp + wn * bias;
   let max_dist = max(u_lumen.cam_pos_maxdist.w, 32.0);
-
-  var rq: ray_query;
-  // UE 5.9.0 LumenRadiosityHardwareRayTracing: allow non-opaque alpha-masked candidate testing
-  // (opaque BLASes bypass candidate loop in hardware) while keeping backface evaluation in WGSL
-  // below so single-sided backface blocking and double-sided meshes match across Metal and DX12.
-  rayQueryInitialize(
-    &rq,
-    scene_tlas,
-    RayDesc(0x00u, 0x03u, 0.005, max_dist, ray_origin, ray_dir),
-  );
+  let is_far_field_card = ((bitcast<u32>(card.mc_origin_axes.w) >> 25u) & 1u) != 0u;
   let tri_len = arrayLength(&rt_triangles);
-  var steps = 0u;
-  while (rayQueryProceed(&rq)) {
-    steps += 1u;
-    if (steps > 12u) {
-      rayQueryConfirmIntersection(&rq);
-      break;
-    }
-    let cand = rayQueryGetCandidateIntersection(&rq);
-    if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
-      if (rad_rt_eval_alpha(cand.instance_custom_data, cand.primitive_index, cand.barycentrics, tri_len)) {
-        rayQueryConfirmIntersection(&rq);
-      }
-    }
-  }
-  let hit = rayQueryGetCommittedIntersection(&rq);
 
   var rad = vec3<f32>(0.0);
   var hit_t = max_dist;
-  if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
-    rad = lumen_sample_sky(ray_dir, 1.0, t_sky_env, s_lin, u_lumen);
-  } else {
-    let hit_pos = ray_origin + ray_dir * hit.t;
-    // UE LumenRadiosityHardwareRayTracing.usf:127: recalculate TraceHitDistance from unbiased probe WorldPosition.
-    hit_t = length(hit_pos - wp);
-    let inst_idx = hit.instance_custom_data;
-    if (inst_idx < arrayLength(&rt_instances)) {
-      let inst = rt_instances[inst_idx];
-      let tri_off = inst.geom.x;
-      let tri_cnt = inst.geom.y;
-      let is_double_sided = (inst.geom.z & 1u) != 0u;
-      var face_wn = -ray_dir;
-      var has_tri = false;
-      if (hit.primitive_index < tri_cnt && (tri_off + hit.primitive_index) < arrayLength(&rt_triangles)) {
-        let tri = rt_triangles[tri_off + hit.primitive_index];
-        face_wn = rad_transform_normal(inst.world, oct_unpack_snorm2x16(tri.w2.y));
-        has_tri = true;
+  var got_hit = false;
+
+  if (!is_far_field_card) {
+    var hit = rad_trace_near_field(ray_origin, ray_dir, 0.005, max_dist, tri_len);
+    let skip_dist = rad_compute_self_intersection_skip(hit, ray_dir, tri_len);
+    if (skip_dist > 0.0 && skip_dist < max_dist) {
+      hit = rad_trace_near_field(ray_origin, ray_dir, skip_dist, max_dist, tri_len);
+    }
+    if (hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+      got_hit = true;
+      let hit_pos = ray_origin + ray_dir * hit.t;
+      // UE LumenRadiosityHardwareRayTracing.usf:127: recalculate TraceHitDistance from unbiased probe WorldPosition.
+      hit_t = length(hit_pos - wp);
+      if (hit.instance_custom_data < arrayLength(&rt_instances)) {
+        rad = rad_eval_hit_radiance(
+          rt_instances[hit.instance_custom_data],
+          hit.primitive_index,
+          hit_pos,
+          ray_dir,
+          hit_t,
+          tri_len,
+          hit.front_face,
+        );
       }
-      let is_backface = has_tri && dot(face_wn, ray_dir) > 0.0;
-      if (!is_backface || is_double_sided) {
-        if (is_backface) {
-          face_wn = -face_wn;
-        }
-        let mc_idx = inst.tex_slots.w;
-        let sc = sample_lumen_mesh_cards_final(mc_idx, hit_pos, face_wn);
-        if (sc.valid) {
-          rad = sc.radiance;
-        } else {
-          rad = max(inst.emissive_metallic.rgb, vec3<f32>(0.0));
+    }
+  }
+
+  let ff_enabled = u_lumen.far_field0.x > 0.5;
+  if (!got_hit && ff_enabled) {
+    let ff_occ_only = u_lumen.far_field0.y > 0.5;
+    let ff_max = max(u_lumen.far_field0.z, max_dist);
+    let ff_tmin = select(max(u_lumen.far_field0.w, 0.05), 0.05, is_far_field_card);
+    if (ff_max > ff_tmin) {
+      let ff_hit = rad_trace_far_field(ray_origin, ray_dir, ff_tmin, ff_max, ff_occ_only);
+      if (ff_hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+        got_hit = true;
+        let hit_pos = ray_origin + ray_dir * ff_hit.t;
+        hit_t = length(hit_pos - wp);
+        if (!ff_occ_only && ff_hit.instance_custom_data < arrayLength(&far_field_rt_instances)) {
+          rad = rad_eval_hit_radiance(
+            far_field_rt_instances[ff_hit.instance_custom_data],
+            ff_hit.primitive_index,
+            hit_pos,
+            ray_dir,
+            hit_t,
+            tri_len,
+            ff_hit.front_face,
+          );
         }
       }
     }
   }
 
-  let clamped_rad = lumen_clamp_ray_intensity(max(rad, vec3<f32>(0.0)), 40.0);
+  if (!got_hit) {
+    rad = lumen_sample_sky(ray_dir, 1.0, t_sky_env, s_lin, u_lumen);
+  }
+
+  // UE 5.9.0 LumenRadiosityHardwareRayTracing.usf:135: MaxRayIntensity scaled by View.OneOverPreExposure.
+  let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
+  let clamped_rad = lumen_clamp_ray_intensity(max(rad, vec3<f32>(0.0)), 40.0 * one_over_pre_exp);
   if (trace_slot < arrayLength(&s_rad_trace_rad)) {
     s_rad_trace_rad[trace_slot] = vec4<f32>(clamped_rad, hit_t);
   }

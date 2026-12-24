@@ -76,6 +76,27 @@ export function renderProfileForRequirements(
 
 export type RenderQualityLevel = 'low' | 'medium' | 'high';
 type OptionalQualityLevel = 'off' | RenderQualityLevel;
+export type LumenScalabilityTier = 'off' | RenderQualityLevel | 'ultra';
+export type LumenReflectionScalabilityTier = RenderQualityLevel | 'ultra';
+
+/** UE 5.9.0 `BaseScalability.ini` (`GlobalIlluminationQuality` + `ReflectionQuality`) Lumen HWRT budgets. */
+export interface LumenScalabilityBudgets {
+  readonly gather: 'off' | 'irradiance-field' | 'screen-probe';
+  readonly surfaceCacheAtlasSize: number;
+  readonly surfaceCacheMaxLightsPerTile: 4 | 8;
+  readonly surfaceCacheMaxCapturesPerFrame: number;
+  readonly radiosityEnabled: boolean;
+  readonly radiosityUpdateFactor: 64 | 128;
+  readonly rcTraceBudget: number;
+  readonly reflectionsEnabled: boolean;
+  readonly maxReflectionRoughness: number;
+  readonly maxReflectionBounces: 1 | 2;
+  readonly hitLightingAllowed: boolean;
+  readonly lightingMode: 'surface-cache' | 'hit-lighting-for-reflections';
+  readonly secondaryReflectionsAllowed: boolean;
+  readonly rtSkinningEnabled: boolean;
+  readonly maxDynamicBlasUpdatesPerFrame: number;
+}
 export interface RenderQualityGroups {
   readonly resolution: RenderQualityLevel;
   readonly shadows: OptionalQualityLevel;
@@ -114,6 +135,7 @@ export interface RenderQualityBudgets {
   readonly cloudSampleScale: number;
   readonly cloudShadowSamples: number;
   readonly renderPipelineCapacity?: 2 | 3 | 4;
+  readonly lumen?: LumenScalabilityBudgets;
 }
 
 /** Explicit project/device ceilings, composed with tier budgets using the stricter value. */
@@ -122,6 +144,7 @@ export type RenderQualityLimits = Partial<
     RenderQualityBudgets,
     | 'ambientOcclusion'
     | 'ssr'
+    | 'lumen'
     | 'sceneShortSide'
     | 'defaultDirectionalShadowFilter'
     | 'fastAerialDepth'
@@ -137,6 +160,175 @@ const QUALITY_LEVELS = ['low', 'medium', 'high'] as const;
 const levelIndex = (level: RenderQualityLevel) => QUALITY_LEVELS.indexOf(level);
 const minLevel = (a: RenderQualityLevel, b: RenderQualityLevel | undefined) =>
   b !== undefined && levelIndex(b) < levelIndex(a) ? b : a;
+
+const LUMEN_GI_TIER_TABLE = {
+  off: Object.freeze({
+    gather: 'off' as const,
+    surfaceCacheAtlasSize: 2048,
+    surfaceCacheMaxLightsPerTile: 4 as const,
+    surfaceCacheMaxCapturesPerFrame: 100,
+    radiosityEnabled: false,
+    radiosityUpdateFactor: 128 as const,
+    rcTraceBudget: 32,
+    hitLightingAllowed: false,
+    lightingMode: 'surface-cache' as const,
+    rtSkinningEnabled: false,
+    maxDynamicBlasUpdatesPerFrame: 0,
+  }),
+  // UE 5.9.0 GlobalIlluminationQuality@1 (Medium in UE -> low in ForgeAX)
+  low: Object.freeze({
+    gather: 'irradiance-field' as const,
+    surfaceCacheAtlasSize: 2048,
+    surfaceCacheMaxLightsPerTile: 4 as const,
+    surfaceCacheMaxCapturesPerFrame: 100,
+    radiosityEnabled: true,
+    radiosityUpdateFactor: 128 as const,
+    rcTraceBudget: 64,
+    hitLightingAllowed: false,
+    lightingMode: 'surface-cache' as const,
+    rtSkinningEnabled: false,
+    maxDynamicBlasUpdatesPerFrame: 1000,
+  }),
+  // UE 5.9.0 GlobalIlluminationQuality@2 (High in UE -> medium in ForgeAX)
+  medium: Object.freeze({
+    gather: 'screen-probe' as const,
+    surfaceCacheAtlasSize: 3584,
+    surfaceCacheMaxLightsPerTile: 4 as const,
+    surfaceCacheMaxCapturesPerFrame: 200,
+    radiosityEnabled: true,
+    radiosityUpdateFactor: 128 as const,
+    rcTraceBudget: 100,
+    hitLightingAllowed: false,
+    lightingMode: 'surface-cache' as const,
+    rtSkinningEnabled: true,
+    maxDynamicBlasUpdatesPerFrame: 0,
+  }),
+  // UE 5.9.0 GlobalIlluminationQuality@3 (Epic in UE -> high in ForgeAX)
+  high: Object.freeze({
+    gather: 'screen-probe' as const,
+    surfaceCacheAtlasSize: 4096,
+    surfaceCacheMaxLightsPerTile: 8 as const,
+    surfaceCacheMaxCapturesPerFrame: 300,
+    radiosityEnabled: true,
+    radiosityUpdateFactor: 64 as const,
+    rcTraceBudget: 150,
+    hitLightingAllowed: true,
+    lightingMode: 'surface-cache' as const,
+    rtSkinningEnabled: true,
+    maxDynamicBlasUpdatesPerFrame: 0,
+  }),
+  // UE 5.9.0 GlobalIlluminationQuality@Cine (Cinematic -> ultra)
+  ultra: Object.freeze({
+    gather: 'screen-probe' as const,
+    surfaceCacheAtlasSize: 4096,
+    surfaceCacheMaxLightsPerTile: 8 as const,
+    surfaceCacheMaxCapturesPerFrame: 300,
+    radiosityEnabled: true,
+    radiosityUpdateFactor: 64 as const,
+    rcTraceBudget: 350,
+    hitLightingAllowed: true,
+    lightingMode: 'hit-lighting-for-reflections' as const,
+    rtSkinningEnabled: true,
+    maxDynamicBlasUpdatesPerFrame: 0,
+  }),
+} as const;
+
+const LUMEN_REFL_TIER_TABLE = {
+  // UE 5.9.0 ReflectionQuality@0/@1: r.Lumen.Reflections.Allow=0
+  low: Object.freeze({
+    reflectionsEnabled: false,
+    maxReflectionRoughness: 0.25,
+    maxReflectionBounces: 1 as const,
+    secondaryReflectionsAllowed: false,
+  }),
+  // UE 5.9.0 ReflectionQuality@2: Reflections.Allow=1, DownsampleFactor=2, FrontLayer.Allow=0
+  medium: Object.freeze({
+    reflectionsEnabled: true,
+    maxReflectionRoughness: 0.25,
+    maxReflectionBounces: 1 as const,
+    secondaryReflectionsAllowed: false,
+  }),
+  // UE 5.9.0 ReflectionQuality@3: Reflections.Allow=1, DownsampleFactor=1, FrontLayer.Allow=1
+  high: Object.freeze({
+    reflectionsEnabled: true,
+    maxReflectionRoughness: 0.4,
+    maxReflectionBounces: 2 as const,
+    secondaryReflectionsAllowed: true,
+  }),
+  // UE 5.9.0 ReflectionQuality@Cine
+  ultra: Object.freeze({
+    reflectionsEnabled: true,
+    maxReflectionRoughness: 0.4,
+    maxReflectionBounces: 2 as const,
+    secondaryReflectionsAllowed: true,
+  }),
+} as const;
+
+/** Resolves the full UE 5.9.0 Lumen HWRT GI + Reflections scalability budget table. */
+export function resolveLumenScalabilityBudgets(
+  giLevel: LumenScalabilityTier,
+  reflectionsLevel: LumenReflectionScalabilityTier = 'high',
+): LumenScalabilityBudgets {
+  const giTier = LUMEN_GI_TIER_TABLE[giLevel];
+  const reflTier = LUMEN_REFL_TIER_TABLE[reflectionsLevel];
+  return Object.freeze({
+    ...giTier,
+    reflectionsEnabled: giLevel !== 'off' && reflTier.reflectionsEnabled,
+    maxReflectionRoughness: reflTier.maxReflectionRoughness,
+    maxReflectionBounces: reflTier.maxReflectionBounces,
+    secondaryReflectionsAllowed: giLevel !== 'off' && reflTier.secondaryReflectionsAllowed,
+  });
+}
+
+/**
+ * Merges scalability defaults underneath explicit user options so caller overrides
+ * on `enableLumenHwrt(...)` always take precedence over tier defaults.
+ */
+export function applyLumenScalabilityToOptions<
+  T extends {
+    readonly giEnabled?: boolean | undefined;
+    readonly mode?: 'off' | 'irradiance-field' | 'screen-probe' | undefined;
+    readonly lightingMode?:
+      | 'surface-cache'
+      | 'hit-lighting-for-reflections'
+      | 'hit-lighting'
+      | undefined;
+    readonly surfaceCacheAtlasSize?: number | undefined;
+    readonly surfaceCacheMaxCapturesPerFrame?: number | undefined;
+    readonly surfaceCacheMaxLightsPerTile?: 1 | 2 | 4 | 8 | 16 | 32 | undefined;
+    readonly radiosityEnabled?: boolean | undefined;
+    readonly radiosityUpdateFactor?: number | undefined;
+    readonly rcTraceBudget?: number | undefined;
+    readonly reflectionsEnabled?: boolean | undefined;
+    readonly maxReflectionRoughness?: number | undefined;
+    readonly maxReflectionBounces?: 1 | 2 | undefined;
+    readonly secondaryReflectionsAllowed?: boolean | undefined;
+    readonly rtSkinningEnabled?: boolean | undefined;
+    readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
+  },
+>(options: T | undefined, scalability: LumenScalabilityBudgets | undefined): T | undefined {
+  if (scalability === undefined) return options;
+  const o = options ?? ({} as T);
+  const defaultMode =
+    scalability.gather === 'off' && o.giEnabled === true ? 'screen-probe' : scalability.gather;
+  return {
+    mode: defaultMode,
+    lightingMode: scalability.lightingMode,
+    surfaceCacheAtlasSize: scalability.surfaceCacheAtlasSize,
+    surfaceCacheMaxCapturesPerFrame: scalability.surfaceCacheMaxCapturesPerFrame,
+    surfaceCacheMaxLightsPerTile: scalability.surfaceCacheMaxLightsPerTile,
+    radiosityEnabled: scalability.radiosityEnabled,
+    radiosityUpdateFactor: scalability.radiosityUpdateFactor,
+    rcTraceBudget: scalability.rcTraceBudget,
+    reflectionsEnabled: scalability.reflectionsEnabled,
+    maxReflectionRoughness: scalability.maxReflectionRoughness,
+    maxReflectionBounces: scalability.maxReflectionBounces,
+    secondaryReflectionsAllowed: scalability.secondaryReflectionsAllowed,
+    rtSkinningEnabled: scalability.rtSkinningEnabled,
+    maxDynamicBlasUpdatesPerFrame: scalability.maxDynamicBlasUpdatesPerFrame,
+    ...Object.fromEntries(Object.entries(o).filter(([, value]) => value !== undefined)),
+  } as T;
+}
 
 export function resolveRenderQualityBudgets(
   groups: RenderQualityGroups,
@@ -166,6 +358,7 @@ export function resolveRenderQualityBudgets(
     cloudSampleScale: [0.5, 0.75, 1][volume] ?? 1,
     cloudShadowSamples: [4, 8, 0][volume] ?? 0,
     renderPipelineCapacity,
+    lumen: resolveLumenScalabilityBudgets(groups.globalIllumination, groups.reflections),
   });
   if (limits === undefined) return budget;
   const failure = validateRenderQualityLimits(limits);
@@ -174,6 +367,7 @@ export function resolveRenderQualityBudgets(
     limit === undefined ? value : Math.min(value, limit);
   const shadowBound = (value: number, limit: number | undefined) =>
     limit === undefined || limit === 0 ? value : value === 0 ? limit : Math.min(value, limit);
+  const clampedReflLevel = minLevel(groups.reflections, limits.ssr?.quality);
   return Object.freeze({
     resolutionScale: bound(budget.resolutionScale, limits.resolutionScale),
     shadowMapSize: bound(budget.shadowMapSize, limits.shadowMapSize || undefined),
@@ -186,7 +380,7 @@ export function resolveRenderQualityBudgets(
       ),
     }),
     ssr: Object.freeze({
-      quality: minLevel(groups.reflections, limits.ssr?.quality),
+      quality: clampedReflLevel,
       resolutionScale: bound(budget.ssr.resolutionScale, limits.ssr?.resolutionScale) as 0.5 | 1,
       hizIterations: bound(budget.ssr.hizIterations, limits.ssr?.hizIterations),
       linearIterations: bound(budget.ssr.linearIterations, limits.ssr?.linearIterations),
@@ -197,6 +391,7 @@ export function resolveRenderQualityBudgets(
     renderPipelineCapacity: (limits.renderPipelineCapacity === undefined
       ? (budget.renderPipelineCapacity ?? 3)
       : Math.min(budget.renderPipelineCapacity ?? 3, limits.renderPipelineCapacity)) as 2 | 3 | 4,
+    lumen: resolveLumenScalabilityBudgets(groups.globalIllumination, clampedReflLevel),
   });
 }
 
@@ -346,23 +541,104 @@ export function renderProfileForQuality(
       source.subsurfaceQuality === 'low' || groups.shading === 'low' ? 'low' : 'high',
     defaultAntialias: defaultAntialiasForQuality(source, groups.shading),
     volumetricFog: volumetricFogForQuality(source, groups.volumetrics),
-    ...(gi === undefined
-      ? groups.globalIllumination === 'off'
-        ? { gi: { mode: 'off' as const } }
-        : {}
-      : { gi: resolveGiQuality(gi, groups.globalIllumination) }),
+    ...resolveProfileGiEntry(gi, groups, quality),
   };
 }
 
-function resolveGiQuality(
+function resolveProfileGiEntry(
+  gi: RenderProfile['gi'],
+  groups: RenderQualityGroups,
+  quality: RenderQualityBudgets,
+): { readonly gi?: NonNullable<RenderProfile['gi']> } {
+  if (gi === undefined) {
+    return groups.globalIllumination === 'off' ? { gi: { mode: 'off' as const } } : {};
+  }
+  return {
+    gi: resolveGiQuality(gi, groups.globalIllumination, quality.ssr.quality ?? groups.reflections),
+  };
+}
+
+function clampOptionalMin(authored: number | undefined, ceiling: number): number {
+  return Math.min(authored ?? ceiling, ceiling);
+}
+
+function clampOptionalMax(authored: number | undefined, floor: number): number {
+  return Math.max(authored ?? floor, floor);
+}
+
+function clampDynamicBlasBudget(authored: number | undefined, ceiling: number): number {
+  if (ceiling <= 0) return authored ?? 0;
+  if (authored !== undefined && authored > 0) return Math.min(authored, ceiling);
+  return ceiling;
+}
+
+function resolveGiSurfaceCacheFields(
+  gi: Extract<NonNullable<RenderProfile['gi']>, { readonly mode: 'lumen-hwrt' }>,
+  budget: LumenScalabilityBudgets,
+) {
+  const gather: 'irradiance-field' | 'screen-probe' =
+    budget.gather === 'irradiance-field'
+      ? 'irradiance-field'
+      : (gi.gather ?? (budget.gather === 'off' ? 'screen-probe' : budget.gather));
+  return {
+    gather,
+    surfaceCacheAtlasSize: clampOptionalMin(gi.surfaceCacheAtlasSize, budget.surfaceCacheAtlasSize),
+    surfaceCacheMaxLightsPerTile: clampOptionalMin(
+      gi.surfaceCacheMaxLightsPerTile,
+      budget.surfaceCacheMaxLightsPerTile,
+    ) as 1 | 2 | 4 | 8 | 16 | 32,
+    surfaceCacheMaxCapturesPerFrame: clampOptionalMin(
+      gi.surfaceCacheMaxCapturesPerFrame,
+      budget.surfaceCacheMaxCapturesPerFrame,
+    ),
+    radiosityEnabled: gi.radiosityEnabled === false ? false : budget.radiosityEnabled,
+    radiosityUpdateFactor: clampOptionalMax(gi.radiosityUpdateFactor, budget.radiosityUpdateFactor),
+    rcTraceBudget: clampOptionalMin(gi.rcTraceBudget, budget.rcTraceBudget),
+  };
+}
+
+function resolveGiReflectionAndRtFields(
+  gi: Extract<NonNullable<RenderProfile['gi']>, { readonly mode: 'lumen-hwrt' }>,
+  budget: LumenScalabilityBudgets,
+) {
+  return {
+    reflectionsEnabled: gi.reflectionsEnabled === false ? false : budget.reflectionsEnabled,
+    maxReflectionRoughness: clampOptionalMin(
+      gi.maxReflectionRoughness,
+      budget.maxReflectionRoughness,
+    ),
+    maxReflectionBounces: clampOptionalMin(gi.maxReflectionBounces, budget.maxReflectionBounces) as
+      | 1
+      | 2,
+    lightingMode: budget.hitLightingAllowed
+      ? (gi.lightingMode ?? budget.lightingMode)
+      : ('surface-cache' as const),
+    secondaryReflectionsAllowed:
+      gi.secondaryReflectionsAllowed === false ? false : budget.secondaryReflectionsAllowed,
+    rtSkinningEnabled: gi.rtSkinningEnabled === false ? false : budget.rtSkinningEnabled,
+    maxDynamicBlasUpdatesPerFrame: clampDynamicBlasBudget(
+      gi.maxDynamicBlasUpdatesPerFrame,
+      budget.maxDynamicBlasUpdatesPerFrame,
+    ),
+  };
+}
+
+/**
+ * Resolves UE 5.9.0 Lumen HWRT GI + Reflections scalability budgets onto a `RenderProfile['gi']`.
+ * Replaces the legacy `raysPerProbe`-only clamp with the full `BaseScalability.ini` matrix.
+ */
+export function resolveGiQuality(
   gi: NonNullable<RenderProfile['gi']>,
-  level: OptionalQualityLevel,
+  level: LumenScalabilityTier,
+  reflectionsLevel: LumenReflectionScalabilityTier = 'high',
 ): NonNullable<RenderProfile['gi']> {
-  if (level === 'off') return { mode: 'off' };
-  if (level === 'high' || gi.mode === 'off') return gi;
-  const maxRays = level === 'low' ? 1 : 2;
-  const raysPerProbe = Math.min(gi.raysPerProbe ?? 2, maxRays) as 1 | 2 | 3 | 4;
-  return { ...gi, raysPerProbe };
+  if (level === 'off' || gi.mode === 'off') return { mode: 'off' };
+  const budget = resolveLumenScalabilityBudgets(level, reflectionsLevel);
+  return {
+    ...gi,
+    ...resolveGiSurfaceCacheFields(gi, budget),
+    ...resolveGiReflectionAndRtFields(gi, budget),
+  };
 }
 
 export function textureMipSkipForQuality(
@@ -384,6 +660,7 @@ const BUDGET_KEYS = [
   'cloudSampleScale',
   'cloudShadowSamples',
   'renderPipelineCapacity',
+  'lumen',
 ];
 const AO_LIMIT_KEYS = ['quality', 'resolutionScale'];
 const SSR_LIMIT_KEYS = [
@@ -443,7 +720,78 @@ function validateSamplingBudgets(value: RenderQualityBudgets): string | undefine
     ![2, 3, 4].includes(value.renderPipelineCapacity)
   )
     return 'Render quality has invalid renderPipelineCapacity budget';
+  if (value.lumen !== undefined) return validateLumenScalabilityBudgets(value.lumen);
   return undefined;
+}
+
+const LUMEN_BUDGET_KEYS = [
+  'gather',
+  'surfaceCacheAtlasSize',
+  'surfaceCacheMaxLightsPerTile',
+  'surfaceCacheMaxCapturesPerFrame',
+  'radiosityEnabled',
+  'radiosityUpdateFactor',
+  'rcTraceBudget',
+  'reflectionsEnabled',
+  'maxReflectionRoughness',
+  'maxReflectionBounces',
+  'hitLightingAllowed',
+  'lightingMode',
+  'secondaryReflectionsAllowed',
+  'rtSkinningEnabled',
+  'maxDynamicBlasUpdatesPerFrame',
+];
+
+function isValidLumenGiBudgets(lumen: LumenScalabilityBudgets): boolean {
+  const validGather =
+    lumen.gather === 'off' ||
+    lumen.gather === 'irradiance-field' ||
+    lumen.gather === 'screen-probe';
+  const validAtlas =
+    isIntIn(lumen.surfaceCacheAtlasSize, 128, 4096) && lumen.surfaceCacheAtlasSize % 128 === 0;
+  const validLights =
+    lumen.surfaceCacheMaxLightsPerTile === 4 || lumen.surfaceCacheMaxLightsPerTile === 8;
+  const validCaptures = isIntIn(lumen.surfaceCacheMaxCapturesPerFrame, 1, 1024);
+  const validRadFactor = lumen.radiosityUpdateFactor === 64 || lumen.radiosityUpdateFactor === 128;
+  return (
+    validGather &&
+    validAtlas &&
+    validLights &&
+    validCaptures &&
+    validRadFactor &&
+    typeof lumen.radiosityEnabled === 'boolean' &&
+    isIntIn(lumen.rcTraceBudget, 8, 1024)
+  );
+}
+
+function isValidLumenReflectionAndRtBudgets(lumen: LumenScalabilityBudgets): boolean {
+  const validRough =
+    Number.isFinite(lumen.maxReflectionRoughness) &&
+    lumen.maxReflectionRoughness >= 0 &&
+    lumen.maxReflectionRoughness <= 1;
+  const validBounces = lumen.maxReflectionBounces === 1 || lumen.maxReflectionBounces === 2;
+  const validLighting =
+    lumen.lightingMode === 'surface-cache' || lumen.lightingMode === 'hit-lighting-for-reflections';
+  const validBools =
+    typeof lumen.reflectionsEnabled === 'boolean' &&
+    typeof lumen.hitLightingAllowed === 'boolean' &&
+    typeof lumen.secondaryReflectionsAllowed === 'boolean' &&
+    typeof lumen.rtSkinningEnabled === 'boolean';
+  return (
+    validRough &&
+    validBounces &&
+    validLighting &&
+    validBools &&
+    isIntIn(lumen.maxDynamicBlasUpdatesPerFrame, 0, 1_000_000)
+  );
+}
+
+function validateLumenScalabilityBudgets(lumen: LumenScalabilityBudgets): string | undefined {
+  if (typeof lumen !== 'object' || lumen === null || !hasOnlyKeys(lumen, LUMEN_BUDGET_KEYS))
+    return 'Render quality has invalid Lumen scalability budgets';
+  return isValidLumenGiBudgets(lumen) && isValidLumenReflectionAndRtBudgets(lumen)
+    ? undefined
+    : 'Render quality has invalid Lumen scalability budgets';
 }
 
 const HIGH_GROUPS: RenderQualityGroups = {

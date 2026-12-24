@@ -139,21 +139,8 @@ fn evaluateWaterTextureSurfaceNormalYUp(
 ) -> vec3<f32> {
   let distantOffsetM = max(material.waterDistantNormalOffsetM, 1e-3);
   let distantLengthM = max(material.waterDistantNormalLengthM, 1e-3);
-  let nearFade = 1.0 - clamp(pixelDepthM / distantOffsetM, 0.0, 1.0);
+  let nearAtten = 1.0 - 0.35 * clamp(pixelDepthM / distantOffsetM, 0.0, 1.0);
   let farBlendAlpha = clamp((pixelDepthM - distantOffsetM) / distantLengthM, 0.0, 1.0);
-
-  let useFarScale = clamp(ceil(farBlendAlpha), 0.0, 1.0);
-  let activeScaleM = mix(material.nearWaterScaleM, material.distantWaterScaleM, useFarScale);
-  let activeSpeed = mix(1.0, material.distantWaterSpeed, useFarScale);
-
-  let waveTexSample = sampleWaterTextureWaves3Tap(
-    worldXZ,
-    activeScaleM,
-    timeSeconds,
-    activeSpeed,
-    derivs,
-  );
-  let unpackedNormalXZ = waveTexSample.rg * 2.0 - vec2<f32>(1.0);
 
   let planeNDotV = clamp(viewDirWS.y, 0.0, 1.0);
   let farFresnel = evaluateUeFresnel(
@@ -165,12 +152,38 @@ fn evaluateWaterTextureSurfaceNormalYUp(
     material.distantNormalStrengthB,
     material.distantNormalStrength,
     farFresnel,
-  ) * farBlendAlpha;
-  let nearStrength = material.nearNormalStrength * nearFade;
-  let totalStrength = nearStrength + farStrength;
+  );
+  let nearStrength = material.nearNormalStrength * nearAtten;
 
-  let slopeXZ = unpackedNormalXZ * totalStrength;
-  return normalize(vec3<f32>(slopeXZ.x, 1.0, slopeXZ.y));
+  var nearNormalYUp = vec3<f32>(0.0, 1.0, 0.0);
+  if (farBlendAlpha < 1.0) {
+    let nearTexSample = sampleWaterTextureWaves3Tap(
+      worldXZ,
+      material.nearWaterScaleM,
+      timeSeconds,
+      1.0,
+      derivs,
+    );
+    let nearCenteredRG = nearTexSample.rg - vec2<f32>(0.5);
+    let nearSlopeXZ = nearCenteredRG * nearStrength;
+    nearNormalYUp = normalize(vec3<f32>(nearSlopeXZ.x, 1.0, nearSlopeXZ.y));
+  }
+
+  var farNormalYUp = vec3<f32>(0.0, 1.0, 0.0);
+  if (farBlendAlpha > 0.0) {
+    let farTexSample = sampleWaterTextureWaves3Tap(
+      worldXZ,
+      material.distantWaterScaleM,
+      timeSeconds,
+      material.distantWaterSpeed,
+      derivs,
+    );
+    let farCenteredRG = farTexSample.rg - vec2<f32>(0.5);
+    let farSlopeXZ = farCenteredRG * farStrength;
+    farNormalYUp = normalize(vec3<f32>(farSlopeXZ.x, 1.0, farSlopeXZ.y));
+  }
+
+  return normalize(mix(nearNormalYUp, farNormalYUp, farBlendAlpha));
 }
 
 // WaterRiverFlowmaps Exp[3, 9, 11, 18, 21, 29, 30, 36] (V7-P1-06):
@@ -604,7 +617,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     1.0,
   );
 
-  // 2. WaterTextureSurface 3-tap detail normal (* 2.0 - 1.0 unpacked)
+  // 2. WaterTextureSurface 3-tap detail normal (rg - 0.5 softened slope)
   let detailNormalYUp = evaluateWaterTextureSurfaceNormalYUp(
     input.positionWS.xz,
     input.pixelDepthM,
@@ -631,8 +644,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     derivs,
   );
   if (riverFlow.w > 1e-5) {
-    let riverBlended = blendAngleCorrectedNormalsYUp(surfaceNormalYUp, riverFlow.xyz);
-    surfaceNormalYUp = normalize(mix(surfaceNormalYUp, riverBlended, riverFlow.w));
+    surfaceNormalYUp = normalize(mix(surfaceNormalYUp, riverFlow.xyz, riverFlow.w));
   }
 
   // 4. Optional WaterAdvanced SampleFluidSimulation & flow-advected OceanFFT (NormalDetailRT)
@@ -705,17 +717,8 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   var orientedNormalWS = surfaceNormalYUp;
   if (isUnderwaterUnderside) {
     orientedNormalWS = -surfaceNormalYUp;
-  } else {
-    if (orientedNormalWS.y < 0.05) {
-      orientedNormalWS = normalize(vec3<f32>(orientedNormalWS.x, 0.05, orientedNormalWS.z));
-    }
-    let rawNDotV = dot(orientedNormalWS, viewDirWS);
-    if (rawNDotV < 0.02) {
-      orientedNormalWS = normalize(orientedNormalWS + (0.02 - rawNDotV) * viewDirWS);
-      if (orientedNormalWS.y < 0.05) {
-        orientedNormalWS = normalize(vec3<f32>(orientedNormalWS.x, 0.05, orientedNormalWS.z));
-      }
-    }
+  } else if (orientedNormalWS.y < 0.05) {
+    orientedNormalWS = normalize(vec3<f32>(orientedNormalWS.x, 0.05, orientedNormalWS.z));
   }
   let nDotV = clamp(dot(orientedNormalWS, viewDirWS), 0.0, 1.0);
 

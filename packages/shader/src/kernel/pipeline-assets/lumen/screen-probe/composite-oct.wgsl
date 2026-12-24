@@ -13,7 +13,9 @@ __FX_TPL_0__
 @group(0) @binding(5) var out_sp_oct: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var<storage, read> sp_adaptive_tile: array<u32>;
 
-// UE 5.9.0 LumenScreenProbeFiltering.usf:118: MaxValuePerThread / MaxRayIntensity (~6.71e6 -> 6.0e6 safe headroom).
+// UE 5.9.0 LumenScreenProbeFiltering.usf:79-85,118:
+// Post-weight MaxRayIntensity = 10.0, MaxValuePerThread / MaxRayIntensity (~6.71e6 -> 6.0e6 safe headroom).
+const SP_MAX_RAY_INTENSITY: f32 = 10.0;
 const SP_RAD_FIXED_SCALE: f32 = 6000000.0;
 
 var<workgroup> wg_acc_r: array<atomic<u32>, 64>;
@@ -97,7 +99,10 @@ fn cs_main(
         let wrapped = oct_wrap_n(dither_i, 8);
         let p_idx = u32(wrapped.y) * 8u + u32(wrapped.x);
 
-        let w_rad = min(max(tr.rgb, vec3<f32>(0.0)), vec3<f32>(10.0)) * sample_weight;
+        // UE 5.9.0 LumenScreenProbeFiltering.usf:79-85: apply MaxRayIntensity (10.0) AFTER
+        // multiplying by sample_weight so 16x16 subdivided rays (weight 0.25) preserve 4x energy.
+        let weighted_rad = max(tr.rgb, vec3<f32>(0.0)) * sample_weight;
+        let w_rad = lumen_clamp_ray_intensity(weighted_rad, SP_MAX_RAY_INTENSITY);
         atomicAdd(&wg_acc_r[p_idx], u32(w_rad.r * SP_RAD_FIXED_SCALE + 0.5));
         atomicAdd(&wg_acc_g[p_idx], u32(w_rad.g * SP_RAD_FIXED_SCALE + 0.5));
         atomicAdd(&wg_acc_b[p_idx], u32(w_rad.b * SP_RAD_FIXED_SCALE + 0.5));

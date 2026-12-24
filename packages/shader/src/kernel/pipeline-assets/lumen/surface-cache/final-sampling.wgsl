@@ -19,9 +19,9 @@ struct GpuCardData {
   rot0_origin_x: vec4<f32>,
   rot1_origin_y: vec4<f32>,
   rot2_origin_z: vec4<f32>,
-  mc_origin_axes: vec4<f32>,  // xyz=mc_origin, w=bitcast(packed_axes|dir<<16|has_pages<<24)
+  mc_origin_axes: vec4<f32>,  // xyz=mc_origin, w=bitcast(packed_axes[0:8]|hires_px[9:14]|dir[16:19]|has_pages[24]|far_field[25]|hires_py[26:31])
   mc_extent_texel: vec4<f32>, // xyz=mc_extent, w=texel_size_m
-  page_meta: vec4<u32>,       // x=pages_x|(pages_y<<16), y=page_table_offset, z=res_bias_xy, w=dir_index
+  page_meta: vec4<u32>,       // x=pages_x|(pages_y<<16), y=page_table_offset, z=res_bias_xy|(channels<<16), w=hires_page_table_offset
 };
 
 struct GpuSurfaceCacheParams {
@@ -91,6 +91,42 @@ fn scf_lookup_mask(mc: GpuMeshCards, dir_idx: u32) -> u32 {
   }
 }
 
+fn scf_res_level_to_pages(res_lvl: u32) -> u32 {
+  return select(1u, 1u << (res_lvl - 7u), res_lvl > 7u);
+}
+
+fn scf_resolve_page_table(
+  card: GpuCardData,
+  packed_meta: u32,
+  clamped_uv: vec2<f32>,
+  locked_pages: vec2<u32>,
+) -> vec2<u32> {
+  let pt_len = arrayLength(&s_page_table);
+  // UE 5.9.0 LumenSurfaceCacheSampling.ush:95-110: try sparse Hi-Res page table first,
+  // falling back seamlessly to the always-resident Locked Low-Res mip.
+  let hires_px = (packed_meta >> 9u) & 0x3fu;
+  let hires_py = (packed_meta >> 26u) & 0x3fu;
+  let hires_pt_off = card.page_meta.w;
+  if (hires_px > 0u && hires_py > 0u && hires_pt_off != 0xffffffffu) {
+    let h_coord = clamped_uv * vec2<f32>(f32(hires_px), f32(hires_py));
+    let h_page = min(vec2<u32>(floor(h_coord)), vec2<u32>(hires_px - 1u, hires_py - 1u));
+    let h_idx = hires_pt_off + h_page.x + h_page.y * hires_px;
+    if (h_idx < pt_len) {
+      let h_pt = s_page_table[h_idx];
+      if (((h_pt.x >> 24u) & 0xfu) >= 3u && ((h_pt.x >> 28u) & 0xfu) >= 3u) {
+        return h_pt;
+      }
+    }
+  }
+  let l_coord = clamped_uv * vec2<f32>(f32(locked_pages.x), f32(locked_pages.y));
+  let l_page = min(vec2<u32>(floor(l_coord)), locked_pages - vec2<u32>(1u));
+  let l_idx = card.page_meta.y + l_page.x + l_page.y * locked_pages.x;
+  if (l_idx < pt_len) {
+    return s_page_table[l_idx];
+  }
+  return vec2<u32>(0u);
+}
+
 fn sample_lumen_card_final_ex(
   card: GpuCardData,
   mc_pos: vec3<f32>,
@@ -118,24 +154,27 @@ fn sample_lumen_card_final_ex(
     return zero;
   }
   let clamped_uv = clamp(card_uv, vec2<f32>(0.0), vec2<f32>(0.999999));
-  let v_coord = clamped_uv * vec2<f32>(f32(pages_x), f32(pages_y));
-  let v_page = min(vec2<u32>(floor(v_coord)), vec2<u32>(pages_x - 1u, pages_y - 1u));
-  let pt_idx = card.page_meta.y + v_page.x + v_page.y * pages_x;
-  if (pt_idx >= arrayLength(&s_page_table)) {
+  let pt = scf_resolve_page_table(card, packed_meta, clamped_uv, vec2<u32>(pages_x, pages_y));
+  let res_lvl_x = (pt.x >> 24u) & 0xfu;
+  let res_lvl_y = (pt.x >> 28u) & 0xfu;
+  if (res_lvl_x < 3u || res_lvl_y < 3u) {
     return zero;
   }
-  let pt = s_page_table[pt_idx];
-  let res_x = 1u << ((pt.x >> 24u) & 0xfu);
-  let res_y = 1u << ((pt.x >> 28u) & 0xfu);
-  if (res_x < 8u || res_y < 8u) {
-    return zero;
-  }
+  let res_x = 1u << res_lvl_x;
+  let res_y = 1u << res_lvl_y;
 
+  // Recompute effective page grid from resolved mip level (LumenSurfaceCacheSampling.ush:123-142).
+  let eff_pages = vec2<u32>(scf_res_level_to_pages(res_lvl_x), scf_res_level_to_pages(res_lvl_y));
+  let v_coord = clamped_uv * vec2<f32>(eff_pages);
+  let v_page = min(vec2<u32>(floor(v_coord)), eff_pages - vec2<u32>(1u));
   let bias_px = vec2<f32>(f32((pt.x & 0xfffu) * 8u), f32(((pt.x >> 12u) & 0xfffu) * 8u));
   let scale_px = vec2<f32>(f32(min(res_x, 128u)), f32(min(res_y, 128u)));
   let page_uv = fract(v_coord);
+  // UE 5.9.0 MinUVBorder/MaxUVBorder 0.5-texel interior page remap for seamless multi-page bilinear filtering.
+  let min_uv_border = select(vec2<f32>(0.5), vec2<f32>(0.0), v_page == vec2<u32>(0u));
+  let max_uv_border = select(vec2<f32>(0.5), vec2<f32>(0.0), v_page + vec2<u32>(1u) == eff_pages);
   let coord_in_page = clamp(
-    page_uv * scale_px,
+    page_uv * (scale_px - min_uv_border - max_uv_border) + min_uv_border,
     vec2<f32>(0.5),
     scale_px - vec2<f32>(0.5 + 1.0 / 512.0),
   );
@@ -196,10 +235,11 @@ fn sample_lumen_card_final(
   return sample_lumen_card_final_ex(card, mc_pos, mostly_two_sided, inv_pre_exposure).rad_w;
 }
 
-fn sample_lumen_mesh_cards_final(
+fn sample_lumen_mesh_cards_final_ex(
   mesh_cards_index: u32,
   world_pos: vec3<f32>,
   world_normal: vec3<f32>,
+  inv_pre_exp: f32,
 ) -> SurfaceCacheFinalSample {
   var out = SurfaceCacheFinalSample(vec3<f32>(0.0), false, false, SC_INVALID_MESH_CARDS, vec2<u32>(0u), 0.0);
   let num_mc = arrayLength(&s_mesh_cards);
@@ -227,7 +267,8 @@ fn sample_lumen_mesh_cards_final(
   let axis_w = mc_n * mc_n;
   let card_offset = mc.meta_lookup01.x;
   let mostly_two_sided = ((mc.meta_lookup01.y >> 17u) & 1u) != 0u;
-  let inv_pre_exp = 1.0;
+  // UE 5.9.0 LumenSurfaceCacheSampling.ush:278: un-expose Surface Cache lighting via OneOverCachedLightingPreExposure.
+  let safe_inv_pre_exp = select(1.0, inv_pre_exp, inv_pre_exp > 0.0);
 
   var rad_sum = vec3<f32>(0.0);
   var w_sum = 0.0;
@@ -248,7 +289,7 @@ fn sample_lumen_mesh_cards_final(
       if (card_idx >= num_cards) {
         continue;
       }
-      let sx = sample_lumen_card_final_ex(s_cards[card_idx], mc_pos, mostly_two_sided, inv_pre_exp);
+      let sx = sample_lumen_card_final_ex(s_cards[card_idx], mc_pos, mostly_two_sided, safe_inv_pre_exp);
       if (sx.rad_w.w > 1e-5) {
         let w = aw * sx.rad_w.w;
         rad_sum += sx.rad_w.xyz * w;
@@ -268,4 +309,12 @@ fn sample_lumen_mesh_cards_final(
     out.valid = true;
   }
   return out;
+}
+
+fn sample_lumen_mesh_cards_final(
+  mesh_cards_index: u32,
+  world_pos: vec3<f32>,
+  world_normal: vec3<f32>,
+) -> SurfaceCacheFinalSample {
+  return sample_lumen_mesh_cards_final_ex(mesh_cards_index, world_pos, world_normal, 1.0);
 }

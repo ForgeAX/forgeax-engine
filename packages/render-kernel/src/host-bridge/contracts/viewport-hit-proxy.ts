@@ -364,7 +364,7 @@ function validateGbufferBatchOrderDiagnostic(
       : undefined;
 }
 const LUMEN_GI_KEYS = new Set(
-  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,reflectionsEnabled,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
+  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,radiosityUpdateFactor,rcTraceBudget,reflectionsEnabled,secondaryReflectionsAllowed,rtSkinningEnabled,maxDynamicBlasUpdatesPerFrame,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
     ',',
   ),
 );
@@ -404,6 +404,23 @@ function isValidSurfaceCacheAtlasSize(value: unknown): boolean {
 function isValidSurfaceCacheLightsPerTile(value: unknown): boolean {
   return value === 1 || value === 2 || value === 4 || value === 8 || value === 16 || value === 32;
 }
+function validLumenScalabilityOption(key: string, value: unknown): boolean | undefined {
+  switch (key) {
+    case 'radiosityUpdateFactor':
+      return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 512;
+    case 'rcTraceBudget':
+      return typeof value === 'number' && Number.isInteger(value) && value >= 8 && value <= 1024;
+    case 'maxDynamicBlasUpdatesPerFrame':
+      return (
+        typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 1_000_000
+      );
+    case 'secondaryReflectionsAllowed':
+    case 'rtSkinningEnabled':
+      return typeof value === 'boolean';
+    default:
+      return undefined;
+  }
+}
 function validLumenSurfaceCacheOption(key: string, value: unknown): boolean | undefined {
   switch (key) {
     case 'lightingMode':
@@ -430,7 +447,7 @@ function validLumenGiOption(key: string, value: unknown): boolean {
   if (value === undefined) return true;
   const scalarOk = validLumenGiScalarRange(key, value);
   if (scalarOk !== undefined) return scalarOk;
-  const scOk = validLumenSurfaceCacheOption(key, value);
+  const scOk = validLumenSurfaceCacheOption(key, value) ?? validLumenScalabilityOption(key, value);
   if (scOk !== undefined) return scOk;
   return scalarOk !== undefined
     ? scalarOk
@@ -636,6 +653,7 @@ function freezeQualityBudgets(q: NonNullable<RenderProfile['quality']>) {
     ...q,
     ambientOcclusion: Object.freeze({ ...q.ambientOcclusion }),
     ssr: Object.freeze({ ...q.ssr }),
+    ...(q.lumen === undefined ? {} : { lumen: Object.freeze({ ...q.lumen }) }),
   });
 }
 

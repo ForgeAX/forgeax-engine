@@ -536,7 +536,11 @@ struct SurfaceInput {
   uv1Footprint: vec4<f32>,
   objectToWorld: mat3x3<f32>,
   frameTime: f32,
-  worldTime: f32,
+  materialTextureMipBias: f32,
+  instanceRandom: f32,
+  instanceColor: vec3<f32>,
+  instanceCustomDataCount: u32,
+  instanceCustomDataOffset: u32,
 };
 
 struct SurfaceOutput {
@@ -890,6 +894,9 @@ struct SurfaceVertexInput {
   uv6: vec2<f32>,
   uv7: vec2<f32>,
   frameTime: f32,
+  instanceRandom: f32,
+  instanceCustomDataCount: u32,
+  instanceCustomDataOffset: u32,
 };
 struct SurfaceVertexOutput {
   positionOS: vec3<f32>,

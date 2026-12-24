@@ -528,6 +528,46 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     );
     this.srp.batchFeaturesPrepared = true;
   }
+  private rtCullConfigBound = false;
+
+  private syncRtCullConfigForFrame(
+    cameraPos: readonly [number, number, number],
+    viewMatrix: ArrayLike<number> | undefined,
+  ): void {
+    const setRtCull = this.kernel.setRtCullConfig?.bind(this.kernel);
+    if (setRtCull === undefined) return;
+    if (!this.srp.lumenActive || this.srp.lumen === undefined) {
+      if (this.rtCullConfigBound) {
+        setRtCull(undefined);
+        this.rtCullConfigBound = false;
+      }
+      return;
+    }
+    const lumenRt = this.srp.lumen.getRtCullParams?.();
+    const viewDir: readonly [number, number, number] | undefined =
+      viewMatrix !== undefined && viewMatrix.length >= 11
+        ? [-(viewMatrix[2] ?? 0), -(viewMatrix[6] ?? 0), -(viewMatrix[10] ?? 0)]
+        : undefined;
+    setRtCull({
+      cameraPos,
+      maxDistance: lumenRt?.maxDistance ?? K.DEFAULT_KERNEL_RT_CULL_MAX_DISTANCE,
+      minSolidAngleRad: K.DEFAULT_KERNEL_RT_CULL_MIN_SOLID_ANGLE_RAD,
+      farFieldMaxDistance:
+        lumenRt?.farFieldMaxDistance ?? K.DEFAULT_KERNEL_RT_FAR_FIELD_MAX_DISTANCE,
+      useDistanceToBox: true,
+      perInstanceCulling: true,
+      cullingMode: 3,
+      ...(viewDir !== undefined ? { viewDir } : {}),
+      rtSkinningEnabled:
+        lumenRt?.rtSkinningEnabled ?? this.qualityBudgets?.lumen?.rtSkinningEnabled ?? true,
+      maxDynamicBlasUpdatesPerFrame:
+        lumenRt?.maxDynamicBlasUpdatesPerFrame ??
+        this.qualityBudgets?.lumen?.maxDynamicBlasUpdatesPerFrame ??
+        0,
+    });
+    this.rtCullConfigBound = true;
+  }
+
   private readonly autowireAdapter: fsync.EcsAutowireHostAdapter = {
     supportsCompute: this.renderer.supportsCompute,
     enableAtmosphereSky: (o) =>
@@ -1189,6 +1229,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       }
       const occRb = this.srp.takeOcclusionReadback();
       const extraReadbacks = this.gatherFrameReadbacks(options.extraReadbacks, occRb);
+      this.syncRtCullConfigForFrame(cam.position, cam.view);
       const submitEpochs = this.srp.temporalSubmits.beginSubmission(this.srp.historyPool);
       const receipt = this.renderer.renderCompositeFrame(
         K.buildCompositeFrameInputFromHost({

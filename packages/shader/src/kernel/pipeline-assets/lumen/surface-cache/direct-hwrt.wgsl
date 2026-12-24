@@ -51,6 +51,7 @@ struct ScRtTriangle {
 @group(0) @binding(13) var t_sc_normal: texture_2d<f32>;
 @group(0) @binding(14) var<storage, read_write> s_shadow_mask_tiles: array<u32>;
 @group(0) @binding(15) var s_rt_rep: sampler;
+@group(0) @binding(16) var far_field_tlas: acceleration_structure;
 
 fn sc_rt_mirror_coord(c: f32) -> f32 {
   return 1.0 - abs(fract(c * 0.5) * 2.0 - 1.0);
@@ -147,6 +148,18 @@ fn sc_trace_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax: f32) -> f
   return select(0.0, 1.0, hit.kind == RAY_QUERY_INTERSECTION_NONE);
 }
 
+fn sc_trace_far_field_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
+  if (tmax <= tmin) {
+    return 1.0;
+  }
+  var rq: ray_query;
+  // RAY_FLAG_FORCE_OPAQUE (0x01u) | RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u), UE RAY_TRACING_MASK_OPAQUE_SHADOW (0x08u).
+  rayQueryInitialize(&rq, far_field_tlas, RayDesc(0x05u, 0x08u, tmin, tmax, origin, dir));
+  rayQueryProceed(&rq);
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  return select(0.0, 1.0, hit.kind == RAY_QUERY_INTERSECTION_NONE);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let trace_idx = gid.x;
@@ -192,11 +205,29 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let texel_m = max(card.mc_extent_texel.w, 0.01);
     let base_bias = max(u_sc_dir.tuning.y, texel_m * 0.35);
     let ndl = saturate(dot(wn, ev.ray_dir));
-    // UE 5.8.1 slope-scaled normal bias: b + 2*b*saturate(1 - dot(N, L))
+    // UE 5.9.0 slope-scaled normal bias: b + 2*b*saturate(1 - dot(N, L))
     let n_bias = base_bias + 2.0 * base_bias * (1.0 - ndl);
     let origin = wp + wn * n_bias + ev.ray_dir * (base_bias * 0.5);
-    let tmax = max(ev.ray_dist - base_bias, 0.01);
-    vis = sc_trace_shadow(origin, ev.ray_dir, 0.005, tmax);
+    let light_tmax = max(ev.ray_dist - base_bias, 0.01);
+    let is_far_field_card = ((bitcast<u32>(card.mc_origin_axes.w) >> 25u) & 1u) != 0u;
+    let ff_enabled = u_sc_dir.far_field_params.x > 0.5;
+    let ff_max_dist = max(u_sc_dir.far_field_params.y, 100.0);
+    let ff_bias = max(u_sc_dir.far_field_params.z, 0.0);
+    let nf_max_dist = max(u_sc_dir.far_field_params.w, 32.0);
+    // UE 5.9.0 LumenSceneDirectLightingHardwareRayTracing.usf:168-209:
+    // 1. All cards trace far_field_tlas up to FarFieldMaxTraceDistance when FarField is enabled.
+    // 2. FarField cards skip near-field scene_tlas completely.
+    var occluded = false;
+    if (ff_enabled) {
+      let ff_tmin = select(max(0.005, ff_bias), 0.005, is_far_field_card);
+      let ff_tmax = min(light_tmax, ff_max_dist);
+      occluded = sc_trace_far_field_shadow(origin, ev.ray_dir, ff_tmin, ff_tmax) < 0.5;
+    }
+    if (!occluded && !is_far_field_card) {
+      let nf_tmax = min(light_tmax, nf_max_dist);
+      occluded = sc_trace_shadow(origin, ev.ray_dir, 0.005, nf_tmax) < 0.5;
+    }
+    vis = select(1.0, 0.0, occluded);
   }
 
   let encoded = 0x80u | u32(clamp(round(vis * 127.0), 0.0, 127.0));

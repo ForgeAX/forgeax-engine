@@ -17,7 +17,9 @@ struct WaterReflectionCompositeParams {
   skyTopColor : vec4<f32>,
   // rgb = skyBottomColor, w = volumetricFogMaxDist (0.0 when 3D froxel volumetric fog disabled)
   skyBottomColor : vec4<f32>,
-  // x = cameraIsUnderWater (0u / 1u), y = ssrEnabled (0u / 1u), z = lumenHwrtEnabled (0u / 1u), w = hasVolumetricFog3d (0u / 1u)
+  // x = cameraIsUnderWater (0u / 1u), y = ssrEnabled (0u / 1u),
+  // z = bit0: lumenHwrtEnabled, bits[16..31]: unorm16 maxReflectionRoughness (0 -> 0.4 default),
+  // w = hasVolumetricFog3d (0u / 1u)
   flags : vec4<u32>,
 };
 
@@ -190,8 +192,16 @@ fn evaluateWaterReflectionComposite(
   let ssrMax = ssrDims - vec2<i32>(1);
   let ssrPixel = clamp(pixel, vec2<i32>(0), ssrMax);
   var ssrSample = textureLoad(waterSsrTexture, ssrPixel, 0);
-  let useLumenHwrt = u_params.flags.z != 0u;
-  if (useLumenHwrt && !(ssrSample.r >= 0.0 && ssrSample.a > 0.0)) {
+  let useLumenHwrt = (u_params.flags.z & 1u) != 0u;
+  let rawMaxRoughQ = u_params.flags.z >> 16u;
+  let lumenMaxRough = max(select(f32(rawMaxRoughQ) * (1.0 / 65535.0), 0.4, rawMaxRoughQ == 0u), 0.08);
+  let lumenValidCenter =
+    waterCompositeFinite(ssrSample.r) &&
+    waterCompositeFinite(ssrSample.g) &&
+    waterCompositeFinite(ssrSample.b) &&
+    ssrSample.r >= 0.0 &&
+    ssrSample.a > 0.0;
+  if (useLumenHwrt && !lumenValidCenter && decoded.roughness < lumenMaxRough) {
     // UE 5.9 SLW Lumen HWRT crest fallback: Gerstner crests can lift 1-2 px above the undisplaced
     // prepass silhouette; fall back to the nearest traced neighbor instead of leaking outdoor sky IBL.
     var nbOffsets = array<vec2<i32>, 6>(
@@ -241,14 +251,25 @@ fn evaluateWaterReflectionComposite(
   let envSample = sampleWaterEnvironmentReflection(r, decoded.roughness);
   if (decoded.reflectionsEnabled) {
     if (useLumenHwrt && u_params.flags.y != 0u) {
-      // UE 5.9 IndirectLightRendering.cpp & SingleLayerWaterComposite.usf: when Lumen HWRT owns
-      // SLW reflections, ray misses already evaluate sky visibility; never leak unoccluded outdoor
-      // SkyLight/EnvCube IBL onto shadowed indoor shorelines when denoiser confidence < 1.
-      reflection = select(
-        vec3<f32>(0.0),
-        max(ssrSample.rgb, vec3<f32>(0.0)),
-        waterCompositeFinite(ssrSample.r) && waterCompositeFinite(ssrSample.g) && waterCompositeFinite(ssrSample.b),
-      );
+      let hasValidLumen =
+        waterCompositeFinite(ssrSample.r) &&
+        waterCompositeFinite(ssrSample.g) &&
+        waterCompositeFinite(ssrSample.b) &&
+        ssrSample.r >= 0.0 &&
+        ssrSample.a > 0.0;
+      if (decoded.roughness >= lumenMaxRough || !hasValidLumen) {
+        // UE 5.9 SingleLayerWaterComposite.usf:223-233: rough/choppy water beyond
+        // maxReflectionRoughness (or untraced invalid sentinel pixel < 0) falls back cleanly
+        // to prefiltered EnvCube / SkyLight IBL so choppy water never turns black.
+        reflection = envSample;
+      } else {
+        // UE 5.9 IndirectLightRendering.cpp & SingleLayerWaterComposite.usf: traced smooth water
+        // uses Lumen HWRT directly (zero outdoor sky IBL leak indoors) and blends smoothly into
+        // EnvCube / SkyLight IBL across the 0.12 roughness cutoff band.
+        let lumenRgb = max(ssrSample.rgb, vec3<f32>(0.0));
+        let lumenFade = clamp((lumenMaxRough - decoded.roughness) / 0.12, 0.0, 1.0);
+        reflection = mix(envSample, lumenRgb, lumenFade);
+      }
     } else {
       reflection = envSample;
       if (decoded.ssrEnabled && u_params.flags.y != 0u) {

@@ -6,7 +6,11 @@ import {
 } from '../asset.js';
 import { resolveMaterialAsset } from '../resolve.js';
 import { deriveStandardLayerPlan } from '../standard-layer-plan.js';
-import { isMaterialStaticSwitches, selectMaterialStaticContract } from '../static-switches.js';
+import {
+  isMaterialStaticSwitches,
+  isStandardStaticSwitchName,
+  selectMaterialStaticContract,
+} from '../static-switches.js';
 
 const root: MaterialAsset = {
   kind: 'material',
@@ -141,6 +145,62 @@ describe('material static switches', () => {
     'false',
   ])('rejects invalid author choices: %j', (staticSwitches) => {
     expect(() => assertMaterialAsset({ ...root, staticSwitches })).toThrow();
+  });
+
+  it('admits thinTranslucent as a standard material static switch and validates dual-source thin-translucent custom surface assets', () => {
+    expect(isStandardStaticSwitchName('thinTranslucent')).toBe(true);
+    expect(isMaterialStaticSwitches({ thinTranslucent: true })).toBe(true);
+    expect(isMaterialStaticSwitches({ thinTranslucent: false })).toBe(true);
+    expect(isMaterialStaticSwitches({ thinTranslucent: 'true' })).toBe(false);
+
+    const inlineThinTranslucentSurface: MaterialAsset = {
+      kind: 'material',
+      domain: 'surface',
+      passes: [
+        {
+          name: 'thin-filter',
+          program: {
+            module: 'forgeax_material::standard',
+            moduleSlots: { surface: 'inline::surface_thin_glass' },
+          },
+          renderState: {
+            depthWriteEnabled: false,
+            cullMode: 'none',
+            tags: {
+              SurfaceWgsl: 'fn evaluate_surface() {}',
+              ThinTranslucent: 'filter',
+            },
+          },
+        },
+        {
+          name: 'thin-radiance',
+          program: {
+            module: 'forgeax_material::standard',
+            moduleSlots: { surface: 'inline::surface_thin_glass' },
+          },
+          renderState: {
+            depthWriteEnabled: false,
+            cullMode: 'none',
+            tags: {
+              SurfaceWgsl: 'fn evaluate_surface() {}',
+              ThinTranslucent: 'radiance',
+            },
+          },
+        },
+      ],
+      parameters: [
+        { name: 'baseColor', type: 'color' },
+        { name: 'roughness', type: 'f32', default: 0.14 },
+      ],
+      staticSwitches: { thinTranslucent: true },
+      values: {
+        baseColor: [0.65, 0.88, 0.96, 1],
+        roughness: 0.08,
+      },
+    };
+    expect(() => assertMaterialAsset(inlineThinTranslucentSurface)).not.toThrow();
+    const selected = selectMaterialStaticContract(inlineThinTranslucentSurface);
+    expect(selected.staticSwitches?.thinTranslucent).toBe(true);
   });
 
   it('preserves base IOR when disabling transmission and removes the extension', () => {

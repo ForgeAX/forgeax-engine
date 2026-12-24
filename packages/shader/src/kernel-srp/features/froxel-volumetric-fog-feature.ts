@@ -1094,7 +1094,8 @@ function buildScatterTemporal3dBindGroupLayout(pointShadow: boolean, virtualShad
     { binding: 15, buffer: { type: 'uniform' as const } },
     { binding: 16, buffer: { type: 'uniform' as const } },
     { binding: 17, buffer: { type: 'read-only-storage' as const } },
-    { binding: 18, buffer: { type: 'read-only-storage' as const } },
+    { binding: 18, texture: { sampleType: 'float' as const, viewDimension: '3d' as const } },
+    { binding: 24, texture: { sampleType: 'float' as const, viewDimension: '3d' as const } },
     ...(pointShadow
       ? [
           {
@@ -1131,7 +1132,7 @@ const integrate3dBindGroupLayout = [
 interface FroxelComputeResources {
   readonly lightDataBufferId: BufferId;
   readonly lfInfoBufferId: BufferId;
-  readonly dummyLumenGiBufId: BufferId;
+  readonly dummyLumenGiTexId: TextureId;
   readonly injectShaderId: ShaderProgramId;
   readonly temporalShaderId: ShaderProgramId;
   readonly integrateShaderId: ShaderProgramId;
@@ -1173,23 +1174,27 @@ function createFroxelComputeResources(
   }
   const lfInfoBufferId = lfInfoBufRes.value;
 
-  const dummyLumenGiBufRes = assets.createBuffer(
+  const dummyLumenGiTexRes = assets.createTexture(
     {
-      size: 16,
-      usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST,
-      label: `${featureName}.dummy-lumen-gi`,
+      width: 1,
+      height: 1,
+      arrayLayerCount: 1,
+      dimension: '3d',
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: GPU_TEX_TEXTURE_BINDING | GPU_TEX_COPY_DST,
+      label: `${featureName}.dummy-lumen-gi-3d`,
     },
-    new Uint8Array(16),
+    new Uint8Array(8),
   );
-  if (!dummyLumenGiBufRes.ok) {
+  if (!dummyLumenGiTexRes.ok) {
     assets.destroyBuffer(lfInfoBufferId);
     assets.destroyBuffer(lightDataBufferId);
-    return dummyLumenGiBufRes;
+    return dummyLumenGiTexRes;
   }
-  const dummyLumenGiBufId = dummyLumenGiBufRes.value;
+  const dummyLumenGiTexId = dummyLumenGiTexRes.value;
 
   const cleanupBuffers = (): void => {
-    assets.destroyBuffer(dummyLumenGiBufId);
+    assets.destroyTexture(dummyLumenGiTexId);
     assets.destroyBuffer(lfInfoBufferId);
     assets.destroyBuffer(lightDataBufferId);
   };
@@ -1233,7 +1238,7 @@ function createFroxelComputeResources(
   return ok({
     lightDataBufferId,
     lfInfoBufferId,
-    dummyLumenGiBufId,
+    dummyLumenGiTexId,
     injectShaderId: injRes.value,
     temporalShaderId: tmpRes.value,
     integrateShaderId: integRes.value,
@@ -1333,7 +1338,7 @@ export function createFroxelVolumetricFogFeature(
 
   let lfInfoCapacityBytes = 32 * LIGHT_FUNCTION_INFO_STRIDE_BYTES;
   let lfInfoBufferId: BufferId | undefined;
-  let dummyLumenGiBufId: BufferId | undefined;
+  let dummyLumenGiTexId: TextureId | undefined;
   let lastUploadedLfRevision = -1;
 
   // Register authoritative WGSL shaders from `@forgeax/engine-shader` (`volume/volume-*.wgsl`).
@@ -1423,7 +1428,7 @@ export function createFroxelVolumetricFogFeature(
     }
     lightDataBufferId = computeRes.value.lightDataBufferId;
     lfInfoBufferId = computeRes.value.lfInfoBufferId;
-    dummyLumenGiBufId = computeRes.value.dummyLumenGiBufId;
+    dummyLumenGiTexId = computeRes.value.dummyLumenGiTexId;
     injectShaderId = computeRes.value.injectShaderId;
     temporalShaderId = computeRes.value.temporalShaderId;
     integrateShaderId = computeRes.value.integrateShaderId;
@@ -1513,9 +1518,9 @@ export function createFroxelVolumetricFogFeature(
       assets.destroyShaderProgram(s);
     }
     ownedShaders.length = 0;
-    if (dummyLumenGiBufId !== undefined) {
-      assets.destroyBuffer(dummyLumenGiBufId);
-      dummyLumenGiBufId = undefined;
+    if (dummyLumenGiTexId !== undefined) {
+      assets.destroyTexture(dummyLumenGiTexId);
+      dummyLumenGiTexId = undefined;
     }
     if (lfInfoBufferId !== undefined) {
       assets.destroyBuffer(lfInfoBufferId);
@@ -2290,12 +2295,14 @@ export function createFroxelVolumetricFogFeature(
     const lumenVolMeta = targets.extraMeta?.lumenTranslucencyVolumeMeta as
       | {
           readonly giIntensity?: number | undefined;
-          readonly bufferId?: BufferId | undefined;
-          readonly bufferHandle?:
-            | import('../kernel-interfaces.js').KernelGraphBufferHandle
-            | undefined;
+          readonly gi0Handle?: KernelGraphTextureHandle | undefined;
+          readonly gi1Handle?: KernelGraphTextureHandle | undefined;
+          hasVolumetricFogConsumer?: (() => boolean) | undefined;
         }
       | undefined;
+    if (lumenVolMeta !== undefined) {
+      lumenVolMeta.hasVolumetricFogConsumer = () => activeMedia.length > 0;
+    }
 
     const graphTargetsRes = allocateFroxel3dGraphTargets(builder, ensureHistorySlot3d);
     if (!graphTargetsRes.ok) return graphTargetsRes;
@@ -2389,10 +2396,10 @@ export function createFroxelVolumetricFogFeature(
     if (pointShadowTarget !== undefined) temporalReads.push(pointShadowTarget);
     if (atmoTransLut !== undefined) temporalReads.push(atmoTransLut);
     if (lfAtlasTex !== undefined) temporalReads.push(lfAtlasTex);
-    const temporalBufReads = [
-      ...(virtual.value ?? []),
-      ...(lumenVolMeta?.bufferHandle !== undefined ? [lumenVolMeta.bufferHandle] : []),
-    ];
+    if (lumenVolMeta?.gi0Handle !== undefined && lumenVolMeta.gi1Handle !== undefined) {
+      temporalReads.push(lumenVolMeta.gi0Handle, lumenVolMeta.gi1Handle);
+    }
+    const temporalBufReads = [...(virtual.value ?? [])];
     const bindTemporalPointAndVsm = (
       frame: KernelStandardPipelineFrame,
       r: Parameters<NonNullable<Parameters<typeof builder.addComputePass>[1]['prepare']>>[1],
@@ -2483,11 +2490,17 @@ export function createFroxelVolumetricFogFeature(
         b.bindUniformSlice(15, clusterSlice.offset, clusterSlice.length);
         b.bindUniformSlice(16, shadowSlice.offset, shadowSlice.length);
         if (lfInfoBufferId !== undefined) b.bindBuffer(17, lfInfoBufferId);
-        const activeLumenGiBuf =
-          lumenVolMeta?.bufferId !== undefined && (lumenVolMeta.giIntensity ?? 0) > 0
-            ? lumenVolMeta.bufferId
-            : dummyLumenGiBufId;
-        if (activeLumenGiBuf !== undefined) b.bindBuffer(18, activeLumenGiBuf, 0);
+        if (
+          lumenVolMeta?.gi0Handle !== undefined &&
+          lumenVolMeta.gi1Handle !== undefined &&
+          (lumenVolMeta.giIntensity ?? 0) > 0
+        ) {
+          r.bindTexture(b, 18, lumenVolMeta.gi0Handle);
+          r.bindTexture(b, 24, lumenVolMeta.gi1Handle);
+        } else if (dummyLumenGiTexId !== undefined) {
+          b.bindTexture(18, dummyLumenGiTexId);
+          b.bindTexture(24, dummyLumenGiTexId);
+        }
         temporalProgram = getScatterTemporalShader(usePointShadow, useVirtual) ?? temporalShaderId;
         temporalBg = b.finish();
       },

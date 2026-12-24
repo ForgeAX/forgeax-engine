@@ -246,7 +246,7 @@ fn mesh_cards_follow_retained_members_across_layout_and_reuse() {
             scene,
             &req,
             1,
-            true,
+            SurfaceCacheFormatCaps::uncompressed(true),
             &mut exec.frame_batch,
         );
         // Dense rows can move independently of view distance. Equal distances
@@ -411,7 +411,7 @@ fn page_state_grow_outside_batch_preserves_data_without_validation_error() {
         &scene_small,
         &req,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     exec.poll_device_sync();
@@ -463,7 +463,7 @@ fn page_state_grow_outside_batch_preserves_data_without_validation_error() {
         &scene_grow,
         &req,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     exec.poll_device_sync();
@@ -525,7 +525,7 @@ fn page_state_grow_inside_batch_preserves_prior_subframe_writes_and_defers_destr
         &scene_init,
         &req,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     exec.poll_device_sync();
@@ -583,7 +583,7 @@ fn page_state_grow_inside_batch_preserves_prior_subframe_writes_and_defers_destr
         &scene_sub2,
         &req,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     // Grow command buffer MUST be queued strictly AFTER sub-frame 1, and old_buf MUST be deferred.
@@ -650,7 +650,7 @@ fn page_state_dirty_slot_clear_inside_batch_orders_after_prior_subframe() {
         &scene_init,
         &req,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     exec.poll_device_sync();
@@ -699,7 +699,7 @@ fn page_state_dirty_slot_clear_inside_batch_orders_after_prior_subframe() {
         &scene_sub2,
         &req,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     assert_eq!(exec.surface_cache.page_state_capacity, 64);
@@ -749,7 +749,7 @@ fn surface_cache_atlas_resize_inside_batch_and_abort_retires_cleanly() {
         &scene_small,
         &req_1024,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     exec.poll_device_sync();
@@ -767,7 +767,7 @@ fn surface_cache_atlas_resize_inside_batch_and_abort_retires_cleanly() {
         &scene_small,
         &req_512,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     assert!(exec.frame_batch.deferred_destroy_textures.len() >= 11);
@@ -789,7 +789,7 @@ fn surface_cache_atlas_resize_inside_batch_and_abort_retires_cleanly() {
         &scene_large,
         &req_512,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     assert!(!exec.frame_batch.deferred_destroy_buffers.is_empty());
@@ -806,7 +806,7 @@ fn surface_cache_atlas_resize_inside_batch_and_abort_retires_cleanly() {
         &scene_huge,
         &req_512,
         0xFFFF_FFFF,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     exec.poll_device_sync();
@@ -870,7 +870,7 @@ fn page_state_fast_cut_seven_views_with_readbacks_zero_validation_errors() {
                 &scene,
                 &req,
                 0xFFFF_FFFF,
-                true,
+                SurfaceCacheFormatCaps::uncompressed(true),
                 &mut exec.frame_batch,
             );
             max_capacity_seen = max_capacity_seen.max(exec.surface_cache.page_state_capacity);
@@ -1010,7 +1010,7 @@ fn ue59_dense_clutter_60f_lifecycle_eliminates_starvation_and_1024_thrashing() {
                 &scene,
                 &req,
                 0xFFFF_FFFF,
-                true,
+                SurfaceCacheFormatCaps::uncompressed(true),
                 &mut exec.frame_batch,
             );
             let st = exec.surface_cache.stats();
@@ -1124,7 +1124,7 @@ fn ue59_camera_motion_reclaims_culled_and_shrunk_pages_for_new_view() {
             &scene,
             &req_a,
             0xFFFF_FFFF,
-            true,
+            SurfaceCacheFormatCaps::uncompressed(true),
             &mut exec.frame_batch,
         );
     }
@@ -1151,7 +1151,7 @@ fn ue59_camera_motion_reclaims_culled_and_shrunk_pages_for_new_view() {
             &scene,
             &req_b,
             0xFFFF_FFFF,
-            true,
+            SurfaceCacheFormatCaps::uncompressed(true),
             &mut exec.frame_batch,
         );
     }
@@ -1198,7 +1198,7 @@ fn shrinking_visible_cards_keep_their_pages_when_capture_atlas_is_full() {
             scene,
             &req,
             1,
-            true,
+            SurfaceCacheFormatCaps::uncompressed(true),
             &mut exec.frame_batch,
         );
         let sc = &exec.surface_cache;
@@ -1259,8 +1259,10 @@ fn ue59_per_page_eviction_respects_max_frames_since_last_used_guard() {
         is_visible: true,
         desired_locked_res_level_on_last_alloc: 5,
         allocated_res_level: 5,
-        is_unlocked_hires: false,
-        hires_last_feedback_frame: 0,
+        hires_res_level: 0,
+        hires_size_in_pages_x: 0,
+        hires_size_in_pages_y: 0,
+        hires_page_table_offset: u32::MAX,
         card_viewer_dist: 5.0,
         pages: vec![ResidentPage {
             rect,
@@ -1273,10 +1275,12 @@ fn ue59_per_page_eviction_respects_max_frames_since_last_used_guard() {
             has_valid_capture: true,
             pending_capture_rect: None,
             pending_is_recapture: false,
+            pending_resample_sources: Vec::new(),
             last_used_frame: 10,
             gpu_page_index: 0,
             state_slot: slot,
         }],
+        hires_pages: Vec::new(),
     };
     sc.resident_by_object.insert(
         single_owner(7),
@@ -1355,8 +1359,10 @@ fn ue59_feedback_compacted_decode_and_priority_distance() {
 fn ue59_hires_eviction_respects_256_frame_retention_guard() {
     let mut sc = SurfaceCacheState::new();
     sc.frame_counter = 100;
-    let rect = sc.allocator.alloc(128, 128).expect("alloc 128x128");
-    let slot = sc.alloc_page_state_slot();
+    let locked_rect = sc.allocator.alloc(32, 32).expect("alloc 32x32 locked");
+    let locked_slot = sc.alloc_page_state_slot();
+    let hires_rect = sc.allocator.alloc(128, 128).expect("alloc 128x128 hires");
+    let hires_slot = sc.alloc_page_state_slot();
     let card = ResidentCard {
         dir_index: 0,
         packed_axes: CARD_AXIS_FRAMES[0].packed_axes,
@@ -1375,12 +1381,30 @@ fn ue59_hires_eviction_respects_256_frame_retention_guard() {
         page_table_offset: 0,
         is_visible: true,
         desired_locked_res_level_on_last_alloc: 5,
-        allocated_res_level: 7,
-        is_unlocked_hires: true,
-        hires_last_feedback_frame: 100,
+        allocated_res_level: 5,
+        hires_res_level: 7,
+        hires_size_in_pages_x: 1,
+        hires_size_in_pages_y: 1,
+        hires_page_table_offset: 1,
         card_viewer_dist: 5.0,
         pages: vec![ResidentPage {
-            rect,
+            rect: locked_rect,
+            card_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            local_page_x: 0,
+            local_page_y: 0,
+            res_level_x: 5,
+            res_level_y: 5,
+            needs_capture: false,
+            has_valid_capture: true,
+            pending_capture_rect: None,
+            pending_is_recapture: false,
+            pending_resample_sources: Vec::new(),
+            last_used_frame: 356,
+            gpu_page_index: 0,
+            state_slot: locked_slot,
+        }],
+        hires_pages: vec![ResidentPage {
+            rect: hires_rect,
             card_uv_rect: [0.0, 0.0, 1.0, 1.0],
             local_page_x: 0,
             local_page_y: 0,
@@ -1390,9 +1414,10 @@ fn ue59_hires_eviction_respects_256_frame_retention_guard() {
             has_valid_capture: true,
             pending_capture_rect: None,
             pending_is_recapture: false,
+            pending_resample_sources: Vec::new(),
             last_used_frame: 100,
-            gpu_page_index: 0,
-            state_slot: slot,
+            gpu_page_index: 1,
+            state_slot: hires_slot,
         }],
     };
     sc.resident_by_object.insert(
@@ -1424,16 +1449,23 @@ fn ue59_hires_eviction_respects_256_frame_retention_guard() {
         },
     );
     sc.unlocked_hires_heap
-        .push(Reverse((100, single_owner(9), 0, slot)));
+        .push(Reverse((100, single_owner(9), 0, hires_slot)));
 
     // Frame 355 (delta = 255 < 256): protected!
     sc.frame_counter = 355;
     assert!(!sc.evict_oldest_stale_hires_page(SC_HIRES_EVICT_MAX_FRAMES_SINCE_LAST_USED));
-    // Frame 356 (delta = 256 >= 256): evicted cleanly!
+    // Frame 356 (delta = 256 >= 256): hi-res page evicted cleanly while locked low-res stays resident!
     sc.frame_counter = 356;
     assert!(sc.evict_oldest_stale_hires_page(SC_HIRES_EVICT_MAX_FRAMES_SINCE_LAST_USED));
-    assert!(!sc.resident_by_object[&single_owner(9)].cards[0].is_unlocked_hires);
-    assert_eq!(sc.allocator.occupied_texels(), 0);
+    let c0 = &sc.resident_by_object[&single_owner(9)].cards[0];
+    assert!(c0.hires_pages.is_empty());
+    assert_eq!(c0.hires_page_table_offset, u32::MAX);
+    assert_eq!(
+        c0.pages.len(),
+        1,
+        "locked low-res fallback must stay resident (zero black holes)"
+    );
+    assert_eq!(c0.allocated_res_level, 5);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1478,7 +1510,7 @@ fn ue59_feedback_readback_ring_upgrades_card_without_stalling() {
         &scene,
         &req,
         1,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     let initial_res = exec.surface_cache.resident_by_object[&single_owner(1)].cards[0]
@@ -1512,15 +1544,20 @@ fn ue59_feedback_readback_ring_upgrades_card_without_stalling() {
         &scene,
         &req,
         1,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     let st = exec.surface_cache.stats();
     assert_eq!(st.feedback_requests_received, 1);
     assert_eq!(st.feedback_hires_upgrades, 1);
     let card0 = &exec.surface_cache.resident_by_object[&single_owner(1)].cards[0];
-    assert!(card0.is_unlocked_hires);
-    assert_eq!(card0.allocated_res_level, desired_res);
+    assert_eq!(
+        card0.allocated_res_level, initial_res,
+        "locked low-res mip stays resident"
+    );
+    assert_eq!(card0.hires_res_level, desired_res);
+    assert_eq!(card0.hires_pages.len(), 1);
+    assert_ne!(card0.hires_page_table_offset, u32::MAX);
 
     // Frame 3: a second upgrade was requested before the camera moved. The object
     // remains in the scene, but its cards are now below the resolution threshold.
@@ -1536,7 +1573,7 @@ fn ue59_feedback_readback_ring_upgrades_card_without_stalling() {
         &scene,
         &distant,
         1,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     let st = exec.surface_cache.stats();
@@ -1602,7 +1639,7 @@ fn dynamic_material_in_place_recapture_preserves_mapping_and_rt_only_flag_partic
         &scene,
         &req,
         1,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     assert!(exec.surface_cache.resident_by_object.contains_key(&single_owner(1)));
@@ -1628,7 +1665,7 @@ fn dynamic_material_in_place_recapture_preserves_mapping_and_rt_only_flag_partic
         &scene,
         &req,
         1,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     assert!(exec.surface_cache.pending_captures().is_empty());
@@ -1643,7 +1680,7 @@ fn dynamic_material_in_place_recapture_preserves_mapping_and_rt_only_flag_partic
         &scene,
         &req,
         1,
-        true,
+        SurfaceCacheFormatCaps::uncompressed(true),
         &mut exec.frame_batch,
     );
     assert!(
@@ -1667,4 +1704,279 @@ fn dynamic_material_in_place_recapture_preserves_mapping_and_rt_only_flag_partic
         pto_before,
         "in-place recapture must preserve existing physical atlas pages"
     );
+}
+
+#[test]
+fn p0a_far_field_uses_constant_texel_density_across_entire_400m_range() {
+    let (_, lvl_close) = evaluate_far_field_card_visibility_and_res_level(20.0, 5.0, 4096);
+    let (_, lvl_mid) = evaluate_far_field_card_visibility_and_res_level(20.0, 150.0, 4096);
+    let (vis_far, lvl_far) = evaluate_far_field_card_visibility_and_res_level(20.0, 399.0, 4096);
+    let (vis_beyond, _) = evaluate_far_field_card_visibility_and_res_level(20.0, 401.0, 4096);
+    assert!(vis_far);
+    assert!(!vis_beyond);
+    assert_eq!(lvl_close, lvl_mid);
+    assert_eq!(lvl_mid, lvl_far);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn p0a_exposure_epoch_change_recaches_cards_and_clears_atlases() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::<NativeMesh>::new();
+    let mut scene = RetainedRenderScene::new();
+    scene.object_ids.push(1);
+    scene.mesh_ids.push(1);
+    scene.material_ids.push(1);
+    scene.layer_masks.push(1);
+    scene.obj_flags.push(OBJ_FLAG_VISIBLE);
+    scene.skin_slots.push(0);
+    scene.submesh_start.push(0);
+    scene.submesh_count.push(0);
+    scene.draw_params.push([0.0; 8]);
+    scene.local_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+    scene.transforms.push([
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 5.0, 1.0,
+    ]);
+    let mut req = SurfaceCachePrepareRequest {
+        atlas_size: 512,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 0.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 300,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    let caps = SurfaceCacheFormatCaps::uncompressed(true);
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    assert_eq!(exec.surface_cache.stats().exposure_epoch_recaches, 0);
+    exec.surface_cache.clear_pending_captures();
+
+    // Small noise (< 1e-3) stays in same epoch.
+    req.cached_pre_exposure = 1.0004;
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    assert_eq!(exec.surface_cache.stats().exposure_epoch_recaches, 0);
+    assert!(exec.surface_cache.pending_captures().is_empty());
+
+    // Exposure epoch jump triggers full Surface Cache recache (`LumenScene.cpp:1586-1595`).
+    req.cached_pre_exposure = 4.0;
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    assert_eq!(exec.surface_cache.stats().exposure_epoch_recaches, 1);
+    assert!(!exec.surface_cache.pending_captures().is_empty());
+    assert!(exec
+        .surface_cache
+        .pending_captures()
+        .iter()
+        .all(|c| (c.cached_pre_exposure - 4.0).abs() < 1e-4));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn p0b_dual_mip_sparse_hires_preserves_local_page_xy_and_resample_sources() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::<NativeMesh>::new();
+    let mut scene = RetainedRenderScene::new();
+    scene.object_ids.push(1);
+    scene.mesh_ids.push(1);
+    scene.material_ids.push(1);
+    scene.layer_masks.push(1);
+    scene.obj_flags.push(OBJ_FLAG_VISIBLE);
+    scene.skin_slots.push(0);
+    scene.submesh_start.push(0);
+    scene.submesh_count.push(0);
+    scene.draw_params.push([0.0; 8]);
+    scene.local_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+    scene.transforms.push([
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 25.0, 1.0,
+    ]);
+    let req = SurfaceCachePrepareRequest {
+        atlas_size: 1024,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 0.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 300,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    let caps = SurfaceCacheFormatCaps::uncompressed(true);
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    exec.surface_cache.clear_pending_captures();
+
+    // Request ONLY quadrant (1, 1) of a 2x2 (res_level = 8 -> 256x256) hi-res mip!
+    let packed_a = 8u32 << 24; // card_idx = 0, desired_res = 8
+    let packed_b = 1u32 | (1u32 << 8) | (64u32 << 16); // local_px=1, local_py=1, hits=64
+    let bytes = pack_u32x4([1, 64, packed_a, packed_b]);
+    exec.queue.write_buffer(
+        exec.surface_cache.feedback_compacted_buffer().unwrap(),
+        0,
+        &bytes,
+    );
+    let mut enc = exec.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test.sc.sparse_fb"),
+    });
+    exec.surface_cache.encode_feedback_readback(&mut enc);
+    exec.queue.submit([enc.finish()]);
+    exec.surface_cache.after_feedback_submit();
+    exec.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let card0 = &exec.surface_cache.resident_by_object[&single_owner(1)].cards[0];
+    assert_eq!(card0.pages.len(), 1, "locked low-res mip remains 100% resident");
+    assert_eq!(card0.hires_pages.len(), 1, "ONLY the requested sparse quadrant is allocated");
+    assert_eq!(card0.hires_pages[0].local_page_x, 1);
+    assert_eq!(card0.hires_pages[0].local_page_y, 1);
+    assert_eq!(card0.hires_size_in_pages_x, 2);
+    assert_eq!(card0.hires_size_in_pages_y, 2);
+    assert_ne!(card0.hires_page_table_offset, u32::MAX);
+    // Pending capture for the sparse hi-res page must attach locked low-res resample sources!
+    assert_eq!(exec.surface_cache.pending_captures().len(), 1);
+    assert_eq!(exec.surface_cache.pending_captures()[0].resample_sources.len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn p0b_bc_compression_and_rg11b10_vram_footprint_and_gpu_validation() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let caps = exec.surface_cache_format_caps();
+    let meshes = SlotVec::<NativeMesh>::new();
+    let mut scene = RetainedRenderScene::new();
+    scene.object_ids.push(1);
+    scene.mesh_ids.push(1);
+    scene.material_ids.push(1);
+    scene.layer_masks.push(1);
+    scene.obj_flags.push(OBJ_FLAG_VISIBLE);
+    scene.skin_slots.push(0);
+    scene.submesh_start.push(0);
+    scene.submesh_count.push(0);
+    scene.draw_params.push([0.0; 8]);
+    scene.local_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+    scene.transforms.push([
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 5.0, 1.0,
+    ]);
+    let req = SurfaceCachePrepareRequest {
+        atlas_size: 512,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 0.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 300,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+
+    let scope = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let mut enc = exec
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test.sc.bc_and_resample"),
+        });
+    let mut deferred = Vec::new();
+    exec.encode_surface_cache_captures(&mut enc, &mut deferred);
+    exec.queue.submit([enc.finish()]);
+    exec.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    // Frame 2: trigger a resolution reallocation so `ResampleLightingHistory` executes on GPU too!
+    let req_closer = SurfaceCachePrepareRequest {
+        camera_pos: [0.0, 0.0, 3.0],
+        ..req
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req_closer,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let mut enc2 = exec
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test.sc.bc_and_resample_realloc"),
+        });
+    exec.encode_surface_cache_captures(&mut enc2, &mut deferred);
+    exec.queue.submit([enc2.finish()]);
+    exec.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    let err = pollster::block_on(scope.pop());
+    assert!(err.is_none(), "GPU validation error: {err:?}");
+
+    // Verify exact VRAM math: 512x512 = 1/64 of 4096x4096.
+    // At 4096^2 with BC + RG11B10: 16+16+16+32 + 3*64 = 272 MiB -> at 512^2 = 272 / 64 = 4.25 MiB.
+    let stats = exec.surface_cache.stats();
+    if caps.bc_compression && caps.rg11b10_storage {
+        assert_eq!(stats.estimated_atlas_vram_bytes * 64, 272 * 1024 * 1024);
+    }
 }

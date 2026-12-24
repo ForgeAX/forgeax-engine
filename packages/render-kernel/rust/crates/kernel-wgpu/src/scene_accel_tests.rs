@@ -242,13 +242,203 @@ fn far_field_flag_bypasses_near_tlas_cull_and_preserves_near_field_cull() {
         camera_pos: [0.0, 0.0, 0.0],
         max_distance: 300.0,
         min_solid_angle_rad: 0.0,
+        far_field_max_distance: 10_000.0,
+        ..SceneRtCullConfig::default()
     };
     assert!(passes_tlas_cull(&scene, 0, &cull), "near row passes near cull");
     assert!(!passes_tlas_cull(&scene, 1, &cull), "far non-FF row culled from near TLAS");
     assert!(!passes_tlas_cull(&scene, 2, &cull), "far FF row culled from near TLAS");
+    assert!(passes_far_field_tlas_cull(&scene, 2, &cull), "far FF row passes FarField radius");
     assert_eq!(scene.obj_flags[0] & OBJ_FLAG_RAY_TRACING_FAR_FIELD, 0);
     assert_eq!(scene.obj_flags[1] & OBJ_FLAG_RAY_TRACING_FAR_FIELD, 0);
     assert_ne!(scene.obj_flags[2] & OBJ_FLAG_RAY_TRACING_FAR_FIELD, 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ue59_tlas_cull_distance_to_box_solid_angle_modes_and_far_field() {
+    let ue = SceneRtCullConfig::ue5_default([0.0, 0.0, 0.0]);
+    assert_eq!(ue.culling_mode, RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE);
+    assert_eq!(ue.max_distance, 300.0);
+    assert!((ue.min_solid_angle_rad - 1.0_f32.to_radians()).abs() < 1e-6);
+    assert_eq!(ue.far_field_max_distance, 10_000.0);
+    assert!(ue.use_distance_to_box);
+    assert!(ue.per_instance_culling);
+
+    // Distance-to-box vs bounding sphere on an elongated thin wall spanning X in [295, 450]:
+    // Distance to AABB is 295 <= 300 (kept), while center is at 372.5 with sphere radius ~77.5 (295 <= 300).
+    // Now test an object whose box is at [305, 315] on X, [305, 315] on Y, [-1, 1] on Z:
+    // distance to AABB = sqrt(305^2 + 305^2) ≈ 431.3 > 300 (culled),
+    // while a thin slab spanning [-200, 200] x [290, 292] x [-200, 200]:
+    // distance to box = 290 <= 300 (kept), whereas center=(0,291,0) & sphere radius=282.8 -> dist-r=8.2.
+    // Contrasting case where sphere is closer than box: corner box at [250, 350] x [250, 350] x [0, 100]:
+    // dist to box = sqrt(250^2 + 250^2) ≈ 353.55 > 300 (culled with UseDistanceToBox=true),
+    // whereas sphere center=(300,300,50) dist≈427.2, sphere radius=sqrt(50^2+50^2+50^2)≈86.6 -> dist-r≈340.6 > 300.
+    // Tighter corner case: [215, 295] x [215, 295] x [-40, 40]:
+    // dist to box = sqrt(215^2 + 215^2) ≈ 304.06 > 300 (culled by distance-to-box),
+    // sphere center=(255,255,0) dist=360.62, sphere radius=sqrt(40^2+40^2+40^2)=69.28 -> dist-r=291.34 <= 300 (kept by sphere)!
+    let corner_min = [215.0, 215.0, -40.0];
+    let corner_max = [295.0, 295.0, 40.0];
+    let box_cfg = SceneRtCullConfig {
+        camera_pos: [0.0, 0.0, 0.0],
+        max_distance: 300.0,
+        min_solid_angle_rad: 0.0,
+        use_distance_to_box: true,
+        ..SceneRtCullConfig::default()
+    };
+    let sphere_cfg = SceneRtCullConfig {
+        use_distance_to_box: false,
+        ..box_cfg
+    };
+    assert!(
+        !passes_aabb_tlas_cull(corner_min, corner_max, &box_cfg),
+        "UE UseDistanceToBox=1 culls corner AABB at box distance ~304m > 300m"
+    );
+    assert!(
+        passes_aabb_tlas_cull(corner_min, corner_max, &sphere_cfg),
+        "bounding-sphere distance ~291m <= 300m keeps same corner AABB"
+    );
+
+    // Solid-angle culling at 1 deg (~0.01745 rad):
+    // Tiny 0.5m cube at 100m has radius = 0.25 * sqrt(3) ≈ 0.433m -> r/d = 0.00433 < tan(1 deg) ≈ 0.017455 -> culled!
+    assert!(!passes_aabb_tlas_cull([99.75, -0.25, -0.25], [100.25, 0.25, 0.25], &ue));
+    // Larger 4m cube at 100m has radius = 2 * sqrt(3) ≈ 3.464m -> r/d = 0.03464 > tan(1 deg) -> kept!
+    assert!(passes_aabb_tlas_cull([98.0, -2.0, -2.0], [102.0, 2.0, 2.0], &ue));
+    // Camera inside bounding sphere is never culled.
+    assert!(passes_aabb_tlas_cull([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0], &ue));
+
+    // Mode 2 (Distance AND SolidAngle): tiny cube at 100m (inside 300m radius) is KEPT in mode 2, CULLED in mode 3.
+    let mode2 = SceneRtCullConfig {
+        culling_mode: RT_CULL_MODE_DISTANCE_AND_SOLID_ANGLE,
+        ..ue
+    };
+    assert!(passes_aabb_tlas_cull([99.75, -0.25, -0.25], [100.25, 0.25, 0.25], &mode2));
+    // Tiny cube at 400m fails both distance and solid angle -> culled even in mode 2.
+    assert!(!passes_aabb_tlas_cull([399.75, -0.25, -0.25], [400.25, 0.25, 0.25], &mode2));
+
+    // Mode 1 (BehindCamera): tiny far object in front of camera (+Z) is KEPT; behind camera (-Z) is CULLED.
+    let mode1 = SceneRtCullConfig {
+        culling_mode: RT_CULL_MODE_BEHIND_CAMERA,
+        view_dir: [0.0, 0.0, 1.0],
+        ..ue
+    };
+    assert!(passes_aabb_tlas_cull([-0.25, -0.25, 399.75], [0.25, 0.25, 400.25], &mode1));
+    assert!(!passes_aabb_tlas_cull([-0.25, -0.25, -400.25], [0.25, 0.25, -399.75], &mode1));
+
+    // Mode 0 (Disabled): everything passes.
+    let mode0 = SceneRtCullConfig {
+        culling_mode: RT_CULL_MODE_DISABLED,
+        ..ue
+    };
+    assert!(passes_aabb_tlas_cull([99999.0, 0.0, 0.0], [99999.1, 0.1, 0.1], &mode0));
+    assert!(passes_far_field_aabb_cull([99999.0, 0.0, 0.0], [99999.1, 0.1, 0.1], &mode0));
+
+    // FarField culling radius (10,000m default): 5,000m kept, 12,000m culled.
+    assert!(passes_far_field_aabb_cull([4990.0, -10.0, -10.0], [5010.0, 10.0, 10.0], &ue));
+    assert!(!passes_far_field_aabb_cull([11990.0, -10.0, -10.0], [12010.0, 10.0, 10.0], &ue));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn per_instance_batch_culling_filters_members_individually() {
+    use forgeax_render_kernel_core::scene::{InstanceBatch, RetainedRenderScene};
+
+    let make_translate = |x: f32, y: f32, z: f32| -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            x, y, z, 1.0,
+        ]
+    };
+    let make_scaled_translate = |s: f32, x: f32, y: f32, z: f32| -> [f32; 16] {
+        [
+            s, 0.0, 0.0, 0.0, //
+            0.0, s, 0.0, 0.0, //
+            0.0, 0.0, s, 0.0, //
+            x, y, z, 1.0,
+        ]
+    };
+
+    let mut scene = RetainedRenderScene::new();
+    scene.local_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+    // Aggregate batch bounds span from near camera out to 15000m -> coarse row passes near cull!
+    scene.world_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.world_aabb_max.push([15001.0, 1.0, 1.0]);
+
+    let batch = InstanceBatch {
+        member_bounds: Some([-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]),
+        count: 4,
+        batch_row_offset: 0,
+        batch_row_capacity: 4,
+        dirty: false,
+        matrices_local: false,
+        write_instance_index: false,
+        param_y: 0.0,
+        param_z: 0.0,
+        matrices: vec![
+            make_translate(20.0, 0.0, 0.0),          // 0: near, large -> passes near + far
+            make_scaled_translate(0.1, 80.0, 0.0, 0.0), // 1: near (<300m) but tiny solid angle -> culled from near
+            make_translate(500.0, 0.0, 0.0),         // 2: >300m -> culled from near, passes far (<10km)
+            make_translate(15000.0, 0.0, 0.0),       // 3: >10km -> culled from both near and far
+        ],
+        colors: Vec::new(),
+        num_custom_data_floats: 0,
+        custom_data: Vec::new(),
+        randoms: Vec::new(),
+    };
+
+    let root = IDENTITY_MAT4;
+    let ue = SceneRtCullConfig::ue5_default([0.0, 0.0, 0.0]);
+    assert_eq!(
+        count_passing_batch_members(&scene, 0, &root, &batch, &ue, false),
+        1,
+        "only member 0 passes NearField per-instance cull"
+    );
+    assert_eq!(
+        count_passing_batch_members(&scene, 0, &root, &batch, &ue, true),
+        3,
+        "members 0, 1, 2 pass FarField 10km radius while member 3 at 15km is culled"
+    );
+
+    // Disabling per_instance_culling keeps all 4 members when coarse row passes.
+    let no_per_inst = SceneRtCullConfig {
+        per_instance_culling: false,
+        ..ue
+    };
+    assert_eq!(
+        count_passing_batch_members(&scene, 0, &root, &batch, &no_per_inst, false),
+        4
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn set_cull_config_avoids_dirty_churn_when_disabled_or_unchanged() {
+    let mut state = SceneAccelerationState::new();
+    assert!(!state.cull_dirty);
+
+    // Disabled -> disabled camera movement does not dirty TLAS.
+    state.set_cull_config(SceneRtCullConfig {
+        camera_pos: [10.0, 2.0, -5.0],
+        ..SceneRtCullConfig::default()
+    });
+    assert!(!state.cull_dirty);
+
+    // Enabling active culling sets cull_dirty.
+    let active = SceneRtCullConfig::ue5_default([10.0, 2.0, -5.0]);
+    state.set_cull_config(active);
+    assert!(state.cull_dirty);
+    state.cull_dirty = false;
+
+    // Identical active config does not re-dirty.
+    state.set_cull_config(active);
+    assert!(!state.cull_dirty);
+
+    // Moving camera while active DOES re-dirty.
+    state.set_cull_config(SceneRtCullConfig::ue5_default([15.0, 2.0, -5.0]));
+    assert!(state.cull_dirty);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

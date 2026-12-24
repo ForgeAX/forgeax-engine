@@ -6,6 +6,7 @@ import { createDynamicGeometryLifecycle } from './publication/dynamic-geometry';
 // - Non-blocking shader manifest initialization and premultiplied RGBA8 UI paint checks
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import {
   deriveVertexBufferLayout,
@@ -1888,6 +1889,15 @@ function makeSubsurfaceDescriptorError(expected: string): RenderError {
   return outer as unknown as RenderError;
 }
 
+// Both validators inspect scalars synchronously. Borrow from the current
+// owner for that visit only. Proxies may synthesize handles and must keep
+// their own read path. No material or derived values outlive the query.
+function deferredSceneMaterialReader(registry: AssetRegistry) {
+  const records = runtimeAssets(registry, 'direct-snapshot');
+  return (handle: AssetHandle<'material'>) =>
+    records?.resolveStoredAsset<unknown>(Number(handle)) ?? registry.read(handle);
+}
+
 export function validateDeferredSubsurfaceScene(
   world: World | undefined,
   fallbackAssets: AssetRegistry,
@@ -1899,6 +1909,7 @@ export function validateDeferredSubsurfaceScene(
   if (!q.ok) return ok(undefined);
   const distinctProfiles = new Set<string>();
   const seenHandles = new Set<number>();
+  const readMaterial = deferredSceneMaterialReader(registry);
   q.value.forEach((row) => {
     const mats = row.get(MeshRenderer).materials;
     for (let i = 0; i < mats.length; i++) {
@@ -1907,7 +1918,7 @@ export function validateDeferredSubsurfaceScene(
       const handleNum = Number(mh);
       if (handleNum === 0 || seenHandles.has(handleNum)) continue;
       seenHandles.add(handleNum);
-      const readRes = registry.read(mh as never);
+      const readRes = readMaterial(mh);
       if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') continue;
       const vals = (readRes.value as { readonly values?: Record<string, unknown> }).values;
       const scatterMask = typeof vals?.scatterMask === 'number' ? vals.scatterMask : 0;
@@ -1979,6 +1990,7 @@ export function validateCompactGbufferScene(
   if (!q.ok) return ok(undefined);
   let hasColoredDielectric = false;
   const seenHandles = new Set<number>();
+  const readMaterial = deferredSceneMaterialReader(registry);
   q.value.forEach((row) => {
     if (hasColoredDielectric) return;
     const mats = row.get(MeshRenderer).materials;
@@ -1988,7 +2000,7 @@ export function validateCompactGbufferScene(
       const handleNum = Number(mh);
       if (handleNum === 0 || seenHandles.has(handleNum)) continue;
       seenHandles.add(handleNum);
-      const readRes = registry.read(mh as never);
+      const readRes = readMaterial(mh);
       if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') continue;
       const vals = (readRes.value as { readonly values?: Record<string, unknown> }).values;
       const metallic = typeof vals?.metallic === 'number' ? vals.metallic : 0;

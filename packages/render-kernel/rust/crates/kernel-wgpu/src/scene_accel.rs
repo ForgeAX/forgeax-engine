@@ -46,15 +46,18 @@ pub struct RayQueryCaps {
     pub max_tlas_instance_count: u32,
 }
 
-/// Optional camera-centered distance and solid-angle TLAS culling policy.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SceneRtCullConfig {
-    pub camera_pos: [f32; 3],
-    /// Maximum world distance from `camera_pos` (0.0 disables distance culling).
-    pub max_distance: f32,
-    /// Minimum angular diameter in radians (`2 * radius / dist`; 0.0 disables solid-angle culling).
-    pub min_solid_angle_rad: f32,
-}
+pub use crate::scene_accel_cull::{
+    SceneRtCullConfig, DEFAULT_RT_CULL_MAX_DISTANCE, DEFAULT_RT_CULL_MIN_SOLID_ANGLE_RAD,
+    DEFAULT_RT_FAR_FIELD_MAX_DISTANCE, RT_CULL_MODE_BEHIND_CAMERA, RT_CULL_MODE_DISABLED,
+    RT_CULL_MODE_DISTANCE_AND_SOLID_ANGLE, RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::scene_accel_cull::{
+    batch_member_local_aabb, count_passing_batch_members, is_tlas_cull_active,
+    member_passes_tlas_cull, passes_far_field_tlas_cull, passes_tlas_cull,
+};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use crate::scene_accel_cull::{passes_aabb_tlas_cull, passes_far_field_aabb_cull};
 
 /// Live runtime statistics for `SceneAccelerationState`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1163,39 +1166,6 @@ fn extract_material_rt_surface(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn passes_tlas_cull(scene: &RetainedRenderScene, row: usize, cfg: &SceneRtCullConfig) -> bool {
-    if cfg.max_distance <= 0.0 && cfg.min_solid_angle_rad <= 0.0 {
-        return true;
-    }
-    let bmin = scene.world_aabb_min[row];
-    let bmax = scene.world_aabb_max[row];
-    let cx = 0.5 * (bmin[0] + bmax[0]);
-    let cy = 0.5 * (bmin[1] + bmax[1]);
-    let cz = 0.5 * (bmin[2] + bmax[2]);
-    let hx = 0.5 * (bmax[0] - bmin[0]).abs();
-    let hy = 0.5 * (bmax[1] - bmin[1]).abs();
-    let hz = 0.5 * (bmax[2] - bmin[2]).abs();
-    let radius = (hx * hx + hy * hy + hz * hz).sqrt();
-    if !radius.is_finite() {
-        return true;
-    }
-    let dx = cx - cfg.camera_pos[0];
-    let dy = cy - cfg.camera_pos[1];
-    let dz = cz - cfg.camera_pos[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    if cfg.max_distance > 0.0 && (dist - radius) > cfg.max_distance {
-        return false;
-    }
-    if cfg.min_solid_angle_rad > 0.0 && dist > radius {
-        let angular_diam = (2.0 * radius) / dist.max(1e-3);
-        if angular_diam < cfg.min_solid_angle_rad {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn mesh_blas_geometry_size(
     mesh: &NativeMesh,
     vb_override: Option<&wgpu::Buffer>,
@@ -1534,8 +1504,23 @@ impl SceneAccelerationState {
     }
 
     pub fn set_cull_config(&mut self, config: SceneRtCullConfig) {
+        if self.cull_config == config {
+            return;
+        }
+        let was_active = is_tlas_cull_active(&self.cull_config);
+        let now_active = is_tlas_cull_active(&config);
+        let skin_or_budget_changed = self.cull_config.rt_skinning_enabled
+            != config.rt_skinning_enabled
+            || self.cull_config.max_dynamic_blas_updates_per_frame
+                != config.max_dynamic_blas_updates_per_frame;
         self.cull_config = config;
-        self.cull_dirty = true;
+        if was_active || now_active || skin_or_budget_changed {
+            self.cull_dirty = true;
+        }
+    }
+
+    pub fn cull_config(&self) -> SceneRtCullConfig {
+        self.cull_config
     }
 
     pub fn mark_textures_dirty(&mut self) {
@@ -2075,7 +2060,9 @@ impl SceneAccelerationState {
                 continue;
             }
             let is_far_field = (obj_flags & OBJ_FLAG_RAY_TRACING_FAR_FIELD) != 0;
-            if !is_far_field && !passes_tlas_cull(scene, row, &self.cull_config) {
+            let in_near = passes_tlas_cull(scene, row, &self.cull_config);
+            let in_far = is_far_field && passes_far_field_tlas_cull(scene, row, &self.cull_config);
+            if !in_near && !in_far {
                 continue;
             }
             let mesh_id = scene.mesh_ids[row];
@@ -3214,8 +3201,12 @@ impl SceneAccelerationState {
                     continue;
                 }
                 let is_far_field = (scene.obj_flags[row] & OBJ_FLAG_RAY_TRACING_FAR_FIELD) != 0;
-                let in_near = passes_tlas_cull(scene, row, &self.cull_config);
-                if !in_near && !is_far_field {
+                // UE 5.9.0 FarField isolation: FarField proxies live ONLY in far_field_tlas,
+                // never duplicated in near-field scene_tlas.
+                let in_near = !is_far_field && passes_tlas_cull(scene, row, &self.cull_config);
+                let in_far =
+                    is_far_field && passes_far_field_tlas_cull(scene, row, &self.cull_config);
+                if !in_near && !in_far {
                     continue;
                 }
                 let mesh_id = scene.mesh_ids[row];
@@ -3254,8 +3245,16 @@ impl SceneAccelerationState {
                             };
                             if let Some(sub) = wpo.submesh_blases.get(&sub_k) {
                                 if sub.built || self.pending_wpo_blas_keys.contains(&sub_pending) {
-                                    let count =
-                                        static_batch(row).map_or(1, |batch| batch.matrices.len());
+                                    let count = static_batch(row).map_or(1, |batch| {
+                                        count_passing_batch_members(
+                                            scene,
+                                            row,
+                                            &scene.transforms[row],
+                                            batch,
+                                            &self.cull_config,
+                                            false,
+                                        )
+                                    });
                                     active_count += count.min(max_tlas - active_count);
                                 }
                             }
@@ -3266,11 +3265,31 @@ impl SceneAccelerationState {
                 let blas_key = slice.key;
                 if let Some(entry) = self.blas_by_key.get(&blas_key) {
                     if entry.built || self.pending_blas_keys.contains(&blas_key) {
-                        let count = static_batch(row).map_or(1, |batch| batch.matrices.len());
+                        let batch = static_batch(row);
                         if in_near && active_count < max_tlas {
+                            let count = batch.map_or(1, |b| {
+                                count_passing_batch_members(
+                                    scene,
+                                    row,
+                                    &scene.transforms[row],
+                                    b,
+                                    &self.cull_config,
+                                    false,
+                                )
+                            });
                             active_count += count.min(max_tlas - active_count);
                         }
-                        if is_far_field && far_field_count < max_tlas {
+                        if in_far && far_field_count < max_tlas {
+                            let count = batch.map_or(1, |b| {
+                                count_passing_batch_members(
+                                    scene,
+                                    row,
+                                    &scene.transforms[row],
+                                    b,
+                                    &self.cull_config,
+                                    true,
+                                )
+                            });
                             far_field_count += count.min(max_tlas - far_field_count);
                         }
                     }
@@ -3388,9 +3407,10 @@ impl SceneAccelerationState {
             };
             for row in 0..obj_count {
                 let obj_flags = scene.obj_flags[row];
+                let is_far_field = (obj_flags & OBJ_FLAG_RAY_TRACING_FAR_FIELD) != 0;
                 if !obj_flags_participate_in_rt(obj_flags)
                     || (scene.layer_masks[row] & cull_mask) == 0
-                    || !passes_tlas_cull(scene, row, &self.cull_config)
+                    || (!is_far_field && !passes_tlas_cull(scene, row, &self.cull_config))
                 {
                     continue;
                 }
@@ -3448,6 +3468,7 @@ impl SceneAccelerationState {
                 }
                 let obj_flags = scene.obj_flags[row];
                 if !obj_flags_participate_in_rt(obj_flags)
+                    || (obj_flags & OBJ_FLAG_RAY_TRACING_FAR_FIELD) != 0
                     || (scene.layer_masks[row] & cull_mask) == 0
                 {
                     continue;
@@ -3571,11 +3592,21 @@ impl SceneAccelerationState {
                 }
                 .unwrap_or_default();
                 let world_space_skin = self.scratch_row_poses[row].is_some_and(|pose| !pose.skin_local);
+                let member_bounds = batch.map(|b| batch_member_local_aabb(scene, row, b));
+                let slot_limit = cap.min(max_tlas);
                 let worlds = batch
                     .into_iter()
                     .flat_map(|members| crate::scene_gpu::batch_worlds(&root, members))
                     .chain(batch.is_none().then_some(root));
-                for (index, world) in worlds.take(cap.min(max_tlas) - slot).enumerate() {
+                for (index, world) in worlds.enumerate() {
+                    if slot >= slot_limit {
+                        break;
+                    }
+                    if let Some((lmin, lmax)) = member_bounds {
+                        if !member_passes_tlas_cull(lmin, lmax, &world, &self.cull_config, false) {
+                            continue;
+                        }
+                    }
                     tex_slots[3] = cards.get(index).copied().unwrap_or(u32::MAX);
                     // Reserve zero for an ordinary row across batch/row transitions.
                     let key = (object_id, if batch.is_some() { index as u32 + 1 } else { 0 });
@@ -3652,6 +3683,7 @@ impl SceneAccelerationState {
                         || (obj_flags & OBJ_FLAG_RAY_TRACING_FAR_FIELD) == 0
                         || (scene.layer_masks[row] & cull_mask) == 0
                         || self.scratch_row_poses[row].is_some()
+                        || !passes_far_field_tlas_cull(scene, row, &self.cull_config)
                     {
                         continue;
                     }
@@ -3719,11 +3751,27 @@ impl SceneAccelerationState {
                         None => row_to_mesh_cards.get(row..),
                     }
                     .unwrap_or_default();
+                    let member_bounds = batch.map(|b| batch_member_local_aabb(scene, row, b));
+                    let ff_slot_limit = ff_cap.min(max_tlas);
                     let worlds = batch
                         .into_iter()
                         .flat_map(|members| crate::scene_gpu::batch_worlds(&root, members))
                         .chain(batch.is_none().then_some(root));
-                    for (index, world) in worlds.take(ff_cap.min(max_tlas) - ff_slot).enumerate() {
+                    for (index, world) in worlds.enumerate() {
+                        if ff_slot >= ff_slot_limit {
+                            break;
+                        }
+                        if let Some((lmin, lmax)) = member_bounds {
+                            if !member_passes_tlas_cull(
+                                lmin,
+                                lmax,
+                                &world,
+                                &self.cull_config,
+                                true,
+                            ) {
+                                continue;
+                            }
+                        }
                         tex_slots[3] = cards.get(index).copied().unwrap_or(u32::MAX);
                         if need_tlas_rebuild || bindings_reallocated || ff_created {
                             ff_tlas[ff_slot] = Some(wgpu::TlasInstance::new(
@@ -3820,6 +3868,9 @@ impl SceneAccelerationState {
         Self
     }
     pub fn set_cull_config(&mut self, _config: SceneRtCullConfig) {}
+    pub fn cull_config(&self) -> SceneRtCullConfig {
+        SceneRtCullConfig::default()
+    }
     pub fn mark_textures_dirty(&mut self) {}
     pub fn mark_material_params_dirty(&mut self) {}
     pub fn clear(&mut self, _deferred_buffers: Option<&mut Vec<wgpu::Buffer>>) {}

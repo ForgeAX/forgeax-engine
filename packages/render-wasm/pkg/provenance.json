@@ -1,7 +1,7 @@
 {
   "schemaVersion": "wgpu-wasm-provenance/1",
-  "sourceContentKey": "sha256-f11cb8d0aa696d7dc6b379422c6183a515b8b39d744573c8d9c381703ac3988b",
-  "artifactSha256": "5ae6c5a87f2b5fff4944e6543685e45e934eaa73beddd388be9f1d8054a24b93",
+  "sourceContentKey": "sha256-d0507162a4d0f56af1cf3d99ac62db4e1a7a42ae3fbdb4f0d39ce4cdece79ae9",
+  "artifactSha256": "b9dbf5ee822ea55c38dc94d3d36af141ac78a1c86d17fc9666d61b360d97528c",
   "artifactBytes": 7018142,
   "glueSha256": "27132794432320413b4b68edb8b1b35477d2c4447dce5588e89271633d290706",
   "glueBytes": 194564,
@@ -16,5 +16,5 @@
     "nagaOil": "0.23.0",
     "wasmBindgen": "0.2.129"
   },
-  "compilerFingerprint": "sha256-4ee685aa90c001d938314884a242e3026572da92d9c789365e4ca607c83835a8"
+  "compilerFingerprint": "sha256-bbb75551302e8024c8376d630b01e5b881c88e532a1d07cab6908fd711775b83"
 }

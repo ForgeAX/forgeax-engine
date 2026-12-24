@@ -89,10 +89,19 @@ fn cs_main(
   let rd = rc_equi_area_decode(uv_center);
 
   let max_dist = min(max(u_lumen.cam_pos_maxdist.w, spacing * 24.0), 250.0);
+  // Pure-HWRT thin-wall integrity: trace from 0.006m (with UE 5.9.0 AvoidSelfIntersections=3
+  // inside rt_trace_primary_masked skipping <0.05m backfaces and <0.01m two-sided self-hits)
+  // so t_rc_occ, filter.wgsl bidirectional occlusion, and sample_rc_probe_visibility preserve
+  // exact blocking across 0.15m thin partition walls without skipping through them.
+  let probe_tmin = 0.006;
+  // UE 5.9.0 LumenTracingCommon.ush:120-128 & LumenRadianceCacheHardwareRayTracing.usf:437:
+  // Scale MaxRayIntensity by OneOverPreExposure so firefly clamp operates in pre-exposed space.
+  let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
+  let max_ray_intensity = 20.0 * one_over_pre_exp;
 
   var out_val = vec4<f32>(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen), max_dist);
 
-  let hit = rt_trace_primary_masked(probe_pos, rd, 0.006, max_dist, RT_MASK_OPAQUE_GI);
+  let hit = rt_trace_primary_masked(probe_pos, rd, probe_tmin, max_dist, RT_MASK_OPAQUE_GI);
 
   if (hit.kind != RAY_QUERY_INTERSECTION_NONE) {
     let hit_t = clamp(hit.t, 0.005, max_dist);
@@ -110,7 +119,7 @@ fn cs_main(
           out_val = vec4<f32>(0.0, 0.0, 0.0, -hit_t);
           used_sc = true;
         } else if (sc_fast.w > 0.5) {
-          out_val = vec4<f32>(lumen_clamp_ray_intensity(sc_fast.xyz, 20.0), hit_t);
+          out_val = vec4<f32>(lumen_clamp_ray_intensity(sc_fast.xyz, max_ray_intensity), hit_t);
           used_sc = true;
         }
       }
@@ -149,7 +158,7 @@ fn cs_main(
           let h = lumen_pcg3d(vec3<u32>(wc_hash, u32(oct_coord.x * 16 + oct_coord.y), u_rc.params1.x));
           let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
           let hit_rad = lumen_eval_hit_lighting(hit_pos, -rd, surf, hit_t, max_dist, stoch, ray_seed, false, true);
-          let rad = lumen_clamp_ray_intensity(hit_rad, 20.0);
+          let rad = lumen_clamp_ray_intensity(hit_rad, max_ray_intensity);
           out_val = vec4<f32>(rad, hit_t);
         }
       }
@@ -164,7 +173,7 @@ fn cs_main(
     let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
     let ff = rt_trace_far_field_continuation(probe_pos, rd, max_dist, RT_MASK_OPAQUE_GI, 0.14, ray_seed, false, stoch);
     if (ff.w >= 0.0) {
-      out_val = vec4<f32>(lumen_clamp_ray_intensity(ff.rgb, 20.0), ff.w);
+      out_val = vec4<f32>(lumen_clamp_ray_intensity(ff.rgb, max_ray_intensity), ff.w);
     }
   }
 

@@ -912,7 +912,9 @@ describe('Native HWRT Lumen Round 1 (UE 5.9.0 parity)', () => {
       renderer
         .ensureMaterial({
           key: 'front-glass',
-          baseColor: [0.85, 0.92, 0.98, 0.55],
+          // Dark architectural glass baseColor so specular reflection delta is not compressed into
+          // the ACES highlight shoulder by real HWRT Translucency Volume diffuse GI from magenta-back.
+          baseColor: [0.06, 0.08, 0.1, 0.55],
           transparent: true,
           alphaMode: 'blend',
           depthWrite: false,

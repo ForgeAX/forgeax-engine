@@ -1,7 +1,8 @@
 
-// Pass 1C: Half-Res UE 5.8.1 Short-Range AO 3x3 Groupshared Variance-Clamped Temporal Filter.
-// Reads raw Bent-Normal GTAO + previous filtered history, clamps history to 3x3 neighborhood
-// mean +/- 1.25*stddev, and publishes (oct_encode(bent_n).xy, short_ao, cam_dist).
+// [Bypassed in lumen-hwrt-feature.ts to eliminate double temporal EMA — UE 5.9.0 P0-A #4]
+// Short-Range AO and bent normal are now temporally accumulated ONCE at full resolution inside
+// gi-resolve.wgsl tied to FastUpdateMode (matching LumenScreenProbeGatherTemporal.usf:529-534).
+// Retained as a valid WGSL asset solely for backward export compatibility.
 
 __FX_TPL_0__
 

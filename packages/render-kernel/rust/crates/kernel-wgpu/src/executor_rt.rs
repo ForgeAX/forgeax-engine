@@ -13,6 +13,106 @@ use crate::scene_accel::{RayQueryCaps, SceneAccelStats, SceneRtCullConfig};
 use crate::types::{NativeKernelError, NativeMeshDesc};
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
 
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_MASK: u32 = 0xC000_0000;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_MAX_DISTANCE: u32 = 0xC000_0001;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_MIN_SOLID_ANGLE_RAD: u32 = 0xC000_0002;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE: u32 = 0xC000_0003;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_FLAGS: u32 = 0xC000_0004;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_VIEW_DIR_X: u32 = 0xC000_0005;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_VIEW_DIR_Y: u32 = 0xC000_0006;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_VIEW_DIR_Z: u32 = 0xC000_0007;
+
+/// Decodes zero-ABI-churn tagged RT cull config pairs embedded in `PHYS_PREPARE_SURFACE_CACHE`.
+/// Returns the last tagged config found in `phys_cmds` so explicit per-frame host overrides take
+/// precedence over feature defaults.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_rt_cull_config_from_phys_cmds(
+    phys_cmds: &[u32],
+) -> Option<SceneRtCullConfig> {
+    use forgeax_render_kernel_core::planner::PHYS_PREPARE_SURFACE_CACHE;
+    let mut cursor = 0usize;
+    let mut resolved: Option<SceneRtCullConfig> = None;
+    while cursor < phys_cmds.len() {
+        let hdr = phys_cmds[cursor];
+        let opcode = (hdr & 0xFFFF) as u16;
+        let word_len = (hdr >> 16) as usize;
+        if word_len == 0 || cursor + word_len > phys_cmds.len() {
+            break;
+        }
+        if opcode == PHYS_PREPARE_SURFACE_CACHE && word_len >= 8 {
+            let custom_count = (phys_cmds[cursor + 7] & 0xFFFF) as usize;
+            let cam_pos = [
+                f32::from_bits(phys_cmds[cursor + 3]),
+                f32::from_bits(phys_cmds[cursor + 4]),
+                f32::from_bits(phys_cmds[cursor + 5]),
+            ];
+            let mut cfg = SceneRtCullConfig::ue5_default(cam_pos);
+            let mut has_tag = false;
+            for i in 0..custom_count {
+                let base = cursor + 8 + i * 2;
+                if base + 1 >= cursor + word_len {
+                    break;
+                }
+                let raw_key = phys_cmds[base];
+                if (raw_key & RT_CULL_TAG_MASK) != RT_CULL_TAG_MASK {
+                    continue;
+                }
+                let val = phys_cmds[base + 1];
+                has_tag = true;
+                apply_rt_cull_tag(&mut cfg, raw_key, val);
+            }
+            if has_tag {
+                resolved = Some(cfg);
+            }
+        }
+        cursor += word_len;
+    }
+    resolved
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_rt_cull_tag(cfg: &mut SceneRtCullConfig, tag: u32, val: u32) {
+    match tag {
+        RT_CULL_TAG_MAX_DISTANCE => {
+            let f = f32::from_bits(val);
+            if f.is_finite() && f >= 0.0 {
+                cfg.max_distance = f;
+            }
+        }
+        RT_CULL_TAG_MIN_SOLID_ANGLE_RAD => {
+            let f = f32::from_bits(val);
+            if f.is_finite() && f >= 0.0 {
+                cfg.min_solid_angle_rad = f;
+            }
+        }
+        RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE => {
+            let f = f32::from_bits(val);
+            if f.is_finite() && f >= 0.0 {
+                cfg.far_field_max_distance = f;
+            }
+        }
+        RT_CULL_TAG_FLAGS => {
+            cfg.culling_mode = (val & 0x3) as u8;
+            cfg.use_distance_to_box = (val & (1 << 2)) != 0;
+            cfg.per_instance_culling = (val & (1 << 3)) != 0;
+            cfg.rt_skinning_enabled = (val & (1 << 4)) != 0;
+            cfg.max_dynamic_blas_updates_per_frame = val >> 8;
+        }
+        RT_CULL_TAG_VIEW_DIR_X => cfg.view_dir[0] = f32::from_bits(val),
+        RT_CULL_TAG_VIEW_DIR_Y => cfg.view_dir[1] = f32::from_bits(val),
+        RT_CULL_TAG_VIEW_DIR_Z => cfg.view_dir[2] = f32::from_bits(val),
+        _ => {}
+    }
+}
+
 impl WgpuKernelExecutor {
     // A packed visibility word needs both scalar u64 operations and image atomics.
     // Request the complete set or leave the existing hardware path unchanged.
@@ -118,6 +218,9 @@ impl WgpuKernelExecutor {
         }
         if supported.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
             required_features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        }
+        if supported.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+            required_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         }
         if supported.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) {
             required_features |= wgpu::Features::DEPTH32FLOAT_STENCIL8;
@@ -539,6 +642,98 @@ impl WgpuKernelExecutor {
         }
     }
 
+    /// Whether the active native device supports 32-bpp `Rg11b10Ufloat` both as render target
+    /// and write-only storage texture (enabling UE 5.9.0 32-bpp Surface Cache lighting atlases).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn supports_rg11b10_storage(&self) -> bool {
+        let feats = self.device.features();
+        if !feats.contains(
+            wgpu::Features::RG11B10UFLOAT_RENDERABLE
+                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+        ) {
+            return false;
+        }
+        self.adapter.as_ref().is_some_and(|a| {
+            let ff = a.get_texture_format_features(wgpu::TextureFormat::Rg11b10Ufloat);
+            ff.allowed_usages.contains(
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ) && ff
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn surface_cache_format_caps(&self) -> crate::surface_cache::SurfaceCacheFormatCaps {
+        let feats = self.device.features();
+        crate::surface_cache::SurfaceCacheFormatCaps {
+            rg11b10_renderable: feats.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE),
+            rg11b10_storage: self.supports_rg11b10_storage(),
+            bc_compression: feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+        }
+    }
+
+    /// Specializes registered Surface Cache lighting compute writers (`out_sc_direct`,
+    /// `out_sc_indirect`, `out_sc_final`) from `rgba16float` to 32-bpp `rg11b10ufloat` storage
+    /// when `supports_rg11b10_storage()` is active, keeping TS WGSL WebGPU-portable.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_sc_lighting_storage_shaders(&mut self) {
+        if self.surface_cache.lighting_storage_specialized_gen == self.pso_prewarm_resource_gen {
+            return;
+        }
+        let targets: Vec<u32> = self
+            .shaders
+            .iter()
+            .filter_map(|(&key, sh)| {
+                let code = &sh.desc.code;
+                let has_sc_out = code.contains("out_sc_direct: texture_storage_2d<rgba16float, write>")
+                    || code.contains("out_sc_indirect: texture_storage_2d<rgba16float, write>")
+                    || code.contains("out_sc_final: texture_storage_2d<rgba16float, write>");
+                has_sc_out.then_some(key)
+            })
+            .collect();
+        for key in targets {
+            let Some(orig_desc) = self.shaders.get(&key).map(|s| s.desc.clone()) else {
+                continue;
+            };
+            let mut new_desc = orig_desc;
+            new_desc.code = new_desc
+                .code
+                .replace(
+                    "out_sc_direct: texture_storage_2d<rgba16float, write>",
+                    "out_sc_direct: texture_storage_2d<rg11b10ufloat, write>",
+                )
+                .replace(
+                    "out_sc_indirect: texture_storage_2d<rgba16float, write>",
+                    "out_sc_indirect: texture_storage_2d<rg11b10ufloat, write>",
+                )
+                .replace(
+                    "out_sc_final: texture_storage_2d<rgba16float, write>",
+                    "out_sc_final: texture_storage_2d<rg11b10ufloat, write>",
+                );
+            let raw_label = new_desc
+                .label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("kernel.sc.lighting_storage");
+            let module_label = crate::shader_label::sanitize_shader_module_label(raw_label);
+            if let Ok((module, fragment_module)) = self.create_shader_modules_for_desc(
+                raw_label,
+                module_label.as_ref(),
+                &new_desc,
+                true,
+            ) {
+                if let Some(sh) = self.shaders.get_mut(&key) {
+                    sh.desc = new_desc;
+                    sh.module = Some(module);
+                    sh.fragment_module = fragment_module;
+                    sh.compute_pipeline = None;
+                }
+            }
+        }
+        self.surface_cache.lighting_storage_specialized_gen = self.pso_prewarm_resource_gen;
+    }
+
     pub fn bindless_textures_supported(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -851,7 +1046,14 @@ impl WgpuKernelExecutor {
     ) -> Result<(), NativeKernelError> {
         let requests_accel = stream_requests_scene_accel(phys_cmds);
         #[cfg(not(target_arch = "wasm32"))]
-        let sc_req = crate::surface_cache::parse_prepare_surface_cache_request(phys_cmds);
+        let sc_req = crate::surface_cache::parse_prepare_surface_cache_request(phys_cmds)
+            .filter(|req| req.atlas_size > 0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let stream_rt_cull = if requests_accel {
+            parse_rt_cull_config_from_phys_cmds(phys_cmds)
+        } else {
+            None
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if (sc_req.is_some() || requests_accel) && self.ray_query_supported() {
             let obj_count = scene.object_count();
@@ -871,10 +1073,10 @@ impl WgpuKernelExecutor {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref sc_req) = sc_req {
-            let rg11b10_renderable = self
-                .device
-                .features()
-                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+            let sc_caps = self.surface_cache_format_caps();
+            if sc_caps.rg11b10_storage {
+                self.ensure_sc_lighting_storage_shaders();
+            }
             let sc_reallocated = self.surface_cache.stage_from_scene(
                 &self.device,
                 &self.queue,
@@ -882,7 +1084,7 @@ impl WgpuKernelExecutor {
                 scene,
                 sc_req,
                 cull_mask,
-                rg11b10_renderable,
+                sc_caps,
                 &mut self.frame_batch,
             );
             if sc_reallocated {
@@ -921,19 +1123,31 @@ impl WgpuKernelExecutor {
                     self.bump_buffer_write_gen(bid);
                 }
             }
-            let (skin_available, skin_joints_gen, last_dirty_skin_ranges) = match self.scene_4bgl.as_ref() {
-                Some(s4) => (
-                    true,
-                    s4.skin_joints_generation(),
-                    s4.last_dirty_skin_ranges(),
-                ),
-                None => (false, 0, &[][..]),
-            };
+            if let Some(cfg) = stream_rt_cull {
+                self.scene_accel.set_cull_config(cfg);
+            } else if let Some(ref req) = sc_req {
+                let mut active_cfg = self.scene_accel.cull_config();
+                if crate::scene_accel::is_tlas_cull_active(&active_cfg) {
+                    active_cfg.camera_pos = req.camera_pos;
+                    self.scene_accel.set_cull_config(active_cfg);
+                }
+            }
+            let rt_skinning_allowed = self.scene_accel.cull_config().rt_skinning_enabled;
+            let (skin_available, skin_joints_gen, last_dirty_skin_ranges) =
+                match self.scene_4bgl.as_ref() {
+                    Some(s4) => (
+                        rt_skinning_allowed,
+                        s4.skin_joints_generation(),
+                        s4.last_dirty_skin_ranges(),
+                    ),
+                    None => (false, 0, &[][..]),
+                };
             let custom_card_queues = sc_req.as_ref().map(|r| &r.custom_shader_by_queue);
             let mut merged_wpo_shaders = self.material_rt_wpo_shaders.clone();
             if let Some(ref req) = sc_req {
                 for (&mat_id, &sid) in &req.custom_wpo_shader_by_material {
-                    if sid != 0 {
+                    // Ignore reserved RT cull config tags (`0xC000_00xx` -> masked bit 30 set).
+                    if sid != 0 && (mat_id & 0x4000_0000) == 0 {
                         merged_wpo_shaders.insert(mat_id, sid);
                     }
                 }
@@ -1131,5 +1345,172 @@ mod tests {
             0,
             "texture-table dirtying must still invalidate frame_bg_cache"
         );
+    }
+
+    #[test]
+    fn p0a_far_field_isolated_from_near_field_scene_tlas() {
+        use forgeax_render_kernel_core::scene::{OBJ_FLAG_RAY_TRACING_FAR_FIELD, OBJ_FLAG_VISIBLE};
+        let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+            return;
+        };
+        if !exec.ray_query_supported() {
+            return;
+        }
+        let tri_vb: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut vb_bytes = Vec::with_capacity(tri_vb.len() * 4);
+        for v in tri_vb {
+            vb_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let desc = crate::types::NativeMeshDesc {
+            vertex_layout_id: 0,
+            vertex_count: 3,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
+            label: Some("test.ff.tri".to_owned()),
+        };
+        exec.create_mesh(1, &desc, &vb_bytes, None);
+        let mut scene = forgeax_render_kernel_core::scene::RetainedRenderScene::new();
+        for (oid, flags, z) in [
+            (1u32, OBJ_FLAG_VISIBLE, 10.0f32),
+            (
+                2u32,
+                OBJ_FLAG_VISIBLE | OBJ_FLAG_RAY_TRACING_FAR_FIELD,
+                250.0f32,
+            ),
+        ] {
+            scene.object_ids.push(oid);
+            scene.mesh_ids.push(1);
+            scene.material_ids.push(1);
+            scene.layer_masks.push(1);
+            scene.obj_flags.push(flags);
+            scene.skin_slots.push(0);
+            scene.submesh_start.push(0);
+            scene.submesh_count.push(0);
+            scene.draw_params.push([0.0; 8]);
+            scene.local_aabb_min.push([0.0, 0.0, 0.0]);
+            scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+            scene.world_aabb_min.push([0.0, 0.0, z]);
+            scene.world_aabb_max.push([1.0, 1.0, z + 1.0]);
+            scene.transforms.push([
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, z, 1.0,
+            ]);
+        }
+        let rt_cmd = [
+            (6u32 << 16) | u32::from(super::super::PHYS_DEF_BINDING_SET),
+            1u32,
+            1u32,
+            super::super::executor_types::BINDING_KIND_SCENE_TLAS << 16,
+            0u32,
+            0u32,
+        ];
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 1)
+            .expect("prepare_scene_acceleration");
+        let stats = exec.scene_accel.stats();
+        assert_eq!(
+            stats.tlas_instance_count, 1,
+            "FarField proxy must NOT live in near-field scene_tlas"
+        );
+        assert_eq!(
+            exec.scene_accel.far_field_instance_count(),
+            1,
+            "FarField proxy must live exclusively in far_field_tlas"
+        );
+    }
+
+    #[test]
+    fn parse_rt_cull_config_decodes_tagged_carrier_and_honors_last_override() {
+        use super::{
+            parse_rt_cull_config_from_phys_cmds, RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE,
+            RT_CULL_TAG_FLAGS, RT_CULL_TAG_MAX_DISTANCE, RT_CULL_TAG_MIN_SOLID_ANGLE_RAD,
+            RT_CULL_TAG_VIEW_DIR_X, RT_CULL_TAG_VIEW_DIR_Y, RT_CULL_TAG_VIEW_DIR_Z,
+        };
+        use forgeax_render_kernel_core::planner::{cmd_header, PHYS_PREPARE_SURFACE_CACHE};
+
+        let make_carrier = |atlas: u32,
+                            cam: [f32; 3],
+                            max_dist: f32,
+                            angle: f32,
+                            ff_dist: f32,
+                            flags: u32,
+                            vdir: [f32; 3]|
+         -> Vec<u32> {
+            let pairs = [
+                (RT_CULL_TAG_MAX_DISTANCE, max_dist.to_bits()),
+                (RT_CULL_TAG_MIN_SOLID_ANGLE_RAD, angle.to_bits()),
+                (RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE, ff_dist.to_bits()),
+                (RT_CULL_TAG_FLAGS, flags),
+                (RT_CULL_TAG_VIEW_DIR_X, vdir[0].to_bits()),
+                (RT_CULL_TAG_VIEW_DIR_Y, vdir[1].to_bits()),
+                (RT_CULL_TAG_VIEW_DIR_Z, vdir[2].to_bits()),
+            ];
+            let word_len = (8 + pairs.len() * 2) as u16;
+            let mut out = vec![
+                cmd_header(PHYS_PREPARE_SURFACE_CACHE, word_len),
+                atlas,
+                0,
+                cam[0].to_bits(),
+                cam[1].to_bits(),
+                cam[2].to_bits(),
+                1.0f32.to_bits(),
+                pairs.len() as u32,
+            ];
+            for (k, v) in pairs {
+                out.push(k);
+                out.push(v);
+            }
+            out
+        };
+
+        // First entry: Surface Cache with default 300m cull.
+        let flags_a = 3u32 | (1 << 2) | (1 << 3) | (1 << 4); // mode=3, dist_to_box, per_inst, skin=true
+        let mut stream = make_carrier(
+            2048,
+            [1.0, 2.0, 3.0],
+            300.0,
+            0.0174533,
+            10_000.0,
+            flags_a,
+            [0.0, 0.0, -1.0],
+        );
+        // Second entry: carrier-only (atlas=0) override with mode=2, skin=false, budget=1000.
+        let flags_b = 2u32 | (1 << 3) | (1000u32 << 8); // mode=2, dist_to_box=false, per_inst=true, skin=false, budget=1000
+        stream.extend(make_carrier(
+            0,
+            [10.0, 20.0, 30.0],
+            250.0,
+            0.02,
+            8_000.0,
+            flags_b,
+            [1.0, 0.0, 0.0],
+        ));
+
+        let parsed = parse_rt_cull_config_from_phys_cmds(&stream).expect("parsed cull config");
+        assert_eq!(parsed.camera_pos, [10.0, 20.0, 30.0]);
+        assert_eq!(parsed.max_distance, 250.0);
+        assert!((parsed.min_solid_angle_rad - 0.02).abs() < 1e-6);
+        assert_eq!(parsed.far_field_max_distance, 8_000.0);
+        assert_eq!(parsed.culling_mode, 2);
+        assert!(!parsed.use_distance_to_box);
+        assert!(parsed.per_instance_culling);
+        assert!(!parsed.rt_skinning_enabled);
+        assert_eq!(parsed.max_dynamic_blas_updates_per_frame, 1000);
+        assert_eq!(parsed.view_dir, [1.0, 0.0, 0.0]);
+
+        // Carrier-only (atlas_size == 0) must not trigger Surface Cache staging.
+        let carrier_only = make_carrier(
+            0,
+            [5.0, 6.0, 7.0],
+            300.0,
+            0.0174533,
+            10_000.0,
+            flags_a,
+            [0.0, 0.0, 1.0],
+        );
+        let sc_req = crate::surface_cache::parse_prepare_surface_cache_request(&carrier_only)
+            .filter(|req| req.atlas_size > 0);
+        assert!(sc_req.is_none());
     }
 }

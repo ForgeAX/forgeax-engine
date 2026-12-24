@@ -626,14 +626,12 @@ function addVerticesForRiverSplineStep(
   outDilatedMesh: DynamicMeshAccumulator | undefined,
 ): Readonly<{ leftM: Vec3; rightM: Vec3 }> {
   const key = spline.getInputKeyValueAtDistanceAlongSpline(distanceAlongSplineM);
-  const quat = spline.getQuaternionAtSplineInputKey(key);
-  const right = waterQuaternionRight(quat);
-  const forward = waterQuaternionForward(quat);
   const rawDir = spline.getDirectionAtSplineInputKey(key);
-  const direction =
-    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > UE_SMALL_NUMBER
-      ? rawDir
-      : forward;
+  const hasDir =
+    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > UE_SMALL_NUMBER;
+  const quat = spline.getQuaternionAtSplineInputKey(key);
+  const right: Vec3 = hasDir ? waterQuaternionRight(quat) : [0, 0, 0];
+  const direction: Vec3 = hasDir ? rawDir : [0, 0, 0];
 
   const pos = spline.getLocationAtSplineInputKey(key);
   const halfWidthM = Math.max(0.0, spline.getRiverWidthAtSplineInputKey(key) * 0.5);
@@ -737,14 +735,12 @@ function addTerminalVerticesForRiverSpline(
 ): void {
   const distanceAlongSplineM = edge === 'start' ? 0.0 : spline.getSplineLength();
   const key = spline.getInputKeyValueAtDistanceAlongSpline(distanceAlongSplineM);
-  const quat = spline.getQuaternionAtSplineInputKey(key);
-  const right = waterQuaternionRight(quat);
-  const forward = waterQuaternionForward(quat);
   const rawDir = spline.getDirectionAtSplineInputKey(key);
-  const direction =
-    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > UE_SMALL_NUMBER
-      ? rawDir
-      : forward;
+  const hasDir =
+    rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2] > UE_SMALL_NUMBER;
+  const quat = spline.getQuaternionAtSplineInputKey(key);
+  const right: Vec3 = hasDir ? waterQuaternionRight(quat) : [0, 0, 0];
+  const direction: Vec3 = hasDir ? rawDir : [0, 0, 0];
 
   const pos = spline.getLocationAtSplineInputKey(key);
   const halfWidthM = Math.max(0.0, spline.getRiverWidthAtSplineInputKey(key) * 0.5);
@@ -854,9 +850,14 @@ function buildRiverSplineSegmentGeometry(
     const halfWidthM = Math.max(UE_KINDA_SMALL_NUMBER * 0.5, evalPt.widthM * 0.5);
     const depthM = Math.max(UE_KINDA_SMALL_NUMBER, evalPt.depthM);
 
-    const rightOffsetX = evalPt.right[0] * halfWidthM;
-    const rightOffsetY = evalPt.right[1] * halfWidthM;
-    const rightOffsetZ = evalPt.right[2] * halfWidthM;
+    const hasEvalDir =
+      evalPt.direction[0] * evalPt.direction[0] +
+        evalPt.direction[1] * evalPt.direction[1] +
+        evalPt.direction[2] * evalPt.direction[2] >
+      UE_SMALL_NUMBER;
+    const rightOffsetX = hasEvalDir ? evalPt.right[0] * halfWidthM : 0.0;
+    const rightOffsetY = hasEvalDir ? evalPt.right[1] * halfWidthM : 0.0;
+    const rightOffsetZ = hasEvalDir ? evalPt.right[2] * halfWidthM : 0.0;
 
     const leftTop = freezeVec3(
       evalPt.positionM[0] - rightOffsetX,

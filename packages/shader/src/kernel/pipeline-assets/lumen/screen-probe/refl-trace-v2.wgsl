@@ -179,7 +179,8 @@ fn cs_main(
         }
 
         if (used_ss) {
-          textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(traced_rad, 40.0), hit_dist));
+          let fogged_ss = lumen_get_fog_on_luminance(traced_rad, origin, rd, hit_dist, true, pre_exp, u_lumen);
+          textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(fogged_ss, 40.0), hit_dist));
         } else {
           let tmin = select(0.015, clamp(cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010)), has_mr);
           let local_idx = atomicAdd(&wg_refl_local_cnt, 1u);

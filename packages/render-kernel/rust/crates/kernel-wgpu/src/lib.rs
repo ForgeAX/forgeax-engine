@@ -14,6 +14,7 @@ pub mod present_mode;
 pub mod spirv_cache;
 pub mod rt_skinning;
 pub mod scene_accel;
+pub mod scene_accel_cull;
 pub mod scene_gpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod surface_cache;
@@ -1528,6 +1529,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             camera_pos: [0.0, 0.0, -10.0],
             max_distance: 5.0,
             min_solid_angle_rad: 0.0,
+            ..SceneRtCullConfig::default()
         })
         .unwrap();
         let (hit, _, _, _, _, _, _, _, _, _, _, _) = dispatch_probe(5);

@@ -222,6 +222,11 @@ import W_lumen_surface_cache_select_bucket from './pipeline-assets/lumen/surface
 import W_lumen_surface_cache_shadow_mask_atten from './pipeline-assets/lumen/surface-cache/shadow-mask-atten.wgsl?raw';
 import W_lumen_surface_cache_splice_tiles from './pipeline-assets/lumen/surface-cache/splice-tiles.wgsl?raw';
 import W_lumen_surface_cache_tile_depth_ranges from './pipeline-assets/lumen/surface-cache/tile-depth-ranges.wgsl?raw';
+import W_lumen_translucency_volume_common from './pipeline-assets/lumen/translucency-volume/common.wgsl?raw';
+import W_lumen_translucency_volume_integrate from './pipeline-assets/lumen/translucency-volume/integrate.wgsl?raw';
+import W_lumen_translucency_volume_mark_rc from './pipeline-assets/lumen/translucency-volume/mark-rc.wgsl?raw';
+import W_lumen_translucency_volume_spatial_filter from './pipeline-assets/lumen/translucency-volume/spatial-filter.wgsl?raw';
+import W_lumen_translucency_volume_trace_hwrt from './pipeline-assets/lumen/translucency-volume/trace-hwrt.wgsl?raw';
 import W_material_decal_deferred_view_struct from './pipeline-assets/material/decal/deferred-view-struct.wgsl?raw';
 import W_material_oit_accumulate_helpers from './pipeline-assets/material/oit/accumulate-helpers.wgsl?raw';
 import W_material_oit_base_build_oit4_bgl_vertex from './pipeline-assets/material/oit/base-build-oit4-bgl-vertex.wgsl?raw';
@@ -723,6 +728,11 @@ export const PIPELINE_WGSL_ASSETS = {
   'lumen/screen-probe/short-range-ao-temporal': W_lumen_screen_probe_short_range_ao_temporal,
   'lumen/screen-probe/trace-hwrt': W_lumen_screen_probe_trace_hwrt,
   'lumen/screen-probe/translucency-volume': W_lumen_screen_probe_translucency_volume,
+  'lumen/translucency-volume/common': W_lumen_translucency_volume_common,
+  'lumen/translucency-volume/integrate': W_lumen_translucency_volume_integrate,
+  'lumen/translucency-volume/mark-rc': W_lumen_translucency_volume_mark_rc,
+  'lumen/translucency-volume/spatial-filter': W_lumen_translucency_volume_spatial_filter,
+  'lumen/translucency-volume/trace-hwrt': W_lumen_translucency_volume_trace_hwrt,
   'lumen/surface-cache/batch-direct': W_lumen_surface_cache_batch_direct,
   'lumen/surface-cache/build-light-tiles': W_lumen_surface_cache_build_light_tiles,
   'lumen/surface-cache/build-priority-hist': W_lumen_surface_cache_build_priority_hist,

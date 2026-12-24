@@ -60,7 +60,7 @@ struct WaterZoneUniform {
   zoneAxesXZ: vec4<f32>,
 };
 
-// 48B (3 x vec4) per-draw uniform — 1:1 WaterVertexFactoryParameters (WaterVertexFactory.h:16-25) + ABI-1 bodyIndex (cook.ts:1130)
+// 64B (4 x vec4) per-draw uniform — 1:1 WaterVertexFactoryParameters (WaterVertexFactory.h:16-25) + ABI-1 bodyIndex + QuadTreePosition.xy
 struct WaterMaterialDrawData {
   bodyIndex: u32,
   firstInstance: u32,
@@ -74,6 +74,7 @@ struct WaterMaterialDrawData {
   numDensities: u32,
   numQuadsBaseLod: u32,
   reserved: u32,
+  quadTreeOriginAndValid: vec4<f32>,
 };
 
 // 32B (2 x vec4) per QuadTree / FarMesh tile instance — 1:1 WaterInstanceDataBuffers (WaterQuadTree.cpp:74-95, 808-809)
@@ -246,10 +247,10 @@ fn waterMeshTileVertex(localPosition: vec3<f32>, instanceIndex: u32) -> WaterMes
   let packed = bitcast<u32>(inst.instanceDataB.x);
   let lodLevel = f32(packed & 0xFFu);
   let isFar = (packed & WATER_TILE_FLAG_FAR_MESH) != 0u;
-  let shouldMorph = !isFar &&
-    ((packed & WATER_TILE_FLAG_SHOULD_MORPH) != 0u) &&
-    ((waterMaterialDrawData.drawFlags & WATER_DRAW_FLAG_LOD_MORPHING_ENABLED) != 0u);
-  let canMorphTwice = !isFar && ((packed & WATER_TILE_FLAG_CAN_MORPH_TWICE) != 0u);
+  let lodMorphingActive = !isFar && ((waterMaterialDrawData.drawFlags & WATER_DRAW_FLAG_LOD_MORPHING_ENABLED) != 0u);
+  let hasGlobalMorphGrid = waterMaterialDrawData.quadTreeOriginAndValid.z > 0.5;
+  let shouldMorph = lodMorphingActive && (((packed & WATER_TILE_FLAG_SHOULD_MORPH) != 0u) || hasGlobalMorphGrid);
+  let canMorphTwice = !isFar && (((packed & WATER_TILE_FLAG_CAN_MORPH_TWICE) != 0u) || hasGlobalMorphGrid);
   let explicitWaveBody = packed >> 16u;
   let bodyIndex = select(rawBodyIndex, waterMaterialDrawData.bodyIndex, isFar && rawBodyIndex == 0u);
   let waveBodyIndex = select(bodyIndex, explicitWaveBody, explicitWaveBody != 0u);
@@ -264,13 +265,34 @@ fn waterMeshTileVertex(localPosition: vec3<f32>, instanceIndex: u32) -> WaterMes
 
   if (shouldMorph && waterMaterialDrawData.numQuadsPerTileSide > 0u) {
     let quadSizeXZ = scaleXZ / f32(waterMaterialDrawData.numQuadsPerTileSide);
-    let morphOriginXZ = translation.xz - scaleXZ * 0.5;
+    let tileMinXZ = translation.xz - scaleXZ * 0.5;
+    let morphOriginXZ = select(tileMinXZ, waterMaterialDrawData.quadTreeOriginAndValid.xy, hasGlobalMorphGrid);
+    var activeQuadSizeXZ = quadSizeXZ;
+    if (hasGlobalMorphGrid && waterMaterialDrawData.numQuadsBaseLod > 0u && waterMaterialDrawData.leafSizeM > 0.0) {
+      let targetQuadSize =
+        waterMaterialDrawData.leafSizeM * exp2(lodLevel) / f32(waterMaterialDrawData.numQuadsBaseLod);
+      for (var collapseStep: u32 = 0u; collapseStep < 8u; collapseStep = collapseStep + 1u) {
+        if (all(activeQuadSizeXZ >= vec2<f32>(targetQuadSize * 0.999))) {
+          break;
+        }
+        let preGrid4 = 4.0 * activeQuadSizeXZ;
+        let preOffset =
+          fract((worldPos.xz - morphOriginXZ) / max(preGrid4, vec2<f32>(1e-6))) - vec2<f32>(0.5);
+        if (abs(preOffset.x) < WATER_MESH_MORPH_MIN_RADIUS) {
+          worldPos.x += preOffset.x * preGrid4.x;
+        }
+        if (abs(preOffset.y) < WATER_MESH_MORPH_MIN_RADIUS) {
+          worldPos.z += preOffset.y * preGrid4.y;
+        }
+        activeQuadSizeXZ = activeQuadSizeXZ * 2.0;
+      }
+    }
     let firstPass = morphTranslatedWorldPosition(
       worldPos,
       morphOriginXZ,
       lodLevel,
       waterMaterialDrawData.lodScale,
-      quadSizeXZ,
+      activeQuadSizeXZ,
       heightLodFactor,
     );
     worldPos = firstPass.xyz;
@@ -280,7 +302,7 @@ fn waterMeshTileVertex(localPosition: vec3<f32>, instanceIndex: u32) -> WaterMes
         morphOriginXZ,
         lodLevel + 1.0,
         waterMaterialDrawData.lodScale,
-        quadSizeXZ * 2.0,
+        activeQuadSizeXZ * 2.0,
         0.0,
       ).xyz;
     }

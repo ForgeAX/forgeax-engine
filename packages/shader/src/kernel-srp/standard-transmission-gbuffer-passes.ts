@@ -37,7 +37,9 @@ function buildTransmissionLumenExtras(
   const lumenHzb =
     allocated.targets.extras.lumenFrontLayerDepth ?? allocated.targets.extras.lumenHzbRaw;
   const lumenFrontRefl = allocated.targets.extras.lumenFrontLayerRefl;
-  const lumenGi = allocated.targets.extras.lumenTranslucencyGi;
+  const lumenGi =
+    allocated.targets.extras.lumenTranslucencyRcAtlas ??
+    allocated.targets.extras.lumenTranslucencyGi;
   const volFog3d = allocated.targets.extras['volumetric-fog-integrated-3d'];
   if (
     lumenFrontRefl === undefined &&

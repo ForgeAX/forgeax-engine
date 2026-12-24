@@ -35,6 +35,7 @@ import {
   hasFusedBeforePresentFeature,
   importKernelForwardInlineSsrHistory,
   installOptionalLumenSecondaryRefl,
+  installOptionalLumenTranslucencyRcRefl,
   type KernelCustomDeferredGbufferQueue,
   type KernelDepthPyramidGraphOutput,
   type KernelStandardGraphTopology,
@@ -175,6 +176,7 @@ function packWaterSlwCompositeParams(
   ssrEnabled: boolean,
   lumenHwrtEnabled: boolean,
   hasVolumetricFog3d: boolean,
+  lumenMaxReflectionRoughness?: number,
 ): void {
   f32.fill(0);
   kernelMat4Invert(frame.camera.viewProj, invVpScratch);
@@ -218,7 +220,8 @@ function packWaterSlwCompositeParams(
   f32[55] = volFogMaxDist;
   u32[56] = waterUnderwater ? 1 : 0;
   u32[57] = ssrEnabled ? 1 : 0;
-  u32[58] = lumenHwrtEnabled ? 1 : 0;
+  const maxRoughClamped = Math.min(1.0, Math.max(0.08, lumenMaxReflectionRoughness ?? 0.4));
+  u32[58] = lumenHwrtEnabled ? (1 | (Math.round(maxRoughClamped * 65535) << 16)) >>> 0 : 0;
   u32[59] = volFogMaxDist > 0 ? 1 : 0;
 }
 
@@ -582,6 +585,9 @@ function addDeferredWaterReflectionCompositePass(opts: {
       );
       const activeLumen = lumenHwrtEnabled && (isLumenHwrtActive?.() ?? true);
       const activeCompositeRefl = activeLumen || (!lumenHwrtEnabled && compositeReflEnabled);
+      const getMaxRough = allocated.targets.extraMeta.lumenMaxReflectionRoughness as
+        | (() => number)
+        | undefined;
       packWaterSlwCompositeParams(
         compParamF32,
         compParamU32,
@@ -593,6 +599,7 @@ function addDeferredWaterReflectionCompositePass(opts: {
         activeCompositeRefl,
         activeLumen,
         volFog3d !== undefined,
+        getMaxRough?.(),
       );
       const u = res.writeUniform(compParamBytes);
       const envCubeId: TextureId =
@@ -2256,7 +2263,9 @@ export function addSrpMidAndTransparentPhase(
     KernelError
   > => {
     const lumenHzb = allocated.targets.extras.lumenHzbRaw;
-    const lumenGi = allocated.targets.extras.lumenTranslucencyGi;
+    const lumenGi =
+      allocated.targets.extras.lumenTranslucencyRcAtlas ??
+      allocated.targets.extras.lumenTranslucencyGi;
     const volFog3d = allocated.targets.extras['volumetric-fog-integrated-3d'];
     if (frontLayerSec !== undefined) {
       return ok({
@@ -2295,7 +2304,9 @@ export function addSrpMidAndTransparentPhase(
     const oitLumenHzb = allocated.targets.extras.lumenHzbRaw;
     return {
       lumenHzb: oitLumenHzb,
-      lumenTranslucencyGi: allocated.targets.extras.lumenTranslucencyGi,
+      lumenTranslucencyGi:
+        allocated.targets.extras.lumenTranslucencyRcAtlas ??
+        allocated.targets.extras.lumenTranslucencyGi,
       lumenSsrBackdrop:
         oitLumenHzb !== undefined
           ? isMsaa
@@ -2391,6 +2402,12 @@ export function addSrpMidAndTransparentPhase(
       topology.renderScale,
     );
     if (!frontLayerSecRes.ok) return frontLayerSecRes;
+    const trRcAtlasRes = installOptionalLumenTranslucencyRcRefl(
+      builder,
+      allocated.targets,
+      topology.supportsScene4Bgl,
+    );
+    if (!trRcAtlasRes.ok) return trRcAtlasRes;
     const syncRes = syncCurrentColorToMsaaIfNeeded('standard-msaa-color-resync-transparent');
     if (!syncRes.ok) return syncRes;
     const transp = emitTransparentMainPass(

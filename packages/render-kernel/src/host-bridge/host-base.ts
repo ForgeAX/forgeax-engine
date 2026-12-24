@@ -32,6 +32,7 @@ import {
   type TsrKernelFeatureOptions,
 } from '../core-index.js';
 import {
+  applyLumenScalabilityToOptions,
   DEFAULT_STANDARD_PROFILE,
   type GiDiagnostics,
   lumenOptionsFromStandardGi,
@@ -179,7 +180,7 @@ export class KernelSrpHostBase<TWorld = unknown> {
     if (this.srp.gtao) this.renderer.invalidateFeatureGraph();
   };
   enableLumenHwrt = (o?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>) =>
-    this.srp.enableLumenHwrt(o);
+    this.srp.enableLumenHwrt(applyLumenScalabilityToOptions(o, this.qualityBudgets?.lumen));
   setLightShaftsProfile = (input?: Partial<StandardLightShaftsProfile>): void =>
     this.srp.setLightShaftsProfile(input);
   inspectDepthOfField = () => this.srp.inspectDepthOfField();

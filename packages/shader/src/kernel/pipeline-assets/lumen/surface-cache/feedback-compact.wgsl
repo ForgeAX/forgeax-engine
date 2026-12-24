@@ -20,6 +20,7 @@ const FB_MAX_PROBE_STEPS: u32 = 32u;
 @group(0) @binding(4) var<storage, read_write> s_fb_raw: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> s_fb_hash: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> s_fb_compacted: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> s_page_table: array<vec2<u32>>;
 
 fn fb_murmur_mix(h_in: u32) -> u32 {
   var h = h_in;
@@ -117,18 +118,33 @@ fn cs_compact_feedback_hash(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // Stamp GPU high-res last-used frame in s_page_state[slot].z bits [31:16]
-  // (UE 5.9.0 LumenSceneLighting.usf:163-173 UpdateSpeed=4.0 boost).
+  // (UE 5.9.0 LumenSurfaceCacheSampling.ush:121,557 + LumenSceneLighting.usf:163-173):
+  // resolve CardPageIndex = s_page_table[pt_idx].y before indexing s_card_pages.
   let card_idx = packed_a & 0xffffffu;
   let local_px = packed_b & 0xffu;
   let local_py = (packed_b >> 8u) & 0xffu;
   if (card_idx < arrayLength(&s_cards)) {
     let card = s_cards[card_idx];
-    let pages_x = card.page_meta.x & 0xffffu;
-    let pages_y = (card.page_meta.x >> 16u) & 0xffffu;
-    if (local_px < pages_x && local_py < pages_y) {
-      let pt_idx = card.page_meta.y + local_py * pages_x + local_px;
-      if (pt_idx < arrayLength(&s_card_pages)) {
-        let page = s_card_pages[pt_idx];
+    let packed_meta = bitcast<u32>(card.mc_origin_axes.w);
+    let hires_px = (packed_meta >> 9u) & 0x3fu;
+    let hires_py = (packed_meta >> 26u) & 0x3fu;
+    let hires_pt_off = card.page_meta.w;
+    var pt_idx = 0xffffffffu;
+    if (hires_px > 0u && hires_py > 0u && hires_pt_off != 0xffffffffu && local_px < hires_px && local_py < hires_py) {
+      pt_idx = hires_pt_off + local_py * hires_px + local_px;
+    } else {
+      let pages_x = card.page_meta.x & 0xffffu;
+      let pages_y = (card.page_meta.x >> 16u) & 0xffffu;
+      if (local_px < pages_x && local_py < pages_y) {
+        pt_idx = card.page_meta.y + local_py * pages_x + local_px;
+      }
+    }
+    if (pt_idx < arrayLength(&s_page_table)) {
+      let pt = s_page_table[pt_idx];
+      let res_lvl_x = (pt.x >> 24u) & 0xfu;
+      let card_page_idx = pt.y;
+      if (res_lvl_x >= 3u && card_page_idx < arrayLength(&s_card_pages)) {
+        let page = s_card_pages[card_page_idx];
         let state_slot = page.temporal.x;
         if (state_slot < arrayLength(&s_page_state)) {
           let frame_u16 = max(u_sc_dir.params0.x & 0xffffu, 1u);

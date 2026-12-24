@@ -96,33 +96,48 @@ fn evaluateTorusBubbleClusterOctave(uv: vec2<f32>, period: i32, octaveSeed: u32)
   return cap * cap * (3.0 - 2.0 * cap);
 }
 
-fn evaluatePeriodicDomainWarp(uv: vec2<f32>, seedBase: u32) -> vec2<f32> {
+fn evaluatePeriodicDomainWarp(uv: vec2<f32>, seedBase: u32, coarseAmp: f32, mediumAmp: f32) -> vec2<f32> {
   let warpCoarseX = evaluateTorusRadialSurfletOctave(uv, 3, seedBase + 11u);
   let warpCoarseY = evaluateTorusRadialSurfletOctave(uv, 3, seedBase + 29u);
   let warpMediumX = evaluateTorusRadialSurfletOctave(uv, 7, seedBase + 47u);
   let warpMediumY = evaluateTorusRadialSurfletOctave(uv, 7, seedBase + 71u);
-  return vec2<f32>(warpCoarseX, warpCoarseY) * 0.045 + vec2<f32>(warpMediumX, warpMediumY) * 0.018;
+  return vec2<f32>(warpCoarseX, warpCoarseY) * coarseAmp + vec2<f32>(warpMediumX, warpMediumY) * mediumAmp;
 }
 
-// Multi-octave coprime-period organic water micro-wave heightfield in [-0.5, 0.5].
-// Coprime frequencies {4, 7, 13, 23, 41, 73} avoid harmonic grid alignment.
+// Low-frequency dominant softened water swell heightfield in [-0.5, 0.5].
+// Coprime frequencies {2, 4, 7, 13, 23, 41} concentrate ~89% of slope energy in k <= 16
+// with < 4.5% in k >= 25, without recursive per-octave UV shear or quadratic harmonic folding.
 fn evaluateWaterMicroWaveHeight(uv: vec2<f32>, seedOffset: u32) -> f32 {
-  let warpedUv = uv + evaluatePeriodicDomainWarp(uv, 101u + seedOffset);
-  let periods = array<i32, 6>(4, 7, 13, 23, 41, 73);
-  let weights = array<f32, 6>(0.36, 0.25, 0.17, 0.11, 0.07, 0.04);
+  let warpedUv = uv + evaluatePeriodicDomainWarp(uv, 101u + seedOffset, 0.036, 0.014);
+  let periods = array<i32, 6>(2, 4, 7, 13, 23, 41);
+  let weights = array<f32, 6>(0.48, 0.27, 0.145, 0.075, 0.022, 0.008);
 
   var accumulatedHeight = 0.0;
-  var currentUv = warpedUv;
   for (var octaveIndex = 0u; octaveIndex < 6u; octaveIndex++) {
     let rawSurflet = evaluateTorusRadialSurfletOctave(
-      currentUv,
+      warpedUv,
       periods[octaveIndex],
       313u + seedOffset + octaveIndex * 97u,
     );
-    // Gentle Stokes-style rounded crest / broad trough shaping (softened, C^infinity, no abs() crease).
-    let stokesShaped = rawSurflet - 0.16 * rawSurflet * rawSurflet + 0.08;
-    accumulatedHeight += weights[octaveIndex] * stokesShaped;
-    currentUv = currentUv + vec2<f32>(rawSurflet * 0.008, -rawSurflet * 0.006);
+    accumulatedHeight += weights[octaveIndex] * rawSurflet;
+  }
+  return clamp(accumulatedHeight * 0.55, -0.49, 0.49);
+}
+
+// Smooth advected river ripple heightfield without recursive per-octave UV shear.
+fn evaluateWaterRiverFlowHeight(uv: vec2<f32>, seedOffset: u32) -> f32 {
+  let warpedUv = uv + evaluatePeriodicDomainWarp(uv, 101u + seedOffset, 0.032, 0.012);
+  let periods = array<i32, 6>(4, 7, 13, 23, 41, 73);
+  let weights = array<f32, 6>(0.38, 0.26, 0.17, 0.10, 0.06, 0.03);
+
+  var accumulatedHeight = 0.0;
+  for (var octaveIndex = 0u; octaveIndex < 6u; octaveIndex++) {
+    let rawSurflet = evaluateTorusRadialSurfletOctave(
+      warpedUv,
+      periods[octaveIndex],
+      313u + seedOffset + octaveIndex * 97u,
+    );
+    accumulatedHeight += weights[octaveIndex] * rawSurflet;
   }
   return clamp(accumulatedHeight * 0.55, -0.49, 0.49);
 }
@@ -208,6 +223,40 @@ fn evaluateWaterMicroWaveNormalAndHeight(
   );
 }
 
+fn evaluateWaterRiverFlowNormalAndHeight(
+  uv: vec2<f32>,
+  texelStep: f32,
+  slopeStrength: f32,
+  seedOffset: u32,
+) -> vec4<f32> {
+  let stepX = vec2<f32>(texelStep, 0.0);
+  let stepY = vec2<f32>(0.0, texelStep);
+
+  let hTopLeft = evaluateWaterRiverFlowHeight(uv - stepX - stepY, seedOffset);
+  let hTopCenter = evaluateWaterRiverFlowHeight(uv - stepY, seedOffset);
+  let hTopRight = evaluateWaterRiverFlowHeight(uv + stepX - stepY, seedOffset);
+  let hMidLeft = evaluateWaterRiverFlowHeight(uv - stepX, seedOffset);
+  let hCenter = evaluateWaterRiverFlowHeight(uv, seedOffset);
+  let hMidRight = evaluateWaterRiverFlowHeight(uv + stepX, seedOffset);
+  let hBotLeft = evaluateWaterRiverFlowHeight(uv - stepX + stepY, seedOffset);
+  let hBotCenter = evaluateWaterRiverFlowHeight(uv + stepY, seedOffset);
+  let hBotRight = evaluateWaterRiverFlowHeight(uv + stepX + stepY, seedOffset);
+
+  return composeWaterMicroWaveNormalAndHeight(
+    hTopLeft,
+    hTopCenter,
+    hTopRight,
+    hMidLeft,
+    hCenter,
+    hMidRight,
+    hBotLeft,
+    hBotCenter,
+    hBotRight,
+    texelStep,
+    slopeStrength,
+  );
+}
+
 fn evaluateWaterFoamDensity(uv: vec2<f32>) -> vec2<f32> {
   let warpX = evaluateTorusRadialSurfletOctave(uv, 4, 918u);
   let warpY = evaluateTorusRadialSurfletOctave(uv, 4, 936u);
@@ -238,7 +287,7 @@ fn evaluateWaterFoamDensity(uv: vec2<f32>) -> vec2<f32> {
 @fragment
 fn fs_water_scalar_fields(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   let tilingHeight = evaluateWaterMicroWaveHeight(uv, 0u);
-  let flowHeight = evaluateWaterMicroWaveHeight(uv, 1777u);
+  let flowHeight = evaluateWaterRiverFlowHeight(uv, 1777u);
   let foamDensity = evaluateWaterFoamDensity(uv);
   return vec4<f32>(tilingHeight, flowHeight, foamDensity.x, foamDensity.y);
 }
@@ -271,7 +320,7 @@ fn fs_water_normal_from_scalar(@builtin(position) fragCoord: vec4<f32>) -> @loca
     loadWrappedWaterScalarFields(base, vec2<i32>(0, 1), dims).x,
     loadWrappedWaterScalarFields(base, vec2<i32>(1, 1), dims).x,
     1.0 / f32(max(dims.x, 1)),
-    0.085,
+    0.635,
   );
   return vec4<f32>(
     normalHeight.xy * 0.5 + vec2<f32>(0.5),
@@ -296,7 +345,7 @@ fn fs_water_flow_normal_from_scalar(@builtin(position) fragCoord: vec4<f32>) -> 
     loadWrappedWaterScalarFields(base, vec2<i32>(0, 1), dims).y,
     loadWrappedWaterScalarFields(base, vec2<i32>(1, 1), dims).y,
     1.0 / f32(max(dims.x, 1)),
-    0.115,
+    0.070,
   );
   return vec4<f32>(
     normalHeight.xyz * 0.5 + vec3<f32>(0.5),
@@ -328,7 +377,7 @@ fn fs_water_foam_from_scalar(@builtin(position) fragCoord: vec4<f32>) -> @locati
 // RG = softened normal XY in [0, 1] centered at 0.5; B = softened height in [0, 1] centered at 0.5; A = normal Z.
 @fragment
 fn fs_water_normal_field(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-  let normalHeight = evaluateWaterMicroWaveNormalAndHeight(uv, 1.0 / 512.0, 0.085, 0u);
+  let normalHeight = evaluateWaterMicroWaveNormalAndHeight(uv, 1.0 / 512.0, 0.635, 0u);
   return vec4<f32>(
     normalHeight.xy * 0.5 + vec2<f32>(0.5),
     normalHeight.w,
@@ -340,7 +389,7 @@ fn fs_water_normal_field(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 // RGB = tangent-space normal * 0.5 + 0.5; A = ripple height in [0, 1].
 @fragment
 fn fs_water_flow_normal(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-  let normalHeight = evaluateWaterMicroWaveNormalAndHeight(uv, 1.0 / 512.0, 0.115, 1777u);
+  let normalHeight = evaluateWaterRiverFlowNormalAndHeight(uv, 1.0 / 512.0, 0.070, 1777u);
   return vec4<f32>(
     normalHeight.xyz * 0.5 + vec3<f32>(0.5),
     normalHeight.w,

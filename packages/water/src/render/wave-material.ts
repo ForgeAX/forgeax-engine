@@ -82,8 +82,8 @@ export {
 /** 48 bytes (3 x vec4<f32>) for WaterZoneUniform (@group(1) @binding(5)). */
 export const WATER_ZONE_UNIFORM_BYTES = 48;
 
-/** 48 bytes (3 x vec4) for WaterMaterialDrawData (@group(1) @binding(6)). */
-export const WATER_MATERIAL_DRAW_DATA_BYTES = 48;
+/** 64 bytes (4 x vec4) for WaterMaterialDrawData (@group(1) @binding(6)). */
+export const WATER_MATERIAL_DRAW_DATA_BYTES = 64;
 
 /** 32 bytes (2 x vec4<f32>) for WaterSimDescriptor (@group(1) @binding(18)). */
 export const WATER_SIM_DESCRIPTOR_BYTES = 32;
@@ -235,6 +235,7 @@ export interface WaterMaterialDrawSliceInput {
   readonly numDensities?: number;
   readonly numQuadsLod0?: number;
   readonly zoneIndex?: number;
+  readonly quadTreeOriginXZ?: Vec2;
 }
 
 export interface WaterTextureBindingSource {
@@ -381,8 +382,8 @@ function packDrawDataUniformSlice(
   byteOffset: number,
   slice: WaterMaterialDrawSliceInput,
 ): void {
-  const u32View = new Uint32Array(targetBytes.buffer, targetBytes.byteOffset + byteOffset, 12);
-  const f32View = new Float32Array(targetBytes.buffer, targetBytes.byteOffset + byteOffset, 12);
+  const u32View = new Uint32Array(targetBytes.buffer, targetBytes.byteOffset + byteOffset, 16);
+  const f32View = new Float32Array(targetBytes.buffer, targetBytes.byteOffset + byteOffset, 16);
   const drawFlags =
     (slice.isQuadTree === true ? WATER_DRAW_FLAGS.IS_QUADTREE : 0) |
     (slice.lodMorphingEnabled !== false ? WATER_DRAW_FLAGS.LOD_MORPHING_ENABLED : 0);
@@ -401,6 +402,12 @@ function packDrawDataUniformSlice(
   u32View[9] = Math.max(1, Math.trunc(slice.numDensities ?? 1)) >>> 0;
   u32View[10] = Math.max(1, Math.trunc(slice.numQuadsLod0 ?? slice.numQuadsPerTileSide ?? 1)) >>> 0;
   u32View[11] = 0;
+
+  const qtOrigin = slice.quadTreeOriginXZ;
+  f32View[12] = qtOrigin !== undefined ? qtOrigin[0] : 0.0;
+  f32View[13] = qtOrigin !== undefined ? qtOrigin[1] : 0.0;
+  f32View[14] = qtOrigin !== undefined ? 1.0 : 0.0;
+  f32View[15] = 0.0;
 }
 
 function packSimDescriptorSlice(

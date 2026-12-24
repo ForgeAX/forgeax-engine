@@ -1,11 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { WATER_BASE_PARAMETERS } from '../material-family.js';
 
 const SHADER_DIR = resolve(import.meta.dirname, '../shaders');
 const WATER_SURFACE_WGSL = readFileSync(resolve(SHADER_DIR, 'water-surface.wgsl'), 'utf8');
 const WATER_DEFORMATION_WGSL = readFileSync(
   resolve(SHADER_DIR, 'water-deformation-default.wgsl'),
+  'utf8',
+);
+const SLW_LOWERING_TS = readFileSync(
+  resolve(import.meta.dirname, '../render/slw-material-lowering.ts'),
+  'utf8',
+);
+const WATER_WAVES_WGSL = readFileSync(resolve(SHADER_DIR, 'water-waves.wgsl'), 'utf8');
+const WATER_INFO_SYNC_TS = readFileSync(
+  resolve(import.meta.dirname, '../render/water-info-sync.ts'),
   'utf8',
 );
 
@@ -29,5 +39,60 @@ describe('Single-Layer Water anti-oscillation roughness and distant-wave guards'
     expect(WATER_DEFORMATION_WGSL).toContain('waterDistantNormalLengthM');
     expect(WATER_DEFORMATION_WGSL).toContain('currentFarFade');
     expect(WATER_SURFACE_WGSL).toContain('fsFarFlatten');
+  });
+
+  it('enforces softened [-0.5, +0.5] detail normal unpacking without 50m dead-flat ceil ring and linear river flow normal replacement', () => {
+    const start = WATER_SURFACE_WGSL.indexOf('fn evaluateWaterTextureSurfaceNormalYUp(');
+    const end = WATER_SURFACE_WGSL.indexOf('fn evaluateWaterRiverFlowmapNormalYUp(', start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const texSurfFn = WATER_SURFACE_WGSL.slice(start, end);
+    expect(texSurfFn).toContain('- vec2<f32>(0.5)');
+    expect(texSurfFn).not.toContain('* 2.0 - vec2<f32>(1.0)');
+    expect(texSurfFn).not.toContain('ceil(farBlendAlpha)');
+
+    expect(WATER_SURFACE_WGSL).toContain(
+      'surfaceNormalYUp = normalize(mix(surfaceNormalYUp, riverFlow.xyz, riverFlow.w));',
+    );
+    expect(WATER_SURFACE_WGSL).not.toContain(
+      'blendAngleCorrectedNormalsYUp(surfaceNormalYUp, riverFlow.xyz)',
+    );
+  });
+
+  it('removes low-angle wave back-slope rawNDotV pull-back crease while preserving upper-hemisphere guard and shoreline contact foam', () => {
+    expect(WATER_SURFACE_WGSL).not.toContain('rawNDotV < 0.02');
+    expect(WATER_SURFACE_WGSL).toContain('orientedNormalWS.y < 0.05');
+    expect(WATER_SURFACE_WGSL).toContain(
+      'let shoreFoamDriver = max(shoreTerm, obstacleProximity);',
+    );
+    expect(WATER_SURFACE_WGSL).toContain('let contactDepthFade = select(');
+    expect(WATER_SURFACE_WGSL).toContain('let simContactFade = select(');
+  });
+
+  it('locks standard 0.1656 distortion scale, vertical shallow-water refraction gate, un-refracted shore opacity, and 4.5m caustics envelope', () => {
+    expect(WATER_BASE_PARAMETERS.causticsMaxIntensity).toBe(0.4);
+    expect(SLW_LOWERING_TS).toContain('vec2<f32>(0.1656, -0.1656)');
+    expect(SLW_LOWERING_TS).not.toContain('vec2<f32>(0.25, -0.25)');
+    expect(SLW_LOWERING_TS).toContain('_slw_vert_col_m');
+    expect(SLW_LOWERING_TS).toContain('max(0.0, _slw_bdepth0 - _slw_sdepth)');
+    expect(SLW_LOWERING_TS).toContain('smoothstep(2.5, 4.5, effDepthM)');
+    expect(SLW_LOWERING_TS).toContain('effDepthM >= 4.5');
+    expect(SLW_LOWERING_TS).toContain('vec3<f32>(-0.35)');
+  });
+
+  it('prevents 1px cross-body junction seams via priority-ordered WaterInfo draws, shared WaveVelocityMask, and global morph grid', () => {
+    expect(WATER_INFO_SYNC_TS).toContain('const orderedZoneBodies = [...zoneBodies].sort(');
+    expect(WATER_INFO_SYNC_TS).toContain("const rankA = a.bodyType === 'river' ? 1 : 0;");
+    expect(WATER_DEFORMATION_WGSL).toContain(
+      'let usesSharedWaterInfoFlow = (input.waterInfoEncoding & 1u) != 0u;',
+    );
+    expect(WATER_DEFORMATION_WGSL).toContain('if (flowSpeedMps > 1.0e-4)');
+    expect(WATER_WAVES_WGSL).toContain(
+      'let hasGlobalMorphGrid = waterMaterialDrawData.quadTreeOriginAndValid.z > 0.5;',
+    );
+    expect(WATER_WAVES_WGSL).toContain(
+      'let morphOriginXZ = select(tileMinXZ, waterMaterialDrawData.quadTreeOriginAndValid.xy, hasGlobalMorphGrid);',
+    );
+    expect(WATER_WAVES_WGSL).toContain('for (var collapseStep: u32 = 0u; collapseStep < 8u;');
   });
 });

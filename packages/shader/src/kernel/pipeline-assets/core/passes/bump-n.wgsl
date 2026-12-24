@@ -81,12 +81,33 @@ __FX_TPL_16__
   if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
     discard;
   }
-  // UE 5.8.1 LumenCardBasePass EnvBRDFApproxFullyRough energy-conserving diffuse albedo:
-  // DiffuseColor + 0.45 * SpecularColor + SubsurfaceColor, stored as sqrt(albedo) in rgba8unorm.
+  // UE 5.9.0 LumenCardMaterial.ush:125-143:
+  // - EnvBRDFApproxFullyRough energy-conserving diffuse albedo: DiffuseColor + 0.45 * SpecularColor
+  // - Unlit: zero DiffuseColor and route unlit color to Emissive
+  // - Subsurface / PreintegratedSkin / TwoSidedFoliage / Cloth: add SubsurfaceColor to DiffuseColor
   let _unused_spec_ao = (roughness + specular_intensity + ao) * 0.0;
+  let _mat_meta = u32(max(u_mat.uv_xform1.w, 0.0) + 0.5);
+  let _model_code = _mat_meta & 255u;
+  let is_unlit = (mat_flags & 8u) != 0u || _model_code == 1u;
   let clamped_base = saturate(base);
   let spec_color = mix(vec3<f32>(0.04, 0.04, 0.04), clamped_base, metallic);
-  let diffuse_color = saturate(clamped_base * (1.0 - metallic) + 0.45 * spec_color);
+  var diffuse_color = clamped_base * (1.0 - metallic) + 0.45 * spec_color;
+  var card_emissive = max(emissive, vec3<f32>(0.0));
+  if (is_unlit) {
+    diffuse_color = vec3<f32>(0.0);
+    card_emissive = max(base, vec3<f32>(0.0)) + card_emissive;
+  } else {
+    var sss_color = vec3<f32>(0.0);
+    if (_model_code == 2u || _model_code == 3u) {
+      sss_color = max(u_mat.subsurface.rgb, vec3<f32>(0.0));
+    } else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
+      let foliage_w = select(saturate(u_mat.clip_control.w), 1.0, _model_code == 6u);
+      sss_color = max(u_mat.subsurface.rgb, vec3<f32>(0.0)) * foliage_w;
+    } else if (_model_code == 12u) {
+      sss_color = max(u_mat.physical1.rgb, max(u_mat.subsurface.rgb, vec3<f32>(0.0)));
+    }
+    diffuse_color = saturate(diffuse_color + sss_color);
+  }
   let encoded_albedo = sqrt(diffuse_color);
   // Card-local normal: u_view.view_mat rows 0..2 are (world_axis_x, world_axis_y, world_axis_z).
   let cn_raw = (u_view.view_mat * vec4<f32>(n, 0.0)).xyz;
@@ -96,6 +117,6 @@ __FX_TPL_16__
   var out: CardCaptureOut;
   out.albedo_out = vec4<f32>(encoded_albedo, 1.0 + _unused_spec_ao);
   out.normal_out = vec4<f32>(saturate(cn.xy * 0.5 + vec2<f32>(0.5)), 0.0, 1.0);
-  out.emissive_out = vec4<f32>(max(emissive, vec3<f32>(0.0)) * pre_exp, 1.0);__FX_TPL_18__
+  out.emissive_out = vec4<f32>(card_emissive * pre_exp, 1.0);__FX_TPL_18__
   return out;
 }

@@ -60,7 +60,7 @@ const INDIRECT_STORAGE_BUF = 0x100 | STORAGE_BUF;
 const SC_DIRECT_UPDATE_FACTOR = 32;
 const SC_RADIOSITY_UPDATE_FACTOR = 64;
 const SC_DEFAULT_MAX_LIGHTS_PER_TILE = 8;
-const SC_UBO_BYTES = 224; // 14 x vec4
+const SC_UBO_BYTES = 240; // 15 x vec4
 
 export function clampScMaxLightsPerTile(raw: number | undefined): 1 | 2 | 4 | 8 | 16 | 32 {
   const n = raw ?? SC_DEFAULT_MAX_LIGHTS_PER_TILE;
@@ -381,6 +381,8 @@ function packScUniformCommon(
   localRadSweepScFrame: number,
   localDirtySphere: readonly [number, number, number, number],
   maxLightsPerTile: number,
+  cachedPreExposure: number,
+  farFieldParams: readonly [number, number, number, number],
 ): void {
   u[0] = Math.max(1, frameIndex + 1);
   u[1] = maxUpdateTiles;
@@ -392,13 +394,15 @@ function packScUniformCommon(
   u[6] = atlasTilesPerAxis;
   u[7] = updateFactor;
 
+  const safePreExp =
+    Number.isFinite(cachedPreExposure) && cachedPreExposure > 1e-6 ? cachedPreExposure : 1.0;
   const p = frame.camera.position;
   f[8] = p[0];
   f[9] = p[1];
   f[10] = p[2];
-  f[11] = 1.0;
+  f[11] = safePreExp;
 
-  f[12] = 1.0;
+  f[12] = 1.0 / safePreExp;
   f[13] = 0.015;
   f[14] = frameIndex & 0x3fffffff;
   f[15] = channelMode;
@@ -425,6 +429,11 @@ function packScUniformCommon(
   f[53] = localDirtySphere[1];
   f[54] = localDirtySphere[2];
   f[55] = localDirtySphere[3];
+
+  f[56] = farFieldParams[0];
+  f[57] = farFieldParams[1];
+  f[58] = farFieldParams[2];
+  f[59] = farFieldParams[3];
 }
 
 export function packScDirectUniforms(
@@ -437,6 +446,9 @@ export function packScDirectUniforms(
   localChangeScFrame = 0,
   localRadSweepScFrame = 0,
   localDirtySphere: readonly [number, number, number, number] = [0, 0, 0, 0],
+  cachedPreExposure = 1.0,
+  farFieldParams: readonly [number, number, number, number] = [0, 10000, 5, 200],
+  radiosityUpdateFactor = SC_RADIOSITY_UPDATE_FACTOR,
 ): void {
   const b = sc.budgets;
   packScUniformCommon(
@@ -458,6 +470,8 @@ export function packScDirectUniforms(
     localRadSweepScFrame,
     localDirtySphere,
     b.maxLightsPerTile,
+    cachedPreExposure,
+    farFieldParams,
   );
   packScUniformCommon(
     frame,
@@ -469,7 +483,7 @@ export function packScDirectUniforms(
     0,
     0,
     b.atlasTilesPerAxis,
-    SC_RADIOSITY_UPDATE_FACTOR,
+    Math.max(1, Math.round(radiosityUpdateFactor)),
     1,
     solarTransmittance,
     sunLightIndex,
@@ -478,6 +492,8 @@ export function packScDirectUniforms(
     localRadSweepScFrame,
     localDirtySphere,
     b.maxLightsPerTile,
+    cachedPreExposure,
+    farFieldParams,
   );
 }
 
@@ -522,6 +538,9 @@ export interface ScDirectPassContext {
   readonly getLocalChangeScFrame?: () => number;
   readonly getLocalRadSweepScFrame?: () => number;
   readonly getLocalDirtySphere?: () => readonly [number, number, number, number];
+  readonly getCachedPreExposure?: () => number;
+  readonly getFarFieldParams?: () => readonly [number, number, number, number];
+  readonly getRadiosityUpdateFactor?: () => number;
   readonly ensureAtlas: () => void;
 }
 
@@ -764,6 +783,7 @@ function buildDirectSpecs(
         b.bindSceneScNormalAtlas(13);
         b.bindBuffer(14, bf('shadowMaskTiles'), 0);
         b.bindSampler(15, repeatSampler);
+        b.bindSceneFarFieldTlas(16);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 48,
@@ -854,6 +874,8 @@ function buildRadiositySpecs(
         b.bindBuffer(18, bf('radTraceRad'), 0);
         res.bindSceneRtTexTable(b, 19);
         b.bindSampler(20, repeatSampler);
+        b.bindSceneFarFieldTlas(21);
+        b.bindSceneFarFieldRtInstances(22);
       },
       indirectBuf: 'indirectArgsB',
       indirectOffset: 16,
@@ -978,6 +1000,9 @@ export function addScDirectLightingGraphPasses(
       ctx.getLocalChangeScFrame?.() ?? 0,
       ctx.getLocalRadSweepScFrame?.() ?? 0,
       ctx.getLocalDirtySphere?.() ?? [0, 0, 0, 0],
+      ctx.getCachedPreExposure?.() ?? 1.0,
+      ctx.getFarFieldParams?.() ?? [0, 10000, 5, 200],
+      ctx.getRadiosityUpdateFactor?.() ?? SC_RADIOSITY_UPDATE_FACTOR,
     );
     directUbo = res.writeUniform(sc.uboBytes);
     sc.lastDirectUboOffset = directUbo.offset;
@@ -1038,6 +1063,7 @@ export function addScFeedbackCompactionPasses(
     b.bindSceneScFeedbackRaw(4);
     b.bindBuffer(5, sc.bufs.feedbackHash as BufferId, 0);
     b.bindSceneScFeedbackCompacted(6);
+    b.bindSceneScPageTable(7);
   };
   const stages: readonly (readonly [
     string,

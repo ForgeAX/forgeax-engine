@@ -371,15 +371,16 @@ describe('Native HWRT Lumen 04 day-night GPU verification', () => {
       expect(noAtmo.direct[0]).toBeGreaterThan(0.55);
       expect(Math.abs(noAtmo.direct[0] - noAtmo.direct[2])).toBeLessThan(0.02);
 
-      // 2. Full atmosphere (+6 deg) Deferred + Forward: reddened 1x solar transmittance (~0.598, 0.305, 0.096).
+      // 2. Full atmosphere (+6 deg) Deferred + Forward: reddened 1x UE 5.9 ground solar transmittance.
+      const atmo6Ref = makeAtmo(6).groundSolarTransmittance ?? [0.4924, 0.231, 0.0592];
       for (const deferred of [true, false]) {
         const atmo6 = renderCase({ elevDeg: 6, withAtmo: true, deferred });
         const ratioR = atmo6.direct[0] / noAtmo.direct[0];
         const ratioG = atmo6.direct[1] / noAtmo.direct[1];
         const ratioB = atmo6.direct[2] / noAtmo.direct[2];
-        expect(Math.abs(ratioR - 0.598)).toBeLessThan(0.025);
-        expect(Math.abs(ratioG - 0.305)).toBeLessThan(0.025);
-        expect(Math.abs(ratioB - 0.096)).toBeLessThan(0.025);
+        expect(Math.abs(ratioR - atmo6Ref[0])).toBeLessThan(0.025);
+        expect(Math.abs(ratioG - atmo6Ref[1])).toBeLessThan(0.025);
+        expect(Math.abs(ratioB - atmo6Ref[2])).toBeLessThan(0.025);
       }
 
       // 3. Second unrelated blue directional light is NOT attenuated by solar transmittance.

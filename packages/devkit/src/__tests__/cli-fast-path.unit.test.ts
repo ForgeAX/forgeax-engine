@@ -4,7 +4,13 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { collectFacades, loadOrBuildApiIndex } from '../api-inspect/index-cache.js';
 import { apiInspectCommand, formatApiInspectOutput } from '../api-inspect.js';
-import { detectFastPathCommand, parseFastPathArgs, runFastPathCli } from '../cli-fast-path.js';
+import {
+  detectFastPathCommand,
+  detectFastPathHelp,
+  parseFastPathArgs,
+  runFastPathCli,
+} from '../cli-fast-path.js';
+import { runUnifiedCli } from '../unified-cli.js';
 
 const tempDirs: string[] = [];
 
@@ -13,7 +19,7 @@ afterEach(() => {
 });
 
 describe('CLI fast-path dispatch', () => {
-  it('detects hot built-in commands and falls back for help, input, and other commands', () => {
+  it('detects hot built-in commands and built-in leaf help while falling back for groups, tree, input, and other commands', () => {
     expect(detectFastPathCommand(['dev', 'status', '--json'])).toBe('dev status');
     expect(detectFastPathCommand(['dev', 'look', '--hide-ui', '--json'])).toBe('dev look');
     expect(detectFastPathCommand(['dev', 'reload', '--force'])).toBe('dev reload');
@@ -21,20 +27,33 @@ describe('CLI fast-path dispatch', () => {
     expect(detectFastPathCommand(['dev', 'start', '--headless', 'true'])).toBe('dev start');
     expect(detectFastPathCommand(['project', 'check', '--json'])).toBe('project check');
 
-    expect(detectFastPathCommand(['dev', 'status', '--help'])).toBeUndefined();
-    expect(detectFastPathCommand(['dev', 'look', '-h'])).toBeUndefined();
-    expect(detectFastPathCommand(['dev', 'look', '--input', '{}'])).toBeUndefined();
+    // Static built-in leaf help routes to fast-path.
+    expect(detectFastPathCommand(['help', 'dev', 'look', '--json'])).toBe('help dev look');
+    expect(detectFastPathCommand(['dev', 'status', '--help'])).toBe('help dev status');
+    expect(detectFastPathCommand(['dev', 'look', '-h'])).toBe('help dev look');
+    expect(detectFastPathCommand(['help', 'dev look', '--json'])).toBe('help dev look');
+    expect(detectFastPathHelp(['dev', 'look', '--help', '--json'])).toBe('dev look');
+
+    // Root help, groups, --tree, --input, and unknown/project paths fall back to unified-cli.
+    expect(detectFastPathCommand(['help'])).toBeUndefined();
+    expect(detectFastPathCommand(['help', '--json'])).toBeUndefined();
     expect(detectFastPathCommand(['help', 'dev'])).toBeUndefined();
+    expect(detectFastPathCommand(['help', 'dev', 'look', '--tree'])).toBeUndefined();
+    expect(detectFastPathCommand(['help', 'custom', 'project-cmd'])).toBeUndefined();
+    expect(detectFastPathCommand(['dev', 'look', '--input', '{}'])).toBeUndefined();
     expect(detectFastPathCommand(['project', 'build'])).toBeUndefined();
   });
 
-  it('parses and coerces flags strictly matching tool schemas', () => {
+  it('parses and coerces flags strictly matching tool schemas including dev look flatNames and settleFrames', () => {
     const look = parseFastPathArgs([
       'dev',
       'look',
       '--root',
       '/tmp/proj',
       '--hide-ui',
+      '--flat-names',
+      '--settle-frames',
+      '4',
       '--cameras',
       '[{"position":[0,2,5],"target":[0,0,0]}]',
       '--samples',
@@ -48,6 +67,8 @@ describe('CLI fast-path dispatch', () => {
       json: true,
       args: {
         hideUi: true,
+        flatNames: true,
+        settleFrames: 4,
         cameras: [{ position: [0, 2, 5], target: [0, 0, 0] }],
         samples: [[100, 200]],
         readyTimeoutMs: 5000,
@@ -96,6 +117,35 @@ describe('CLI fast-path dispatch', () => {
     });
     expect(elapsedMs).toBeLessThan(200);
   });
+
+  it('fast-paths help dev look --json and matches unified-cli schema identically', async () => {
+    const projRoot = mkdtempSync(join(tmpdir(), 'forgeax-fast-help-'));
+    tempDirs.push(projRoot);
+
+    for (const argv of [
+      ['help', 'dev', 'look', '--root', projRoot, '--json'],
+      ['dev', 'look', '--help', '--root', projRoot, '--json'],
+      ['help', 'project', 'check', '--root', projRoot, '--json'],
+      ['help', 'api', '--root', projRoot, '--json'],
+      ['help', 'dev', 'start', '--root', projRoot, '--json'],
+      ['help', 'project', 'build', '--root', projRoot, '--json'],
+    ]) {
+      expect(detectFastPathHelp(argv)).toBeDefined();
+      const fast = await runFastPathCli(argv, { presentation: 'compact' });
+      const unified = await runUnifiedCli(argv, { presentation: 'compact' });
+      expect(fast).toEqual(unified);
+    }
+
+    // Fast-path help executes in sub-millisecond in-process time with zero Host startup.
+    const t0 = performance.now();
+    const fastLook = await runFastPathCli(['help', 'dev', 'look', '--json'], {
+      presentation: 'compact',
+    });
+    const elapsedMs = performance.now() - t0;
+    expect(fastLook?.ok).toBe(true);
+    expect(fastLook?.command).toBe('dev look');
+    expect(elapsedMs).toBeLessThan(50);
+  }, 30_000);
 });
 
 describe('api-inspect content-keyed shared cache & warm query speed', () => {

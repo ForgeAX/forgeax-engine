@@ -71,7 +71,7 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
       )
       .unwrap();
     const atmosphere = world.spawn({ component: Atmosphere, data: {} }).unwrap();
-    world.spawn({ component: Fog, data: { density: 0.000025 } }).unwrap();
+    const fog = world.spawn({ component: Fog, data: { density: 0.000025 } }).unwrap();
     world.spawn({ component: Skylight, data: {} }).unwrap();
     const sun = world
       .spawn({
@@ -152,7 +152,7 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
             ({ entryPoint }) => entryPoint !== null && entry.test(entryPoint),
           ),
         );
-      const _assertViewTextures = (
+      const assertViewTextures = (
         entry: RegExp,
         slots: ReadonlySet<number>,
         expected: number[],
@@ -178,12 +178,14 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
         carrier: 'volume',
         opaqueApplication: 'screen',
       });
-      expect(worksAtEntry(/^atmosphere_fast_fs$/)).toHaveLength(1);
+      expect(worksAtEntry(/^atmosphere_fast_height_fs$/)).toHaveLength(1);
+      expect(worksAtEntry(/^atmosphere_fast_fs$/)).toHaveLength(0);
+      assertViewTextures(/^atmosphere_fast_height_fs$/, new Set([1, 2, 3, 4, 5, 6, 8]), [1, 4, 6]);
       expect(worksAtEntry(/^atmosphere_(extinction|inscatter)_fs$/)).toHaveLength(0);
       expect(worksAtEntry(/^atmosphere_background_fs$/)).toHaveLength(1);
       // Decision-2 kernel pass ownership verification: kernel runs unified PBR lighting
       // (`fs_main` in `standard-forward-opaque`) and dedicated sky/aerial passes
-      // (`atmosphere_background_fs`, `atmosphere_fast_fs`), without legacy TS View slot tables.
+      // (`atmosphere_background_fs`, `atmosphere_fast_height_fs`), without legacy TS View slot tables.
       const sceneWorks = worksAtEntry(
         /^(?:fs_main|fs_opaque|fs_forward_sun_shadow|fs_gbuffer|fs_gbuffer_uncovered)$/,
       );
@@ -230,7 +232,19 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
       const baseline = await read(first);
       const bindCount = renderOrderedViewBindCount();
       const compileCount = renderGraphCompileCount();
-      let previous = baseline;
+      // A positive subpixel scatter coefficient exercises the general ray path
+      // with a contribution below the storage precision of the HDR target.
+      world.set(fog, Fog, { sunScatter: 1e-20 }).unwrap();
+      const generic = await read(await draw());
+      expect(generic.length).toBe(baseline.length);
+      let maxDelta = 0;
+      for (let i = 0; i < generic.length; i++)
+        maxDelta = Math.max(maxDelta, Math.abs((generic[i] ?? 0) - (baseline[i] ?? 0)));
+      expect(maxDelta).toBeLessThanOrEqual(1);
+      world.set(fog, Fog, { sunScatter: 0 }).unwrap();
+      const recovered = await read(await draw());
+      expect(recovered).toEqual(baseline);
+      let previous = recovered;
       let changedPixels = 0;
       for (const direction of [
         [0.1, -0.55, -0.83],

@@ -20,7 +20,7 @@ import {
 } from './shared-shaders.js';
 import {
   standardForwardTextureMask,
-  usesDefaultOpaqueInputs,
+  usesDefaultUniformOpaqueInputs,
 } from './standard-material-features.js';
 import { MATERIAL_UBO_FLOATS } from './standard-renderer-helpers.js';
 import {
@@ -32,6 +32,7 @@ import type {
   KernelUniformFallbackDraw,
   KernelUniformFallbackSurfaceSpec,
 } from './types.js';
+import { countOptionalFlagTextures } from './uniform-material-layers.js';
 
 const STAGE_FRAGMENT = 2;
 const STAGE_VERTEX_FRAGMENT = 3;
@@ -45,14 +46,6 @@ export interface FallbackShaderHostLike {
   readonly hdrFormat: GPUTextureFormat;
   readonly float16Filterable: boolean;
   readonly assets: Pick<KernelAssetApi, 'registerShaderProgram'>;
-}
-
-function countOptionalFlagTextures(flags: number): number {
-  let count = 0;
-  if ((flags & UNIFORM_PBR_FLAG_INLINE_SSR) !== 0) count += 2;
-  if ((flags & UNIFORM_PBR_FLAG_PLANAR_REFLECTION) !== 0) count += 1;
-  if ((flags & UNIFORM_PBR_FLAG_RECT_AREA_LTC) !== 0) count += 2;
-  return count;
 }
 
 /** Clamps optional SSR/Planar/LTC feature flags so base + optional + custom textures never exceed 16. */
@@ -334,7 +327,7 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
         filter,
         draw.uniformStandardOnly,
         draw.flatShading,
-        draw.uniformStandardOnly === true && usesDefaultOpaqueInputs(draw),
+        usesDefaultUniformOpaqueInputs(draw),
         draw,
       );
   }

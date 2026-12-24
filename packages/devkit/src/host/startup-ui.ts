@@ -51,8 +51,13 @@ export function validateStartupUi(value: unknown): asserts value is StartupUiOpt
   if (value === undefined) return;
   const record = (input: unknown): input is Record<string, unknown> =>
     typeof input === 'object' && input !== null && !Array.isArray(input);
-  if (!record(value) || Object.keys(value).some((key) => key !== 'loading' && key !== 'failure'))
+  if (!record(value))
     throw new TypeError('devkitAppOptions.startupUi must contain only loading and failure');
+  const unexpectedKeys = Object.keys(value).filter((key) => key !== 'loading' && key !== 'failure');
+  if (unexpectedKeys.length > 0)
+    throw new TypeError(
+      `devkitAppOptions.startupUi must contain only loading and failure (unexpected: ${unexpectedKeys.join(', ')})`,
+    );
   for (const [kind, template] of Object.entries(value)) {
     if (template === 'default' || template === 'none') continue;
     if (

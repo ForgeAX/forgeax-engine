@@ -399,7 +399,51 @@ export function hostStartupScript(
     const v = ${JSON.stringify(resolvedVersions)};
     return v != null && first === labels.host.game + ' ' + v.game + ' | ' + labels.host.engine + ' ' + v.engine;
   };
-  const formatStartupFailure = (reason) => { if (reason !== null && typeof reason === 'object') { const lines = []; appendStructuredFailure(reason, '', new Set(), lines); if (lines.length > 0) return lines.join('\\n'); try { return JSON.stringify(reason) || labels.host.unknownStructuredFailure; } catch { return labels.host.unserializableStructuredFailure; } } return String(reason ?? labels.host.unknownStartupFailure); };
+  const wrapperDiagCodes = new Set(['live-not-ready', 'live-startup-failed', 'app-execution-bootstrap-failed', 'plugin-fiber-failed', 'dev-server-failed', 'catalog-rebuild-failed']);
+  const firstUserStackFrame = (stack) => {
+    if (typeof stack !== 'string' || !stack) return undefined;
+    for (const raw of stack.split(/\\r?\\n/)) {
+      const line = raw.trim();
+      if (!line || (!/^at\\s+/.test(line) && !/^[^\\s@]*@(?:https?:|file:|\\/)/.test(line))) continue;
+      if (/execution-bootstrap\\.[cm]?[jt]s\\b|node_modules[\\\\/]|@forgeax\\/|node:internal\\//i.test(line)) continue;
+      return line;
+    }
+    return undefined;
+  };
+  const extractStartupRootCauseLines = (reason) => {
+    if (reason === null || typeof reason !== 'object') return [];
+    const seen = new Set(), candidates = [];
+    let bestFrame;
+    const walk = (cur, depth) => {
+      if (depth > 8 || cur === null || typeof cur !== 'object' || seen.has(cur)) return;
+      seen.add(cur);
+      const code = typeof cur.code === 'string' && cur.code.trim() ? cur.code.trim() : undefined;
+      const message = typeof cur.message === 'string' && cur.message.trim() ? cur.message.trim() : undefined;
+      const expected = typeof cur.expected === 'string' && cur.expected.trim() ? cur.expected.trim() : undefined;
+      const hint = typeof cur.hint === 'string' && cur.hint.trim() ? cur.hint.trim() : undefined;
+      const frame = firstUserStackFrame(cur.stack) ?? firstUserStackFrame(cur.detail?.stack);
+      if (frame && (!bestFrame || depth >= bestFrame.depth)) bestFrame = { depth, frame };
+      if (code || message || expected || hint || frame) candidates.push({ depth, code, message, expected, hint, frame });
+      const d = cur.detail && typeof cur.detail === 'object' && !Array.isArray(cur.detail) ? cur.detail : undefined;
+      for (const next of [cur.cause, d?.cause, d?.error, Array.isArray(d?.subDiagnostics) ? d.subDiagnostics[0] : undefined, d?.errorDetail, cur.errorDetail]) walk(next, depth + 1);
+    };
+    walk(reason, 0);
+    candidates.sort((a, b) => b.depth - a.depth);
+    const leaf = candidates.find((c) => !c.code || !wrapperDiagCodes.has(c.code));
+    if (!leaf) return [];
+    const isWrapper = typeof reason.code === 'string' && wrapperDiagCodes.has(reason.code);
+    if (!isWrapper && leaf.depth <= 1) return [];
+    const frame = leaf.frame ?? bestFrame?.frame;
+    if (leaf.depth === 0 && !frame) return [];
+    const headline = [leaf.code, leaf.message].filter(Boolean).join(': ');
+    const extras = [leaf.expected ? 'expected ' + leaf.expected : '', leaf.hint ? 'hint: ' + leaf.hint : ''].filter(Boolean).join('; ');
+    const summary = headline ? (extras ? headline + '; ' + extras : headline) : extras;
+    const out = [];
+    if (summary) out.push('rootCause: ' + summary);
+    if (frame) out.push('at: ' + frame);
+    return out;
+  };
+  const formatStartupFailure = (reason) => { if (reason !== null && typeof reason === 'object') { const lines = []; appendStructuredFailure(reason, '', new Set(), lines); const hoisted = extractStartupRootCauseLines(reason); if (lines.length > 0) return (hoisted.length > 0 ? [...hoisted, ...lines] : lines).join('\\n'); if (hoisted.length > 0) return hoisted.join('\\n'); try { return JSON.stringify(reason) || labels.host.unknownStructuredFailure; } catch { return labels.host.unserializableStructuredFailure; } } return String(reason ?? labels.host.unknownStartupFailure); };
   const composeDiagnostics = () => { const hdr = diagnosticsEnv.header(); const body = failureBody + failureSuffix; return hdr ? hdr + '\\n' + body : body; };
   const renderFatalText = (message) => {
     const details = composeDiagnostics();

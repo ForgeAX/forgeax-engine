@@ -25,7 +25,11 @@ import {
   ANALYTIC_FOG_MSAA_WGSL,
   ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL,
 } from '../kernel/index.js';
-import { createAtmosphereCompositionBindings } from './atmosphere-composition-bindings.js';
+import {
+  createAtmosphereCompositionBindings,
+  type FastComposition,
+  fastCompositionEntry,
+} from './atmosphere-composition-bindings.js';
 import { extractProjectionNearFar } from './depth-pyramid.js';
 import {
   ATMOSPHERE_COMPOSITION_PASS_NAME,
@@ -305,7 +309,7 @@ export interface OpaqueFogShaderCache {
     hasLightShaftOcclusion?: boolean,
   ): ShaderProgramId | undefined;
   getAtmosphereComposeShader(
-    kind: 'extinction' | 'inscatter' | 'fast',
+    kind: 'extinction' | 'inscatter' | FastComposition,
     format: GPUTextureFormat,
     supportsCompute: boolean,
     sampleCount: 1 | 4,
@@ -375,24 +379,21 @@ export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogSha
       const occ = hasLightShaftOcclusion && kind !== 'extinction';
       const msaa = sampleCount === 4;
       const key = `ac:${occ}:${kind}:${format}:${supportsCompute ? 1 : 0}:${sampleCount}`;
-      const entry =
-        kind === 'fast'
+      const fast = kind === 'fast' || kind === 'fast-height';
+      const entry = fast
+        ? fastCompositionEntry(kind, supportsCompute)
+        : kind === 'extinction'
           ? supportsCompute
-            ? 'atmosphere_fast_fs'
-            : 'atmosphere_packed_fast_fs'
-          : kind === 'extinction'
-            ? supportsCompute
-              ? 'atmosphere_extinction_fs'
-              : 'atmosphere_packed_extinction_fs'
-            : supportsCompute
-              ? 'atmosphere_inscatter_fs'
-              : 'atmosphere_packed_inscatter_fs';
-      const blendState =
-        kind === 'fast'
-          ? ATMOSPHERE_FAST_AERIAL_BLEND_STATE
-          : kind === 'extinction'
-            ? ATMOSPHERE_EXTINCTION_BLEND_STATE
-            : ATMOSPHERE_INSCATTER_BLEND_STATE;
+            ? 'atmosphere_extinction_fs'
+            : 'atmosphere_packed_extinction_fs'
+          : supportsCompute
+            ? 'atmosphere_inscatter_fs'
+            : 'atmosphere_packed_inscatter_fs';
+      const blendState = fast
+        ? ATMOSPHERE_FAST_AERIAL_BLEND_STATE
+        : kind === 'extinction'
+          ? ATMOSPHERE_EXTINCTION_BLEND_STATE
+          : ATMOSPHERE_INSCATTER_BLEND_STATE;
       return registerCachedShader(assets, cache, key, {
         code: occ
           ? msaa
@@ -552,7 +553,7 @@ export function addOpaqueFogPasses(
       prepare(frame, res) {
         atmosphere.packViewUniform(uboF32, frame, { ownsOpaqueFog: true });
         packFogExclusion(uboF32, frame, input.targets);
-        bindings.prepare(frame, res, uboBytes, atmosphere.isFastAerialPerspective());
+        bindings.prepare(frame, res, uboF32, uboBytes, atmosphere.isFastAerialPerspective());
       },
       encode(pass, frame) {
         if (!active(frame)) return;
@@ -561,7 +562,7 @@ export function addOpaqueFogPasses(
         const sc = atmosphere.supportsCompute;
         if (atmosphere.isFastAerialPerspective()) {
           const fastSh = input.shaders.getAtmosphereComposeShader(
-            'fast',
+            bindings.fastKind,
             fmt,
             sc,
             sampleCount,

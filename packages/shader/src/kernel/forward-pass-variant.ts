@@ -125,7 +125,10 @@ export function mobilePcf3Shader(
   const sampler = gather
     ? `@group(${group}) @binding(${binding}) var s_shadow_raw: sampler;\n`
     : '';
-  return sampler + template.replace('__FX_PCF3_ROWS__', read);
+  return (
+    sampler +
+    template.replaceAll('__FX_GRID__', gather ? 'f32' : 'i32').replace('__FX_PCF3_ROWS__', read)
+  );
 }
 
 // Only a generated, lit Forward body consumes the pass interface. A complete

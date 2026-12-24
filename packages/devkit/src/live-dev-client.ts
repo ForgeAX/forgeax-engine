@@ -10,6 +10,7 @@ import { animationPlayback } from './animation-playback.js';
 import { processAlive } from './backend-lifetime.js';
 import type { LatchedShaderError } from './capture-render-failure.js';
 import { backendHeapEnv } from './child-process.js';
+import { extractRootCause, formatRootCauseSummary } from './failure-summary.js';
 import type { ProjectChildStructuredError } from './live-dev-guards.js';
 import {
   acquireStartLock,
@@ -148,17 +149,22 @@ export function readyResult(result: unknown): unknown {
       ),
     );
   }
+  const rootCause = extractRootCause(response.value?.errorDetail ?? response.value?.error);
+  const baseHint =
+    response.value?.error ?? 'The owner is not ready; inspect dev status before retrying.';
+  const hoistedLead = rootCause === undefined ? undefined : formatRootCauseSummary(rootCause);
+  const hint =
+    hoistedLead !== undefined && hoistedLead.length > 0 && !baseHint.includes(hoistedLead)
+      ? `${hoistedLead}; ${baseHint}`
+      : baseHint;
   return rejectCommand(
-    commandError(
-      'live-not-ready',
-      response.value?.error ?? 'The owner is not ready; inspect dev status before retrying.',
-      {
-        status: response.value,
-        ...(response.value?.errorDetail === undefined
-          ? {}
-          : { errorDetail: response.value.errorDetail }),
-      },
-    ),
+    commandError('live-not-ready', hint, {
+      status: response.value,
+      ...(response.value?.errorDetail === undefined
+        ? {}
+        : { errorDetail: response.value.errorDetail }),
+      ...(rootCause === undefined ? {} : { rootCause }),
+    }),
   );
 }
 
@@ -424,6 +430,25 @@ function ownerPhase(status: unknown): unknown {
   return value?.phase;
 }
 
+function ownerStartupStage(status: unknown): string | undefined {
+  const value = (status as { readonly value?: { readonly startupStage?: unknown } } | null)?.value;
+  return typeof value?.startupStage === 'string' && value.startupStage.length > 0
+    ? value.startupStage
+    : undefined;
+}
+
+function emitStartupStageProgress(
+  status: unknown,
+  startedAt: number,
+  lastReportedStage: string | undefined,
+): string | undefined {
+  const stage = ownerStartupStage(status);
+  if (stage === undefined || stage === lastReportedStage) return lastReportedStage;
+  const elapsedSeconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+  process.stderr.write(`[forgeax] dev start: ${stage} (${elapsedSeconds}s)\n`);
+  return stage;
+}
+
 function ownerTransitioning(phase: unknown): boolean {
   return phase === 'starting' || phase === 'waiting' || phase === 'reloading';
 }
@@ -565,10 +590,13 @@ async function awaitExistingOwner(
   const policy = await readStartupBudget(root, DEV_PREPARATION_TIMEOUT_MS);
   if (!policy.ok) return policy;
   const deadline = policy.value === null ? Infinity : Date.now() + policy.value;
+  const startedAt = Date.now();
+  let lastReportedStage = emitStartupStageProgress(existing, startedAt, undefined);
   let status = existing;
   while (ownerTransitioning(ownerPhase(status)) && Date.now() < deadline) {
     await new Promise((resolveDelay) => setTimeout(resolveDelay, LIVE_DEV_POLL_INTERVAL_MS));
     status = await liveDevStatus(root, options);
+    lastReportedStage = emitStartupStageProgress(status, startedAt, lastReportedStage);
   }
   return status;
 }
@@ -669,6 +697,8 @@ async function startDetached(
   );
   child.unref();
   const file = sessionPath(root, options.snapshot);
+  const startedAt = Date.now();
+  let lastReportedStage: string | undefined;
   // Building the project child and opening the controlled Page are bounded by
   // the same startup path as an ordinary `project preview`; a cold SDK tree
   // can take longer than a short CLI polling window. Keep the daemon detached
@@ -682,6 +712,7 @@ async function startDetached(
         options,
         Math.max(1, Math.min(LIVE_DEV_STARTUP_STATUS_TIMEOUT_MS, deadline - Date.now())),
       );
+      lastReportedStage = emitStartupStageProgress(status, startedAt, lastReportedStage);
       const phase = ownerPhase(status);
       if (
         phase !== undefined &&

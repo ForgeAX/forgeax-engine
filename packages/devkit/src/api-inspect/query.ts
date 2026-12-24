@@ -72,6 +72,35 @@ const BUILTIN_TYPE_NAMES = new Set([
   'undefined',
 ]);
 
+/**
+ * Ubiquitous engine handles, math primitives, and asset roots skipped during
+ * transitive `relatedTypes` expansion so they do not consume related-type slots
+ * or byte budget. Every type here remains directly queryable by name.
+ */
+const OPAQUE_CORE_TYPE_NAMES = new Set([
+  'World',
+  'Entity',
+  'Result',
+  'AssetHandle',
+  'AssetGuid',
+  'Vec2',
+  'Vec3',
+  'Vec4',
+  'Mat3',
+  'Mat4',
+  'Quat',
+  'Color',
+  'MaterialRootAsset',
+  'TextureAsset',
+  'MeshAsset',
+  'ShaderAsset',
+  'Geometry',
+  'Component',
+  'Plugin',
+  'App',
+  'Context',
+]);
+
 export interface IndexStore {
   readonly fileTable: readonly string[];
   readonly files: readonly IndexedFileRecord[];
@@ -164,7 +193,7 @@ function collectReferencedTypes(declText: string): readonly TypeRef[] {
   for (const m of declText.matchAll(/\b(?:([A-Za-z_$][A-Za-z0-9_$]*)\.)?([A-Z][A-Za-z0-9_]*)\b/g)) {
     const ns = m[1];
     const name = m[2];
-    if (!name || BUILTIN_TYPE_NAMES.has(name)) continue;
+    if (!name || BUILTIN_TYPE_NAMES.has(name) || OPAQUE_CORE_TYPE_NAMES.has(name)) continue;
     const key = ns ? `${ns}.${name}` : name;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -316,25 +345,85 @@ function resolveIdentifierInStore(
 
 interface RelatedTypeOptions {
   readonly maxDepth: number;
+  readonly hardMaxDepth?: number;
   readonly maxRelated: number;
   readonly skipSecondary: boolean;
   readonly maxDeclChars?: number;
 }
 
+type RelatedTypeOrigin = 'primary' | 'secondary';
+
+interface ResolvedRelatedType {
+  readonly text: string;
+  readonly origin: RelatedTypeOrigin;
+}
+
 const DEFAULT_RELATED_OPTIONS: RelatedTypeOptions = {
   maxDepth: 4,
+  hardMaxDepth: 6,
   maxRelated: MAX_RELATED_TYPES,
   skipSecondary: false,
 };
 
 const CONCISE_BATCH_RELATED_OPTIONS: RelatedTypeOptions = {
   maxDepth: 1,
+  hardMaxDepth: 3,
   maxRelated: BATCH_MAX_RELATED_TYPES,
   skipSecondary: true,
   maxDeclChars: BATCH_MAX_RELATED_DECL_CHARS,
 };
 
-function resolveRelatedTypes(
+const THIN_TYPE_ALIAS_RE =
+  /^(?:export\s+)?(?:declare\s+)?type\s+[A-Za-z_$][A-Za-z0-9_$]*(?:<[^>]*>)?\s*=/;
+const EMPTY_EXTENDS_INTERFACE_RE =
+  /^(?:export\s+)?(?:declare\s+)?interface\s+[A-Za-z_$][A-Za-z0-9_$]*(?:<[^>]*>)?\s+extends\s+[^{]+\{(?:\s*(?:readonly\s+)?[A-Za-z_$][A-Za-z0-9_$]*\??\s*:\s*never\s*;?)*\s*\}$/;
+
+function isThinTypeWrapper(declText: string): boolean {
+  const trimmed = declText.trim();
+  if (!trimmed.includes('\n') && THIN_TYPE_ALIAS_RE.test(trimmed) && !trimmed.includes('{')) {
+    return true;
+  }
+  return EMPTY_EXTENDS_INTERFACE_RE.test(trimmed);
+}
+
+function truncateRelatedDecl(declText: string, typeName: string, maxChars: number): string {
+  if (declText.length <= maxChars) return declText;
+  const lines = declText.split('\n');
+  if (lines.length <= 1) {
+    const suffix = `\n// ... (truncated; query ${typeName} for full definition)`;
+    const bodyLimit = Math.max(32, maxChars - suffix.length);
+    return `${declText.slice(0, bodyLimit).trimEnd()}${suffix}`;
+  }
+  const lastLine = lines[lines.length - 1]?.trim() ?? '';
+  const closingBrace = lastLine === '}' || lastLine === '};' ? lastLine : undefined;
+  const contentLines = closingBrace !== undefined ? lines.slice(0, -1) : lines;
+  const indent = contentLines[1]?.match(/^([ \t]+)/)?.[1] ?? '  ';
+  const formatFooter = (omitted: number): string =>
+    `${indent}// ... (+${omitted} more ${omitted === 1 ? 'line' : 'lines'}; query ${typeName} for full definition)`;
+  const closingPart = closingBrace !== undefined ? `\n${closingBrace}` : '';
+  const kept: string[] = [];
+  let used = 0;
+
+  for (let i = 0; i < contentLines.length; i++) {
+    const line = contentLines[i] as string;
+    const remainingAfter = contentLines.length - (i + 1);
+    const footer = formatFooter(Math.max(1, remainingAfter));
+    const sep = kept.length > 0 ? 1 : 0;
+    const projected = used + sep + line.length + 1 + footer.length + closingPart.length;
+    if (kept.length > 0 && projected > maxChars) break;
+    kept.push(line);
+    used += sep + line.length;
+  }
+
+  let omitted = contentLines.length - kept.length;
+  if (omitted <= 0 && kept.length > 1) {
+    kept.pop();
+    omitted = 1;
+  }
+  return `${kept.join('\n')}\n${formatFooter(Math.max(1, omitted))}${closingPart}`;
+}
+
+function resolveRelatedTypesDetailed(
   initialDecl: string,
   initialFileId: number,
   skipName: string,
@@ -342,9 +431,9 @@ function resolveRelatedTypes(
   textCache: TextCache,
   sharedEmitted?: Set<string>,
   options: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
-): readonly string[] {
+): readonly ResolvedRelatedType[] {
   const seen = new Set<string>([skipName]);
-  const related: string[] = [];
+  const related: ResolvedRelatedType[] = [];
 
   const returnSplit = findTopLevelReturnSplit(initialDecl);
   const primarySegment = returnSplit >= 0 ? initialDecl.slice(0, returnSplit) : initialDecl;
@@ -354,11 +443,33 @@ function resolveRelatedTypes(
     readonly ref: TypeRef;
     readonly fileId: number;
     readonly depth: number;
+    readonly hops: number;
+    readonly origin: RelatedTypeOrigin;
   }
 
-  const expand = (seeds: readonly TypeRef[], maxDepth: number): void => {
-    const highQueue: QueueItem[] = [];
-    const normalQueue: QueueItem[] = seeds.map((ref) => ({ ref, fileId: initialFileId, depth: 1 }));
+  const hardCeiling = options.hardMaxDepth ?? options.maxDepth;
+
+  const expand = (
+    prioritySeeds: readonly TypeRef[],
+    normalSeeds: readonly TypeRef[],
+    maxDepth: number,
+    seedOrigin: RelatedTypeOrigin,
+    normalOrigin: RelatedTypeOrigin,
+  ): void => {
+    const highQueue: QueueItem[] = prioritySeeds.map((ref) => ({
+      ref,
+      fileId: initialFileId,
+      depth: 1,
+      hops: 1,
+      origin: seedOrigin,
+    }));
+    const normalQueue: QueueItem[] = normalSeeds.map((ref) => ({
+      ref,
+      fileId: initialFileId,
+      depth: 1,
+      hops: 1,
+      origin: normalOrigin,
+    }));
     while (
       (highQueue.length > 0 || normalQueue.length > 0) &&
       related.length < options.maxRelated
@@ -374,35 +485,80 @@ function resolveRelatedTypes(
         item.ref.ns,
       );
       if (!resolved) continue;
-      if (options.maxDeclChars !== undefined && resolved.text.length > options.maxDeclChars)
-        continue;
       const emitKey = `${resolved.fileId}\0${item.ref.name}`;
       if (sharedEmitted) {
         if (sharedEmitted.has(emitKey)) continue;
         sharedEmitted.add(emitKey);
       }
-      related.push(resolved.text);
-      if (item.depth >= maxDepth) continue;
+      const emittedText =
+        options.maxDeclChars !== undefined && resolved.text.length > options.maxDeclChars
+          ? truncateRelatedDecl(resolved.text, item.ref.name, options.maxDeclChars)
+          : resolved.text;
+      related.push({ text: emittedText, origin: item.origin });
+      const nextDepth = isThinTypeWrapper(resolved.text) ? item.depth : item.depth + 1;
+      const nextHops = item.hops + 1;
+      if (nextDepth > maxDepth || nextHops > hardCeiling) continue;
       const priorityRefs = collectPriorityTypeRefs(resolved.text);
       const priorityNames = new Set(priorityRefs.map((r) => r.name));
       for (const nextRef of priorityRefs) {
         if (!seen.has(nextRef.name)) {
-          highQueue.push({ ref: nextRef, fileId: resolved.fileId, depth: item.depth + 1 });
+          highQueue.push({
+            ref: nextRef,
+            fileId: resolved.fileId,
+            depth: nextDepth,
+            hops: nextHops,
+            origin: item.origin,
+          });
         }
       }
       for (const nextRef of collectReferencedTypes(resolved.text)) {
         if (!seen.has(nextRef.name) && !priorityNames.has(nextRef.name)) {
-          normalQueue.push({ ref: nextRef, fileId: resolved.fileId, depth: item.depth + 1 });
+          normalQueue.push({
+            ref: nextRef,
+            fileId: resolved.fileId,
+            depth: nextDepth,
+            hops: nextHops,
+            origin: 'secondary',
+          });
         }
       }
     }
   };
 
-  expand(collectReferencedTypes(primarySegment), options.maxDepth);
+  if (returnSplit >= 0) {
+    expand([], collectReferencedTypes(primarySegment), options.maxDepth, 'primary', 'primary');
+  } else {
+    const initialPriority = collectPriorityTypeRefs(primarySegment);
+    const initialPriorityNames = new Set(initialPriority.map((r) => r.name));
+    const initialNormal = collectReferencedTypes(primarySegment).filter(
+      (r) => !initialPriorityNames.has(r.name),
+    );
+    expand(initialPriority, initialNormal, options.maxDepth, 'primary', 'secondary');
+  }
   if (!options.skipSecondary && secondarySegment && related.length < options.maxRelated) {
-    expand(collectReferencedTypes(secondarySegment), 1);
+    expand([], collectReferencedTypes(secondarySegment), 1, 'secondary', 'secondary');
   }
   return related;
+}
+
+function resolveRelatedTypes(
+  initialDecl: string,
+  initialFileId: number,
+  skipName: string,
+  store: IndexStore,
+  textCache: TextCache,
+  sharedEmitted?: Set<string>,
+  options: RelatedTypeOptions = DEFAULT_RELATED_OPTIONS,
+): readonly string[] {
+  return resolveRelatedTypesDetailed(
+    initialDecl,
+    initialFileId,
+    skipName,
+    store,
+    textCache,
+    sharedEmitted,
+    options,
+  ).map((entry) => entry.text);
 }
 
 const COMPONENT_DECL_RE = /\bComponent<["'][^"']+["'],\s*\{/;
@@ -858,6 +1014,133 @@ function rankMemberSuggestions(
   return scored.slice(0, limit).map((s) => `${ownerPrefix}.${s.name}`);
 }
 
+function hasTypeofTargetMember(
+  members: Readonly<Record<string, IndexedMemberSpan>> | undefined,
+): boolean {
+  if (!members) return false;
+  for (const span of Object.values(members)) {
+    if (span.nonPublic) continue;
+    if (span.typeofTarget !== undefined) return true;
+    if (span.members && hasTypeofTargetMember(span.members)) return true;
+  }
+  return false;
+}
+
+const FUNCTION_DECL_HEAD_RE = /^(?:export\s+)?(?:declare\s+)?function\s+[A-Za-z_$][A-Za-z0-9_$]*/;
+
+function formatCompactSingleLineSignature(rawText: string, memberName: string): readonly string[] {
+  const lines = rawText
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return [];
+  const fnLines = lines.filter((line) => FUNCTION_DECL_HEAD_RE.test(line));
+  if (fnLines.length > 1 && fnLines.length === lines.length) {
+    return fnLines.map((line) => line.replace(FUNCTION_DECL_HEAD_RE, memberName));
+  }
+  if (FUNCTION_DECL_HEAD_RE.test(lines[0] ?? '')) {
+    const first = (lines[0] as string).replace(FUNCTION_DECL_HEAD_RE, memberName);
+    if (lines.length === 1) return [first];
+    if (first.endsWith('{')) return [`${first} ... };`];
+    const collapsed = rawText
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(FUNCTION_DECL_HEAD_RE, memberName);
+    if (collapsed.length <= 160) return [collapsed];
+    return [first.endsWith(';') ? first : `${first} ...`];
+  }
+  const first = (lines[0] as string).replace(/^(?:export\s+)?(?:declare\s+)?/, '');
+  return [`${memberName}: ${first}`];
+}
+
+function formatObjectConstMembers(
+  fileId: number,
+  filePath: string,
+  members: Readonly<Record<string, IndexedMemberSpan>>,
+  store: IndexStore,
+  textCache: TextCache,
+  indent: string,
+  lines: string[],
+  budget: { remaining: number; truncated: boolean },
+): void {
+  const entries = Object.entries(members)
+    .filter(([, span]) => !span.nonPublic)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [name, span] of entries) {
+    if (budget.remaining <= 0) {
+      budget.truncated = true;
+      break;
+    }
+    if (span.typeofTarget !== undefined) {
+      const resolved = resolveIdentifierInStore(span.typeofTarget, fileId, store, textCache);
+      if (resolved) {
+        const sigs = formatCompactSingleLineSignature(resolved.text, name);
+        for (const sig of sigs) {
+          const line = `${indent}${sig}`;
+          lines.push(line);
+          budget.remaining -= line.length + 1;
+        }
+        continue;
+      }
+    }
+    if (span.members && hasTypeofTargetMember(span.members)) {
+      const open = `${indent}${name}: {`;
+      lines.push(open);
+      budget.remaining -= open.length + 1;
+      formatObjectConstMembers(
+        fileId,
+        filePath,
+        span.members,
+        store,
+        textCache,
+        `${indent}  `,
+        lines,
+        budget,
+      );
+      const close = `${indent}};`;
+      lines.push(close);
+      budget.remaining -= close.length + 1;
+      continue;
+    }
+    const rawMember = textCache.sliceSpans(filePath, span.start, span.end, span.extraSpans);
+    if (rawMember !== undefined) {
+      const compact = rawMember.replace(/\s+/g, ' ').trim();
+      const line = `${indent}${compact}`;
+      lines.push(line);
+      budget.remaining -= line.length + 1;
+    }
+  }
+}
+
+function resolveObjectConstFromStore(
+  sym: UnpackedSymbol,
+  store: IndexStore,
+  textCache: TextCache,
+): MemberResolveOutcome | undefined {
+  const local = store.files[sym.fileId]?.locals?.[sym.localName];
+  const filePath = store.fileTable[sym.fileId];
+  if (!local || !filePath || local.kind !== 'const' || !hasTypeofTargetMember(local.members)) {
+    return undefined;
+  }
+  const lines = [`export declare const ${sym.localName}: {`];
+  const budget = { remaining: MAX_DECL_CHARS - 120, truncated: false };
+  formatObjectConstMembers(
+    sym.fileId,
+    filePath,
+    local.members as Readonly<Record<string, IndexedMemberSpan>>,
+    store,
+    textCache,
+    '  ',
+    lines,
+    budget,
+  );
+  if (budget.truncated) {
+    lines.push('  // ... (truncated; query <const>.<member> for full signature)');
+  }
+  lines.push('};');
+  return { kind: 'found', decl: lines.join('\n'), declFileId: sym.fileId };
+}
+
 function resolveMemberFromStore(
   sym: UnpackedSymbol,
   rawQuery: string,
@@ -897,6 +1180,25 @@ function resolveMemberFromStore(
         declFileId: expanded.fileId,
       };
     }
+  }
+  if (matched.members && hasTypeofTargetMember(matched.members)) {
+    const lines = [`${rawQuery}: {`];
+    const budget = { remaining: MAX_DECL_CHARS - 120, truncated: false };
+    formatObjectConstMembers(
+      sym.fileId,
+      filePath,
+      matched.members,
+      store,
+      textCache,
+      '  ',
+      lines,
+      budget,
+    );
+    if (budget.truncated) {
+      lines.push('  // ... (truncated; query <const>.<member> for full signature)');
+    }
+    lines.push('};');
+    return { kind: 'found', decl: lines.join('\n'), declFileId: sym.fileId };
   }
   const memberText = textCache.sliceSpans(filePath, matched.start, matched.end, matched.extraSpans);
   if (memberText === undefined) return undefined;
@@ -1106,6 +1408,7 @@ async function queryExactFromIndex(
   includeDocs = false,
   defaultsCtx?: ComponentDefaultsContext,
   includeNonPublic = false,
+  recordedOrigins?: Map<number, RelatedTypeOrigin[]>,
 ): Promise<CommandResult<unknown>> {
   const segments = rawQuery.split('.').filter(Boolean);
   const rootSymbol = segments[0];
@@ -1120,7 +1423,12 @@ async function queryExactFromIndex(
   }
   const dedupeMap = new Map<
     string,
-    { symbol: ResolvedSymbol; extra: string[]; runtimePath?: string }
+    {
+      symbol: ResolvedSymbol;
+      extra: string[];
+      runtimePath?: string;
+      origins: readonly RelatedTypeOrigin[];
+    }
   >();
   let memberMiss: RecordedMemberMiss | undefined;
   const scanEntries = (list: readonly (readonly [string, IndexedFacadeRecord])[]): void => {
@@ -1155,12 +1463,13 @@ async function queryExactFromIndex(
                 textCache,
                 includeNonPublic,
               )
-            : (() => {
+            : (resolveObjectConstFromStore(sym, store, textCache) ??
+              (() => {
                 const sliced = sliceLocal(sym.fileId, sym.localName, store, textCache);
                 return sliced
                   ? { kind: 'found' as const, decl: sliced.text, declFileId: sliced.fileId }
                   : undefined;
-              })();
+              })());
       if (!outcome) continue;
       if (outcome.kind === 'missing') {
         if (
@@ -1178,7 +1487,7 @@ async function queryExactFromIndex(
         continue;
       }
       sharedEmitted?.add(`${outcome.declFileId}\0${sym.localName}`);
-      const relatedTypes = resolveRelatedTypes(
+      const detailedRelated = resolveRelatedTypesDetailed(
         outcome.decl,
         outcome.declFileId,
         rootSymbol,
@@ -1187,6 +1496,8 @@ async function queryExactFromIndex(
         sharedEmitted,
         relatedOptions,
       );
+      const relatedTypes = detailedRelated.map((entry) => entry.text);
+      const origins = detailedRelated.map((entry) => entry.origin);
       dedupeMap.set(dedupeKey, {
         ...(record.runtimePath !== undefined ? { runtimePath: record.runtimePath } : {}),
         symbol: {
@@ -1199,6 +1510,7 @@ async function queryExactFromIndex(
           ...(relatedTypes.length > 0 ? { relatedTypes } : {}),
         },
         extra: [],
+        origins,
       });
     }
   };
@@ -1214,7 +1526,7 @@ async function queryExactFromIndex(
   }
 
   const results: ResolvedSymbol[] = [];
-  for (const { symbol, extra, runtimePath } of dedupeMap.values()) {
+  for (const { symbol, extra, runtimePath, origins } of dedupeMap.values()) {
     const declaration =
       memberPath.length === 0
         ? await annotateComponentDefaults(
@@ -1229,6 +1541,9 @@ async function queryExactFromIndex(
     const runtimeValue = includeValues
       ? await resolveRuntimeExportValue(runtimePath, rootSymbol, memberPath)
       : undefined;
+    if (recordedOrigins && origins.length > 0) {
+      recordedOrigins.set(results.length, [...origins]);
+    }
     results.push({
       ...symbol,
       declaration,
@@ -1401,8 +1716,16 @@ interface RelatedTypeDropTarget {
   readonly len: number;
 }
 
+type BatchRelatedOrigins = Map<string, RelatedTypeOrigin[]>;
+
+function originKey(itemIdx: number, matchIdx: number): string {
+  return `${itemIdx}:${matchIdx}`;
+}
+
 function findLargestRelatedTypeDrop(
   results: readonly unknown[],
+  relatedOrigins?: BatchRelatedOrigins,
+  originFilter?: RelatedTypeOrigin,
 ): RelatedTypeDropTarget | undefined {
   let dropIndex: RelatedTypeDropTarget | undefined;
   for (let itemIdx = 0; itemIdx < results.length; itemIdx++) {
@@ -1420,7 +1743,12 @@ function findLargestRelatedTypeDrop(
     for (let matchIdx = 0; matchIdx < item.matches.length; matchIdx++) {
       const rels = item.matches[matchIdx]?.relatedTypes;
       if (!rels || rels.length === 0) continue;
+      const origins = relatedOrigins?.get(originKey(itemIdx, matchIdx));
       for (let relIdx = 0; relIdx < rels.length; relIdx++) {
+        if (originFilter !== undefined) {
+          const origin = origins?.[relIdx] ?? 'secondary';
+          if (origin !== originFilter) continue;
+        }
         const len = rels[relIdx]?.length ?? 0;
         if (!dropIndex || len >= dropIndex.len) {
           dropIndex = { itemIdx, matchIdx, relIdx, len };
@@ -1434,7 +1762,10 @@ function findLargestRelatedTypeDrop(
 function removeBatchRelatedType(
   results: readonly unknown[],
   target: RelatedTypeDropTarget,
+  relatedOrigins?: BatchRelatedOrigins,
 ): readonly unknown[] {
+  const origins = relatedOrigins?.get(originKey(target.itemIdx, target.matchIdx));
+  if (origins) origins.splice(target.relIdx, 1);
   return results.map((item, i) => {
     if (i !== target.itemIdx) return item;
     const rec = item as { readonly matches: readonly ResolvedSymbol[] };
@@ -1450,9 +1781,37 @@ function removeBatchRelatedType(
   });
 }
 
+function evictBatchRelatedTypes(
+  initialResults: readonly unknown[],
+  queryCount: number,
+  initialOmittedRelatedCount: number,
+  omittedDocs: boolean,
+  relatedOrigins: BatchRelatedOrigins | undefined,
+  originFilter?: RelatedTypeOrigin,
+): {
+  readonly results: readonly unknown[];
+  readonly omittedRelatedCount: number;
+  readonly fits: boolean;
+} {
+  let results = initialResults;
+  let omittedRelatedCount = initialOmittedRelatedCount;
+  for (;;) {
+    const target = findLargestRelatedTypeDrop(results, relatedOrigins, originFilter);
+    if (!target) return { results, omittedRelatedCount, fits: false };
+    results = removeBatchRelatedType(results, target, relatedOrigins);
+    omittedRelatedCount += 1;
+    if (
+      batchWithinBudget(buildBatchPayload(queryCount, results, omittedRelatedCount, omittedDocs))
+    ) {
+      return { results, omittedRelatedCount, fits: true };
+    }
+  }
+}
+
 function compactBatchResultsForBudget(
   queryCount: number,
   initialResults: readonly unknown[],
+  relatedOrigins?: BatchRelatedOrigins,
 ): Record<string, unknown> {
   let results = initialResults;
   let omittedRelatedCount = 0;
@@ -1462,7 +1821,7 @@ function compactBatchResultsForBudget(
     buildBatchPayload(queryCount, results, omittedRelatedCount, omittedDocs);
   if (batchWithinBudget(currentPayload())) return currentPayload();
 
-  // Stage 1: Condense multi-line JSDoc in secondary related types.
+  // Stage 1: Condense multi-line JSDoc in related types.
   const stage1 = transformBatchRelatedTypes(results, condenseMultiLineJsDoc);
   results = stage1.results;
   if (stage1.shrank) omittedDocs = true;
@@ -1474,20 +1833,45 @@ function compactBatchResultsForBudget(
   if (stage2.shrank) omittedDocs = true;
   if (batchWithinBudget(currentPayload())) return currentPayload();
 
-  // Stage 3: Strip JSDoc from secondary related types.
+  // Stage 3: Strip JSDoc from related types.
   const stage3 = transformBatchRelatedTypes(results, stripJsDocComments);
   results = stage3.results;
   if (stage3.shrank) omittedDocs = true;
   if (batchWithinBudget(currentPayload())) return currentPayload();
 
-  // Stage 4: Progressively drop secondary related types from largest/last until within budget.
-  for (;;) {
-    const target = findLargestRelatedTypeDrop(results);
-    if (!target) break;
-    results = removeBatchRelatedType(results, target);
-    omittedRelatedCount += 1;
-    if (batchWithinBudget(currentPayload())) return currentPayload();
+  // Stage 4a: Evict secondary/return related types before touching option/parameter/extends types.
+  const stage4a = evictBatchRelatedTypes(
+    results,
+    queryCount,
+    omittedRelatedCount,
+    omittedDocs,
+    relatedOrigins,
+    'secondary',
+  );
+  results = stage4a.results;
+  omittedRelatedCount = stage4a.omittedRelatedCount;
+  if (stage4a.fits) return currentPayload();
+
+  // Stage 4b: Whitespace-pack remaining option/parameter/extends related types before dropping them.
+  for (const width of [110, 0]) {
+    const packed = transformBatchRelatedTypes(results, (rel) =>
+      packDeclarationWhitespace(rel, width),
+    );
+    results = packed.results;
+    if (packed.shrank && batchWithinBudget(currentPayload())) return currentPayload();
   }
+
+  // Stage 4c: If still over budget, progressively drop remaining related types from largest/last.
+  const stage4c = evictBatchRelatedTypes(
+    results,
+    queryCount,
+    omittedRelatedCount,
+    omittedDocs,
+    relatedOrigins,
+  );
+  results = stage4c.results;
+  omittedRelatedCount = stage4c.omittedRelatedCount;
+  if (stage4c.fits) return currentPayload();
 
   // Stage 5: Strip remaining JSDoc/field docs from primary declarations (keeps 100% of fields/types/defaults).
   const stage5 = transformBatchDeclarations(results, (decl) =>
@@ -1560,7 +1944,10 @@ export async function querySymbolsFromIndex(
   seedBatchQueriedSymbols(rawQueries, facadeEntries, sharedEmitted);
   const relatedOptions = expand ? DEFAULT_RELATED_OPTIONS : CONCISE_BATCH_RELATED_OPTIONS;
   const batchResults: unknown[] = [];
-  for (const q of rawQueries) {
+  const relatedOrigins: BatchRelatedOrigins = new Map();
+  for (let itemIdx = 0; itemIdx < rawQueries.length; itemIdx++) {
+    const q = rawQueries[itemIdx] as string;
+    const itemMatchOrigins = new Map<number, RelatedTypeOrigin[]>();
     const res = await queryExactFromIndex(
       q,
       facadeEntries,
@@ -1574,8 +1961,16 @@ export async function querySymbolsFromIndex(
       includeDocs,
       defaultsCtx,
       expand,
+      itemMatchOrigins,
     );
-    batchResults.push(res.ok ? res.value : { query: q, error: res.error });
+    if (res.ok) {
+      for (const [matchIdx, origins] of itemMatchOrigins) {
+        relatedOrigins.set(originKey(itemIdx, matchIdx), origins);
+      }
+      batchResults.push(res.value);
+    } else {
+      batchResults.push({ query: q, error: res.error });
+    }
   }
   flushDefaults();
   if (expand) {
@@ -1586,5 +1981,7 @@ export async function querySymbolsFromIndex(
       results: batchResults,
     });
   }
-  return completeCommand(compactBatchResultsForBudget(rawQueries.length, batchResults));
+  return completeCommand(
+    compactBatchResultsForBudget(rawQueries.length, batchResults, relatedOrigins),
+  );
 }

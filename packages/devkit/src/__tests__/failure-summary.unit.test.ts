@@ -3,7 +3,8 @@ import {
   readPackAuthoringDeclaration,
 } from '@forgeax/engine-pack/build';
 import { describe, expect, it } from 'vitest';
-import { failureSummary } from '../failure-summary.js';
+import { extractRootCause, failureSummary } from '../failure-summary.js';
+import { readyResult } from '../live-dev-client.js';
 import { type PlayReport, playFailureError, sessionOpenFailure } from '../play.js';
 
 // H15: a Surface shader referencing a missing field made `project play` report
@@ -86,5 +87,152 @@ export default definePack({ schemaVersion: '2.0.0', packageId: definePackageId('
       'createRenderer from @forgeax/engine/render: not on the live generation list; allowed: Materials',
     );
     expect(message).not.toContain('Fog from');
+  });
+
+  it('hoists a 4-level structured bootstrap/fiber procedural geometry failure with user stack frame', () => {
+    const leaf = Object.assign(new Error('Vertex normal count 240 != position count 360'), {
+      code: 'procedural-geometry-invalid',
+      expected: 'normals.length === positions.length',
+      hint: 'Emit 3 normal floats per vertex in buildCrateMesh().',
+      stack: [
+        'Error: Vertex normal count 240 != position count 360',
+        '    at validateGeometry (http://127.0.0.1:5173/node_modules/@forgeax/engine-mesh/dist/index.js:44:11)',
+        '    at runBootstrap (http://127.0.0.1:5173/packages/app/src/execution-bootstrap.ts:102:5)',
+        '    at buildCrateMesh (http://127.0.0.1:5173/src/meshes/crate.ts:88:13)',
+        '    at initScene (http://127.0.0.1:5173/src/scene.ts:19:3)',
+      ].join('\n'),
+    });
+    const nested = {
+      code: 'live-startup-failed',
+      hint: 'inspect startup diagnostics',
+      detail: {
+        cause: {
+          code: 'app-execution-bootstrap-failed',
+          message: 'App execution bootstrap failed',
+          detail: {
+            cause: {
+              code: 'plugin-fiber-failed',
+              message: 'Plugin fiber game failed',
+              detail: {
+                cause: leaf,
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const rootCause = extractRootCause(nested);
+    expect(rootCause).toEqual({
+      code: 'procedural-geometry-invalid',
+      message: 'Vertex normal count 240 != position count 360',
+      expected: 'normals.length === positions.length',
+      hint: 'Emit 3 normal floats per vertex in buildCrateMesh().',
+      stackFrame: 'at buildCrateMesh (http://127.0.0.1:5173/src/meshes/crate.ts:88:13)',
+    });
+
+    const summary = failureSummary(nested);
+    expect(summary).toMatch(/^procedural-geometry-invalid:/);
+    expect(summary).toContain('expected normals.length === positions.length');
+    expect(summary).toContain('src/meshes/crate.ts:88:13');
+    expect(summary).toContain('app-execution-bootstrap-failed <- plugin-fiber-failed');
+  });
+
+  it('hoists serialized browser startup.diagnostics detail.cause.* text and attaches rootCause in readyResult', () => {
+    const serializedDiagnostics = [
+      'Game 0.1.0 | Engine 0.2.0 | WebGPU',
+      'Error app-execution-bootstrap-failed: App bootstrap failed',
+      'detail.cause: Error plugin-fiber-failed: Fiber "world" failed',
+      'detail.cause.detail.cause: Error procedural-geometry-invalid: Non-positive cylinder radius',
+      'detail.cause.detail.cause.expected: radius > 0',
+      'detail.cause.detail.cause.hint: Pass radius > 0 to createPillar()',
+      'detail.cause.detail.cause.stack: Error: Non-positive cylinder radius',
+      '    at assertRadius (http://127.0.0.1:5173/@forgeax/engine/modeling:12:4)',
+      '    at createPillar (http://127.0.0.1:5173/src/temple.ts:45:11)',
+    ].join('\n');
+
+    const wrapped = {
+      code: 'live-startup-failed',
+      detail: { reason: serializedDiagnostics },
+    };
+
+    expect(extractRootCause(wrapped)).toEqual({
+      code: 'procedural-geometry-invalid',
+      message: 'Non-positive cylinder radius',
+      expected: 'radius > 0',
+      hint: 'Pass radius > 0 to createPillar()',
+      stackFrame: 'at createPillar (http://127.0.0.1:5173/src/temple.ts:45:11)',
+    });
+
+    const summary = failureSummary(wrapped);
+    expect(summary).toMatch(/^procedural-geometry-invalid:/);
+    expect(summary).toContain('expected radius > 0');
+    expect(summary).toContain('Pass radius > 0 to createPillar()');
+
+    const result = readyResult({
+      ok: true,
+      value: {
+        phase: 'failed',
+        error: `live-startup-failed: ${serializedDiagnostics}`,
+        errorDetail: wrapped,
+      },
+    }) as {
+      ok: boolean;
+      error: {
+        code: string;
+        hint: string;
+        detail: {
+          rootCause?: unknown;
+          errorDetail?: unknown;
+          status?: unknown;
+        };
+      };
+    };
+    expect(result.ok).toBe(false);
+    expect(result.error.code).toBe('live-not-ready');
+    expect(result.error.hint).toMatch(/^procedural-geometry-invalid:/);
+    expect(result.error.hint).toContain('expected radius > 0');
+    expect(result.error.detail.rootCause).toEqual({
+      code: 'procedural-geometry-invalid',
+      message: 'Non-positive cylinder radius',
+      expected: 'radius > 0',
+      hint: 'Pass radius > 0 to createPillar()',
+      stackFrame: 'at createPillar (http://127.0.0.1:5173/src/temple.ts:45:11)',
+    });
+    expect(result.error.detail.errorDetail).toBe(wrapped);
+    expect(result.error.detail.status).toBeDefined();
+  });
+
+  it('handles circular references, max depth bounds, detail.error, and detail.subDiagnostics[0]', () => {
+    const cycleA: Record<string, unknown> = { code: 'app-execution-bootstrap-failed' };
+    const cycleB: Record<string, unknown> = {
+      code: 'plugin-fiber-failed',
+      detail: { cause: cycleA },
+    };
+    cycleA.cause = cycleB;
+    expect(extractRootCause(cycleA)).toBeUndefined();
+
+    const subDiag = {
+      code: 'app-execution-bootstrap-failed',
+      detail: {
+        error: {
+          code: 'plugin-fiber-failed',
+          detail: {
+            subDiagnostics: [
+              {
+                code: 'material-missing-texture',
+                expected: 'a valid AssetGuid',
+                hint: 'Import the texture pack first.',
+              },
+            ],
+          },
+        },
+      },
+    };
+    expect(extractRootCause(subDiag)).toEqual({
+      code: 'material-missing-texture',
+      expected: 'a valid AssetGuid',
+      hint: 'Import the texture pack first.',
+    });
   });
 });

@@ -153,6 +153,7 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
   private readonly credits = new Set<Request>();
   private capacity?: CreditCapacity;
   private sequence = 0;
+  private reportedReleaseRetry = false;
   private readonly byEntity = new Map<number | undefined, Map<number, Request>>();
   private completion = 0;
   private fixedStep: number | undefined;
@@ -492,6 +493,54 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
     }
   }
 
+  private postRelease(requestId: number, request: Request, evict: boolean): void {
+    const { session } = request;
+    session.post({
+      kind: 'mesh-release',
+      requestId,
+      evict,
+      identity: { source: session.source, epoch: session.epoch },
+    });
+  }
+
+  private retryRelease(requestId: number, request: Request): void {
+    const release = request.release;
+    if (
+      !release ||
+      request.ended ||
+      request.receiverDisposed ||
+      this.requests.get(requestId) !== request
+    )
+      return;
+    const live = this.session();
+    if (
+      !live ||
+      live.source !== request.session.source ||
+      live.epoch !== request.session.epoch ||
+      live.generation !== request.session.generation
+    )
+      return;
+    // Reuse the exact ID. The receiver joins a pending release or acknowledges
+    // an already retired allocation. It never recreates a lease for a retry.
+    if (!this.reportedReleaseRetry) {
+      this.reportedReleaseRetry = true;
+      console.warn(
+        JSON.stringify({
+          kind: 'mesh-release-ack-retry',
+          requestId,
+          revision: request.revision,
+          generation: live.generation,
+          evict: release.evict,
+        }),
+      );
+    }
+    try {
+      this.postRelease(requestId, request, release.evict);
+    } catch {
+      // The original confirmation can still arrive. Its failure deadline stays armed.
+    }
+  }
+
   private release(
     requestId: number,
     retained = this.requests.get(requestId),
@@ -504,12 +553,7 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
       if (evict && !request.release.evict && request.ended === undefined) {
         request.release.evict = true;
         try {
-          request.session.post({
-            kind: 'mesh-release',
-            requestId,
-            evict: true,
-            identity: { source: request.session.source, epoch: request.session.epoch },
-          });
+          this.postRelease(requestId, request, true);
         } catch (cause) {
           request.release.reject(unavailable(cause));
         }
@@ -532,6 +576,7 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
     // Keep the credit and retirement obligation until a matching ACK or teardown.
     const failRelease = (cause: DynamicGeometryError) => {
       clearTimeout(timer);
+      clearTimeout(retry);
       if (request.ended === undefined) {
         request.ended = cause;
         this.currentnessRevision = Object.freeze({});
@@ -553,22 +598,24 @@ export class SourceMeshResidency implements DynamicGeometryResidencyPort {
         ),
       );
     }, 30_000);
+    // Only a delivered lease has a confirmed allocation to retire. Leave
+    // cancellation of a pending prepare or reservation on its original path.
+    const retry =
+      stage === 'ready'
+        ? setTimeout(() => this.retryRelease(requestId, request), 15_000)
+        : undefined;
     request.release = {
       promise,
       evict,
       resolve: () => {
         clearTimeout(timer);
+        clearTimeout(retry);
         resolve();
       },
       reject: failRelease,
     };
     try {
-      request.session.post({
-        kind: 'mesh-release',
-        requestId,
-        evict,
-        identity: { source: request.session.source, epoch: request.session.epoch },
-      });
+      this.postRelease(requestId, request, evict);
     } catch (cause) {
       request.release.reject(unavailable(cause));
     }

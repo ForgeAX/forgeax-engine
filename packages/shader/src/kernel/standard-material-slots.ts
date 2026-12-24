@@ -89,6 +89,24 @@ export function coreTextureBinding(slot: number, uniform: boolean): number {
   return slot === StandardMaterialTextureSlot.baseColor ? 1 : slot + (uniform ? 3 : 2);
 }
 
+// Shared with standardMaterialLayerBits, including scalar-only kernel input.
+export const StandardMaterialLayer = {
+  clearcoat: 1,
+  sheen: 2,
+  anisotropy: 8,
+  iridescence: 16,
+} as const;
+export const DIRECT_UNIFORM_LAYERS =
+  StandardMaterialLayer.clearcoat | StandardMaterialLayer.sheen | StandardMaterialLayer.anisotropy;
+
+// One physical slot can carry both logical coat channels.
+export type UniformCoatMap = 'none' | 'strength' | 'roughness' | 'shared' | 'separate';
+export const UNIFORM_COAT_BINDING = 30;
+export const UNIFORM_COAT_ROUGHNESS_BINDING = 31;
+export function coatTextureCount(map: UniformCoatMap): number {
+  return map === 'separate' ? 2 : map === 'none' ? 0 : 1;
+}
+
 /** Tier-1 coat factor and roughness can use R and G of a single lookup. */
 export const SHARED_CLEARCOAT_MAP = 1 << 8;
 

@@ -894,4 +894,72 @@ describe('forgeax api inspector', () => {
       expect(detail.suggestions).not.toContain('Converter.secret');
     }
   }, 30_000);
+
+  it('executes both positional symbol lookup and --search instead of silently dropping positional symbols', async () => {
+    // Exact forensic case: positional batch + --search with 0 hits must still return both symbols.
+    const combinedZero = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'mat4.fromTrs,quat.fromEuler',
+      search: 'fromRotation',
+    });
+    expect(combinedZero.ok).toBe(true);
+    if (!combinedZero.ok) return;
+    const val = combinedZero.value as {
+      query: string;
+      queryResult: { batch: boolean; queryCount: number; results: readonly unknown[] };
+      searchResult: { search: string; totalMatches: number; matches: readonly unknown[] };
+    };
+    expect(val.query).toBe('mat4.fromTrs,quat.fromEuler');
+    expect(val.queryResult.batch).toBe(true);
+    expect(val.queryResult.queryCount).toBe(2);
+    expect(val.searchResult.search).toBe('fromRotation');
+    const text = formatApiInspectOutput(val);
+    expect(text).toContain('fromTrs');
+    expect(text).toContain('fromEuler');
+    expect(text).toContain('Search "fromRotation"');
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(8_800);
+
+    // Combined positional symbol + --search with matches works via both fast-path args and unified CLI.
+    const parsedFast = parseApiFastPathArgs([
+      'api',
+      'mat4.lookAt',
+      '--search',
+      'PlanarReflection',
+      '--root',
+      REPO_ROOT,
+    ]);
+    expect(parsedFast.options.query).toBe('mat4.lookAt');
+    expect(parsedFast.options.search).toBe('PlanarReflection');
+
+    const cliCombined = await runUnifiedCli([
+      'api',
+      'mat4.lookAt',
+      '--search',
+      'PlanarReflection',
+      '--root',
+      REPO_ROOT,
+    ]);
+    expect(cliCombined.ok).toBe(true);
+    if (cliCombined.ok) {
+      const cliText = formatApiInspectOutput(cliCombined.value);
+      expect(cliText).toContain('function lookAt');
+      expect(cliText).toContain('Search "PlanarReflection"');
+      expect(cliText).toContain('PlanarReflection');
+    }
+
+    // Combined single-symbol miss + --search preserves both the structured error/suggestions and search hits.
+    const missAndSearch = await apiInspectCommand({
+      root: REPO_ROOT,
+      query: 'World.getMut',
+      search: 'PlanarReflection',
+    });
+    expect(missAndSearch.ok).toBe(true);
+    if (missAndSearch.ok) {
+      const missText = formatApiInspectOutput(missAndSearch.value);
+      expect(missText).toContain('api-member-not-found');
+      expect(missText).toContain('World.get');
+      expect(missText).toContain('Search "PlanarReflection"');
+      expect(missText).toContain('PlanarReflection');
+    }
+  }, 30_000);
 });

@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
 import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
+import { standardOutputProgramWgsl } from '../standard-output-source';
 import { TONEMAP_SHADER_MODE } from '../tonemap';
 
 let preparedSource: Promise<string> | undefined;
@@ -117,6 +118,7 @@ async function fixture() {
     values: Float32Array,
     input: Uint8Array | Uint16Array | GPUTexture,
     options: {
+      gradeMode?: (typeof TONEMAP_SHADER_MODE)[keyof typeof TONEMAP_SHADER_MODE];
       format?: 'rgba8unorm' | 'rgba16float';
       exposure?: number;
       bloom?: Uint8Array;
@@ -187,12 +189,16 @@ async function fixture() {
           ],
         })
       : undefined;
+    const selected =
+      options.gradeMode === undefined
+        ? module
+        : device.createShaderModule({ code: standardOutputProgramWgsl(options.gradeMode) });
     const pipeline = await device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({
         bindGroupLayouts: lutLayout === undefined ? [inputLayout] : [inputLayout, lutLayout],
       }),
-      vertex: { module, entryPoint: 'vs_main' },
-      fragment: { module, entryPoint: entry, targets: [{ format }] },
+      vertex: { module: selected, entryPoint: 'vs_main' },
+      fragment: { module: selected, entryPoint: entry, targets: [{ format }] },
       primitive: { topology: 'triangle-list' },
     });
     const target = device.createTexture({
@@ -272,6 +278,28 @@ function close(actual: Uint8Array, expected: Uint8Array, tolerance = 1) {
     maximum = Math.max(maximum, Math.abs(at(actual, i) - at(expected, i)));
   expect(maximum).toBeLessThanOrEqual(tolerance);
 }
+it('matches all fixed Grade curves to the published dynamic recipe, including mode zero', async () => {
+  const gpu = await fixture();
+  try {
+    const input = image((x, y) => [x * 16, y * 32, (x + 2 * y) * 8, 184]);
+    const values = params();
+    values[1] = 1.75;
+    values[2] = 2.25;
+    for (const gradeMode of Object.values(TONEMAP_SHADER_MODE)) {
+      values[3] = gradeMode;
+      const dynamic = await gpu.render('fs_grade', values, input);
+      // Poison the old selector so that falling back to the dynamic module fails the comparison.
+      values[3] =
+        gradeMode === TONEMAP_SHADER_MODE.none
+          ? TONEMAP_SHADER_MODE.acesFilmic
+          : TONEMAP_SHADER_MODE.none;
+      close(await gpu.render('fs_grade', values, input, { gradeMode }), dynamic);
+    }
+  } finally {
+    await gpu.dispose();
+  }
+});
+
 it('Grade fuses same-frame exposure, white balance, tone, optional Bloom and LUT with one encoding', async () => {
   const gpu = await fixture();
   try {

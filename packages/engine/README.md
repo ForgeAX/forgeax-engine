@@ -95,9 +95,8 @@ OS-specific Node-API `.node` addons; Node desktop RenderKernel probes
 (`@forgeax/engine/render-kernel/native`) resolve `forgeax-native.<platform>-<arch>.node`
 from an Engine workspace build, an explicit `addonPath`, or `FORGEAX_NATIVE_ADDON_PATH`.
 
-Install the stable channel with `pnpm add --save-exact @forgeax/engine`.
-Test builds require `pnpm add --save-exact @forgeax/engine@rc`; development builds
-require `pnpm add --save-exact @forgeax/engine@next`.
+Install the stable channel with `pnpm add --save-exact @forgeax/engine` (recommended).
+For upcoming changes, install the development channel with `pnpm add --save-exact @forgeax/engine@next`.
 Release producers and hotfix maintainers follow this repository's [release contract](./RELEASING.md), including the local Linux development release route.
 
 The facade build stages the complete forwarding inventory before publishing each
@@ -107,15 +106,17 @@ atomic rebuild of the physical Engine packages behind those forwarding modules.
 
 ## Create a project
 
-With Node.js and pnpm available, install Engine from the development channel,
+With Node.js and pnpm available, install the latest stable release of Engine,
 which includes the authoring resources.
 
 ```bash
-npm install -g @forgeax/engine@next
+npm install -g @forgeax/engine
 forgeax project new ~/Games/my-game --template game-3d
 cd ~/Games/my-game
 forgeax project build
 ```
+
+To try upcoming changes, install the development channel with `npm install -g @forgeax/engine@next`.
 
 The Engine archive supplies game templates, authoring skills, View, and a shared
 build cache. The generated game records its exact Engine version and resolves

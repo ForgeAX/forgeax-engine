@@ -14,6 +14,7 @@ import {
   ScreenSpaceReflection,
   Skylight,
   TONEMAP_ACES_FILMIC,
+  TONEMAP_NONE,
   TRANSPARENCY_WEIGHTED_BLENDED,
 } from '@forgeax/engine-render';
 import { renderGraphCompileCount } from '@forgeax/engine-render/internal';
@@ -717,16 +718,21 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
         });
         const lease = renderValue(renderer.attach(world));
         let coldFrame = true;
-        const captureMode = async (directOutput: boolean, antialias: number) => {
-          renderer
-            .setProfile({
-              ...DEFAULT_STANDARD_PROFILE,
-              renderPath: 'forward',
-              forwardPrepass: false,
-              directOutput,
-            })
-            .unwrap();
-          world.set(camera, Camera, { antialias }).unwrap();
+        const captureMode = async (
+          directOutput: boolean | undefined,
+          antialias: number,
+          tonemap: number = TONEMAP_ACES_FILMIC,
+        ) => {
+          if (directOutput !== undefined)
+            renderer
+              .setProfile({
+                ...DEFAULT_STANDARD_PROFILE,
+                renderPath: 'forward',
+                forwardPrepass: false,
+                directOutput,
+              })
+              .unwrap();
+          world.set(camera, Camera, { antialias, tonemap }).unwrap();
           for (let i = 0; i < 2; i++) {
             world.update(1 / 60).unwrap();
             propagateTransforms(world).unwrap();
@@ -750,7 +756,14 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
         };
         try {
           const hdr1x = await captureMode(false, 0);
+          // Change only the camera under the existing graph, then cross the output boundary.
+          const compiles = renderGraphCompileCount();
+          const ungraded = await captureMode(undefined, 0, TONEMAP_NONE);
+          expect(pctWithin(hdr1x, ungraded, 2)).toBeLessThan(90);
+          expect(pctWithin(hdr1x, await captureMode(undefined, 0), 2)).toBeGreaterThan(99);
+          expect(renderGraphCompileCount()).toBe(compiles);
           const direct1x = await captureMode(true, 0);
+          expect(pctWithin(hdr1x, await captureMode(false, 0), 2)).toBeGreaterThan(99);
           const direct4x = await captureMode(true, ANTIALIAS_MSAA);
           return { hdr1x, direct1x, direct4x };
         } finally {

@@ -105,3 +105,19 @@ it('rejects coexisting packed and expanded directions and invalid source frames'
   (original.attributes.normal as Float32Array).fill(0);
   expect(packMeshTangentFrame32(original).ok).toBe(false);
 });
+
+it('decodes repeated frames and observes changes both within and between reads', () => {
+  const mesh = packMeshTangentFrame32(fixture()).unwrap();
+  const frame = meshAttributeWindow(mesh, 'tangentFrame');
+  if (!frame) throw new Error('Missing packed tangent frame');
+  const first = frame.data[frame.offset] as number;
+  const second = frame.data[frame.offset + frame.stride] as number;
+  frame.data[frame.offset + frame.stride] = first;
+  frame.data[frame.offset + 2 * frame.stride] = second;
+  const output = new Float32Array(12);
+  expect(copyMeshAttribute(mesh, 'tangent', output)).toBe(output);
+  expect([output[3], output[7], output[11]]).toEqual([1, 1, -1]);
+  frame.data[frame.offset] = second;
+  copyMeshAttribute(mesh, 'tangent', output);
+  expect([output[3], output[7], output[11]]).toEqual([-1, 1, -1]);
+});

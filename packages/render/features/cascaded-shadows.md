@@ -67,6 +67,9 @@ world
 
 ## Limits & Diagnostics
 
+- To check directional light shafts, use a perspective camera with post-processing and `StandardProfile.lightShafts.enabled`. Direct output, capture views and orthographic views skip these effects. `direction` points along the light's travel. The camera must face the half-space containing the source (`dot(cameraForward, -direction) > 0`). A nonzero `lightShaftOverrideDirection` replaces the travel vector for shaft projection only.
+- Occlusion modulates scattering from atmosphere, analytic fog or volumetric fog. It needs an active scattering consumer and `occlusionMaskDarkness` below one. For radial bloom, check `bloomScale`, `bloomTint` and whether scene highlights exceed `bloomThreshold`. To see shadows crossing a volume from a side view, inspect `VolumetricFog` and the shadow map.
+
 - Secondary `DirectionalLight` entities illuminate the scene without casting shadows.
 - On the `high` render quality tier, unspecified shadow maps default to `2048×2048` while explicit `DirectionalLight.mapSize` values up to `4096×4096` are honored (`low`/`medium` remain capped by their quality tier budgets).
 - `virtualShadowMap: true` replaces the sun's CSM passes on single-sample WebGPU Deferred and Desktop Forward (defaults: `clipmapLevels: 3`, `firstLevelExtent: 64` m, `maxPhysicalPages: 1024`, `maxRasterWindows: 64`). Unsupported requests fail before submission with `kernel-capability-unsupported`. For large open vistas under tight page budgets, opt into `dynamicBudget: { enabled: true }` or tune `firstLevelExtent` / `maxPhysicalPages`; for ray-marched soft penumbras, use `DirectionalShadowFilterValue.pcssMedium`/`pcssHigh` or `virtualShadowMap.smrt: { enabled: true }`.

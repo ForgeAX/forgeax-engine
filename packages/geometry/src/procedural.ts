@@ -134,9 +134,20 @@ export interface SweepGeometryOptions extends Pick<ProfileSweepOptions, 'capped'
   readonly catmullRom?: boolean;
   /** Number of segments along the resampled Catmull-Rom curve (default `(segments) * 8`, min `4`). */
   readonly tubularSegments?: number;
-  /** Positive base radius at normalized arc-length `t` in `[0, 1]` (overrides `radius`). */
+  /**
+   * **Absolute** base radius in meters at normalized arc-length `t` in `[0, 1]`,
+   * overriding the positional `radius` argument.
+   * Use `radiusScaleFn` for a dimensionless multiplier (`0.2..1.0`) on `radius`,
+   * and `radialModulation(t, theta)` for angular cross-section modulation.
+   */
   readonly radiusFn?: (t: number) => number;
-  /** Positive multiplier at `(t, theta)` applied to the base radius (e.g. fluted trunks/roots). */
+  /**
+   * Dimensionless multiplier at normalized arc-length `t` in `[0, 1]` applied
+   * to the resolved base radius (`radius` or `radiusFn(t)`). Must return finite
+   * values `>= 0` (e.g. `0.2..1.0` for tapering, or `0` for a pointed tip).
+   */
+  readonly radiusScaleFn?: (t: number) => number;
+  /** Positive angular multiplier at `(t, theta)` applied to the base radius (e.g. fluted trunks/roots). */
   readonly radialModulation?: (t: number, theta: number) => number;
   /**
    * Scales local `[normal, binormal]` cross-section ellipse axes (default `[1, 1]`).
@@ -248,14 +259,34 @@ interface ValidatedSweepParams {
   readonly refCircumference: number;
 }
 
+function resolveReferenceRadius(
+  radius: number | ((t: number) => number),
+): Result<number, AssetError> {
+  if (typeof radius === 'number') {
+    if (!Number.isFinite(radius) || radius <= 0) {
+      return invalid('radius', 'must be positive and finite');
+    }
+    return ok(radius);
+  }
+  if (typeof radius === 'function') {
+    const sample = radius(0.5);
+    if (!Number.isFinite(sample) || sample <= 0) {
+      return invalid('radius', 'radius function must return finite positive numbers');
+    }
+    return ok(sample);
+  }
+  return invalid('radius', 'must be a positive finite number or function');
+}
+
 function validateSweepInputs(
   path: readonly Vec3Point[],
-  radius: number,
+  radius: number | ((t: number) => number),
   radialSegments: number,
   options: SweepGeometryOptions,
 ): Result<ValidatedSweepParams, AssetError> {
-  if (!Number.isFinite(radius) || radius <= 0)
-    return invalid('radius', 'must be positive and finite');
+  const refRadiusRes = resolveReferenceRadius(radius);
+  if (!refRadiusRes.ok) return refRadiusRes;
+  const refRadius = refRadiusRes.value;
   const segments = radialSegments | 0;
   if (
     path.length < 2 ||
@@ -285,8 +316,8 @@ function validateSweepInputs(
   if (!Number.isFinite(uvScale) || uvScale <= 0) {
     return invalid('uvScale', 'must be positive and finite');
   }
-  const ra = radius * scaleN;
-  const rb = radius * scaleB;
+  const ra = refRadius * scaleN;
+  const rb = refRadius * scaleB;
   // Ramanujan ellipse perimeter approximation (exact 2*pi*r for circles).
   const refCircumference = Math.PI * (3 * (ra + rb) - Math.sqrt((3 * ra + rb) * (ra + 3 * rb)));
   return ok({ segments, scaleN, scaleB, uvMode, uvScale, refCircumference });
@@ -393,29 +424,63 @@ function computeSweepFrames(
   return { ringTangents, ringNormals };
 }
 
+function resolveRowSweepRadius(
+  radius: number | ((t: number) => number),
+  options: SweepGeometryOptions,
+  t: number,
+): Result<number, AssetError> {
+  let baseRadius: number;
+  if (options.radiusFn !== undefined) {
+    baseRadius = options.radiusFn(t);
+    if (!Number.isFinite(baseRadius) || baseRadius <= 0) {
+      return invalid('radiusFn', 'must return finite positive numbers');
+    }
+  } else if (typeof radius === 'function') {
+    baseRadius = radius(t);
+    if (!Number.isFinite(baseRadius) || baseRadius <= 0) {
+      return invalid('radius', 'radius function must return finite positive numbers');
+    }
+  } else {
+    baseRadius = radius;
+  }
+
+  if (options.radiusScaleFn !== undefined) {
+    const scale = options.radiusScaleFn(t);
+    if (!Number.isFinite(scale) || scale < 0) {
+      return invalid('radiusScaleFn', 'must return finite non-negative numbers');
+    }
+    return ok(baseRadius * scale);
+  }
+  return ok(baseRadius);
+}
+
 function emitSweepVertices(
   workingPath: readonly Vec3Point[],
   lengths: readonly number[],
   total: number,
   ringTangents: readonly Vec3Point[],
   ringNormals: readonly Vec3Point[],
-  radius: number,
+  radius: number | ((t: number) => number),
   params: ValidatedSweepParams,
   options: SweepGeometryOptions,
-): Result<{ readonly vertices: number[]; readonly frames: RingFrame[] }, AssetError> {
+): Result<
+  { readonly vertices: number[]; readonly frames: RingFrame[]; readonly ringRadii: number[] },
+  AssetError
+> {
   const { segments, scaleN, scaleB, uvMode, uvScale, refCircumference } = params;
   const vertices: number[] = [];
   const frames: RingFrame[] = [];
+  const ringRadii: number[] = [];
   for (let row = 0; row < workingPath.length; row++) {
     const point = workingPath[row] as Vec3Point;
     const arcLen = lengths[row] as number;
     const t = arcLen / total;
     const vCoord = (uvMode === 'world-length' ? arcLen : t) * uvScale;
     const uSpan = (uvMode === 'world-length' ? refCircumference : 1) * uvScale;
-    const baseRadius = options.radiusFn !== undefined ? options.radiusFn(t) : radius;
-    if (!Number.isFinite(baseRadius) || baseRadius <= 0) {
-      return invalid('radiusFn', 'must return finite positive numbers');
-    }
+    const baseRes = resolveRowSweepRadius(radius, options, t);
+    if (!baseRes.ok) return baseRes;
+    const baseRadius = baseRes.value;
+    ringRadii.push(baseRadius);
     const tangent = ringTangents[row] as Vec3Point;
     const [nx, ny, nz] = ringNormals[row] as Vec3Point;
     const [bx, by, bz] = cross(tangent, [nx, ny, nz]);
@@ -454,7 +519,7 @@ function emitSweepVertices(
       );
     }
   }
-  return ok({ vertices, frames });
+  return ok({ vertices, frames, ringRadii });
 }
 
 function readSweepPosition(vertices: readonly number[], index: number): Vec3Point {
@@ -508,6 +573,39 @@ function recomputeSweepProfileNormals(
   }
 }
 
+function emitSweepQuad(
+  indices: number[],
+  vertices: readonly number[],
+  workingPath: readonly Vec3Point[],
+  row: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+): void {
+  const pa = readSweepPosition(vertices, a);
+  const pb = readSweepPosition(vertices, b);
+  const pc = readSweepPosition(vertices, c);
+  const pd = readSweepPosition(vertices, d);
+  const n1 = cross(sub(pb, pa), sub(pc, pa));
+  const n2 = cross(sub(pc, pa), sub(pd, pa));
+  const area1 = Math.hypot(...n1);
+  const area2 = Math.hypot(...n2);
+  if (area1 <= 1e-12 && area2 <= 1e-12) return;
+  const outward =
+    area1 >= area2
+      ? dot(n1, sub(pa, workingPath[row] as Vec3Point)) > 0
+      : dot(n2, sub(pc, workingPath[row + 1] as Vec3Point)) > 0;
+  if (area1 > 1e-12) {
+    if (outward) indices.push(a, b, c);
+    else indices.push(a, c, b);
+  }
+  if (area2 > 1e-12) {
+    if (outward) indices.push(a, c, d);
+    else indices.push(a, d, c);
+  }
+}
+
 function buildSweepIndices(
   vertices: readonly number[],
   workingPath: readonly Vec3Point[],
@@ -521,13 +619,7 @@ function buildSweepIndices(
       const b = a + 1;
       const c = (row + 1) * stride + column + 1;
       const d = (row + 1) * stride + column;
-      const p = readSweepPosition(vertices, a);
-      const normal = cross(
-        sub(readSweepPosition(vertices, b), p),
-        sub(readSweepPosition(vertices, c), p),
-      );
-      if (dot(normal, sub(p, workingPath[row] as Vec3Point)) > 0) indices.push(a, b, c, a, c, d);
-      else indices.push(a, c, b, a, d, c);
+      emitSweepQuad(indices, vertices, workingPath, row, a, b, c, d);
     }
   }
   return indices;
@@ -538,10 +630,16 @@ function buildSweepIndices(
  * Open paths are capped by default (`capped: false` leaves open tube ends);
  * closed paths never receive caps. Enable `catmullRom: true` to interpolate a
  * smooth centripetal Catmull-Rom tube through the control points.
+ *
+ * Radius semantics:
+ * - `radius` may be a positive constant in meters or a function `(t) => number` returning **absolute** radius in meters.
+ * - `options.radiusFn(t)` returns **absolute** radius in meters and overrides `radius`.
+ * - `options.radiusScaleFn(t)` returns a **dimensionless multiplier** (`>= 0`, e.g. `0.2..1.0`) applied to the resolved base radius.
+ * - `options.radialModulation(t, theta)` returns a positive angular multiplier applied around each ring.
  */
 export function createSweepGeometry(
   path: readonly Vec3Point[],
-  radius: number,
+  radius: number | ((t: number) => number),
   radialSegments = 12,
   options: SweepGeometryOptions = {},
 ): Result<MeshAsset, AssetError> {
@@ -581,17 +679,29 @@ export function createSweepGeometry(
     options,
   );
   if (!vertRes.ok) return vertRes;
-  const { vertices, frames } = vertRes.value;
+  const { vertices, frames, ringRadii } = vertRes.value;
 
   // Recompute smooth analytical surface normals when radius varies along t or theta.
-  if (options.radiusFn !== undefined || options.radialModulation !== undefined) {
+  if (
+    typeof radius === 'function' ||
+    options.radiusFn !== undefined ||
+    options.radiusScaleFn !== undefined ||
+    options.radialModulation !== undefined
+  ) {
     recomputeSweepProfileNormals(vertices, workingPath, params.segments, closed);
   }
 
   const indices = buildSweepIndices(vertices, workingPath, params.segments);
+  if (indices.length === 0) {
+    return invalid('radiusScaleFn', 'must not collapse the entire sweep to zero radius');
+  }
   if (!closed && (options.capped ?? true)) {
-    pushSweepCap(vertices, indices, frames[0] as RingFrame, params.segments, -1);
-    pushSweepCap(vertices, indices, frames[frames.length - 1] as RingFrame, params.segments, 1);
+    if ((ringRadii[0] as number) > 1e-10) {
+      pushSweepCap(vertices, indices, frames[0] as RingFrame, params.segments, -1);
+    }
+    if ((ringRadii[ringRadii.length - 1] as number) > 1e-10) {
+      pushSweepCap(vertices, indices, frames[frames.length - 1] as RingFrame, params.segments, 1);
+    }
   }
   return meshFromInterleaved(new Float32Array(vertices), new Uint32Array(indices));
 }

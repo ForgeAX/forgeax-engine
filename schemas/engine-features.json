@@ -443,7 +443,7 @@
               "ownerPackage": "geometry",
               "audience": "consumer",
               "status": "stable",
-              "summary": "Sync zero-WASM primitives, Shape2D, createShapeGeometry, arc-safe beveled extrusion, elliptical/world-UV sweeps, displaceGeometry, recomputeNormals, remapBoxFaceUvs, and merge.",
+              "summary": "Zero-WASM primitives, shapes, bevels, sweeps, displacement and UVs. Merge meshes with GeometryBatcher or place repeated copies with InstanceBatcher.",
               "doc": "packages/geometry/features/geometry-primitives.md",
               "exports": [
                 "@forgeax/engine/geometry#createBoxGeometry",
@@ -454,6 +454,8 @@
                 "@forgeax/engine/geometry#displaceGeometry",
                 "@forgeax/engine/geometry#recomputeNormals",
                 "@forgeax/engine/geometry#remapBoxFaceUvs",
+                "@forgeax/engine/geometry#GeometryBatcher",
+                "@forgeax/engine/geometry#InstanceBatcher",
                 "@forgeax/engine/geometry#mergeGeometries",
                 "@forgeax/engine/geometry#transformGeometry"
               ]

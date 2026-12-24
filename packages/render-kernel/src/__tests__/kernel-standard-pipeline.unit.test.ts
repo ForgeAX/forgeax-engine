@@ -1,3 +1,4 @@
+import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
 import {
   forwardLightVariant,
   forwardShadowFilter,
@@ -1052,6 +1053,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     const destroyed: number[] = [];
     let nextShaderId = 1;
     let rejectTonemap = false;
+    let rejectNextProgram = false;
     const materialPrograms: number[] = [];
     const passConstants: boolean[] = [];
     const programSource = new Map<number, string>();
@@ -1074,7 +1076,8 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       },
       destroyMaterial: () => {},
       registerShaderProgram: (desc: { readonly label?: string; readonly code: string }) => {
-        if (rejectTonemap && desc.label === 'standard.tonemap-output') {
+        if (rejectNextProgram || (rejectTonemap && desc.label === 'standard.tonemap-output')) {
+          rejectNextProgram = false;
           return kernelErr(
             'kernel-budget-exceeded',
             'test.lazy-shaders',
@@ -1128,6 +1131,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       resources: {
         shaders: Record<string, number>;
         materialPrograms: Record<string, number>;
+        getStandardOutputV2Shader(entry: string, format: GPUTextureFormat, mode?: number): number;
       };
       resolveFrameShaders(
         directTargetOutput: boolean,
@@ -1144,6 +1148,32 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     expect(overlaid.tonemapOutput).toBeGreaterThan(0);
     expect(registered.some((r) => r.label.includes('deferred'))).toBe(false);
     expect(registered.some((r) => r.label.includes('uniform-pbr'))).toBe(false);
+
+    // Changing the tone curve must not invalidate unrelated passes or material programs.
+    const output = internal.resources.getStandardOutputV2Shader;
+    const grade = (mode?: number) => output('fs_grade', 'rgba8unorm', mode);
+    const { acesFilmic, none } = TONEMAP_SHADER_MODE;
+    const acesProgram = grade(acesFilmic);
+    expect(acesProgram).toBeGreaterThan(0);
+    expect(grade(none)).not.toBe(acesProgram);
+    expect(grade(acesFilmic)).toBe(acesProgram);
+    expect(grade(1234)).toBe(grade());
+    expect(grade()).not.toBe(grade(none));
+    expect(programSource.get(acesProgram)).not.toContain('output.exposureTone.w');
+    expect(programSource.get(grade())).toContain('output.exposureTone.w');
+    expect(output('fs_grade_lut', 'rgba8unorm', acesFilmic)).not.toBe(acesProgram);
+    expect(output('fs_grade', 'rgba16float', acesFilmic)).not.toBe(acesProgram);
+    // A failed specialization must keep the LUT and bloom bindings, even when no
+    // program for this format has been registered yet.
+    rejectNextProgram = true;
+    const recovered = output('fs_grade_lut_bloom', 'bgra8unorm', acesFilmic);
+    expect(recovered).toBeGreaterThan(0);
+    expect(recovered).toBe(output('fs_grade_lut_bloom', 'bgra8unorm'));
+    expect(recovered).toBe(output('fs_grade_lut_bloom', 'bgra8unorm', acesFilmic));
+    expect(programSource.get(recovered)).toContain('output.exposureTone.w');
+    for (const entry of ['fs_final', 'fs_encode', 'fs_scene_fxaa']) {
+      expect(output(entry, 'rgba8unorm', acesFilmic)).toBe(output(entry, 'rgba8unorm', none));
+    }
 
     // Clearcoat fits the GBuffer. A generic opaque program keeps its material
     // and updates the coverage, while a specialized program changes variants.

@@ -302,8 +302,15 @@ function copyDecodedTangentFrame(
     'Decoded tangent frame output must be an independent matching float channel',
   );
   const scratch = new Float32Array(7);
+  // Coplanar runs often repeat the exact same frame. Keep the decoded
+  // result local to this read so edits between reads remain visible.
+  let previous: number | undefined;
   for (let row = 0; row < frame.count; row++) {
-    decodeTangentFrame32(frame.data[frame.offset + row * frame.stride] as number, scratch);
+    const word = frame.data[frame.offset + row * frame.stride] as number;
+    if (word !== previous) {
+      decodeTangentFrame32(word, scratch);
+      previous = word;
+    }
     for (let lane = 0; lane < components; lane++)
       out[row * components + lane] = scratch[first + lane] as number;
   }

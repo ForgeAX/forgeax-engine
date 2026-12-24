@@ -88,8 +88,10 @@ export function buildUniformCustomSurfaceBindGroupLayouts(
   float16Filterable: boolean,
   featureFlags: number,
   spec: KernelUniformFallbackSurfaceSpec,
+  textureMask?: number,
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
-  const base = buildUniformPbrBindGroupLayouts(mode, float16Filterable, featureFlags)[0] ?? [];
+  const base =
+    buildUniformPbrBindGroupLayouts(mode, float16Filterable, featureFlags, textureMask)[0] ?? [];
   const entries: KernelBindGroupLayoutEntry[] = [
     ...base,
     {
@@ -179,6 +181,7 @@ export function buildKernelUniformCustomSurfaceWgsl(options: {
   readonly ltcManualBilinear: boolean;
   readonly featureFlags: number;
   readonly routeB: boolean;
+  readonly textureMask?: number | undefined;
 }): string {
   const { spec, skinned, ltcManualBilinear, featureFlags, routeB } = options;
   const vec4Count = Math.max(1, spec.extraVec4Count);
@@ -186,6 +189,8 @@ export function buildKernelUniformCustomSurfaceWgsl(options: {
     skinned,
     ltcManualBilinear,
     featureFlags,
+    textureMask: options.textureMask,
+    surfaceInputs: true,
     ...(routeB ? { forwardScreenMode: 'route-b' as const } : {}),
   });
   const texDecls = buildCustomTextureDeclarationsWgsl(spec);
@@ -332,7 +337,10 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
         draw,
       );
   }
-  const key = `fallback-cs:${spec.key}:${Number(useRouteB)}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWriteEnabled)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
+  // Custom samplers share the fragment-stage limit with the core PBR slots.
+  // Two draws of the same surface can supply different material maps.
+  const textureMask = standardForwardTextureMask(draw);
+  const key = `fallback-cs:${spec.key}:${textureMask}:${Number(useRouteB)}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWriteEnabled)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
   const existing = cache.get(key);
   if (existing !== undefined) return existing;
   const res = host.assets.registerShaderProgram({
@@ -342,6 +350,7 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
       ltcManualBilinear: !host.float16Filterable,
       featureFlags: flags,
       routeB: useRouteB,
+      textureMask,
     }),
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: useRouteB ? 'fs_forward_screen' : 'fs_opaque',
@@ -351,6 +360,7 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
       host.float16Filterable,
       flags,
       spec,
+      textureMask,
     ),
     vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
     colorFormats: [host.hdrFormat],

@@ -66,6 +66,24 @@ function extractLinearColors(
   return out;
 }
 
+export function meshStreamUvMask(
+  streams: readonly KernelMeshVertexStreamDesc[] | undefined,
+): number {
+  let mask = 0;
+  if (streams)
+    for (const stream of streams)
+      for (const a of stream.attributes) {
+        if (
+          a.shaderLocation >= STANDARD_VERTEX_LOCATIONS.uv1 &&
+          a.shaderLocation <= STANDARD_VERTEX_LOCATIONS.uv7 &&
+          a.format === 'float32x2'
+        ) {
+          mask |= 1 << (a.shaderLocation - STANDARD_VERTEX_LOCATIONS.uv1 + 1);
+        }
+      }
+  return mask;
+}
+
 function packExtraUvStream(
   getWin: (k: string) => KernelMeshAttributeWindowLike | undefined,
   n: number,
@@ -312,6 +330,51 @@ export function packKernelMeshFromAttributeWindows(
         vertexStreams: five.streams,
       };
     }
+    const extra = packExtraUvStream(getWin, n, legacy20.byteLength);
+    if (extra) {
+      // Keep the 80-byte skin row intact for depth, shadow and motion readers.
+      const data = new Float32Array(legacy20.length + extra.bytes.byteLength / 4);
+      data.set(legacy20);
+      new Uint8Array(data.buffer, legacy20.byteLength).set(extra.bytes);
+      return {
+        vertices: legacy20,
+        skinned: true,
+        hasVertexColors: colors !== undefined,
+        splitVertexData: data,
+        vertexStreams: [
+          {
+            offset: 0,
+            size: legacy20.byteLength,
+            arrayStride: 80,
+            attributes: [
+              {
+                shaderLocation: STANDARD_VERTEX_LOCATIONS.position,
+                offset: 0,
+                format: 'float32x3',
+              },
+              { shaderLocation: STANDARD_VERTEX_LOCATIONS.normal, offset: 12, format: 'float32x3' },
+              { shaderLocation: STANDARD_VERTEX_LOCATIONS.uv0, offset: 24, format: 'float32x2' },
+              {
+                shaderLocation: STANDARD_VERTEX_LOCATIONS.tangent,
+                offset: 32,
+                format: 'float32x4',
+              },
+              {
+                shaderLocation: STANDARD_VERTEX_LOCATIONS.skinIndex,
+                offset: 48,
+                format: 'float32x4',
+              },
+              {
+                shaderLocation: STANDARD_VERTEX_LOCATIONS.skinWeight,
+                offset: 64,
+                format: 'float32x4',
+              },
+            ],
+          },
+          extra.stream,
+        ],
+      };
+    }
     return {
       vertices: legacy20,
       skinned: true,
@@ -339,12 +402,25 @@ export function packKernelMeshFromAttributeWindows(
   const uvs = packExtraUvStream(getWin, n, bf * 4);
   const split = new Float32Array(bf + (uvs ? uvs.bytes.byteLength >> 2 : 0));
   const [ntB, uvB] = [n * 3, n * 10];
+  // A changing mesh may contain hundreds of thousands of vertices. Scatter
+  // the fixed layout directly instead of creating four typed views per vertex.
   for (let v = 0; v < n; v++) {
     const s = v * 12;
-    split.set(pure12.subarray(s, s + 3), v * 3);
-    split.set(pure12.subarray(s + 3, s + 6), ntB + v * 7);
-    split.set(pure12.subarray(s + 8, s + 12), ntB + v * 7 + 3);
-    split.set(pure12.subarray(s + 6, s + 8), uvB + v * 2);
+    const pos = v * 3;
+    const frame = ntB + v * 7;
+    const uv = uvB + v * 2;
+    split[pos] = pure12[s] as number;
+    split[pos + 1] = pure12[s + 1] as number;
+    split[pos + 2] = pure12[s + 2] as number;
+    split[frame] = pure12[s + 3] as number;
+    split[frame + 1] = pure12[s + 4] as number;
+    split[frame + 2] = pure12[s + 5] as number;
+    split[frame + 3] = pure12[s + 8] as number;
+    split[frame + 4] = pure12[s + 9] as number;
+    split[frame + 5] = pure12[s + 10] as number;
+    split[frame + 6] = pure12[s + 11] as number;
+    split[uv] = pure12[s + 6] as number;
+    split[uv + 1] = pure12[s + 7] as number;
   }
   if (colors) split.set(colors, n * 12);
   if (uvs) new Uint8Array(split.buffer, bf * 4, uvs.bytes.byteLength).set(uvs.bytes);

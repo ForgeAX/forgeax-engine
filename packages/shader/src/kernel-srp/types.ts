@@ -1671,6 +1671,8 @@ export interface KernelStandardPipelineFrame {
   readonly defaultMaterialSampler: SamplerId;
   readonly defaultShadowSampler: SamplerId;
   readonly uniformPerPixelSun?: boolean | undefined;
+  /** Only the owner of the packed scene uniform can prove direct encoding is disabled. */
+  readonly uniformSceneColorOnly?: boolean | undefined;
   readonly uniformShadowGatherSampler?: SamplerId | undefined;
   readonly shaders: {
     readonly shadow: ShaderProgramId;
@@ -2028,6 +2030,7 @@ export interface KernelStandardPipelineFrame {
     | ((
         entryPoint: import('../standard-output-source.js').StandardOutputV2EntryPoint,
         format: GPUTextureFormat,
+        packedToneMode?: number,
       ) => ShaderProgramId)
     | undefined;
   readonly getPresentBlitMsaaShader?: ((format: GPUTextureFormat) => ShaderProgramId) | undefined;

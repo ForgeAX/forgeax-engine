@@ -34,7 +34,7 @@ propagateTransforms(world);
 
 | Component / Helper | Role & Defaults | Notes |
 |:--|:--|:--|
-| `Transform` | Authored local TRS (`pos`, `rot` quaternion, `scale`) | Local space only; never write world matrices directly into `Transform` |
+| `Transform` | Authored local TRS (`pos`, `quat` quaternion in XYZW order, `scale`) | Local space only; never write world matrices directly into `Transform` |
 | `GlobalTransform` | Derived 16-float column-major world matrix (`world`) | Updated topologically by `propagateTransforms`; read pose via `mat4.getTranslation/getForward/getUp/getRight` |
 | `ChildOf` / `Children` | Exclusive parent-child hierarchy relationship | Reparent via `world.addChild` / `world.reparent`; transforms and visibility propagate down parent chains |
 | `Mobility` | `MobilityKindValue.static`, `stationary` (lights only), `movable` (default when omitted) | Mark static level geometry `static`; observe violations via `subscribeMobilityDiagnostics` |

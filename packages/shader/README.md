@@ -172,6 +172,24 @@ Opted-in scene draws specialize it at pipeline creation. Uniform draws select
 a program on the same parent for one comparison, five taps or either PCSS
 budget. Bias, cascade selection and shadow visibility remain dynamic.
 
+Uniform Forward selects clear coat, sheen, anisotropy and iridescence from
+the same static layer bits. Opaque input eligibility is independent of the
+lobe mix. Built-in materials with a single UV footprint and sampler can
+multiply coat strength by R and coat roughness by G. Identical descriptors
+share one lookup. Different textures occupy separate slots. Texture IDs
+only affect bindings. Slots with independent UV transforms or samplers keep
+their scalar input, as does a pair that cannot fit the fragment texture
+limit. Custom Surface and shared weighted transparency retain their layouts.
+
+Fast aerial composition uses the final packed View to identify a perspective
+height segment that starts at the eye, covers opaque surfaces and has zero
+directional scatter. Both graph owners select the entry and its bindings
+together. The CPU packs the translated eye density at float 325 for this
+entry only. Distant sky radiance and sky opacity remain active. Mirrors,
+orthographic views, exclusion planes and other fog laws use the full ray.
+Gather keeps the PCF grid in floating point. The load path uses integer
+texel coordinates with the same receiver-plane offsets and weights.
+
 Standard Forward evaluates the primary directional light first, then any
 additional directionals. Only local lights (point, spot and area) use the
 per-cell grid or the flat local span. Each path calls the material's direct

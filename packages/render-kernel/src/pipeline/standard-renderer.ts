@@ -1541,6 +1541,7 @@ export class KernelStandardSceneRenderer {
       !this.discardFeaturesActive,
       this.resources.defaultMaterialSampler,
       this.resources.getStandardParent,
+      !this.supportsScene4Bgl,
     );
   }
 
@@ -1746,6 +1747,7 @@ export class KernelStandardSceneRenderer {
     const prevClipCapSkinnedId = existing.clipCapSkinnedMaterialId;
     existing.materialId = rebuilt.value;
     existing.standardParent = resolved.standardParent;
+    existing.uniformLayers = resolved.uniformLayers;
     existing.uniformStandardOnly = !this.supportsScene4Bgl && canUseStandardOpaquePbr(input);
     existing.revision = (existing.revision ?? 1) + 1;
     this.materialMetaById.set(rebuilt.value, {
@@ -2088,6 +2090,7 @@ export class KernelStandardSceneRenderer {
     this.materials.set(input.key, {
       materialId: matIdRes.value,
       standardParent: resolved.standardParent,
+      uniformLayers: resolved.uniformLayers,
       uniformStandardOnly: !this.supportsScene4Bgl && canUseStandardOpaquePbr(input),
       revision: 1,
       input,
@@ -2130,6 +2133,7 @@ export class KernelStandardSceneRenderer {
         params,
         !this.supportsScene4Bgl ||
           (!this.discardFeaturesActive && this.kernel.prefersSpecializedOpaquePbr === true),
+        !this.supportsScene4Bgl,
       )
     ) {
       return this.rebuildMaterialRecord(input.key, existing, input, params);

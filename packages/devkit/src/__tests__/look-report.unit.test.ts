@@ -116,3 +116,81 @@ describe('dev look --view', () => {
     expect(() => parseLookRequest({ view: 'depth' })).toThrow(LookRequestError);
   });
 });
+
+describe('dev look camera.file, --flat-names, and --settle-frames', () => {
+  it('accepts valid relative camera.file paths and auto-appends .png', () => {
+    expect(
+      parseLookRequest({
+        cameras: [
+          { name: 'hero', file: 'hero', position: [0, 2, 5], target: [0, 1, 0] },
+          { name: 'detail', file: 'angles/closeup.png', position: [1, 1, 2], target: [0, 1, 0] },
+        ],
+        flatNames: true,
+        settleFrames: 4,
+      }),
+    ).toEqual({
+      cameras: [
+        { name: 'hero', file: 'hero.png', position: [0, 2, 5], target: [0, 1, 0] },
+        { name: 'detail', file: 'angles/closeup.png', position: [1, 1, 2], target: [0, 1, 0] },
+      ],
+      flatNames: true,
+      settleFrames: 4,
+    });
+    expect(parseLookRequest({ settleFrames: 0 })).toEqual({ settleFrames: 0 });
+  });
+
+  it.each([
+    [
+      { cameras: [{ file: '../escape.png', position: [0, 1, 2], target: [0, 0, 0] }] },
+      'live-look-invalid-file',
+    ],
+    [
+      { cameras: [{ file: 'sub/../../escape', position: [0, 1, 2], target: [0, 0, 0] }] },
+      'live-look-invalid-file',
+    ],
+    [
+      { cameras: [{ file: '/abs/hero.png', position: [0, 1, 2], target: [0, 0, 0] }] },
+      'live-look-invalid-file',
+    ],
+    [
+      { cameras: [{ file: 'C:\\temp\\hero.png', position: [0, 1, 2], target: [0, 0, 0] }] },
+      'live-look-invalid-file',
+    ],
+    [
+      { cameras: [{ file: 'shots/', position: [0, 1, 2], target: [0, 0, 0] }] },
+      'live-look-invalid-file',
+    ],
+    [
+      { cameras: [{ file: '   ', position: [0, 1, 2], target: [0, 0, 0] }] },
+      'live-look-invalid-file',
+    ],
+    [
+      {
+        cameras: [
+          { file: 'hero', position: [0, 1, 2], target: [0, 0, 0] },
+          { file: 'Hero.png', position: [1, 1, 2], target: [0, 0, 0] },
+        ],
+      },
+      'live-look-file-collision',
+    ],
+    [
+      {
+        viewports: '1280x720,640x360',
+        cameras: [{ file: 'hero.png', position: [0, 1, 2], target: [0, 0, 0] }],
+      },
+      'live-look-file-collision',
+    ],
+    [{ flatNames: 'yes' }, 'live-look-invalid-flat-names'],
+    [{ settleFrames: -1 }, 'live-look-invalid-settle-frames'],
+    [{ settleFrames: 1.5 }, 'live-look-invalid-settle-frames'],
+    [{ settleFrames: 121 }, 'live-look-invalid-settle-frames'],
+    [{ settleFrames: '4' }, 'live-look-invalid-settle-frames'],
+  ])('rejects invalid file / flatNames / settleFrames input %j', (input, code) => {
+    expect(() => parseLookRequest(input)).toThrow(LookRequestError);
+    try {
+      parseLookRequest(input);
+    } catch (error) {
+      expect((error as LookRequestError).code).toBe(code);
+    }
+  });
+});

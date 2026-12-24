@@ -715,29 +715,35 @@ export function createRevolutionGeometry(
   if (profile.length < 2 || profile.some((point) => !finitePoint(point) || point.x < 0))
     return invalid('profile', 'needs at least two finite points with non-negative radius');
   if (segments < 3) return invalid('radialSegments', 'must be at least 3');
-  const first = profile[0];
-  if (first === undefined || !profile.some((point) => point.y !== first.y))
-    return invalid('profile', 'must span a non-zero height');
-  // A repeated profile point creates a zero-area ring strip.  Letting that
-  // reach MeshAsset validation produces a seemingly valid mesh with collapsed
-  // triangles, so reject the authored degeneracy at the geometry boundary.
-  for (let left = 0; left < profile.length; left++) {
-    const a = profile[left] as Vec2Point;
-    for (let right = left + 1; right < profile.length; right++) {
-      const b = profile[right] as Vec2Point;
-      if (Math.hypot(a.x - b.x, a.y - b.y) <= 1e-8) {
-        return invalid('profile', 'must not contain repeated points');
-      }
+  // Deduplicate consecutive coincident points (matching createShape2D().getPoints())
+  // so zero-area ring strips are avoided while valid closed lathe profiles
+  // (profile[0] === profile[n - 1]) remain supported.
+  const cleaned: Vec2Point[] = [];
+  for (let i = 0; i < profile.length; i++) {
+    const point = profile[i] as Vec2Point;
+    const prev = cleaned[cleaned.length - 1];
+    if (prev === undefined || Math.hypot(point.x - prev.x, point.y - prev.y) > 1e-8) {
+      cleaned.push(point);
     }
   }
+  if (cleaned.length < 2)
+    return invalid('profile', 'needs at least two distinct finite points with non-negative radius');
+  const first = cleaned[0] as Vec2Point;
+  if (!cleaned.some((point) => point.y !== first.y))
+    return invalid('profile', 'must span a non-zero height');
   const vertices: number[] = [];
-  for (let row = 0; row < profile.length; row++) {
-    const point = profile[row] as Vec2Point;
-    const previous = profile[Math.max(0, row - 1)] as Vec2Point;
-    const next = profile[Math.min(profile.length - 1, row + 1)] as Vec2Point;
-    const dr = next.x - previous.x;
-    const dy = next.y - previous.y;
-    const normalLength = Math.hypot(dy, dr) || 1;
+  for (let row = 0; row < cleaned.length; row++) {
+    const point = cleaned[row] as Vec2Point;
+    const previous = cleaned[Math.max(0, row - 1)] as Vec2Point;
+    const next = cleaned[Math.min(cleaned.length - 1, row + 1)] as Vec2Point;
+    let dr = next.x - previous.x;
+    let dy = next.y - previous.y;
+    let normalLength = Math.hypot(dy, dr);
+    if (normalLength <= 1e-12) {
+      dr = point.x - previous.x;
+      dy = point.y - previous.y;
+      normalLength = Math.hypot(dy, dr) || 1;
+    }
     for (let column = 0; column <= segments; column++) {
       const u = column / segments;
       const angle = u * Math.PI * 2;
@@ -747,11 +753,11 @@ export function createRevolutionGeometry(
         vertices,
         [point.x * c, point.y, point.x * s],
         [(c * dy) / normalLength, -dr / normalLength, (s * dy) / normalLength],
-        [u, row / (profile.length - 1)],
+        [u, row / (cleaned.length - 1)],
       );
     }
   }
-  const indices = new Uint32Array((profile.length - 1) * segments * 6);
-  writeQuadGrid(indices, segments, profile.length - 1);
+  const indices = new Uint32Array((cleaned.length - 1) * segments * 6);
+  writeQuadGrid(indices, segments, cleaned.length - 1);
   return meshFromInterleaved(new Float32Array(vertices), indices);
 }

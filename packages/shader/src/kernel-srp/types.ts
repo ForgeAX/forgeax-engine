@@ -1444,6 +1444,7 @@ export interface StandardMaterialLayout {
 
 /** Resolved draw item used on the WebGL2 / GLES uniform-buffer fallback path (when `supportsScene4Bgl == false`). */
 export interface KernelUniformFallbackDraw {
+  readonly uniformLayers?: import('./uniform-material-layers.js').UniformMaterialLayers | undefined;
   readonly uniformUvStream?:
     | import('./kernel-interfaces.js').KernelMeshVertexStreamDesc
     | undefined;
@@ -2067,7 +2068,7 @@ export interface KernelStandardPipelineFrame {
         standardOnly?: boolean,
         flatShading?: boolean,
         defaultOpaque?: boolean,
-        shading?: Pick<KernelUniformFallbackDraw, 'specularAa' | 'mobileBrdf'>,
+        shading?: Pick<KernelUniformFallbackDraw, 'specularAa' | 'mobileBrdf' | 'uniformLayers'>,
       ) => ShaderProgramId)
     | undefined;
   readonly getUniformPbrOitShader?:

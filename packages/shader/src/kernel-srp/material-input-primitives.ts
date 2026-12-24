@@ -16,6 +16,7 @@ import type {
   KernelStandardCustomShaderOptions,
   KernelStandardMaterialInput,
 } from './types.js';
+import { uniformMaterialLayersChanged } from './uniform-material-layers.js';
 
 export function supportsSplitUpload(
   supportsScene4Bgl: boolean,
@@ -411,6 +412,7 @@ export function materialRequiresRebuild(
   input: KernelStandardMaterialInput,
   params: Float32Array,
   specializeOpaquePbr = true,
+  uniformForward = false,
 ): boolean {
   return (
     materialShaderOrAlphaChanged(existing.input, input, specializeOpaquePbr) ||
@@ -418,6 +420,7 @@ export function materialRequiresRebuild(
     materialDepthOrRasterChanged(existing.input, input) ||
     existing.params.length !== params.length ||
     !customBindingsEqual(existing.input.customBindings, input.customBindings) ||
+    (uniformForward && uniformMaterialLayersChanged(existing.uniformLayers, input, textures)) ||
     materialBindingsChanged(textures, samplers, existing, input)
   );
 }

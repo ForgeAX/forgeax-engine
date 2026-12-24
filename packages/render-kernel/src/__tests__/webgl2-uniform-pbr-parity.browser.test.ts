@@ -191,6 +191,50 @@ describe('Wave E WebGL2 Uniform PBR Parity [wgpu-webgl2]', () => {
       expect(record()?.revision).toBeGreaterThan(revision ?? 0);
       const coat = samplePixel(await renderMat(bare.key, 8621), SIZE, 24, 24);
       expect(coat).not.toEqual(zeroCoat);
+      // Compare the actual coat lookup against a scalar material. Swap R
+      // and G on the same parent to expose stale bindings and channel swaps.
+      for (const [key, r, g] of [
+        ['coat-r', 255, 0],
+        ['coat-g', 0, 255],
+        ['coat-rg', 255, 255],
+      ] as const) {
+        renderer
+          .ensureTexture({ key, width: 1, height: 1, data: new Uint8Array([r, g, 0, 255]) })
+          .unwrap();
+      }
+      const coatPixel = async (
+        ticket: number,
+        rough: number,
+        r?: string,
+        g?: string,
+        depthBias = 0,
+      ) => {
+        renderer
+          .ensureMaterial({
+            ...declared,
+            clearcoat: 1,
+            clearcoatRoughness: rough,
+            depthBias,
+            extendedMaps: {
+              clearcoatTexture: r ? { textureKey: r } : undefined,
+              clearcoatRoughnessTexture: g ? { textureKey: g } : undefined,
+            },
+          })
+          .unwrap();
+        expect(record()?.standardParent).toBe(parent);
+        return samplePixel(await renderMat(bare.key, ticket), SIZE, 24, 24);
+      };
+      const smoothCoat = await coatPixel(8640, 0);
+      const roughCoat = await coatPixel(8641, 1);
+      expect(smoothCoat).not.toEqual(roughCoat);
+      expect(await coatPixel(8642, 1, 'coat-r', 'coat-r')).toEqual(smoothCoat);
+      expect(await coatPixel(8643, 1, 'coat-g', 'coat-g')).toEqual(zeroCoat);
+      expect(await coatPixel(8644, 1, 'coat-rg', 'coat-rg')).toEqual(roughCoat);
+      expect(await coatPixel(8645, 1, 'coat-r', 'coat-g')).toEqual(roughCoat);
+      expect(await coatPixel(8646, 1, 'coat-g')).toEqual(zeroCoat);
+      expect(await coatPixel(8647, 1, undefined, 'coat-r')).toEqual(smoothCoat);
+      expect(await coatPixel(8648, 1, 'coat-r', 'coat-r', 1)).toEqual(smoothCoat);
+
       renderer.ensureMaterial(bare).unwrap();
       expect(record()?.uniformStandardOnly).toBe(true);
       expect(record()?.standardParent).toBe(parent);

@@ -62,8 +62,6 @@ import {
   KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES,
   KERNEL_WGSL_HDR_GUARD,
   KERNEL_WGSL_IBL_ENERGY_COMP,
-  KERNEL_WGSL_PBR_BRDF,
-  KERNEL_WGSL_PBR_BRDF_STANDARD,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
   type KernelForwardScreenMode,
   kernelDebugLinesShader,
@@ -79,6 +77,7 @@ import {
   kernelWgslApplyTransparentAerial,
   kernelWgslInlineSsrHelper,
   kernelWgslTransformUv,
+  physicalBrdfWgsl,
   skinnedVertexLayout,
   standardVertexLayout,
   UNIFORM_PBR_FLAG_INLINE_SSR,
@@ -90,6 +89,8 @@ import {
   uniformSolarIntegration,
   WGSL_FORWARD_SCREEN_DATA_BASEPASS_HELPERS,
 } from './shared-pbr-wgsl.js';
+import { DIRECT_UNIFORM_LAYERS, type UniformCoatMap } from './standard-material-slots.js';
+import { uniformCoatReads, uniformPhysicalSections } from './uniform-material-wgsl.js';
 
 export {
   buildKernelDeferredLightingWgsl,
@@ -148,6 +149,7 @@ export {
   WGSL_KERNEL_SHADOW_TILE_CLEAR,
   WGSL_KERNEL_SKYBOX,
 } from './shared-pbr-wgsl.js';
+
 export {
   UNIFORM_PBR_FLAG_INLINE_SSR,
   UNIFORM_PBR_FLAG_NO_LOCAL,
@@ -2074,6 +2076,9 @@ export function buildKernel4BglCustomShadowWgsl(
 }
 
 export interface KernelUniformPbrOptions {
+  /** Missing layout keeps the generic shared/custom shader. */
+  readonly layerBits?: number | undefined;
+  readonly coatMap?: UniformCoatMap | undefined;
   /** Custom surfaces consume UV derivatives and mip bias independently of the core maps. */
   readonly surfaceInputs?: boolean | undefined;
   readonly specularAa?: boolean | undefined;
@@ -2192,7 +2197,7 @@ function buildUniformPbrForwardScreenSetup(routeB: boolean): {
 function uniformMaterialReads(options: KernelUniformPbrOptions, standardOnly: boolean) {
   const defaultOpaque =
     options.defaultOpaque === true &&
-    standardOnly &&
+    (standardOnly || options.layerBits !== undefined) &&
     options.flatShading !== undefined &&
     supportsDefaultOpaqueReads(options.textureMask);
   const reads = buildStandardPbrSampleBlocks(
@@ -2202,6 +2207,7 @@ function uniformMaterialReads(options: KernelUniformPbrOptions, standardOnly: bo
     true,
     defaultOpaque,
     options.surfaceInputs,
+    options.coatMap !== undefined && options.coatMap !== 'none',
   );
   const spread = 'max(unitNormalSpread(geom_n), shadingNormalSpread(n))';
   const normalSpread =
@@ -2246,7 +2252,7 @@ function uniformPbrOutputWgsl(defaultOpaque: boolean, sceneColorOnly: boolean): 
 
 function uniformPbrSections(
   defaultOpaque: boolean,
-  standardOnly: boolean,
+  layerBits: number,
   mobileBrdf: boolean,
   screenMasks: boolean,
   sceneColorOnly: boolean,
@@ -2281,14 +2287,12 @@ function uniformPbrSections(
     ssaoBinding: screenMasks ? '@group(0) @binding(15) var t_ssao_mask: texture_2d<f32>;' : '',
     screenAo: screenMasks ? fsSetup.screenAoWgsl : '',
     contactVis: screenMasks ? fsSetup.contactVisWgsl : '',
-    brdfWgsl: standardOnly ? KERNEL_WGSL_PBR_BRDF_STANDARD : KERNEL_WGSL_PBR_BRDF,
-    irid: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-iridescence'],
-    physParams: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-parameters'],
-    physNormal: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-normal'],
-    physIndirect: standardOnly ? '' : PIPELINE_WGSL_ASSETS['core/passes/uniform-physical-indirect'],
-    directBrdf: standardOnly
-      ? 'eval_pbr_brdf_standard(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm)'
-      : 'eval_physical_brdf(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, metallic, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm, fb_clearcoat, fb_cc_rough, fb_sheen, fb_sheen_color, fb_sheen_rough, 0.0, fb_aniso, fb_aniso_t, fb_aniso_b, l_dir, vec4<f32>(0.0))',
+    brdfWgsl: physicalBrdfWgsl(layerBits),
+    ...uniformPhysicalSections(layerBits),
+    directBrdf:
+      (layerBits & DIRECT_UNIFORM_LAYERS) === 0
+        ? 'eval_pbr_brdf_standard(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm)'
+        : 'eval_physical_brdf(n, v, l_dir, l_dir, 1.0, base, f0, spec_f90, roughness, metallic, ndotv, fb_ms_comp, fb_kd_f0_d, fb_kd_omm, fb_clearcoat, fb_cc_rough, fb_sheen, fb_sheen_color, fb_sheen_rough, 0.0, fb_aniso, fb_aniso_t, fb_aniso_b, l_dir, vec4<f32>(0.0))',
   };
 }
 
@@ -2325,9 +2329,10 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
     : `(((fb_filter_flags & ${KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG}u) != 0u || (fb_extra_flags & 1u) != 0u) && !is_transparent)`;
   const locals =
     ((options.featureFlags ?? UNIFORM_PBR_FLAGS_ALL) & UNIFORM_PBR_FLAG_NO_LOCAL) === 0;
+  const coat = uniformCoatReads(options.coatMap);
   const s = uniformPbrSections(
     defaultOpaque,
-    standardOnly,
+    standardOnly ? 0 : (options.layerBits ?? -1),
     options.mobileBrdf === true,
     screenMasks,
     sceneColorOnly,
@@ -2388,9 +2393,12 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
     .replaceAll('__FX_TPL_29__', s.contactVis)
     .replaceAll('__FX_TPL_32__', String(opt.ssrEval))
     .replaceAll('__FX_TPL_33__', String(opt.planarEval))
-    .replaceAll('__FX_TPL_34__', standardPbrTextureBindings(options.textureMask, true))
+    .replaceAll(
+      '__FX_TPL_34__',
+      standardPbrTextureBindings(options.textureMask, true) + coat.bindings,
+    )
     .replaceAll('__FX_TPL_35__', reads.uvSetup)
-    .replaceAll('__FX_TPL_36__', reads.stdSampleBlock)
+    .replaceAll('__FX_TPL_36__', reads.stdSampleBlock + coat.reads)
     .replaceAll('__FX_TPL_37__', reads.stdNormalBlock)
     .replaceAll(
       '__FX_TPL_38__',
@@ -2402,6 +2410,8 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
     )
     .replaceAll('__FX_TPL_39__', s.irid)
     .replaceAll('__FX_TPL_40__', s.physParams)
+    .replaceAll('__FX_COAT_FACTOR__', coat.strength)
+    .replaceAll('__FX_COAT_ROUGHNESS__', coat.roughness)
     .replaceAll('__FX_TPL_41__', s.physNormal)
     .replaceAll('__FX_TPL_42__', s.physIndirect)
     .replaceAll(

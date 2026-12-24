@@ -60,6 +60,8 @@ struct ScDirectUniforms {
   solar_meta: vec4<u32>,
   // xyz = affected local-light dirty world sphere center, w = radius (<= 0 when none)
   local_dirty_sphere: vec4<f32>,
+  // x = far_field_enabled (0/1), y = far_field_max_trace_dist, z = far_field_bias, w = near_field_max_trace_dist
+  far_field_params: vec4<f32>,
 };
 
 struct ScUpdateContext {
@@ -261,7 +263,8 @@ fn sc_eval_light_irradiance(
     }
     out.irradiance = lcol * ndl;
     out.ray_dir = l;
-    out.ray_dist = 200.0;
+    // Unbounded directional ray distance; direct-hwrt clamps near-field & far-field TMax independently.
+    out.ray_dist = 1e6;
     out.casts_shadow = casts_shadow;
     return out;
   }

@@ -213,8 +213,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     rad = lumen_eval_hit_lighting(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true);
   }
   let pre_exp = lumen_pre_exposure(u_lumen);
-  let clamped = lumen_clamp_ray_intensity(rad * pre_exp, 10.0);
-  sp_trace_rad[out_slot] = vec4<f32>(clamped, select(hit_t, -hit_t, moving));
+  let scaled_rad = max(rad * pre_exp, vec3<f32>(0.0));
+  sp_trace_rad[out_slot] = vec4<f32>(scaled_rad, select(hit_t, -hit_t, moving));
 }`;
   }
   return /* wgsl */ `
@@ -253,7 +253,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let stoch = rec.throughput_hitd.xyz;
     let rad = lumen_eval_hit_lighting(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true);
-    out_val = vec4<f32>(lumen_clamp_ray_intensity(rad, 20.0), hit_t);
+    let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
+    let max_rc_ray = 20.0 * one_over_pre_exp;
+    out_val = vec4<f32>(lumen_clamp_ray_intensity(rad, max_rc_ray), hit_t);
   }
   if (downsample) {
     textureStore(out_rc_raw_rad, vec2<i32>(px, py), out_val);
@@ -1393,7 +1395,6 @@ export function addCustomHitResolvePasses(
       b.bindSceneScCards(22);
       b.bindSceneScPageTable(23);
       b.bindSceneScDepthAtlas(24);
-      b.bindSceneScFinalAtlas(25);
       b.bindSceneFarFieldTlas(26);
       ctx.bindLightMods(frame, b, 28);
       b.bindSceneScIndirectAtlas(34);

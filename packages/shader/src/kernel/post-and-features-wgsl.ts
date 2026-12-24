@@ -750,6 +750,27 @@ export const WGSL_LUMEN_TRANSLUCENCY_VOLUME = PIPELINE_WGSL_ASSETS[
   .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
   .replaceAll('__FX_TPL_1__', String(LUMEN_RC_SAMPLING_WGSL));
 
+export const LUMEN_TV_COMMON_WGSL = PIPELINE_WGSL_ASSETS['lumen/translucency-volume/common'];
+
+export const WGSL_LUMEN_TV_MARK_RC = PIPELINE_WGSL_ASSETS['lumen/translucency-volume/mark-rc']
+  .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
+  .replaceAll('__FX_TPL_1__', String(LUMEN_TV_COMMON_WGSL));
+
+export const WGSL_LUMEN_TV_TRACE_HWRT = PIPELINE_WGSL_ASSETS['lumen/translucency-volume/trace-hwrt']
+  .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
+  .replaceAll('__FX_TPL_1__', String(LUMEN_RT_HELPERS_WGSL))
+  .replaceAll('__FX_TPL_2__', String(LUMEN_TV_COMMON_WGSL));
+
+export const WGSL_LUMEN_TV_SPATIAL_FILTER = PIPELINE_WGSL_ASSETS[
+  'lumen/translucency-volume/spatial-filter'
+]
+  .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
+  .replaceAll('__FX_TPL_1__', String(LUMEN_TV_COMMON_WGSL));
+
+export const WGSL_LUMEN_TV_INTEGRATE = PIPELINE_WGSL_ASSETS['lumen/translucency-volume/integrate']
+  .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
+  .replaceAll('__FX_TPL_1__', String(LUMEN_TV_COMMON_WGSL));
+
 // --- Occlusion Cull ---
 const OCCLUSION_GROUP = 64;
 export const OCCLUSION_VISIBLE_WGSL = PIPELINE_WGSL_ASSETS['culling/occlusion/visible'];

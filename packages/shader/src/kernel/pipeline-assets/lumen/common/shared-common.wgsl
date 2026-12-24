@@ -8,6 +8,17 @@ const RC_SQRT3: f32 = 1.73205081;
 const SCENE_VELOCITY_BIAS: f32 = 32767.0 / 65535.0;
 const SCENE_VELOCITY_SCALE: f32 = 0.2495;
 const SCENE_VELOCITY_INVALID_MOTION: u32 = 0xffffffffu;
+const SCENE_VELOCITY_INVALID_DEPTH: u32 = 0xffffffffu;
+const SCENE_VELOCITY_FLAG_MASK: u32 = 0xc0000000u;
+const SCENE_VELOCITY_DEPTH_MASK: u32 = 0x3ffffff0u;
+const LUMEN_SM_DEFAULT_LIT: u32 = 1u;
+const LUMEN_SM_SUBSURFACE: u32 = 2u;
+const LUMEN_SM_PREINTEGRATED_SKIN: u32 = 3u;
+const LUMEN_SM_CLEAR_COAT: u32 = 4u;
+const LUMEN_SM_SUBSURFACE_PROFILE: u32 = 5u;
+const LUMEN_SM_TWO_SIDED_FOLIAGE: u32 = 6u;
+// UE 5.9.0 LumenScreenSpaceBentNormal.cpp:58 GLumenMaxShortRangeAOMultibounceAlbedo = 0.5.
+const LUMEN_MAX_AO_MULTIBOUNCE_ALBEDO: f32 = 0.5;
 const SCENE_RT_TEX_TABLE_SIZE: u32 = 4096u;
 const RT_MAT_FLAG_DOUBLE_SIDED: u32 = 1u << 0u;
 const RT_MAT_FLAG_ALPHA_MASKED: u32 = 1u << 1u;
@@ -97,8 +108,23 @@ struct LumenUniforms {
   solar_transmittance: vec4<f32>,  // 544..560: rgb = ground solar transmittance, w = atmosphere sun light index (-1 if none)
   local_dirty_sphere: vec4<f32>,   // 560..576: xyz = active local-light dirty sphere center, w = radius (<= 0 when inactive)
   far_field0: vec4<f32>,           // 576..592: x = farFieldEnabled, y = occlusionOnly, z = maxTraceDistance (10000m), w = bias (5m)
-  far_field1: vec4<f32>,           // 592..608: x = nearFieldSceneRadius (300m), y = ditherScale (2m), z = activeLightCount, w = 0
+  far_field1: vec4<f32>,           // 592..608: x = nearFieldSceneRadius (300m), y = ditherScale (2m), z = activeLightCount, w = oneOverCachedLightingPreExposure
+  prev_inv_view_proj: mat4x4<f32>, // 608..672: inv prev unjittered VP (3D velocity reprojection)
+  fog_params0: vec4<f32>,          // 672..688: rgb = fogColor (+ skyAtmosphere height-fog contrib), w = mode (0=none,1=exp,2=exp2,3=linear)
+  fog_params1: vec4<f32>,          // 688..704: x = density * pvtShift, y = heightFalloff, z = near, w = far
+  fog_params2: vec4<f32>,          // 704..720: x = maxOpacity, y = skyOpacity, z = sampleHeightFog (r.Lumen.HeightFog), w = sampleHeightFogOnGI
+  atmo_aerial: array<vec4<f32>, 7>,// 720..832: authoritative packAtmosphereAerialUniform layout (matches ViewUniform.atmo_aerial)
+  refl_extra: vec4<f32>,           // 832..848: x = reflDownsampleFactor (2=half, 1=full), yzw = reserved
 };
+
+fn lumen_has_backface_diffuse(shading_model: u32) -> bool {
+  return shading_model == LUMEN_SM_TWO_SIDED_FOLIAGE;
+}
+
+// UE 5.9.0 LumenMaterial.ush:792-841: TwoSidedFoliage and Subsurface require spherical visibility.
+fn lumen_has_spherical_visibility(shading_model: u32) -> bool {
+  return shading_model == LUMEN_SM_TWO_SIDED_FOLIAGE || shading_model == LUMEN_SM_SUBSURFACE;
+}
 
 fn lumen_pre_exposure(u: LumenUniforms) -> f32 {
   return select(1.0, u.pre_exposure.x, u.pre_exposure.x > 0.0);
@@ -271,6 +297,48 @@ fn lumen_clamp_ray_intensity(rad: vec3<f32>, max_int: f32) -> vec3<f32> {
 fn lumen_decode_scene_velocity(word: u32) -> vec2<f32> {
   let curved = (unpack2x16unorm(word) - SCENE_VELOCITY_BIAS) / SCENE_VELOCITY_SCALE;
   return curved * abs(curved) * vec2<f32>(0.25, -0.25);
+}
+
+fn lumen_decode_scene_velocity_prev_depth(word: u32) -> f32 {
+  let masked = word & SCENE_VELOCITY_DEPTH_MASK;
+  if (masked < 0x10u) {
+    return bitcast<f32>(max((word & ~SCENE_VELOCITY_FLAG_MASK), 1u) - 1u);
+  }
+  return bitcast<f32>(masked - 0x10u);
+}
+
+// Reconstruct previous-frame world position of a moving surface pixel using:
+//   1. Previous-frame 3D velocity device Z (vel.y in rg32uint) + prev_inv_view_proj.
+//   2. Fallback when velocity is 2D-only (r32uint, vel.y == 0): previous-frame camera ray
+//      through prev_uv scaled by t_geom_hist.z (previous linear camera distance).
+fn lumen_reconstruct_prev_world_3d(
+  uv: vec2<f32>,
+  prev_uv: vec2<f32>,
+  curr_wp: vec3<f32>,
+  t_vel: texture_2d<u32>,
+  t_geom_hist: texture_2d<f32>,
+  u: LumenUniforms,
+) -> vec3<f32> {
+  let v_dims = vec2<i32>(textureDimensions(t_vel, 0));
+  let vp = clamp(vec2<i32>(uv * vec2<f32>(v_dims)), vec2<i32>(0), v_dims - vec2<i32>(1));
+  let vel_y = textureLoad(t_vel, vp, 0).y;
+  if (vel_y != 0u && vel_y != SCENE_VELOCITY_INVALID_DEPTH) {
+    let prev_z = lumen_decode_scene_velocity_prev_depth(vel_y);
+    if (prev_z > 0.0 && prev_z <= 1.0) {
+      return lumen_reconstruct_world(prev_uv, prev_z, u.prev_inv_view_proj);
+    }
+  }
+  let ray_pt = lumen_reconstruct_world(prev_uv, 0.5, u.prev_inv_view_proj);
+  let ray_vec = ray_pt - u.prev_cam_pos.xyz;
+  let ray_len = length(ray_vec);
+  if (ray_len <= 1e-5) {
+    return curr_wp;
+  }
+  let g_dims = vec2<i32>(textureDimensions(t_geom_hist, 0));
+  let hp = clamp(vec2<i32>(prev_uv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
+  let prev_dist = textureLoad(t_geom_hist, hp, 0).z;
+  let use_dist = select(length(curr_wp - u.prev_cam_pos.xyz), prev_dist, prev_dist > 1e-3);
+  return u.prev_cam_pos.xyz + (ray_vec / ray_len) * use_dist;
 }
 
 fn lumen_reproject_pixel(
@@ -514,13 +582,38 @@ fn sample_rc_backface_weight(to_probe: vec3<f32>, wn: vec3<f32>, spacing: f32) -
   return smoothstep(0.0, 0.25 * spacing, dot(to_probe, wn));
 }
 
-// UE 5.8.1 ShadingCommon.ush AOMultiBounce (Jimenez 2016 cubic fit).
+// UE 5.9.0 ShadingCommon.ush AOMultiBounce (Jimenez 2016 cubic fit) +
+// LumenScreenSpaceBentNormal.cpp:58 GLumenMaxShortRangeAOMultibounceAlbedo = 0.5.
 fn lumen_ao_multi_bounce(base_color: vec3<f32>, ao: f32) -> vec3<f32> {
-  let c = clamp(base_color, vec3<f32>(0.0), vec3<f32>(0.95));
+  let c = clamp(base_color, vec3<f32>(0.0), vec3<f32>(LUMEN_MAX_AO_MULTIBOUNCE_ALBEDO));
   let a = 2.0404 * c - vec3<f32>(0.3324);
   let b = -4.7951 * c + vec3<f32>(0.6417);
   let d = 2.7552 * c + vec3<f32>(0.6903);
   return max(vec3<f32>(ao), ((ao * a + b) * ao + d) * ao);
+}
+
+// UE 5.9.0 LumenScreenSpaceBentNormal.ush:27-52 directional cone-cone specular occlusion.
+fn lumen_approx_cone_cone_intersection(arc0: f32, arc1: f32, angle_between: f32) -> f32 {
+  let angle_diff = abs(arc0 - arc1);
+  let denom = max(arc0 + arc1 - angle_diff, 1e-4);
+  return smoothstep(0.0, 1.0, 1.0 - saturate((angle_between - angle_diff) / denom));
+}
+
+fn lumen_calc_specular_occlusion(
+  n: vec3<f32>,
+  roughness: f32,
+  ao: f32,
+  v: vec3<f32>,
+  bent_normal_occ: vec3<f32>,
+) -> f32 {
+  let refl_cone_angle = max(roughness, 0.1) * PI;
+  let unoccluded_angle = ao * PI;
+  let refl_vec = reflect(-v, n);
+  let cos_ang = clamp(dot(bent_normal_occ, refl_vec) / max(ao, 0.001), -1.0, 1.0);
+  let angle_between = acos(cos_ang);
+  let spec_occ = lumen_approx_cone_cone_intersection(refl_cone_angle, unoccluded_angle, angle_between);
+  // Can't rely on the direction of the bent normal when close to fully occluded, lerp to shadowed.
+  return mix(0.0, spec_occ, saturate((unoccluded_angle - 0.1) / 0.2));
 }
 
 fn lumen_tonemap_lighting(c: vec3<f32>) -> vec3<f32> {
@@ -635,4 +728,198 @@ fn refl_sample_ggx_vndf_pdf(ve: vec3<f32>, alpha: f32, u: vec2<f32>) -> vec4<f32
   let d_h = refl_d_ggx(a2, max(h.z, 0.0));
   let ray_pdf = max((g1 * d_h) / (4.0 * vz), 1e-4);
   return vec4<f32>(h, ray_pdf);
+}
+
+// UE 5.9.0 LumenTracingCommon.ush:134-155 & HeightFogCommon.ush:204-260:
+// Exponential Height Fog + SkyAtmosphere Aerial Perspective integration along traced Lumen rays.
+// Reusable across reflections, FarField, and optional GI rays (`r.Lumen.HeightFog` / `HeightFogOnGI`).
+fn lumen_ray_height_fog(
+  ray_origin: vec3<f32>,
+  ray_dir: vec3<f32>,
+  hit_dist: f32,
+  is_hit: bool,
+  u: LumenUniforms,
+) -> vec4<f32> {
+  let fog_mode = u32(max(u.fog_params0.w, 0.0) + 0.5);
+  let max_op = saturate(u.fog_params2.x);
+  if (u.fog_params2.z < 0.5 || fog_mode == 0u || max_op <= 0.0) {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  }
+  let density = max(u.fog_params1.x, 0.0);
+  let falloff = max(u.fog_params1.y, 0.0);
+  var fog_f = 0.0;
+  if (fog_mode == 1u) {
+    let rho = density * exp(clamp(-falloff * ray_origin.y, -60.0, 60.0));
+    let kr = falloff * ray_dir.y;
+    var optical_depth = 0.0;
+    if (is_hit) {
+      let d = max(hit_dist, 0.0);
+      let x = kr * d;
+      let line_int = select(
+        (1.0 - exp(-clamp(x, -60.0, 60.0))) / kr,
+        d * (1.0 - x * 0.5 + x * x / 6.0),
+        abs(x) < 0.001,
+      );
+      optical_depth = clamp(rho * line_int, 0.0, 80.0);
+    } else if (kr > 1e-5) {
+      // Exact analytical sky-miss integral (d -> inf) without saturating zenith rays.
+      optical_depth = clamp(rho / kr, 0.0, 80.0);
+    } else {
+      optical_depth = select(0.0, 80.0, rho > 1e-8);
+    }
+    fog_f = 1.0 - exp(-optical_depth);
+  } else if (fog_mode == 2u) {
+    let dd = max(hit_dist, 0.0) * density;
+    fog_f = select(select(0.0, 1.0, density > 1e-8), 1.0 - exp(-(dd * dd)), is_hit);
+  } else {
+    let f_near = u.fog_params1.z;
+    let f_far = max(u.fog_params1.w, f_near + 0.001);
+    let t = select(1.0, saturate((hit_dist - f_near) / (f_far - f_near)), is_hit);
+    fog_f = t * t * (3.0 - 2.0 * t);
+  }
+  fog_f = saturate(fog_f) * max_op;
+  if (!is_hit) {
+    fog_f *= saturate(u.fog_params2.y);
+  }
+  return vec4<f32>(max(u.fog_params0.rgb, vec3<f32>(0.0)) * fog_f, 1.0 - fog_f);
+}
+
+struct LumenRayMediumTransport {
+  inscatter: vec3<f32>,
+  transmittance: vec3<f32>,
+};
+
+fn lumen_aerial_sphere_hit(p: vec3<f32>, d: vec3<f32>, r: f32) -> vec2<f32> {
+  let b = dot(p, d);
+  let lp = length(p);
+  let c = (lp - r) * (lp + r);
+  let disc = b * b - c;
+  if (disc < 0.0) {
+    return vec2<f32>(-1.0);
+  }
+  let root = sqrt(disc);
+  return vec2<f32>(-b - root, -b + root);
+}
+
+fn lumen_aerial_seg_int(ext: vec3<f32>, dist: f32) -> vec3<f32> {
+  let x = ext * dist;
+  let reg = (vec3<f32>(1.0) - exp(-x)) / max(ext, vec3<f32>(1e-20));
+  return select(reg, dist * (vec3<f32>(1.0) - x * 0.5 + x * x / 6.0), x < vec3<f32>(0.001));
+}
+
+fn lumen_aerial_sun_transmittance(
+  sp: vec3<f32>,
+  sun_dir: vec3<f32>,
+  bottom_r: f32,
+  top_r: f32,
+  u: LumenUniforms,
+) -> vec3<f32> {
+  let g_hit = lumen_aerial_sphere_hit(sp, sun_dir, bottom_r);
+  if (g_hit.x > 0.0 && g_hit.y > 0.0) {
+    return vec3<f32>(0.0);
+  }
+  let t_hit = lumen_aerial_sphere_hit(sp, sun_dir, top_r);
+  if (t_hit.y <= 0.0) {
+    return vec3<f32>(1.0);
+  }
+  let s_start = max(t_hit.x, 0.0);
+  let s_ds = max(t_hit.y - s_start, 0.0) * 0.25;
+  let ray_b = u.atmo_aerial[3].xyz;
+  let hr = max(u.atmo_aerial[3].w, 1e-3);
+  let mie_ext = u.atmo_aerial[4].x + u.atmo_aerial[4].y;
+  let hm = max(u.atmo_aerial[4].z, 1e-3);
+  let oz_b = u.atmo_aerial[5].xyz;
+  let oz_h = u.atmo_aerial[5].w;
+  let oz_w = max(u.atmo_aerial[6].x, 1e-3);
+  var tau = vec3<f32>(0.0);
+  for (var j = 0u; j < 4u; j += 1u) {
+    let tp = sp + sun_dir * (s_start + (f32(j) + 0.5) * s_ds);
+    let th = max(length(tp) - bottom_r, 0.0);
+    let tdm = exp(-th / hm);
+    let text = ray_b * exp(-th / hr) + vec3<f32>(mie_ext * tdm) + oz_b * max(0.0, 1.0 - abs(th - oz_h) / oz_w);
+    tau += text * s_ds;
+  }
+  return exp(-tau);
+}
+
+fn lumen_ray_aerial_perspective(
+  ray_origin: vec3<f32>,
+  ray_dir: vec3<f32>,
+  hit_dist: f32,
+  is_hit: bool,
+  u: LumenUniforms,
+) -> LumenRayMediumTransport {
+  let ap_scale = u.atmo_aerial[2].z;
+  let bottom_r = u.atmo_aerial[2].x;
+  if (!is_hit || ap_scale <= 0.0 || bottom_r <= 0.0 || hit_dist <= 1e-3) {
+    return LumenRayMediumTransport(vec3<f32>(0.0), vec3<f32>(1.0));
+  }
+  let dist_km = hit_dist * 0.001 * ap_scale;
+  let top_r = bottom_r + max(u.atmo_aerial[2].y, 0.1);
+  var origin = (ray_origin - u.rc_origin1.xyz) * 0.001 + vec3<f32>(0.0, bottom_r, 0.0);
+  let orig_len = length(origin);
+  if (orig_len < bottom_r + 0.001) {
+    origin = select(vec3<f32>(0.0, bottom_r + 0.001, 0.0), origin * ((bottom_r + 0.001) / orig_len), orig_len > 1e-4);
+  }
+  let sun_raw = u.atmo_aerial[0].xyz;
+  let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), normalize(sun_raw), dot(sun_raw, sun_raw) > 1e-8);
+  let sky_irradiance = u.atmo_aerial[1].rgb * max(u.atmo_aerial[0].w, 0.0);
+  let mu = dot(ray_dir, sun_dir);
+  let pr = 3.0 * (1.0 + mu * mu) / (16.0 * PI);
+  let g = clamp(u.atmo_aerial[1].w, -0.95, 0.95);
+  let g2 = g * g;
+  let denom = max(1.0 + g2 - 2.0 * g * mu, 1e-4);
+  let pm = (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
+  let ms = max(u.atmo_aerial[2].w, 0.0);
+  let ray_b = u.atmo_aerial[3].xyz;
+  let hr = max(u.atmo_aerial[3].w, 1e-3);
+  let mie_s = u.atmo_aerial[4].x;
+  let mie_a = u.atmo_aerial[4].y;
+  let hm = max(u.atmo_aerial[4].z, 1e-3);
+  let exp_s = max(u.atmo_aerial[4].w, 0.0);
+  let oz_b = u.atmo_aerial[5].xyz;
+  let oz_h = u.atmo_aerial[5].w;
+  let oz_w = max(u.atmo_aerial[6].x, 1e-3);
+
+  let ds = dist_km * 0.25;
+  var transmittance = vec3<f32>(1.0);
+  var inscatter = vec3<f32>(0.0);
+  for (var i = 0u; i < 4u; i += 1u) {
+    let sp = origin + ray_dir * ((f32(i) + 0.5) * ds);
+    let h = max(length(sp) - bottom_r, 0.0);
+    let m_r = ray_b * exp(-h / hr);
+    let dm = exp(-h / hm);
+    let m_s = vec3<f32>(mie_s * dm);
+    let m_oz = oz_b * max(0.0, 1.0 - abs(h - oz_h) / oz_w);
+    let m_ext = m_r + m_s + vec3<f32>(mie_a * dm) + m_oz;
+    let sun_t = lumen_aerial_sun_transmittance(sp, sun_dir, bottom_r, top_r, u);
+    let s = (m_r * pr + m_s * pm) * sun_t + (m_r + m_s) * (ms * 0.04);
+    inscatter += transmittance * s * lumen_aerial_seg_int(m_ext, ds) * sky_irradiance;
+    transmittance *= exp(-m_ext * ds);
+  }
+  return LumenRayMediumTransport(inscatter * exp_s, transmittance);
+}
+
+// UE 5.9.0 LumenTracingCommon.ush:151-155 GetFogOnLuminance (pre-exposed luminance space):
+// Applies sky-atmosphere aerial perspective (on finite hits) followed by exponential height fog
+// (on both finite hits at OpaqueHitDistance and sky misses at infinity).
+fn lumen_get_fog_on_luminance(
+  surface_lum: vec3<f32>,
+  ray_origin: vec3<f32>,
+  ray_dir: vec3<f32>,
+  hit_dist: f32,
+  is_hit: bool,
+  pre_exp: f32,
+  u: LumenUniforms,
+) -> vec3<f32> {
+  var lum = surface_lum;
+  if (is_hit && u.atmo_aerial[2].z > 0.0) {
+    let air = lumen_ray_aerial_perspective(ray_origin, ray_dir, hit_dist, true, u);
+    lum = lum * air.transmittance + air.inscatter * pre_exp;
+  }
+  if (u.fog_params2.z > 0.5) {
+    let fog = lumen_ray_height_fog(ray_origin, ray_dir, hit_dist, is_hit, u);
+    lum = lum * fog.a + fog.rgb * pre_exp;
+  }
+  return lum;
 }

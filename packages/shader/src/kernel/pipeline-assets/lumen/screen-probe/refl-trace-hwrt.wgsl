@@ -77,6 +77,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var path_rough = init_rough;
   var cone_spread = max(init_rough * init_rough * 0.5, 0.015);
   var hit_dist = max_dist;
+  var b_is_hit = false;
 
   for (var bounce = 0u; bounce < max_bounces; bounce += 1u) {
     let near_tmax = select(
@@ -109,15 +110,22 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (ff.w >= 0.0) {
         if (bounce == 0u) {
           hit_dist = ff.w;
+          b_is_hit = true;
         }
         traced_rad += throughput * ff.rgb;
       } else {
-        traced_rad += throughput * lumen_sample_sky(cur_rd, path_rough, t_sky_env, s_lin, u_lumen);
+        // UE 5.9.0 LumenReflectionHardwareRayTracing.usf:353 -> EvaluateSkyRadiance(ConeDirection, 4096.0f):
+        // sample sky cubemap at mip 0.0 so glossy sky/sun/cloud reflections are not double-blurred.
+        if (bounce == 0u) {
+          hit_dist = min(max(max_dist, u_lumen.far_field0.z), 60000.0);
+        }
+        traced_rad += throughput * lumen_sample_sky(cur_rd, 0.0, t_sky_env, s_lin, u_lumen);
       }
       break;
     }
     if (bounce == 0u) {
       hit_dist = hit.t;
+      b_is_hit = true;
     }
     let inst_idx = hit.instance_custom_data;
     if (inst_idx >= inst_len) {
@@ -138,7 +146,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let custom_bin = select(RT_CUSTOM_BIN_NONE, rt_lookup_custom_bin(inst.ids.w), is_custom_surf);
     let want_sc = !may_recurse && ((lighting_mode == 0u) || (lighting_mode == 2u && (bounce > 0u || path_rough >= 0.4 || (is_custom_surf && custom_bin == RT_CUSTOM_BIN_NONE))));
     if (want_sc) {
-      let sc_fast = lumen_eval_surface_cache_fast_ex(inst, hit.primitive_index, cur_rd, hit_pos, tri_len);
+      let sc_fast = lumen_eval_surface_cache_fast_dist(inst, hit.primitive_index, cur_rd, hit_pos, hit.t, tri_len);
       if (sc_fast.status < -0.5) {
         break;
       }
@@ -244,5 +252,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let pre_exp = lumen_pre_exposure(u_lumen);
-  textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(traced_rad * pre_exp, 40.0), hit_dist));
+  // UE 5.9.0 LumenReflectionHardwareRayTracing.usf:359-362: apply Exponential Height Fog + Aerial Perspective
+  // along the primary reflection ray (evaluated at OpaqueHitDistance on hit, and at infinity on sky miss).
+  let fogged_rad = lumen_get_fog_on_luminance(
+    traced_rad * pre_exp,
+    ray.origin_tmin.xyz,
+    ray.dir_tmax.xyz,
+    hit_dist,
+    b_is_hit,
+    pre_exp,
+    u_lumen,
+  );
+  textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(fogged_rad, 40.0), min(hit_dist, 65000.0)));
 }

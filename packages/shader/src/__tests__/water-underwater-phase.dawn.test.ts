@@ -281,7 +281,7 @@ it.each(
   const body = buffer(plan.value.bodyDataBytes, GPUBufferUsage.STORAGE);
   const waves = buffer(plan.value.waveDataBytes, GPUBufferUsage.STORAGE);
   const zoneData = buffer(new Uint8Array(48), GPUBufferUsage.UNIFORM);
-  const drawBytes = new ArrayBuffer(48);
+  const drawBytes = new ArrayBuffer(64);
   const drawDv = new DataView(drawBytes);
   drawDv.setUint32(0, 1, true); // 1-based bodyIndex = 1u
   drawDv.setFloat32(16, viewOrigin[0], true);

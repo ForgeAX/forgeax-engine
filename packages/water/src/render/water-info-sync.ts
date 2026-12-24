@@ -80,6 +80,8 @@ type PreparedZoneRecord = Readonly<{
 type PreparedBodyRecord = Readonly<{
   guid: string;
   sourceKey: string;
+  bodyType: WaterBodyAsset['type'];
+  overlapPriority: number;
   worldMatrixM: readonly number[];
   worldBounds: WorldAabb3D;
   surfaceMinYM: number;
@@ -524,8 +526,15 @@ function buildZoneCapture(
 
   //  WaterZoneActor.cpp:850: CaptureZ = Max(WaterZMax, GroundZMax) + CaptureZOffset (0.64 m).
   const captureYM = Math.max(waterYMaxM, groundYMaxM) + WI.DEFAULT_WATER_INFO_CAPTURE_Z_OFFSET_M;
+  const orderedZoneBodies = [...zoneBodies].sort((a, b) => {
+    const rankA = a.bodyType === 'river' ? 1 : 0;
+    const rankB = b.bodyType === 'river' ? 1 : 0;
+    if (rankA !== rankB) return rankA - rankB;
+    if (a.overlapPriority !== b.overlapPriority) return a.overlapPriority - b.overlapPriority;
+    return a.guid.localeCompare(b.guid);
+  });
   const [waterDraws, dilationDraws]: [WI.WaterInfoMeshDraw[], WI.WaterInfoMeshDraw[]] = [[], []];
-  for (const body of zoneBodies) {
+  for (const body of orderedZoneBodies) {
     if (overlapsXZ(body.worldBounds, capBounds)) {
       const packMesh = () => packWaterInfoDependencyMesh(body.waterMeshView, true);
       waterDraws.push({
@@ -874,6 +883,8 @@ export class EcsWaterInfoSync {
       list.push({
         guid: body.guid,
         sourceKey: body.sourceKey,
+        bodyType: asset.type,
+        overlapPriority: asset.overlapPriority,
         worldMatrixM,
         worldBounds,
         surfaceMinYM: computedBounds.surfaceMinYM,

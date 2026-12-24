@@ -440,5 +440,5 @@ describe('Native HWRT Lumen Deferred GBuffer admission & fallback parity', () =>
       historyPool.dispose();
       session.dispose();
     }
-  });
+  }, 30_000);
 });

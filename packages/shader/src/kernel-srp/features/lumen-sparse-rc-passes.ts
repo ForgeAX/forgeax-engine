@@ -483,6 +483,12 @@ export interface SparseRcPassContext {
   readonly getLumenUbo: () => { readonly offset: number; readonly length: number };
   readonly getProbeGrid: () => { readonly w: number; readonly h: number };
   readonly isActive?: (() => boolean) | undefined;
+  readonly markTranslucencyPass?:
+    | ((
+        builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+        indirCurr: KernelGraphBufferHandle,
+      ) => Result<void, KernelError>)
+    | undefined;
   readonly getCustomHitBufs?: () => { readonly ctrl: BufferId; readonly hits: BufferId };
   readonly customHit?: CustomHitPassContext | undefined;
 }
@@ -557,6 +563,11 @@ function addSparseRcSchedulingPasses(
     },
   });
   if (!pMark.ok) return pMark;
+
+  if (ctx.markTranslucencyPass !== undefined) {
+    const pMarkTv = ctx.markTranslucencyPass(builder, h.indirCurr);
+    if (!pMarkTv.ok) return pMarkTv;
+  }
 
   const schedSteps: readonly (readonly [
     string,

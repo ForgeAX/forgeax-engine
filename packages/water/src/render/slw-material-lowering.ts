@@ -312,7 +312,7 @@ fn slwBufferOffsetPx(nWS: vec3<f32>, gnWS: vec3<f32>, strength: f32, biasM: f32,
   let vn = normalize((u_view.view_mat * vec4<f32>(nWS, 0.0)).xyz); let vgn = normalize((u_view.view_mat * vec4<f32>(gnWS, 0.0)).xyz);
   let ps = vec2<f32>(length(vec3<f32>(u_view.view_proj[0].x, u_view.view_proj[1].x, u_view.view_proj[2].x)), length(vec3<f32>(u_view.view_proj[0].y, u_view.view_proj[1].y, u_view.view_proj[2].y)));
   let gate = clamp((bDepthM - sDepthM - biasM) / max(0.01, clamp(abs(biasM * 0.5), 0.0, 0.50)), 0.0, 1.0) * 4.0 * clamp((bDepthM - sDepthM) / 0.30, 0.0, 1.0);
-  return (vgn.xy - vn.xy) * (strength - 1.0) * vec2<f32>(0.25, -0.25) * ps * gate * aspan;
+  return (vgn.xy - vn.xy) * (strength - 1.0) * vec2<f32>(0.1656, -0.1656) * ps * gate * aspan;
 }
 fn slwVolumeLuminance(surf: SingleLayerWaterSurfaceData, refr: WaterSceneSample, wpos: vec3<f32>, vDepthM: f32, rect: vec4<f32>, bdSize: vec2<f32>, ambIrr: vec3<f32>, vDir: vec3<f32>, eBrdf: vec3<f32>) -> vec3<f32> {
   let scatt = max(surf.scattering, vec3<f32>(0.0)); let ext = scatt + max(surf.absorption, vec3<f32>(0.0));
@@ -338,6 +338,7 @@ fn slwSampleRefractedBelowWater(
   pixelPosition: vec2<f32>,
   waterSurfaceDepthM: f32,
   slopeToleranceM: f32,
+  waterDepthGradPx: vec2<f32>,
   offset: vec2<f32>,
   projection: vec4<f32>,
   rectMinPx: vec2<f32>,
@@ -373,14 +374,20 @@ fn slwSampleRefractedBelowWater(
       let bilinearWeight = select(1.0 - fraction.x, fraction.x, x == 1) * select(1.0 - fraction.y, fraction.y, y == 1);
       let depthPixel = clamp(first + vec2<i32>(x, y), minDepthPx, maxDepthPx);
       let tapDepthPos = vec2<f32>(depthPixel) + vec2<f32>(0.5);
+      let tapDeltaPx = tapDepthPos - pixelPosition;
+      let expectedWaterDepthM = max(0.0, waterSurfaceDepthM + clamp(dot(waterDepthGradPx, tapDeltaPx), -2.0, 2.0));
       let tapDeviceZ = textureLoad(slwOpaqueRawDepthTexture, depthPixel, 0);
       let tapSceneDepth = waterConvertFromDeviceZ(tapDeviceZ, projection);
       let tapUv = clamp((tapDepthPos - depthRect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
-      let tapWorldH = u_view.inv_view_proj * vec4<f32>(tapUv.x * 2.0 - 1.0, 1.0 - tapUv.y * 2.0, max(tapDeviceZ, 1e-7), 1.0);
-      let tapWaterCeilY = baseWaterCeilY + clamp(dot(waterYGradPx, tapDepthPos - pixelPosition), -0.5, 1.5) + heightTolM;
-      let tapWorldY = select(tapWaterCeilY, tapWorldH.y / tapWorldH.w, abs(tapWorldH.w) > 1e-8);
-      let bilateralWeight = select(0.0, 1.0, ((tapSceneDepth + slopeToleranceM) >= waterSurfaceDepthM) && (tapWorldY <= tapWaterCeilY));
-      let finalWeight = bilinearWeight * bilateralWeight;
+      let depthAccept = select(0.0, 1.0, (tapSceneDepth + slopeToleranceM) >= expectedWaterDepthM);
+      var heightAccept = 1.0;
+      if (tapDeviceZ > 1e-6) {
+        let tapWorldH = u_view.inv_view_proj * vec4<f32>(tapUv.x * 2.0 - 1.0, 1.0 - tapUv.y * 2.0, tapDeviceZ, 1.0);
+        let tapWaterCeilY = baseWaterCeilY + clamp(dot(waterYGradPx, tapDeltaPx), -0.5, 1.5);
+        let tapWorldY = select(tapWaterCeilY, tapWorldH.y / tapWorldH.w, abs(tapWorldH.w) > 1e-8);
+        heightAccept = 1.0 - smoothstep(0.0, heightTolM, tapWorldY - tapWaterCeilY);
+      }
+      let finalWeight = bilinearWeight * depthAccept * heightAccept;
       if (finalWeight > 0.0) {
         weightsSum += finalWeight;
         sceneDepthSum += tapSceneDepth * finalWeight;
@@ -399,13 +406,13 @@ fn slwSampleRefractedBelowWater(
   return WaterSceneSample(colorSum * invWeightsSum, outDeviceZ, viewportUv);
 }
 fn slwClampAboveWaterViewDepthM(rawViewDepthM: f32, refr: WaterSceneSample, wposY: f32, origPosY: f32, waterYGradPx: vec2<f32>, cameraUnderwater: bool) -> f32 {
-  if (cameraUnderwater) {
+  if (cameraUnderwater || refr.rawDepth <= 1e-6) {
     return rawViewDepthM;
   }
   let heightTolM = clamp(length(waterYGradPx) + 0.06, 0.06, 0.25);
   let waterCeilY = max(wposY, origPosY) + heightTolM;
   let refrUv = clamp(refr.uv, vec2<f32>(0.0), vec2<f32>(1.0));
-  let refrWorldH = u_view.inv_view_proj * vec4<f32>(refrUv.x * 2.0 - 1.0, 1.0 - refrUv.y * 2.0, max(refr.rawDepth, 1e-7), 1.0);
+  let refrWorldH = u_view.inv_view_proj * vec4<f32>(refrUv.x * 2.0 - 1.0, 1.0 - refrUv.y * 2.0, refr.rawDepth, 1.0);
   let refrWorldY = select(waterCeilY, refrWorldH.y / refrWorldH.w, abs(refrWorldH.w) > 1e-8);
   return select(rawViewDepthM, min(rawViewDepthM, max(wposY - origPosY, 0.0) * 2.0), refrWorldY > waterCeilY);
 }
@@ -486,16 +493,11 @@ fn slwResolveSkyDiffuseIrradiance(nWS: vec3<f32>, hasEnv: bool, baseHemiRaw: vec
   let fallbackIrr = mix(slwEvalEnvIrradianceRot(slwRotateEnvAxis(nWS, eqi, er.w)) * iblScale, probeIrr, probeBlend);
   return mix(fallbackIrr, lumenTrGi.rgb, lumenTrGi.a);
 }
-fn slwSampleActiveLumenTranslucencyGi(wpos: vec3<f32>, existingGi: vec4<f32>, lumenOpaqueActive: bool) -> vec4<f32> {
+fn slwSampleActiveLumenTranslucencyGi(wpos: vec3<f32>, nWS: vec3<f32>, existingGi: vec4<f32>, lumenOpaqueActive: bool) -> vec4<f32> {
   if (!lumenOpaqueActive || (u_view.subsurface_profile_meta.w & 1u) == 0u) {
     return existingGi;
   }
-  let sampled = kernel_sample_lumen_translucency_gi(wpos, u_view.camera_pos_exposure.xyz);
-  let lOrigin = floor((u_view.camera_pos_exposure.xyz - vec3<f32>(24.0)) / 1.5) * 1.5;
-  let lUvw = (wpos - lOrigin) * (1.0 / 48.0);
-  let lEdge = min(min(lUvw.x, 1.0 - lUvw.x), min(min(lUvw.y, 1.0 - lUvw.y), min(lUvw.z, 1.0 - lUvw.z)));
-  let volFade = smoothstep(0.0, 0.08, lEdge);
-  return vec4<f32>(sampled.rgb, max(sampled.a, volFade));
+  return kernel_sample_lumen_translucency_gi(wpos, nWS, u_view.camera_pos_exposure.xyz);
 }
 fn slwEvalDirectionalVolumeLighting(wpos: vec3<f32>, shadowNormalWS: vec3<f32>, camDist: f32, fragPosXY: vec2<f32>, objCastFlag: u32, objChannels: u32, isTransparent: bool, hasRay: bool, rayDir: vec3<f32>, phaseG: f32) -> vec3<f32> {
   var accum = vec3<f32>(0.0);
@@ -594,7 +596,7 @@ fn slwEvalSeabedCaustics(
 ) -> vec3<f32> {
   let sunElev = smoothstep(0.05, 0.35, sunDir.y);
   let shoreOnset = smoothstep(0.04, 0.25, effDepthM);
-  let depthDiffusion = exp(-effDepthM * 0.28) * (1.0 - smoothstep(10.0, 15.0, effDepthM));
+  let depthDiffusion = exp(-effDepthM * 0.65) * (1.0 - smoothstep(2.5, 4.5, effDepthM));
   let envelope = sunElev * shoreOnset * depthDiffusion * envelopeWeight;
   if (envelope * maxOpticalTrans <= 2e-3) {
     return vec3<f32>(0.0);
@@ -651,7 +653,7 @@ fn slwApplySeabedCaustics(
   isFarMesh: bool,
 ) -> vec3<f32> {
   let effIntensity = slwCausticsEffIntensity;
-  if (isFarMesh || cameraUnderwater || effIntensity <= 1e-3 || refr.rawDepth <= 1e-6 || vDepthM <= 0.04) {
+  if (isFarMesh || cameraUnderwater || effIntensity <= 1e-3 || refr.rawDepth <= 1e-6) {
     return vec3<f32>(0.0);
   }
   let buv = clamp(clamp(rect.xy + refr.uv * max(rect.zw - rect.xy, vec2<f32>(1.0)), vec2<f32>(0.0), bdSize) / bdSize, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -665,8 +667,8 @@ fn slwApplySeabedCaustics(
     return vec3<f32>(0.0);
   }
   let colDepthM = max(waterLevelY - bw.y, 0.0);
-  let effDepthM = min(colDepthM, vDepthM);
-  if (effDepthM <= 0.04 || effDepthM >= 15.0) {
+  let effDepthM = min(colDepthM, max(vDepthM, colDepthM * 0.5));
+  if (effDepthM <= 0.04 || effDepthM >= 4.5) {
     return vec3<f32>(0.0);
   }
   let vpHeightPx = max(rect.w - rect.y, 1.0);
@@ -689,7 +691,7 @@ fn slwApplySeabedCaustics(
   let exitTrans = clamp(vec3<f32>(1.0) - eBrdf, vec3<f32>(0.0), vec3<f32>(1.0));
   let beerExit = trans * lightTrans * exitTrans;
   let maxOpticalTrans = max(beerExit.r, max(beerExit.g, beerExit.b));
-  let preEnvelope = effIntensity * fNyquist * smoothstep(0.04, 0.25, effDepthM) * exp(-effDepthM * 0.28) * (1.0 - smoothstep(10.0, 15.0, effDepthM));
+  let preEnvelope = effIntensity * fNyquist * smoothstep(0.04, 0.25, effDepthM) * exp(-effDepthM * 0.65) * (1.0 - smoothstep(2.5, 4.5, effDepthM));
   if (preEnvelope * maxOpticalTrans <= 2e-3) {
     return vec3<f32>(0.0);
   }
@@ -770,7 +772,7 @@ fn slwApplySeabedCaustics(
   }
   let cscale = mix(vec3<f32>(1.0), max(surf.colorScaleBehindWater, vec3<f32>(0.0)), clamp(vDepthM * 2.0, 0.0, 1.0));
   let bLum = (refr.color / max(u_view.camera_pos_exposure.w, 1e-4)) * lightTrans;
-  let clampedDelta = clamp(causticsDelta, vec3<f32>(-0.95), vec3<f32>(1.5));
+  let clampedDelta = clamp(causticsDelta, vec3<f32>(-0.35), vec3<f32>(1.5));
   return trans * (bLum * cscale) * clampedDelta * exitTrans;
 }`;
 
@@ -980,9 +982,9 @@ function buildSlwFragmentHooks(variant: SlwVariant, causticsFallbackExpr: string
   const isCompact = variant === 'deferred-compact' || variant === 'deferred-compact-temporal';
   const withTemporal =
     variant === 'deferred-full-temporal' || variant === 'deferred-compact-temporal';
-  const fsSurfaceWgsl = `  let _slw_bd_size = vec2<f32>(max(textureDimensions(slwOpaqueRawDepthTexture), vec2<u32>(1u))); let _slw_rect = slwViewportRect(_slw_bd_size); let _slw_aspan = max(_slw_rect.zw - _slw_rect.xy, vec2<f32>(1.0));\n  let _slw_sdepth = max(waterConvertFromDeviceZ(in.pos.z, u_view.ssr_proj_meta), 0.0); let _slw_stol = max(abs(dpdx(_slw_sdepth)), abs(dpdy(_slw_sdepth))); let _slw_wy_grad = vec2<f32>(dpdx(in.world_pos.y), dpdy(in.world_pos.y));\n  let _slw_base_sc = waterSceneSampleInRect(in.pos.xy, _slw_rect.xy, _slw_rect.zw); let _slw_bdepth0 = waterConvertFromDeviceZ(_slw_base_sc.rawDepth, u_view.ssr_proj_meta);\n  let _slw_inst = in.slw_ids.x; let _slw_body = select(waterMaterialDrawData.bodyIndex, in.slw_ids.y, in.slw_ids.y != 0u); let _slw_is_far = (in.slw_ids.z & 1u) != 0u; let _slw_wbc = (in.slw_ids.z & 2u) != 0u; let _slw_bcnt = arrayLength(&waterBodyData);\n  let _slw_time = select(u_view.frame_time_viewport.x, waterBodyData[min(_slw_body, max(_slw_bcnt, 1u) - 1u)].timeAndMask.x, _slw_bcnt > 0u);\n  let _slw_gn = normalize(select(vec3<f32>(0.0, 1.0, 0.0), in.world_n, dot(in.world_n, in.world_n) > 1e-12)); let _slw_on = normalize(select(vec3<f32>(0.0, 1.0, 0.0), in.slw_orig_n, dot(in.slw_orig_n, in.slw_orig_n) > 1e-12));\n  slwResetCausticsSurfaceContext(in.slw_orig_pos.y, ${causticsFallbackExpr}, _slw_is_far); let _slw_surf = evaluate_surface(SingleLayerWaterSurfaceInput(in.local_pos, in.world_pos, _slw_gn, in.world_t, u_view.camera_pos_exposure.xyz - in.world_pos, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, in.slw_crest_conv, vec4<f32>(v_col, v_a), is_front, _slw_time, _slw_inst, _slw_body, select(1u, 2u, _slw_is_far) | select(0u, 4u, _slw_wbc), _slw_sdepth, _slw_on, in.slw_orig_pos, _slw_bdepth0, in.slw_flow_xz, waterMeshWavePhaseAt(_slw_inst, in.slw_orig_pos.xz, in.slw_orig_pos.xz)));\n  if (_slw_is_far) { if (!waterFarMeshOutsideBounds(_slw_body, in.world_pos)) { discard; } } else if (!waterMeshCoverageContains(_slw_inst, in.slw_orig_pos.xz) || !waterDynamicBoundsContains(_slw_body, in.world_pos)) { discard; }\n  let _slw_is_planar_capture = (u_view.view_flags.x & 32u) != 0u; let _slw_clip_n_len = length(u_view.clip_plane.xyz); let _slw_planar_dist = (dot(in.slw_orig_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w) / max(_slw_clip_n_len, 1e-5); let _slw_planar_self = _slw_is_planar_capture && _slw_clip_n_len > 1e-4 && _slw_planar_dist <= max(0.35, abs(in.world_pos.y - in.slw_orig_pos.y) + 0.15);\n  if (_slw_surf.coverage <= 0.0 || _slw_planar_self) { discard; }\n  let _slw_nl2 = dot(_slw_surf.normalWS, _slw_surf.normalWS); let _slw_ugn = normalize(vec3<f32>(_slw_gn.x, max(_slw_gn.y, 0.05), _slw_gn.z)); let _slw_underwater_back = !is_front && (u_view.camera_pos_exposure.y <= slwCausticsWaterLevelY); let _slw_ogn = select(_slw_ugn, -_slw_gn, _slw_underwater_back); n = select(_slw_ogn, _slw_surf.normalWS * inverseSqrt(max(_slw_nl2, 1e-12)), _slw_nl2 > 1e-12);\n  let _slw_off_px = slwBufferOffsetPx(n, _slw_ogn, _slw_surf.refractionPixelNormalStrength, _slw_surf.refractionDepthBias, _slw_bdepth0, _slw_sdepth, _slw_aspan, _slw_bd_size);\n  let _slw_cam_under = SLW_CAMERA_IS_UNDERWATER || (!is_front && u_view.camera_pos_exposure.y <= slwCausticsWaterLevelY);\n  let _slw_refr = slwSampleRefractedBelowWater(_slw_base_sc, in.pos.xy, _slw_sdepth, _slw_stol, _slw_off_px, u_view.ssr_proj_meta, _slw_rect.xy, _slw_rect.zw, in.world_pos.y, in.slw_orig_pos.y, _slw_wy_grad, _slw_cam_under);\n  let _slw_raw_vdepth = select(max(0.0, waterConvertFromDeviceZ(_slw_refr.rawDepth, u_view.ssr_proj_meta) - _slw_sdepth), _slw_sdepth, SLW_CAMERA_IS_UNDERWATER); let _slw_vdepth = slwClampAboveWaterViewDepthM(_slw_raw_vdepth, _slw_refr, in.world_pos.y, in.slw_orig_pos.y, _slw_wy_grad, _slw_cam_under);\n  let _slw_opa = clamp(_slw_surf.opacity, 0.0, 1.0); let _slw_wvis = 1.0 - _slw_opa; let _slw_ior = max(_slw_surf.physicalIor, 1.0); let _slw_ir = (_slw_ior - 1.0) / (_slw_ior + 1.0); let _slw_df0 = clamp(_slw_ir * _slw_ir, 0.0, 0.99); var _slw_pr_cov = 0.0;\n  base = max(_slw_surf.baseColor, vec3<f32>(0.0)) * _slw_opa; roughness = clamp(max(_slw_surf.roughness, 0.02), 0.02, 1.0); metallic = 0.0; ao = 1.0; emissive = max(_slw_surf.emissive, vec3<f32>(0.0)); alpha = 1.0;`;
+  const fsSurfaceWgsl = `  let _slw_bd_size = vec2<f32>(max(textureDimensions(slwOpaqueRawDepthTexture), vec2<u32>(1u))); let _slw_rect = slwViewportRect(_slw_bd_size); let _slw_aspan = max(_slw_rect.zw - _slw_rect.xy, vec2<f32>(1.0));\n  let _slw_sdepth = max(waterConvertFromDeviceZ(in.pos.z, u_view.ssr_proj_meta), 0.0); let _slw_sd_grad = vec2<f32>(dpdx(_slw_sdepth), dpdy(_slw_sdepth)); let _slw_stol = max(abs(_slw_sd_grad.x), abs(_slw_sd_grad.y)); let _slw_wy_grad = vec2<f32>(dpdx(in.world_pos.y), dpdy(in.world_pos.y));\n  let _slw_base_sc = waterSceneSampleInRect(in.pos.xy, _slw_rect.xy, _slw_rect.zw); let _slw_bdepth0 = waterConvertFromDeviceZ(_slw_base_sc.rawDepth, u_view.ssr_proj_meta); let _slw_buv0 = clamp(clamp(_slw_rect.xy + _slw_base_sc.uv * _slw_aspan, vec2<f32>(0.0), _slw_bd_size) / _slw_bd_size, vec2<f32>(0.0), vec2<f32>(1.0)); let _slw_bwh0 = u_view.inv_view_proj * vec4<f32>(_slw_buv0.x * 2.0 - 1.0, 1.0 - _slw_buv0.y * 2.0, max(1e-12, _slw_base_sc.rawDepth), 1.0); let _slw_bw0 = select(in.world_pos, _slw_bwh0.xyz / _slw_bwh0.w, abs(_slw_bwh0.w) > 1e-8); let _slw_vert_col_m = max(0.0, in.world_pos.y - _slw_bw0.y);\n  let _slw_inst = in.slw_ids.x; let _slw_body = select(waterMaterialDrawData.bodyIndex, in.slw_ids.y, in.slw_ids.y != 0u); let _slw_is_far = (in.slw_ids.z & 1u) != 0u; let _slw_wbc = (in.slw_ids.z & 2u) != 0u; let _slw_bcnt = arrayLength(&waterBodyData);\n  let _slw_time = select(u_view.frame_time_viewport.x, waterBodyData[min(_slw_body, max(_slw_bcnt, 1u) - 1u)].timeAndMask.x, _slw_bcnt > 0u);\n  let _slw_gn = normalize(select(vec3<f32>(0.0, 1.0, 0.0), in.world_n, dot(in.world_n, in.world_n) > 1e-12)); let _slw_on = normalize(select(vec3<f32>(0.0, 1.0, 0.0), in.slw_orig_n, dot(in.slw_orig_n, in.slw_orig_n) > 1e-12));\n  slwResetCausticsSurfaceContext(in.slw_orig_pos.y, ${causticsFallbackExpr}, _slw_is_far); let _slw_surf = evaluate_surface(SingleLayerWaterSurfaceInput(in.local_pos, in.world_pos, _slw_gn, in.world_t, u_view.camera_pos_exposure.xyz - in.world_pos, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, in.slw_crest_conv, vec4<f32>(v_col, v_a), is_front, _slw_time, _slw_inst, _slw_body, select(1u, 2u, _slw_is_far) | select(0u, 4u, _slw_wbc), _slw_sdepth, _slw_on, in.slw_orig_pos, _slw_bdepth0, in.slw_flow_xz, waterMeshWavePhaseAt(_slw_inst, in.slw_orig_pos.xz, in.slw_orig_pos.xz)));\n  if (_slw_is_far) { if (!waterFarMeshOutsideBounds(_slw_body, in.world_pos)) { discard; } } else if (!waterMeshCoverageContains(_slw_inst, in.slw_orig_pos.xz) || !waterDynamicBoundsContains(_slw_body, in.world_pos)) { discard; }\n  let _slw_is_planar_capture = (u_view.view_flags.x & 32u) != 0u; let _slw_clip_n_len = length(u_view.clip_plane.xyz); let _slw_planar_dist = (dot(in.slw_orig_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w) / max(_slw_clip_n_len, 1e-5); let _slw_planar_self = _slw_is_planar_capture && _slw_clip_n_len > 1e-4 && _slw_planar_dist <= max(0.35, abs(in.world_pos.y - in.slw_orig_pos.y) + 0.15);\n  if (_slw_surf.coverage <= 0.0 || _slw_planar_self) { discard; }\n  let _slw_cam_under = SLW_CAMERA_IS_UNDERWATER || (!is_front && u_view.camera_pos_exposure.y <= slwCausticsWaterLevelY); let _slw_gate_depth_m = select(max(0.0, _slw_bdepth0 - _slw_sdepth), min(max(0.0, _slw_bdepth0 - _slw_sdepth), _slw_vert_col_m), _slw_base_sc.rawDepth > 1e-6 && !_slw_cam_under); let _slw_bdepth_pno = _slw_sdepth + _slw_gate_depth_m;\n  let _slw_nl2 = dot(_slw_surf.normalWS, _slw_surf.normalWS); let _slw_ugn = normalize(vec3<f32>(_slw_gn.x, max(_slw_gn.y, 0.05), _slw_gn.z)); let _slw_underwater_back = !is_front && (u_view.camera_pos_exposure.y <= slwCausticsWaterLevelY); let _slw_ogn = select(_slw_ugn, -_slw_gn, _slw_underwater_back); n = select(_slw_ogn, _slw_surf.normalWS * inverseSqrt(max(_slw_nl2, 1e-12)), _slw_nl2 > 1e-12);\n  let _slw_off_px = slwBufferOffsetPx(n, _slw_ogn, _slw_surf.refractionPixelNormalStrength, _slw_surf.refractionDepthBias, _slw_bdepth_pno, _slw_sdepth, _slw_aspan, _slw_bd_size);\n  let _slw_refr = slwSampleRefractedBelowWater(_slw_base_sc, in.pos.xy, _slw_sdepth, _slw_stol, _slw_sd_grad, _slw_off_px, u_view.ssr_proj_meta, _slw_rect.xy, _slw_rect.zw, in.world_pos.y, in.slw_orig_pos.y, _slw_wy_grad, _slw_cam_under);\n  let _slw_refr_px = _slw_rect.xy + _slw_refr.uv * _slw_aspan; let _slw_sdepth_refr = max(0.0, _slw_sdepth + clamp(dot(_slw_sd_grad, _slw_refr_px - in.pos.xy), -2.0, 2.0)); let _slw_raw_vdepth = select(max(0.0, waterConvertFromDeviceZ(_slw_refr.rawDepth, u_view.ssr_proj_meta) - _slw_sdepth_refr), _slw_sdepth, SLW_CAMERA_IS_UNDERWATER); let _slw_vdepth = slwClampAboveWaterViewDepthM(_slw_raw_vdepth, _slw_refr, in.world_pos.y, in.slw_orig_pos.y, _slw_wy_grad, _slw_cam_under);\n  let _slw_opa = clamp(_slw_surf.opacity, 0.0, 1.0); let _slw_wvis = 1.0 - _slw_opa; let _slw_ior = max(_slw_surf.physicalIor, 1.0); let _slw_ir = (_slw_ior - 1.0) / (_slw_ior + 1.0); let _slw_df0 = clamp(_slw_ir * _slw_ir, 0.0, 0.99); var _slw_pr_cov = 0.0;\n  base = max(_slw_surf.baseColor, vec3<f32>(0.0)) * _slw_opa; roughness = clamp(max(_slw_surf.roughness, 0.02), 0.02, 1.0); metallic = 0.0; ao = 1.0; emissive = max(_slw_surf.emissive, vec3<f32>(0.0)); alpha = 1.0;`;
   const skyIrrWgsl =
-    '    let _slw_lumen_tr_gi = slwSampleActiveLumenTranslucencyGi(in.world_pos, _lumen_tr_gi, _lumen_op_gi); let _slw_sky_irr = select(select(base_hemi_irr, env_irr_out, has_env), slwResolveSkyDiffuseIrradiance(n, has_env, _base_hemi_raw, probe_irr, probe_blend, _slw_lumen_tr_gi), _lumen_op_gi); if (_lumen_op_gi) { indirect_diffuse = base_diff * eval_dielectric_diffuse_kd_dfg(f0_dielectric, dielectric_f90, metallic, surface_dfg) * _slw_sky_irr * ao; }';
+    '    let _slw_lumen_tr_gi = slwSampleActiveLumenTranslucencyGi(in.world_pos, n, _lumen_tr_gi, _lumen_op_gi); let _slw_sky_irr = select(select(base_hemi_irr, env_irr_out, has_env), slwResolveSkyDiffuseIrradiance(n, has_env, _base_hemi_raw, probe_irr, probe_blend, _slw_lumen_tr_gi), _lumen_op_gi); if (_lumen_op_gi) { indirect_diffuse = base_diff * eval_dielectric_diffuse_kd_dfg(f0_dielectric, dielectric_f90, metallic, surface_dfg) * _slw_sky_irr * ao; }';
   const planarFarWgsl =
     '    var _slw_pr = planar_refl; var _slw_pr_pos = in.world_pos; var _slw_pr_fade = 1.0; if (u_planar_reflection.capture.x != 0.0) { if (_slw_is_far) { let _slw_pdist = dot(u_planar_reflection.plane, vec4<f32>(in.world_pos, 1.0)); let _slw_pdenom = dot(u_planar_reflection.plane.xyz, v); let _slw_pmax = max(cam_dist, 64.0); let _slw_praw = select(in.world_pos, in.world_pos - v * clamp(_slw_pdist / _slw_pdenom, -_slw_pmax, _slw_pmax), abs(_slw_pdenom) > 1e-4); _slw_pr_pos = _slw_praw - u_planar_reflection.plane.xyz * dot(u_planar_reflection.plane, vec4<f32>(_slw_praw, 1.0)); _slw_pr = samplePlanarReflection(u_planar_reflection, t_planar_reflection, s_env_cube, _slw_pr_pos, n, v, roughness); } _slw_pr_fade = slwPlanarReflectionFrustumFade(u_planar_reflection.viewProjection, u_planar_reflection.plane, u_planar_reflection.capture, _slw_pr_pos, n, v); _slw_pr = _slw_pr * _slw_pr_fade; }';
   const forwardPlanarFarSpecWgsl =
@@ -1013,7 +1015,7 @@ ${forwardPlanarFarSpecWgsl}`,
     ...baseHooks,
     fsIndirectLightingWgsl: `${skyIrrWgsl}
 ${planarFarWgsl}
-    _slw_pr_cov = clamp(_slw_pr.a, 0.0, 1.0); let _slw_shore_opa = clamp(_slw_vdepth * 2.0, 0.0, 1.0); indirect_specular = select(vec3<f32>(0.0), eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, _slw_pr.rgb, vec3<f32>(0.0), vec3<f32>(0.0), surface_dfg).specular * (clamp(_slw_surf.coverage, 0.0, 1.0) * _slw_shore_opa), _slw_pr.a > 0.0);`,
+    _slw_pr_cov = clamp(_slw_pr.a, 0.0, 1.0); let _slw_shore_opa = clamp(select(max(0.0, _slw_bdepth0 - _slw_sdepth), _slw_sdepth, SLW_CAMERA_IS_UNDERWATER) * 2.0, 0.0, 1.0); indirect_specular = select(vec3<f32>(0.0), eval_ibl_multiscatter_dfg(base_diff, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, _slw_pr.rgb, vec3<f32>(0.0), vec3<f32>(0.0), surface_dfg).specular * (clamp(_slw_surf.coverage, 0.0, 1.0) * _slw_shore_opa), _slw_pr.a > 0.0);`,
     fsOutputPreambleWgsl: `struct ${outStruct} { @location(0) color: vec4<f32>, @location(1) gbA: ${isCompact ? 'u32' : 'vec2<u32>'}, @location(2) gbB: u32,${withTemporal ? ' @location(3) temporal: vec4<f32>,' : ''} };`,
     fsReturnTypeWgsl: outStruct,
     fsReturnWgsl: `  let _slw_ron = _slw_df0 > 1e-5; let _slw_wf = select(0u, COMPACT_WATER_FLAG_REFLECTIONS, _slw_ron) | select(0u, COMPACT_WATER_FLAG_SSR, _slw_ron && roughness < 0.75); let _slw_rcov = clamp(_slw_surf.coverage, 0.0, 1.0) * clamp(1.0 - _slw_pr_cov, 0.0, 1.0);\n${encWgsl}\n  return ${outStruct}(vec4<f32>(lit_out, direct_out.a), _slw_ga, _slw_gb${tArg});`,

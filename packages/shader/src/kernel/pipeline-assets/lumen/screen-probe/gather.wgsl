@@ -44,6 +44,7 @@ const SP_MIN_PDF_TO_TRACE: f32 = 0.1;
 var<workgroup> wg_hdr0: vec4<f32>;
 var<workgroup> wg_hdr1: vec4<f32>;
 var<workgroup> wg_probe_speed: f32;
+var<workgroup> wg_probe_spherical: u32;
 var<workgroup> wg_tile_coord: vec2<i32>;
 var<workgroup> wg_rc_cutoff: vec2<f32>;
 var<workgroup> wg_prev_pc: array<vec2<i32>, 4>;
@@ -89,7 +90,9 @@ fn cs_main(
   if (flat == 0u) {
     wg_hdr0 = sp_probe_hdr0[probe_idx];
     wg_hdr1 = sp_probe_hdr1[probe_idx];
-    wg_probe_speed = sp_probe_speed[probe_idx];
+    let raw_speed = sp_probe_speed[probe_idx];
+    wg_probe_spherical = select(0u, 1u, raw_speed < 0.0);
+    wg_probe_speed = select(raw_speed, max(-raw_speed - 1e-5, 0.0), raw_speed < 0.0);
     if (probe_idx < uniform_count) {
       wg_tile_coord = pc;
     } else {
@@ -183,9 +186,11 @@ fn cs_main(
       let rel_pd = abs(dot(fwp - wp, wn)) / cam_d;
       if (rel_pd < 0.05) {
         let fnp = clamp(vec2<i32>(fuv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-        let fraw_n = textureLoad(t_normal, fnp, 0).xyz;
+        let fraw_n4 = textureLoad(t_normal, fnp, 0);
+        let fraw_n = fraw_n4.xyz;
         if (dot(fraw_n, fraw_n) > 1e-4) {
-          fp_val = vec4<f32>(lumen_decode_normal(fraw_n, n_mode, u_lumen.inv_view), 1.0);
+          let f_sph = lumen_has_spherical_visibility(u32(max(fraw_n4.w, 0.0) + 0.5));
+          fp_val = vec4<f32>(lumen_decode_normal(fraw_n, n_mode, u_lumen.inv_view), select(1.0, 2.0, f_sph));
         }
       }
     }
@@ -194,21 +199,34 @@ fn cs_main(
   workgroupBarrier();
 
   // Stage 1B: Evaluate Clarberg Equal-Area direction, 64-px footprint BRDF PDF & Lighting PDF in parallel.
+  // UE 5.9.0 LumenScreenProbeGatherScreenData.usf:138-146: HasSphericalVisibility (TwoSidedFoliage /
+  // Subsurface) uses uniform spherical BRDF PDF so back-hemisphere rays are never culled.
   let cell_uv = (vec2<f32>(lid.xy) + vec2<f32>(0.5)) * 0.125;
   let cell_d = rc_equi_area_decode(cell_uv);
   let nd_center = dot(cell_d, wn);
+  let probe_sph = wg_probe_spherical != 0u;
 
   // Strided 16-tap sample over the 64 footprint normals for curved/normal-mapped BRDF PDF.
-  var fp_brdf = max(nd_center, 0.0);
+  var fp_brdf = select(max(nd_center, 0.0), 1.0, probe_sph);
   var fp_w = 1.0;
+  var any_sph = probe_sph;
   for (var s = 0u; s < 64u; s = s + 4u) {
     let fn4 = wg_fp_n[s];
-    if (fn4.w > 0.5) {
+    if (fn4.w > 1.5) {
+      fp_brdf += 1.0;
+      fp_w += 1.0;
+      any_sph = true;
+    } else if (fn4.w > 0.5) {
       fp_brdf += max(dot(cell_d, fn4.xyz), 0.0);
       fp_w += 1.0;
     }
   }
-  let brdf_p = select(0.0, max(fp_brdf / fp_w, 0.05), nd_center > -0.15 || (fp_brdf / fp_w) > 0.04);
+  let avg_brdf = fp_brdf / fp_w;
+  let brdf_p = select(
+    select(0.0, max(avg_brdf, 0.05), nd_center > -0.15 || avg_brdf > 0.04),
+    max(avg_brdf, SP_MIN_PDF_TO_TRACE),
+    any_sph,
+  );
   wg_brdf_pdf[flat] = brdf_p;
 
   var luma_p = 0.0;
@@ -234,7 +252,8 @@ fn cs_main(
     } else {
       // Disoccluded or adaptive probe: fall back to Sparse RC for Lighting PDF (UE 5.9.0).
       let stoch_pdf = vec3<f32>(cell_uv.x, cell_uv.y, fract(cell_uv.x * 1.618 + cell_uv.y * 2.718));
-      let rc_pdf = sample_rc_radiance_parallax(wp, wn, cell_d, stoch_pdf, u_lumen);
+      let pdf_wn = select(wn, -wn, any_sph && nd_center < 0.0);
+      let rc_pdf = sample_rc_radiance_parallax(wp, pdf_wn, cell_d, stoch_pdf, u_lumen);
       luma_p = select(1.0, lumen_luma(rc_pdf.rgb * pre_exp) + 0.05, rc_pdf.a > 0.0005);
     }
   }
@@ -313,77 +332,97 @@ fn cs_main(
     let rd = rc_equi_area_decode(oct_uv);
 
     sp_ray_meta[ray_slot] = info;
-    let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
     let rc_cutoff = wg_rc_cutoff.x;
-    let origin = wp + wn * 0.012;
+    // UE 5.9.0 LumenScreenProbeTracing.usf:99-106 & LumenScreenProbeTracingCommon.ush:138-153:
+    // Flip normal bias and skip screen-space trace for Two-Sided Foliage / Subsurface back-hemisphere rays
+    // so they never self-intersect the leaf G-Buffer depth and feed directly into HWRT.
+    let is_foliage_backface = any_sph && dot(rd, wn) < 0.0;
+    let bias_n = select(wn, -wn, is_foliage_backface);
+    let origin = wp + bias_n * 0.012;
     let ss_dist = min(rc_cutoff, 6.5);
-    let ss = trace_screen_space_hzb(origin, rd, ss_dist, jit.x, 24, u_lumen, t_depth, t_hzb);
 
     var resolved = false;
     var rad = vec3<f32>(0.0);
     var hit_t = rc_cutoff;
     var ray_moving = false;
+    var ss_cleared = 0.0;
 
-    if (ss.hit) {
-      let snp = clamp(vec2<i32>(ss.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-      let raw_sn = textureLoad(t_normal, snp, 0).xyz;
-      let ss_hit_n = lumen_decode_normal(raw_sn, n_mode, u_lumen.inv_view);
-      if (dot(raw_sn, raw_sn) > 1e-4 && dot(ss_hit_n, -rd) > -0.10) {
-        let sc = textureSampleLevel(t_scene_color, s_lin, ss.uv, 0.0).rgb;
-        let ss_hit_pos = ss.hit_pos;
+    if (!is_foliage_backface) {
+      let ss = trace_screen_space_hzb(origin, rd, ss_dist, jit.x, 24, u_lumen, t_depth, t_hzb);
+      ss_cleared = ss.cleared_dist;
+      if (ss.hit) {
+        let snp = clamp(vec2<i32>(ss.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
+        let raw_sn = textureLoad(t_normal, snp, 0).xyz;
+        let ss_hit_n = lumen_decode_normal(raw_sn, n_mode, u_lumen.inv_view);
+        if (dot(raw_sn, raw_sn) > 1e-4 && dot(ss_hit_n, -rd) > -0.10) {
+          let sc = textureSampleLevel(t_scene_color, s_lin, ss.uv, 0.0).rgb;
+          let ss_hit_pos = ss.hit_pos;
 
-        // UE 5.9.0 IsTraceMoving via abs(ProbeSpeed - HitSpeed).
-        let v_dims = vec2<i32>(textureDimensions(t_scene_velocity, 0));
-        let svp = clamp(vec2<i32>(ss.uv * vec2<f32>(v_dims)), vec2<i32>(0), v_dims - vec2<i32>(1));
-        let vel_w = textureLoad(t_scene_velocity, svp, 0).x;
-        var hit_speed = 0.0;
-        if (vel_w != 0u && vel_w != SCENE_VELOCITY_INVALID_MOTION) {
-          let mot_uv = lumen_decode_scene_velocity(vel_w);
-          let prev_hpos = lumen_reconstruct_world(ss.uv - mot_uv, textureLoad(t_depth, clamp(vec2<i32>(ss.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1)), 0), u_lumen.inv_view_proj);
-          hit_speed = length(ss_hit_pos - prev_hpos);
-        }
-        if (abs(wg_probe_speed - hit_speed) / max(cam_d, 1.0) > 0.005) {
-          ray_moving = true;
-        }
+          // UE 5.9.0 IsTraceMoving via abs(ProbeSpeed - HitSpeed) with 3D velocity reprojection.
+          let v_dims = vec2<i32>(textureDimensions(t_scene_velocity, 0));
+          let svp = clamp(vec2<i32>(ss.uv * vec2<f32>(v_dims)), vec2<i32>(0), v_dims - vec2<i32>(1));
+          let vel_w = textureLoad(t_scene_velocity, svp, 0).x;
+          var hit_speed = 0.0;
+          if (u_lumen.refl_params.w > 0.5 && vel_w != 0u && vel_w != SCENE_VELOCITY_INVALID_MOTION) {
+            let mot_uv = lumen_decode_scene_velocity(vel_w);
+            let prev_huv = ss.uv - mot_uv;
+            if (prev_huv.x >= 0.0 && prev_huv.x <= 1.0 && prev_huv.y >= 0.0 && prev_huv.y <= 1.0) {
+              let prev_hpos = lumen_reconstruct_prev_world_3d(
+                ss.uv,
+                prev_huv,
+                ss_hit_pos,
+                t_scene_velocity,
+                t_gi_geom_hist,
+                u_lumen,
+              );
+              hit_speed = length(ss_hit_pos - prev_hpos);
+            }
+          }
+          if (abs(wg_probe_speed - hit_speed) / max(cam_d, 1.0) > 0.005) {
+            ray_moving = true;
+          }
 
-        var hit_gi = vec3<f32>(0.0);
-        var used_prev_gi = false;
-        let hit_in_local_dirty =
-          u_lumen.local_dirty_sphere.w > 0.0 &&
-          length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
-        if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
-          let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
-          if (prev_hclip.w > 1e-4) {
-            let prev_hndc = prev_hclip.xyz / prev_hclip.w;
-            let prev_huv = vec2<f32>(prev_hndc.x * 0.5 + 0.5, 0.5 - prev_hndc.y * 0.5);
-            if (prev_huv.x > 0.005 && prev_huv.x < 0.995 && prev_huv.y > 0.005 && prev_huv.y < 0.995) {
-              let g_dims = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
-              let ghp = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
-              let pg = textureLoad(t_gi_geom_hist, ghp, 0);
-              let exp_d = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
-              if (pg.z > 1e-3 && abs(pg.z - exp_d) < exp_d * 0.04 && dot(ss_hit_n, oct_decode(pg.xy)) >= 0.5 && lumen_unpack_gi_frames(pg.w) >= 1.0) {
-                hit_gi = textureSampleLevel(t_gi_prev, s_lin, prev_huv, 0.0).rgb * prev_pre_exp_corr;
-                used_prev_gi = true;
+          var hit_gi = vec3<f32>(0.0);
+          var used_prev_gi = false;
+          let hit_in_local_dirty =
+            u_lumen.local_dirty_sphere.w > 0.0 &&
+            length(ss_hit_pos - u_lumen.local_dirty_sphere.xyz) <= u_lumen.local_dirty_sphere.w;
+          if (u_lumen.refl_params.w > 0.5 && u_lumen.pre_exposure.w < 0.5 && !hit_in_local_dirty) {
+            let prev_hclip = u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0);
+            if (prev_hclip.w > 1e-4) {
+              let prev_hndc = prev_hclip.xyz / prev_hclip.w;
+              let prev_huv = vec2<f32>(prev_hndc.x * 0.5 + 0.5, 0.5 - prev_hndc.y * 0.5);
+              if (prev_huv.x > 0.005 && prev_huv.x < 0.995 && prev_huv.y > 0.005 && prev_huv.y < 0.995) {
+                let g_dims = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
+                let ghp = clamp(vec2<i32>(prev_huv * vec2<f32>(g_dims)), vec2<i32>(0), g_dims - vec2<i32>(1));
+                let pg = textureLoad(t_gi_geom_hist, ghp, 0);
+                let exp_d = max(length(ss_hit_pos - u_lumen.prev_cam_pos.xyz), 0.1);
+                if (pg.z > 1e-3 && abs(pg.z - exp_d) < exp_d * 0.04 && dot(ss_hit_n, oct_decode(pg.xy)) >= 0.5 && lumen_unpack_gi_frames(pg.w) >= 1.0) {
+                  hit_gi = textureSampleLevel(t_gi_prev, s_lin, prev_huv, 0.0).rgb * prev_pre_exp_corr;
+                  used_prev_gi = true;
+                }
               }
             }
           }
+          if (!used_prev_gi) {
+            let stoch_ss = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
+            hit_gi = sample_rc_sh_stoch_fast(ss_hit_pos, ss_hit_n, -rd, min(ss.hit_dist * 0.45, 0.75), stoch_ss).rgb * pre_exp;
+          }
+          let hit_albedo = textureSampleLevel(t_diffuse, s_lin, ss.uv, 0.0).rgb;
+          rad = sc + hit_albedo * hit_gi;
+          hit_t = ss.hit_dist;
+          resolved = true;
         }
-        if (!used_prev_gi) {
-          let stoch_ss = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
-          hit_gi = sample_rc_sh_stoch_fast(ss_hit_pos, ss_hit_n, -rd, min(ss.hit_dist * 0.45, 0.75), stoch_ss).rgb * pre_exp;
-        }
-        let hit_albedo = textureSampleLevel(t_diffuse, s_lin, ss.uv, 0.0).rgb;
-        rad = sc + hit_albedo * hit_gi;
-        hit_t = ss.hit_dist;
-        resolved = true;
       }
     }
 
     if (resolved) {
-      let clamped = lumen_clamp_ray_intensity(rad, 10.0);
-      sp_trace_rad[ray_slot] = vec4<f32>(clamped, select(hit_t, -hit_t, ray_moving));
+      // UE 5.9.0 LumenScreenProbeFiltering.usf:79-85: defer MaxRayIntensity clamp until post-weight
+      // accumulation in composite-oct.wgsl so 16x16 subdivided rays preserve 4x energy.
+      let safe_rad = select(vec3<f32>(0.0), rad, rad >= vec3<f32>(0.0));
+      sp_trace_rad[ray_slot] = vec4<f32>(safe_rad, select(hit_t, -hit_t, ray_moving));
     } else {
-      let cleared = select(0.0, ss.cleared_dist, dot(rd, wn) > 0.02);
+      let cleared = select(0.0, ss_cleared, !is_foliage_backface && dot(rd, wn) > 0.02);
       let tmin = clamp(cleared - 0.12, 0.008, max(rc_cutoff - 0.05, 0.008));
       let local_idx = atomicAdd(&wg_hwrt_local_cnt, 1u);
       wg_pending_slot[flat] = local_idx;

@@ -649,7 +649,8 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_ao_multi_bounce(');
     expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_sh3_diffuse_transfer_div_pi(');
     expect(LUMEN_RC_SAMPLING_WGSL).toContain('fn rc_compute_probe_cutoff(');
-    expect(WGSL_LUMEN_SHORT_RANGE_AO).toContain('fn gtao_integrate_arc(');
+    expect(WGSL_LUMEN_SHORT_RANGE_AO).toContain('fn gtao_eval_slice(');
+    expect(WGSL_LUMEN_SHORT_RANGE_AO).toContain('fn gtao_sample_horizon_side(');
     expect(WGSL_LUMEN_SHORT_RANGE_AO_TEMPORAL).toContain(
       'var<workgroup> wg_ao: array<vec4<f32>, 100>;',
     );
@@ -685,7 +686,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('const MAX_FAST_UPDATE_MODE: f32 = 0.9;');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('const FULL_RES_JITTER_WIDTH: f32 = 1.0;');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('(raw_fast - 0.2) / 0.8');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('h_fast_sum / h_w_sum');
+    expect(WGSL_LUMEN_GI_RESOLVE).toContain('h_fast_sum * inv_hw');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('bent_normal_sg_visibility(');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('lumen_tonemap_lighting(');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('sp_adaptive_header');

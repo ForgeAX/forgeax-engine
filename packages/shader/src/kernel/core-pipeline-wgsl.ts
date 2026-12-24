@@ -481,18 +481,21 @@ function packCustomSurfaceOptions<T extends Kernel4BglCustomSurfaceOptions>(
   };
 }
 
+export function injectMeshUvInputs(vs: string, channels: readonly number[] | undefined): string {
+  if (!channels?.length) return vs;
+  const fields = channels.map((k) => `  @location(${5 + k}) _fx_mesh_uv${k}: vec2<f32>,`);
+  return vs.replace('fn vs_main(', `fn vs_main(\n${fields.join('\n')}`);
+}
+
 export function buildStandardVertexWgsl(
   skinned: boolean,
   custom?: Kernel4BglCustomSurfaceOptions,
   opaqueInputs?: { readonly uv: boolean; readonly gradient: boolean },
 ): string {
-  let vs = kernelPbrVertex(skinned, true, custom?.passVertexIndex === true, opaqueInputs);
-  if (custom?.meshUvChannels?.length) {
-    const fields = custom.meshUvChannels.map(
-      (k) => `  @location(${5 + k}) _fx_mesh_uv${k}: vec2<f32>,`,
-    );
-    vs = vs.replace('fn vs_main(', `fn vs_main(\n${fields.join('\n')}`);
-  }
+  let vs = injectMeshUvInputs(
+    kernelPbrVertex(skinned, true, custom?.passVertexIndex === true, opaqueInputs),
+    custom?.meshUvChannels,
+  );
   if (custom?.vsDeformWgsl !== undefined && custom.vsDeformWgsl.length > 0) {
     const matExpr = skinned ? 'skin_mat' : 'obj.world';
     vs = vs

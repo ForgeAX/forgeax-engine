@@ -1,4 +1,8 @@
-import type { KernelSceneSource } from '@forgeax/engine-shader/kernel-srp';
+import {
+  buildKernelUniformCustomSurfaceWgsl,
+  type KernelSceneSource,
+  type KernelUniformFallbackSurfaceSpec,
+} from '@forgeax/engine-shader/kernel-srp';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { KernelCustomSurfaceSync } from '../custom-surface-sync.js';
@@ -7,17 +11,23 @@ import {
   type MeshRangeLayoutHooks,
   patchTrackedMeshVertexRanges,
 } from '../mesh-ranges.js';
+import { buildAssetBridgeMeshInput } from '../scene-helpers.js';
 import { meshStreamUvMask, packKernelMeshFromAttributeWindows } from '../vertex-streams.js';
 
 it('specializes the same Surface for missing, sparse and combined mesh UVs without a vertex hook', () => {
   const sync = new KernelCustomSurfaceSync();
   const programs = new Map<string, string>();
+  const uniforms = new Map<string, KernelUniformFallbackSurfaceSpec>();
   const source = {
     registerCustomShader(
       k: string,
       p: string | { forwardBody: string },
-      opts?: { temporalVariant?: { build: () => { code: string } } },
+      opts?: {
+        uniformFallbackSurface?: KernelUniformFallbackSurfaceSpec;
+        temporalVariant?: { build: () => { code: string } };
+      },
     ) {
+      if (opts?.uniformFallbackSurface) uniforms.set(k, opts.uniformFallbackSurface);
       programs.set(k, typeof p === 'string' ? p : p.forwardBody);
       if (opts?.temporalVariant) programs.set(`${k}:temporal`, opts.temporalVariant.build().code);
       return { ok: true };
@@ -61,6 +71,29 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
     expect(code).not.toContain('_fx_mesh_uv3');
   }
   expect(programs.get(String(combined.customShaderKey))).toContain('@location(8) _fx_mesh_uv3');
+  for (const [key, channels] of [
+    [base, []],
+    [single.customShaderKey, [1]],
+    [combined.customShaderKey, [1, 3]],
+  ] as const) {
+    const spec = uniforms.get(String(key));
+    if (!spec) throw Error('Missing uniform variant');
+    expect(spec.meshUvChannels ?? []).toEqual(channels);
+    for (const skinned of [false, true]) {
+      const code = buildKernelUniformCustomSurfaceWgsl({
+        spec,
+        skinned,
+        ltcManualBilinear: false,
+        featureFlags: 0,
+      });
+      for (const k of [1, 2, 3]) {
+        const active = channels.some((c) => c === k);
+        expect(code.includes(`@location(${k + 5}) _fx_mesh_uv${k}: vec2<f32>`)).toBe(active);
+        expect(code.includes(`o._fx_uv${k} = _fx_mesh_uv${k};`)).toBe(active);
+        expect(code.includes(`in._fx_uv${k},`)).toBe(active);
+      }
+    }
+  }
   const count = programs.size;
   expect(sync.resolveMeshUvs(source, base, 14)?.customShaderKey).toEqual(combined.customShaderKey);
   expect(programs.size).toBe(count);
@@ -95,6 +128,9 @@ it('appends UVs after all skin rows and patches them without corrupting joints o
   expect(packed.vertices).toHaveLength(40);
   const target = packed.splitVertexData;
   if (!target) throw Error('Missing split data');
+  expect(
+    buildAssetBridgeMeshInput(1, mesh, packed, false, true).meshInput.uniformUvTail?.data,
+  ).toBe(target);
   expect(target.slice(0, 40)).toEqual(packed.vertices);
   expect(packed.vertexStreams?.[1]?.offset).toBe(160);
   expect(meshStreamUvMask(packed.vertexStreams)).toBe(2);
@@ -148,9 +184,49 @@ it('preserves each rigid lane when splitting positions, frames and texture coord
   };
   const mesh = { attributes: data, vertices: new Float32Array(0) } as unknown as MeshAsset;
   const packed = packKernelMeshFromAttributeWindows(mesh, win, (k) => data[k]);
+  const uniform = buildAssetBridgeMeshInput(1, mesh, packed, false, true).meshInput;
+  const tail = uniform.uniformUvTail;
+  if (!tail) throw Error('missing UV stream');
+  expect(uniform.vertexStreams).toBeUndefined();
+  expect(uniform.vertices.length).toBe(24);
+  expect(tail.stream).toMatchObject({ offset: 96, arrayStride: 8, size: 16 });
+  expect(tail.data.slice(0, 24)).toEqual(packed.vertices);
+  expect(tail.data.slice(24)).toEqual(data.uv1);
+  expect(buildAssetBridgeMeshInput(1, mesh, packed, true).meshInput.uniformUvTail).toBeUndefined();
   expect(packed.splitVertexData).toEqual(
     new Float32Array([
       1, 2, 3, 4, 5, 6, 0, 1, 0, 0, 0, 1, -1, 0, 0, 1, 1, 0, 0, 1, -0, 9, 10, 11, 2179, 0, 816, 1,
     ]),
   );
+  const hooks: MeshRangeLayoutHooks = {
+    getAttributeWindow: (_, k) => win(k),
+    deriveVertexLayout: () => ({ arrayStride: 32, attributes: [] }),
+    decodeTangentFrame32() {},
+  };
+  const signature = buildTrackedMeshSignature({ ...mesh, vertices: new Float32Array(16) }, hooks, {
+    skinned: false,
+    hasVertexColors: false,
+    topology: 'triangle-list',
+    useSplitStreams: false,
+    preferTangentFrame32: false,
+    canonicalInterleavedAlias: false,
+  });
+  if (!signature || !data.uv1) throw Error('Missing rigid UV signature');
+  data.uv1[3] = 47;
+  const patched = patchTrackedMeshVertexRanges(
+    {
+      signature,
+      uploadVertices: tail.data,
+      vertexStreams: [tail.stream],
+      localAabb: new Float32Array(6),
+    },
+    mesh,
+    new Map([['uv1', [{ first: 1, end: 2 }]]]),
+    hooks,
+  );
+  expect(tail.data.slice(0, 24)).toEqual(packed.vertices);
+  expect(tail.data.slice(24)).toEqual(data.uv1);
+  expect(
+    patched.dirtyByteRanges.some((r) => r.byteOffset <= 104 && r.byteOffset + r.byteLength >= 112),
+  ).toBe(true);
 });

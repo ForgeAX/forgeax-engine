@@ -1,3 +1,4 @@
+import { injectMeshUvInputs } from '../kernel/core-pipeline-wgsl.js';
 import { PIPELINE_WGSL_ASSETS } from '../kernel/pipeline-wgsl-assets.js';
 import { UNIFORM_PBR_PROGRAM_MASK } from '../kernel/shared-pbr-wgsl.js';
 import type {
@@ -149,7 +150,7 @@ function buildCustomTextureDeclarationsWgsl(spec: KernelUniformFallbackSurfaceSp
 }
 
 function injectCustomSurfaceVertex(wgsl: string, spec: KernelUniformFallbackSurfaceSpec): string {
-  let out = wgsl;
+  let out = injectMeshUvInputs(wgsl, spec.meshUvChannels);
   const varyings = spec.extraVaryings ?? [];
   if (varyings.length > 0) {
     const decls = varyings
@@ -340,9 +341,15 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
   // Custom samplers share the fragment-stage limit with the core PBR slots.
   // Two draws of the same surface can supply different material maps.
   const textureMask = standardForwardTextureMask(draw);
-  const key = `fallback-cs:${spec.key}:${textureMask}:${Number(useRouteB)}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWriteEnabled)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
+  const stream = draw.uniformUvStream;
+  // Two meshes can use the same UV subset but pack it at different offsets.
+  const uvLayout = stream
+    ? `${stream.arrayStride}/${stream.attributes.map((a) => `${a.shaderLocation}@${a.offset}`).join(',')}`
+    : '';
+  const key = `fallback-cs:${spec.key}:${uvLayout}:${textureMask}:${Number(useRouteB)}:${Number(skinned)}:${flags}:${host.hdrFormat}:${Number(depth.depthWriteEnabled)}:${depth.depthCompare}:${depth.depthBias}:${depth.depthBiasSlopeScale}:${depth.depthBiasClamp}`;
   const existing = cache.get(key);
   if (existing !== undefined) return existing;
+  const baseLayout = skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD;
   const res = host.assets.registerShaderProgram({
     code: buildKernelUniformCustomSurfaceWgsl({
       spec,
@@ -362,7 +369,9 @@ export function getOrRegisterFallbackBiasedOrCustomShader(
       spec,
       textureMask,
     ),
-    vertexBufferLayouts: skinned ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
+    vertexBufferLayouts: stream
+      ? [...baseLayout, { arrayStride: stream.arrayStride, attributes: [...stream.attributes] }]
+      : baseLayout,
     colorFormats: [host.hdrFormat],
     depthStencil: depth,
     label: `standard.${key}`,

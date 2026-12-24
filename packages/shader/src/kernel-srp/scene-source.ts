@@ -331,6 +331,7 @@ export class KernelSceneSource {
   private readonly ownedShaderKeys = new Set<KernelResourceKey>();
   private readonly ownedSkinRanges: { readonly offset: number; readonly jointCount: number }[] = [];
   private readonly objects: KernelSceneObjects;
+  private readonly retiredFallbackMeshes = new Set<MeshId>();
   private readonly fallbackDrawsByEntity = new Map<number, KernelUniformFallbackDraw>();
   private isDisposed = false;
   private hasTransparentObjects = false;
@@ -379,6 +380,7 @@ export class KernelSceneSource {
   }
 
   get hasTransparent(): boolean {
+    this.pruneRetiredFallbackDraws();
     return this.hasTransparentObjects;
   }
 
@@ -390,7 +392,30 @@ export class KernelSceneSource {
     return this.skinnedObjectsCount;
   }
 
+  /** Resource retirement can precede the entity delta on the uniform path.
+   * Batch retirements so a scene teardown does not scan every draw per mesh. */
+  retireFallbackMesh(id: MeshId): void {
+    if (this.currentFallbackDraws.length || this.fallbackDrawsByEntity.size) {
+      this.retiredFallbackMeshes.add(id);
+    }
+  }
+
+  private pruneRetiredFallbackDraws(): void {
+    const retired = this.retiredFallbackMeshes;
+    if (!retired.size) return;
+    for (const [entity, draw] of this.fallbackDrawsByEntity) {
+      if (retired.has(draw.meshId)) this.fallbackDrawsByEntity.delete(entity);
+    }
+    const kept = this.currentFallbackDraws.filter((draw) => !retired.has(draw.meshId));
+    retired.clear();
+    if (kept.length === this.currentFallbackDraws.length) return;
+    this.currentFallbackDraws = kept;
+    this.hasTransparentObjects = kept.some((draw) => draw.transparent);
+    this.host.bumpShadowCastersRevision();
+  }
+
   get fallbackDraws(): readonly KernelUniformFallbackDraw[] {
+    this.pruneRetiredFallbackDraws();
     return this.currentFallbackDraws;
   }
 
@@ -889,6 +914,7 @@ export class KernelSceneSource {
     this.objects.clear();
     this.instancedCounts.clear();
     this.pendingInstancedBatches.length = 0;
+    this.retiredFallbackMeshes.clear();
     this.fallbackDrawsByEntity.clear();
     this.hasTransparentObjects = false;
     this.skinnedObjectsCount = 0;
@@ -1177,6 +1203,8 @@ export class KernelSceneSource {
   private syncIncrementalFallback(
     input: KernelSceneSourceIncrementalInput,
   ): KernelSceneSourceSyncMeta {
+    // Apply before replacement upserts, including reuse of the old allocation.
+    this.pruneRetiredFallbackDraws();
     if (input.removedEntityIds !== undefined) {
       for (const id of input.removedEntityIds) this.fallbackDrawsByEntity.delete(id);
     }

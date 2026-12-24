@@ -195,6 +195,7 @@ impl EglContext {
 /// exclusive access when shared with multiple threads.
 #[derive(Debug)]
 pub struct AdapterContext {
+    pub(super) texture_view: Option<super::TextureViewFn>,
     glow: Mutex<ManuallyDrop<glow::Context>>,
     egl: Option<EglContext>,
 }
@@ -993,8 +994,8 @@ impl crate::Instance for Instance {
         let inner = self.inner.lock();
         inner.egl.make_current();
 
-        let mut gl = unsafe {
-            glow::Context::from_loader_function(|name| {
+        let (mut gl, texture_view) = unsafe {
+            super::load_context(|name| {
                 inner
                     .egl
                     .instance
@@ -1030,6 +1031,7 @@ impl crate::Instance for Instance {
         unsafe {
             super::Adapter::expose(
                 AdapterContext {
+                    texture_view,
                     glow: Mutex::new(gl),
                     // ERROR: Copying owned reference handles here, be careful to not drop them!
                     egl: Some(inner.egl.clone()),
@@ -1056,10 +1058,11 @@ impl super::Adapter {
         fun: impl FnMut(&str) -> *const ffi::c_void,
         options: wgt::GlBackendOptions,
     ) -> Option<crate::ExposedAdapter<super::Api>> {
-        let context = unsafe { glow::Context::from_loader_function(fun) };
+        let (context, texture_view) = unsafe { super::load_context(fun) };
         unsafe {
             Self::expose(
                 AdapterContext {
+                    texture_view,
                     glow: Mutex::new(ManuallyDrop::new(context)),
                     egl: None,
                 },

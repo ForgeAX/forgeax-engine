@@ -3536,7 +3536,18 @@ impl<W: Write> Writer<W> {
                     let global = context.function.originating_global(base).ok_or_else(|| {
                         Error::GenericValidation("Could not find originating global".into())
                     })?;
-                    self.put_dynamic_array_max_index(global, base, context)?;
+                    if accessing_wrapped_binding_array {
+                        // The descriptor index is bounded by the layout. Only an inner
+                        // runtime array needs the selected buffer's byte size.
+                        let count = Self::binding_array_layout_count(
+                            context.module,
+                            context.pipeline_options,
+                            global,
+                        );
+                        write!(self.out, "{}u", count - 1)?;
+                    } else {
+                        self.put_dynamic_array_max_index(global, base, context)?;
+                    }
                 }
             }
             write!(self.out, ")")?;

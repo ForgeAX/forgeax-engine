@@ -1,3 +1,4 @@
+mod uniform_args;
 use alloc::{
     borrow::Cow,
     string::{String, ToString},
@@ -69,6 +70,28 @@ pub fn process_overrides<'a>(
     entry_point: Option<(ir::ShaderStage, &str)>,
     pipeline_constants: &PipelineConstants,
 ) -> Result<(Cow<'a, Module>, Cow<'a, ModuleInfo>), PipelineConstantError> {
+    process_overrides_impl(module, module_info, entry_point, pipeline_constants, false)
+}
+
+/// Resolve pipeline constants and propagate immutable, single-origin uniform
+/// arguments on GLES targets where aggregate copies can survive driver compilation.
+#[cfg(glsl_out)]
+pub fn process_gles_overrides<'a>(
+    module: &'a Module,
+    module_info: &'a ModuleInfo,
+    entry_point: Option<(ir::ShaderStage, &str)>,
+    pipeline_constants: &PipelineConstants,
+) -> Result<(Cow<'a, Module>, Cow<'a, ModuleInfo>), PipelineConstantError> {
+    process_overrides_impl(module, module_info, entry_point, pipeline_constants, true)
+}
+
+fn process_overrides_impl<'a>(
+    module: &'a Module,
+    module_info: &'a ModuleInfo,
+    entry_point: Option<(ir::ShaderStage, &str)>,
+    pipeline_constants: &PipelineConstants,
+    propagate_uniforms: bool,
+) -> Result<(Cow<'a, Module>, Cow<'a, ModuleInfo>), PipelineConstantError> {
     let mut handles = module
         .overrides
         .iter()
@@ -90,7 +113,10 @@ pub fn process_overrides<'a>(
         }
     }
 
-    if (entry_point.is_none() || module.entry_points.len() <= 1) && module.overrides.is_empty() {
+    let specialize = propagate_uniforms && uniform_args::applicable(module);
+    let unchanged =
+        (entry_point.is_none() || module.entry_points.len() <= 1) && module.overrides.is_empty();
+    if unchanged && !specialize {
         // We skip compacting the module here mostly to reduce the risk of
         // hitting corner cases like https://github.com/gfx-rs/wgpu/issues/7793.
         // Compaction doesn't cost very much [1], so it would also be reasonable
@@ -103,11 +129,16 @@ pub fn process_overrides<'a>(
         return Ok((Cow::Borrowed(module), Cow::Borrowed(module_info)));
     }
 
+    let original = module;
     let mut module = module.clone();
     if let Some((ep_stage, ep_name)) = entry_point {
         module
             .entry_points
             .retain(|ep| ep.stage == ep_stage && ep.name == ep_name);
+    }
+
+    if specialize && !uniform_args::lower(&mut module, module_info) && unchanged {
+        return Ok((Cow::Borrowed(original), Cow::Borrowed(module_info)));
     }
 
     // Compact the module to remove anything not reachable from an entry point.
@@ -467,9 +498,18 @@ fn process_function(
         appended_ranges.insert(old_h, start..appended_end);
     }
 
+    remap_function(function, &adjusted_local_expressions, &appended_ranges);
+    Ok(())
+}
+
+fn remap_function(
+    function: &mut Function,
+    adjusted_local_expressions: &HandleVec<Expression, Handle<Expression>>,
+    appended_ranges: &HandleVec<Expression, core::ops::Range<u32>>,
+) {
     let new_pos = NewPositions {
-        handles: &adjusted_local_expressions,
-        appended: &appended_ranges,
+        handles: adjusted_local_expressions,
+        appended: appended_ranges,
         arena: &function.expressions,
     };
     adjust_block(&new_pos, &mut function.body);
@@ -491,8 +531,6 @@ fn process_function(
             .named_expressions
             .insert(adjusted_local_expressions[expr_h], name);
     }
-
-    Ok(())
 }
 
 /// Replace every expression handle in `expr` with its counterpart

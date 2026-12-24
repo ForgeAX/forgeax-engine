@@ -123,6 +123,65 @@ impl CompilationContext<'_> {
 }
 
 impl super::Device {
+    #[cfg(not(webgl))]
+    fn create_storage_view(
+        &self,
+        texture: &super::Texture,
+        desc: &crate::TextureViewDescriptor,
+    ) -> Result<Option<glow::Texture>, crate::DeviceError> {
+        let Some(texture_view) = self.shared.context.texture_view else {
+            return Ok(None);
+        };
+        let storage = wgt::TextureUses::STORAGE_READ_ONLY
+            | wgt::TextureUses::STORAGE_WRITE_ONLY
+            | wgt::TextureUses::STORAGE_READ_WRITE
+            | wgt::TextureUses::STORAGE_ATOMIC;
+        if texture.mip_level_count <= 1 || !desc.usage.intersects(storage) {
+            return Ok(None);
+        }
+
+        // Sampled bindings set BASE_LEVEL/MAX_LEVEL on the texture name. An image
+        // bound outside that range must use its own name for the same storage.
+        let (source, target) = texture.inner.as_native();
+        let gl = self.shared.context.lock();
+        unsafe {
+            // Imported textures may have mutable storage, which cannot be viewed.
+            let binding = match target {
+                glow::TEXTURE_2D => glow::TEXTURE_BINDING_2D,
+                glow::TEXTURE_2D_ARRAY => glow::TEXTURE_BINDING_2D_ARRAY,
+                glow::TEXTURE_3D => glow::TEXTURE_BINDING_3D,
+                glow::TEXTURE_CUBE_MAP => glow::TEXTURE_BINDING_CUBE_MAP,
+                glow::TEXTURE_CUBE_MAP_ARRAY => glow::TEXTURE_BINDING_CUBE_MAP_ARRAY,
+                _ => return Ok(None),
+            };
+            let previous = gl.get_parameter_texture(binding);
+            gl.bind_texture(target, Some(source));
+            let immutable = gl.get_tex_parameter_i32(target, glow::TEXTURE_IMMUTABLE_FORMAT);
+            gl.bind_texture(target, previous);
+            if immutable == 0 {
+                return Ok(None);
+            }
+            let view = gl
+                .create_texture()
+                .map_err(|_| crate::DeviceError::OutOfMemory)?;
+            texture_view(
+                view.0.get(),
+                target,
+                source.0.get(),
+                texture.format_desc.internal,
+                desc.range.base_mip_level,
+                1,
+                0,
+                texture.array_layer_count,
+            );
+            if !gl.is_texture(view) {
+                gl.delete_texture(view);
+                return Err(crate::DeviceError::Unexpected);
+            }
+            Ok(Some(view))
+        }
+    }
+
     /// # Safety
     ///
     /// - `name` must be created respecting `desc`
@@ -313,7 +372,12 @@ impl super::Device {
                 }
             };
 
-            let (module, info) = naga::back::pipeline_constants::process_overrides(
+            #[cfg(target_os = "android")]
+            use naga::back::pipeline_constants::process_gles_overrides as process_overrides;
+            #[cfg(not(target_os = "android"))]
+            use naga::back::pipeline_constants::process_overrides;
+
+            let (module, info) = process_overrides(
                 &naga.module,
                 &naga.info,
                 Some((naga_stage, stage.entry_point)),
@@ -404,11 +468,12 @@ impl super::Device {
         multiview_mask: Option<NonZeroU32>,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
         let mut program_stages = ArrayVec::new();
-        let group_to_binding_to_slot = layout
-            .group_infos
+        let bindings = layout
+            .naga_options
+            .binding_map
             .iter()
-            .map(|group| group.as_ref().map(|group| group.binding_to_slot.clone()))
-            .collect::<Vec<_>>();
+            .map(|(&binding, &slot)| (binding, slot))
+            .collect();
         for &(naga_stage, stage) in &shaders {
             program_stages.push(super::ProgramStage {
                 naga_stage: naga_stage.to_owned(),
@@ -428,7 +493,7 @@ impl super::Device {
         let program = guard
             .entry(super::ProgramCacheKey {
                 stages: program_stages,
-                group_to_binding_to_slot: group_to_binding_to_slot.into_boxed_slice(),
+                bindings,
             })
             .or_insert_with(|| unsafe {
                 Self::create_program(
@@ -1136,8 +1201,12 @@ impl crate::Device for super::Device {
         texture: &super::Texture,
         desc: &crate::TextureViewDescriptor,
     ) -> Result<super::TextureView, crate::DeviceError> {
+        #[cfg(not(webgl))]
+        let storage_view = self.create_storage_view(texture, desc)?;
         self.counters.texture_views.add(1);
         Ok(super::TextureView {
+            #[cfg(not(webgl))]
+            storage_view,
             //TODO: use `conv::map_view_dimension(desc.dimension)`?
             inner: texture.inner.clone(),
             aspects: crate::FormatAspects::new(texture.format, desc.range.aspect),
@@ -1148,6 +1217,10 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn destroy_texture_view(&self, _view: super::TextureView) {
+        #[cfg(not(webgl))]
+        if let Some(raw) = _view.storage_view {
+            unsafe { self.shared.context.lock().delete_texture(raw) };
+        }
         self.counters.texture_views.sub(1);
     }
 
@@ -1296,6 +1369,8 @@ impl crate::Device for super::Device {
         let mut num_storage_buffers = 0u8;
 
         let mut writer_flags = glsl::WriterFlags::ADJUST_COORDINATE_SPACE;
+        #[cfg(target_os = "android")]
+        writer_flags.insert(glsl::WriterFlags::DIRECT_UNIFORM_ARRAY_LOADS);
         #[cfg(webgl)]
         writer_flags.set(
             glsl::WriterFlags::ZERO_TO_ONE_DEPTH,
@@ -1324,18 +1399,7 @@ impl crate::Device for super::Device {
                 continue;
             };
 
-            // create a vector with the size enough to hold all the bindings, filled with `!0`
-            let mut binding_to_slot = vec![
-                !0;
-                bg_layout
-                    .entries
-                    .iter()
-                    .map(|b| b.binding)
-                    .max()
-                    .map_or(0, |idx| idx as usize + 1)
-            ]
-            .into_boxed_slice();
-
+            let mut slots = Vec::with_capacity(bg_layout.entries.len());
             for entry in bg_layout.entries.iter() {
                 let counter = match entry.ty {
                     wgt::BindingType::Sampler { .. } => &mut num_samplers,
@@ -1353,7 +1417,7 @@ impl crate::Device for super::Device {
                     wgt::BindingType::ExternalTexture => unimplemented!(),
                 };
 
-                binding_to_slot[entry.binding as usize] = *counter;
+                slots.push(*counter);
                 let br = naga::ResourceBinding {
                     group: group_index as u32,
                     binding: entry.binding,
@@ -1364,7 +1428,7 @@ impl crate::Device for super::Device {
 
             group_infos.push(Some(super::BindGroupLayoutInfo {
                 entries: Arc::clone(&bg_layout.entries),
-                binding_to_slot,
+                slots: slots.into_boxed_slice(),
             }));
         }
 
@@ -1447,10 +1511,15 @@ impl crate::Device for super::Device {
                 } => {
                     let view = desc.textures[entry.resource_index as usize].view;
                     let format_desc = self.shared.describe_texture_format(format);
-                    let (raw, _target) = view.inner.as_native();
+                    let (raw, _) = view.inner.as_native();
+                    let mip_level = view.mip_levels.start;
+                    #[cfg(not(webgl))]
+                    let (raw, mip_level) = view
+                        .storage_view
+                        .map_or((raw, mip_level), |image| (image, 0));
                     super::RawBinding::Image(super::ImageBinding {
                         raw,
-                        mip_level: view.mip_levels.start,
+                        mip_level,
                         array_layer: match view_dimension {
                             wgt::TextureViewDimension::D2Array
                             | wgt::TextureViewDimension::CubeArray => None,

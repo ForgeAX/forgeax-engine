@@ -13,11 +13,17 @@ import type {
 } from '@forgeax/engine-render-kernel';
 import { kernelErr, ok } from '@forgeax/engine-render-kernel';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
-import { describe, expect, it } from 'vitest';
-import { MaterialRevisionCache } from '../bridge/asset-bridge.js';
+import { describe, expect, it, vi } from 'vitest';
+import { EcsAssetBridge, MaterialRevisionCache } from '../bridge/asset-bridge.js';
 import { EcsSceneBridge } from '../bridge/ecs-scene-bridge.js';
 import { createBuiltinCloudFeatureSyncer } from '../cloud/syncer/cloud-sync.js';
-import { Instances, MeshFilter, MeshRenderer, ShadowParticipation } from '../components/index.js';
+import {
+  Instances,
+  Layer,
+  MeshFilter,
+  MeshRenderer,
+  ShadowParticipation,
+} from '../components/index.js';
 import { Materials } from '../index.js';
 import { createBuiltinWaterFeatureSyncer } from '../kernel/kernel-surface-subsystem.js';
 import { testAssets } from './helpers/runtime-assets.js';
@@ -353,6 +359,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
 
   function instanceRing(clusterMesh = true) {
     const world = new World();
+    const updates: KernelStandardRenderObjectInput[] = [];
     const records = new Map<
       number,
       UpsertObjectInput & {
@@ -394,6 +401,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
           }
         }
         for (const u of input.upserts ?? []) {
+          updates.push(u);
           let oid = idByEntity.get(u.entityId);
           if (oid === undefined) {
             oid = nextId++;
@@ -461,6 +469,7 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
       bridge,
       world,
       records,
+      updates,
       worlds,
       batches,
       count,
@@ -470,6 +479,87 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
       matHandle,
     };
   }
+
+  it('keeps defaults for missing mesh options and applies authored shadow and layer changes', () => {
+    const { world, bridge, ringEntity, meshHandle, matHandle, updates } = instanceRing(false);
+    world.despawn(ringEntity).unwrap();
+    const entity = world
+      .spawn(
+        { component: Transform, data: { pos: [1, 0, -3] } },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
+      )
+      .unwrap();
+    const get = vi.spyOn(world, 'get');
+    const sync = () => {
+      updates.length = 0;
+      bridge.sync(world).unwrap();
+      return updates.at(-1);
+    };
+    try {
+      expect(sync()).toMatchObject({ castShadow: true, receiveShadow: true, renderOrder: 32768 });
+      expect(
+        get.mock.calls.filter(
+          ([e, c]) => e === entity && (c === Instances || c === Layer || c === ShadowParticipation),
+        ),
+      ).toHaveLength(0);
+      world
+        .addComponent(entity, { component: ShadowParticipation, data: { cast: false } })
+        .unwrap();
+      world.addComponent(entity, { component: Layer, data: { value: -3 } }).unwrap();
+      expect(sync()).toMatchObject({ castShadow: false, receiveShadow: true, renderOrder: 32765 });
+      world.set(entity, ShadowParticipation, { cast: true, receive: false }).unwrap();
+      world.set(entity, Layer, { value: 4 }).unwrap();
+      expect(sync()).toMatchObject({ castShadow: true, receiveShadow: false, renderOrder: 32772 });
+    } finally {
+      get.mockRestore();
+      bridge.dispose();
+    }
+  });
+
+  it('resolves shared velocity programs once per collection and checks again next time', () => {
+    const { world, bridge, ringEntity, meshHandle, matHandle } = instanceRing(false);
+    world.despawn(ringEntity).unwrap();
+    const other = testAssets(world)
+      .create(Materials.standard({ baseColor: [0, 0, 1, 1] }))
+      .unwrap();
+    for (const material of [matHandle, other, matHandle]) {
+      world
+        .spawn(
+          { component: Transform, data: { pos: [1, 0, -3] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [material] } },
+        )
+        .unwrap();
+    }
+    const resolve = vi.spyOn(EcsAssetBridge.prototype, 'resolveCustomVelocityProgram');
+    const api: SkinVelBufferApi = {
+      createBuffer: () => ok(1 as BufferId),
+      writeBuffer: () => ok(undefined),
+      destroyBuffer: () => ok(undefined),
+    };
+    const collect = () =>
+      bridge.collectVelocityDraws(
+        () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false }),
+        api,
+      );
+    try {
+      bridge.sync(world).unwrap();
+      expect(collect()).toHaveLength(3);
+      expect(resolve).toHaveBeenCalledTimes(2);
+      const resolved = () => new Set(resolve.mock.calls.map(([, asset]) => asset));
+      const first = resolved();
+      expect(first.size).toBe(2);
+      expect(first.has(undefined)).toBe(false);
+      resolve.mockClear();
+      expect(collect()).toHaveLength(3);
+      expect(resolve).toHaveBeenCalledTimes(2);
+      expect(resolved()).toEqual(first);
+    } finally {
+      resolve.mockRestore();
+      bridge.dispose();
+    }
+  });
 
   it('uses the submitted pose across repeated preparations, pending pipelines and reset', () => {
     const { bridge, world, ringEntity, meshHandle, matHandle } = instanceRing(false);

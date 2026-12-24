@@ -866,6 +866,9 @@ function packFallbackShadowPcssParams(
 }
 
 export interface FallbackMeshRecordLike {
+  readonly uniformUvStream?:
+    | import('./kernel-interfaces.js').KernelMeshVertexStreamDesc
+    | undefined;
   readonly meshId: MeshId;
   readonly skinned: boolean;
   readonly isUint32Index: boolean;
@@ -1031,6 +1034,9 @@ function buildUniformFallbackDraw(
         ? Math.max(0, Math.min(65535, Math.trunc(obj.renderOrder)))
         : obj.entityId & 0xffff,
     meshId: mesh.meshId,
+    uniformUvStream: mat.uniformFallbackSurface?.meshUvChannels?.length
+      ? mesh.uniformUvStream
+      : undefined,
     indexCount: sub.indexCount,
     vertexCount: sub.vertexCount,
     isUint32Index: mesh.isUint32Index,

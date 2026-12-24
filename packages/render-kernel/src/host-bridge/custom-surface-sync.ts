@@ -1208,6 +1208,7 @@ function buildSurfaceV1Plan(
     key: `ecs.surface:${sig}`,
     meshUvMask,
     meshUvChannels: [] as readonly number[],
+    uniformTimeExpr,
     motion,
     timeExpr,
     skinnedBasis,
@@ -1635,12 +1636,30 @@ export class KernelCustomSurfaceSync {
     const channels: number[] = [];
     for (let k = 1; k <= 7; ++k) if (active & (1 << k)) channels.push(k);
     const sig = `${base.sig}|uv:${active}`;
+    const vd = buildSurfaceV1VaryingsAndDeform(
+      channels,
+      base.motion,
+      base.skinnedBasis,
+      base.timeExpr,
+    );
     const plan = {
       ...base,
       sig,
       key: `ecs.surface:${sig}`,
       meshUvChannels: channels,
-      ...buildSurfaceV1VaryingsAndDeform(channels, base.motion, base.skinnedBasis, base.timeExpr),
+      ...vd,
+      uniformFallbackSurface: {
+        ...base.uniformFallbackSurface,
+        key: `ecs.uf.surface:${sig}`,
+        meshUvChannels: channels,
+        extraVaryings: vd.extraVaryings,
+        vsExtraVaryingsWgsl: vd.vsExtraWgsl,
+        fsSurfaceWgsl: buildUniformSurfaceV1FsHookWgsl(
+          channels,
+          base.skinnedBasis,
+          base.uniformTimeExpr,
+        ),
+      },
       fsHookWgsl: `  let _fx_frame_time = ${base.timeExpr};\n${buildSurfaceV1FsHookWgsl(channels, base.skinnedBasis)}`,
     };
     const forwardExtras =

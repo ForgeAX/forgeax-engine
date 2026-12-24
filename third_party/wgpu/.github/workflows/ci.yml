@@ -100,27 +100,27 @@ jobs:
 
           # MacOS
           - name: MacOS x86_64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
             tier: 1
             kind: native
 
           - name: MacOS aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             tier: 1
             kind: native
 
           # IOS
           - name: IOS aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-ios
             tier: 2
             kind: native
 
           # VisionOS
           - name: VisionOS aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-visionos
             kind: wgpu-only
             tier: 3
@@ -270,7 +270,7 @@ jobs:
         if: matrix.target == 'aarch64-linux-android'
         run: |
           # clang++ will be detected correctly by CC from path
-          echo "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          echo "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
           # the android sdk doesn't use the conventional name for ar, so explicitly set it.
           echo "AR_aarch64_linux_android=llvm-ar" >> "$GITHUB_ENV"
@@ -388,7 +388,7 @@ jobs:
 
           # MacOS
           - name: MacOS x86_64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
 
           # Linux
@@ -467,7 +467,7 @@ jobs:
 
           # MacOS
           - name: MacOS x86_64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
 
           # Linux
@@ -571,8 +571,8 @@ jobs:
           cargo check --all-targets --all-features
 
   wasm-test:
-    # runtime is normally 2 minutes
-    timeout-minutes: 10
+    # Includes the bindgen CLI, wasm build, native test harness and browser run.
+    timeout-minutes: 30
 
     name: Test WebAssembly
     runs-on: ubuntu-latest
@@ -591,12 +591,12 @@ jobs:
         run: |
           WASM_BINDGEN_VERSION=$(cargo metadata --format-version 1 --all-features | jq '.packages[] | select(.name == "wasm-bindgen") | .version' | tr -d '"')
 
-          echo $WASM_BINDGEN_VERSION
+          echo "$WASM_BINDGEN_VERSION"
 
           echo "WASM_BINDGEN_VERSION=$WASM_BINDGEN_VERSION" >> "$GITHUB_ENV"
 
       - name: Install `wasm-bindgen`
-        run: cargo +stable install wasm-bindgen-cli --version=$WASM_BINDGEN_VERSION
+        run: cargo +stable install wasm-bindgen-cli --version="$WASM_BINDGEN_VERSION"
 
       - name: Install `cargo-nextest`
         uses: taiki-e/install-action@v2
@@ -621,7 +621,7 @@ jobs:
 
           # Mac
           - name: Mac aarch64
-            os: macos-14
+            os: macos-15
 
           # Linux
           - name: Linux x86_64
@@ -688,7 +688,7 @@ jobs:
         uses: ./.github/actions/install-vulkan-sdk
 
       - name: (Mac) Install Vulkan SDK
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         uses: ./.github/actions/install-vulkan-sdk
 
       - name: (Linux) Install Vulkan SDK

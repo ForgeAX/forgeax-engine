@@ -25,6 +25,12 @@ threads-required = 8
 # Workarounds for flaky tests
 #
 
+# Keep the intentional long-running Metal workload off the queue during timed waits.
+[[profile.default.overrides]]
+filter = 'test(~wgpu_gpu::poll::wait)'
+platform = 'cfg(target_vendor = "apple")'
+threads-required = "num-test-threads"
+
 # https://github.com/gfx-rs/wgpu/issues/7200
 [[profile.default.overrides]]
 filter = 'test(wgpu_gpu::image_atomics::image_32_atomics)'

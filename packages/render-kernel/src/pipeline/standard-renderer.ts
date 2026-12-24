@@ -205,6 +205,10 @@ interface FrameRecording {
   readonly forceWitnessRgba8: boolean;
 }
 
+function meshBytes(view: ArrayBufferView): Uint8Array {
+  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+}
+
 export class KernelStandardSceneRenderer {
   readonly kernel: RenderKernelExecutionTarget;
   readonly supportsScene4Bgl: boolean;
@@ -959,16 +963,9 @@ export class KernelStandardSceneRenderer {
       vertexCount: s.vertexCount ?? (s.indexCount !== undefined ? 0 : vertexCount),
     }));
     const splitVerts = this.resolveSplitMeshVertexData(input, skinned);
-    const uploadVerts = splitVerts ?? input.vertices;
-    const vBytes = new Uint8Array(
-      uploadVerts.buffer,
-      uploadVerts.byteOffset,
-      uploadVerts.byteLength,
-    );
-    const iBytes =
-      input.indices !== undefined
-        ? new Uint8Array(input.indices.buffer, input.indices.byteOffset, input.indices.byteLength)
-        : undefined;
+    const uvTail = this.supportsScene4Bgl ? undefined : input.uniformUvTail;
+    const vBytes = meshBytes(splitVerts ?? uvTail?.data ?? input.vertices);
+    const iBytes = input.indices === undefined ? undefined : meshBytes(input.indices);
     const res = this.assets.createMesh(
       {
         vertexLayoutId: skinned ? 2 : 1,
@@ -998,6 +995,7 @@ export class KernelStandardSceneRenderer {
       isUint32Index,
       topologyCode: topologyToMeshCode(input.topology),
       vertexStrideBytes: stride * 4,
+      uniformUvStream: uvTail?.stream,
       ...(splitVerts !== undefined && input.vertexStreams !== undefined
         ? { hasSplitStreams: true, vertexStreams: input.vertexStreams }
         : {}),
@@ -2191,7 +2189,7 @@ export class KernelStandardSceneRenderer {
   ): Result<boolean, KernelError> {
     const rec = this.meshes.get(key);
     if (rec === undefined || this.assets.updateMeshVertices === undefined) return ok(false);
-    const bytes = new Uint8Array(vertices.buffer, vertices.byteOffset, vertices.byteLength);
+    const bytes = meshBytes(vertices);
     const res = this.assets.updateMeshVertices(rec.meshId, bytes);
     if (!res.ok) return res;
     rec.revision = (rec.revision ?? 1) + 1;
@@ -2272,6 +2270,9 @@ export class KernelStandardSceneRenderer {
     const rec = this.meshes.get(key);
     if (rec === undefined) return false;
     this.clusterLod.onRemoveMesh(key, rec.meshId);
+    if (!this.supportsScene4Bgl) {
+      for (const source of this.sceneSources.values()) source.retireFallbackMesh(rec.meshId);
+    }
     this.assets.destroyMesh(rec.meshId);
     this.meshesById.delete(rec.meshId);
     this.meshes.delete(key);
@@ -3444,7 +3445,6 @@ export class KernelStandardSceneRenderer {
     const display =
       allowQueue &&
       supportsRecording(this.kernel, 'enqueueFrame') &&
-      this.supportsScene4Bgl &&
       input.outputTextureId === undefined &&
       !requiresSynchronousReadback(input);
     return this.recordStandardFrame(

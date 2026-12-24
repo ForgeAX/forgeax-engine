@@ -3,7 +3,9 @@ import express from "express";
 import path from "path";
 
 const PORT = 3000;
-const TIMEOUT = 10000;
+// Software WebGL can take over 10 s for 1,000 sequential GPU readbacks.
+// Keep the browser deadline below the wasm profile's 45 s slow-test threshold.
+const TIMEOUT = 30_000;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 const app = express();

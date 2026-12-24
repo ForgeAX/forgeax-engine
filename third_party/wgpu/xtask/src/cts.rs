@@ -27,6 +27,9 @@
 //! runner will only do so if the `--backend` flag is passed to tell it where
 //! it is running.
 //!
+//! Add `serial` before a selector (after any `fails-if`) to limit the CTS to
+//! one subcase in flight. Use this for maximum-size resource allocations.
+//!
 //! Lines starting with `//` or `#` in the test list are treated as comments and
 //! ignored.
 
@@ -55,6 +58,7 @@ const CTS_DEFAULT_TEST_LIST: &str = "cts_runner/test.lst";
 struct TestLine {
     pub selector: OsString,
     pub fails_if: Vec<String>,
+    pub serial: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -181,7 +185,7 @@ pub fn run_cts(
         tests.extend(shell.read_file(file)?.lines().filter_map(|line| {
             static TEST_LINE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
                 RegexBuilder::new(
-                    r#"(?:fails-if\s*\(\s*(?<fails_if>\w+(?:,\w+)*?)\s*\)\s+)?(?<selector>.*)"#,
+                    r#"(?:fails-if\s*\(\s*(?<fails_if>\w+(?:,\w+)*?)\s*\)\s+)?(?:(?<serial>serial)\s+)?(?<selector>.*)"#,
                 )
                 .build()
                 .unwrap()
@@ -194,6 +198,7 @@ pub fn run_cts(
                 .expect("Invalid test line: {trimmed}");
             (!trimmed.is_empty() && !is_comment).then(|| TestLine {
                 selector: OsString::from(&captures["selector"]),
+                serial: captures.name("serial").is_some(),
                 fails_if: captures
                     .name("fails_if")
                     .map(|m| {
@@ -429,11 +434,16 @@ pub fn run_cts(
             log::info!("Running {}", test.selector.to_string_lossy());
         }
 
+        let entry = if test.serial {
+            &["../cts_runner/run_serial.mjs", "--verbose"]
+        } else {
+            cts_bin
+        };
         let cmd = shell
             .cmd(&bin)
             .envs(env_vars.clone())
             .args(enable_external_texture.then_some("--enable-external-texture"))
-            .args(cts_bin)
+            .args(entry)
             .args([&test.selector]);
 
         match output_filter {

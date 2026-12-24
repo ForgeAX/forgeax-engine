@@ -218,7 +218,9 @@ Readbacks and consumers of submission history require a real receipt.
 
 The Android V8 player opts into `queueDisplaySubmission` for single-view
 display draws. The render thread receives culls, commands and uniforms in
-one packet. One outstanding receipt can overlap the next game update. The
+one packet. Uniform forward rendering selects visible draws on the CPU before
+recording and submits the same packet with an empty GPU cull list. It does
+not defer scene updates. One outstanding receipt can overlap the next game update. The
 next draw joins before reusing frame state. A timer polls the last receipt
 when no further draw arrives. Resizes, batched views, offscreen targets and
 synchronous readbacks use the immediate path.

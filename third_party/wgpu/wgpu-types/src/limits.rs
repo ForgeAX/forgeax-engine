@@ -1165,10 +1165,10 @@ bitflags::bitflags! {
         const BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED = 1 << 15;
 
         /// Supports buffers to combine [`BufferUsages::INDEX`] with usages other than [`BufferUsages::COPY_DST`] and [`BufferUsages::COPY_SRC`].
-        /// Furthermore, in absence of this feature it is not allowed to copy index buffers from/to buffers with a set of usage flags containing
-        /// [`BufferUsages::VERTEX`]/[`BufferUsages::UNIFORM`]/[`BufferUsages::STORAGE`] or [`BufferUsages::INDIRECT`].
-        ///
-        /// WebGL doesn't support this.
+        /// Without this flag, copies between index buffers and buffers with
+        /// [`BufferUsages::VERTEX`], [`BufferUsages::UNIFORM`], [`BufferUsages::STORAGE`]
+        /// or [`BufferUsages::INDIRECT`] are restricted. WebGL emulates these
+        /// copies through a staging buffer while retaining the usage restriction.
         const UNRESTRICTED_INDEX_BUFFER = 1 << 16;
 
         /// Supports full 32-bit range indices (2^32-1 as opposed to 2^24-1 without this flag)

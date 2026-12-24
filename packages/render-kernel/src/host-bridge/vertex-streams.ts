@@ -84,6 +84,36 @@ export function meshStreamUvMask(
   return mask;
 }
 
+/** The uniform path binds a single interleaved base row in all passes. Only
+ * custom surfaces need the packed secondary UV stream in vertex slot 1. */
+export function interleavedUvTail(
+  vertices: Float32Array,
+  packed: {
+    readonly skinned: boolean;
+    readonly splitVertexData?: Float32Array;
+    readonly vertexStreams?: readonly KernelMeshVertexStreamDesc[];
+  },
+) {
+  const src = packed.splitVertexData;
+  const stream = packed.vertexStreams?.find(
+    (s) =>
+      s.attributes.length &&
+      s.attributes.every(
+        (a) =>
+          a.shaderLocation >= STANDARD_VERTEX_LOCATIONS.uv1 &&
+          a.shaderLocation <= STANDARD_VERTEX_LOCATIONS.uv7 &&
+          a.format === 'float32x2',
+      ),
+  );
+  if (!src || !stream) return undefined;
+  // Skinning already packs this exact prefix and tail.
+  if (packed.skinned && stream.offset === vertices.byteLength) return { data: src, stream };
+  const data = new Float32Array(vertices.length + stream.size / 4);
+  data.set(vertices);
+  data.set(src.subarray(stream.offset / 4, (stream.offset + stream.size) / 4), vertices.length);
+  return { data, stream: { ...stream, offset: vertices.byteLength } };
+}
+
 function packExtraUvStream(
   getWin: (k: string) => KernelMeshAttributeWindowLike | undefined,
   n: number,

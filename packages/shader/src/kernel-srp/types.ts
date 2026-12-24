@@ -68,6 +68,10 @@ export interface KernelStandardSubmeshInput {
 }
 
 export interface KernelStandardMeshInput {
+  /** WebGL2 keeps the standard interleaved rows at byte zero, then one optional UV buffer view. */
+  readonly uniformUvTail?:
+    | { readonly data: Float32Array; readonly stream: KernelMeshVertexStreamDesc }
+    | undefined;
   readonly key: KernelResourceKey;
   /**
    * Packed 12-float interleaved vertices: pos(3) + normal(3) + uv(2) + tangent(4) = 48 bytes/vertex,
@@ -194,6 +198,7 @@ export interface KernelUniformFallbackSurfaceTexture {
 }
 
 export interface KernelUniformFallbackSurfaceSpec {
+  readonly meshUvChannels?: readonly number[] | undefined;
   readonly key: string;
   readonly extraVec4Count: number;
   readonly helperWgsl: string;
@@ -1439,6 +1444,9 @@ export interface StandardMaterialLayout {
 
 /** Resolved draw item used on the WebGL2 / GLES uniform-buffer fallback path (when `supportsScene4Bgl == false`). */
 export interface KernelUniformFallbackDraw {
+  readonly uniformUvStream?:
+    | import('./kernel-interfaces.js').KernelMeshVertexStreamDesc
+    | undefined;
   readonly specularAa?: boolean | undefined;
   readonly mobileBrdf?: boolean | undefined;
   readonly uniformStandardOnly?: boolean | undefined;

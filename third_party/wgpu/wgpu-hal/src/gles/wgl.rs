@@ -43,6 +43,7 @@ const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 1;
 /// A wrapper around a `[`glow::Context`]` and the required WGL context that uses locking to
 /// guarantee exclusive access when shared with multiple threads.
 pub struct AdapterContext {
+    pub(super) texture_view: Option<super::TextureViewFn>,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -182,6 +183,7 @@ unsafe impl Send for Inner {}
 unsafe impl Sync for Inner {}
 
 pub struct Instance {
+    texture_view: Option<super::TextureViewFn>,
     srgb_capable: bool,
     options: wgt::GlBackendOptions,
     inner: Arc<Mutex<Inner>>,
@@ -521,9 +523,8 @@ impl crate::Instance for Instance {
             )
         })?;
 
-        let mut gl = unsafe {
-            glow::Context::from_loader_function(|name| load_gl_func(name, Some(opengl_module)))
-        };
+        let (mut gl, texture_view) =
+            unsafe { super::load_context(|name| load_gl_func(name, Some(opengl_module))) };
 
         let extra = Wgl::load_with(|name| load_gl_func(name, None));
         let extensions = get_extensions(&extra, dc);
@@ -558,6 +559,7 @@ impl crate::Instance for Instance {
         })?;
 
         Ok(Instance {
+            texture_view,
             inner: Arc::new(Mutex::new(Inner {
                 device,
                 gl,
@@ -597,6 +599,7 @@ impl crate::Instance for Instance {
         unsafe {
             super::Adapter::expose(
                 AdapterContext {
+                    texture_view: self.texture_view,
                     inner: self.inner.clone(),
                 },
                 self.options.clone(),
@@ -621,10 +624,11 @@ impl super::Adapter {
         fun: impl FnMut(&str) -> *const c_void,
         options: wgt::GlBackendOptions,
     ) -> Option<crate::ExposedAdapter<super::Api>> {
-        let context = unsafe { glow::Context::from_loader_function(fun) };
+        let (context, texture_view) = unsafe { super::load_context(fun) };
         unsafe {
             Self::expose(
                 AdapterContext {
+                    texture_view,
                     inner: Arc::new(Mutex::new(Inner {
                         gl: ManuallyDrop::new(context),
                         device: create_instance_device().ok()?,

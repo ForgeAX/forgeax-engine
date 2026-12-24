@@ -285,6 +285,28 @@ pub struct TextureFormatDesc {
     pub data_type: u32,
 }
 
+// glow does not expose glTextureView. Keep the entry point with its owning context.
+#[cfg(not(webgl))]
+type TextureViewFn = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
+
+#[cfg(not(webgl))]
+unsafe fn load_context(
+    mut load: impl FnMut(&str) -> *const core::ffi::c_void,
+) -> (glow::Context, Option<TextureViewFn>) {
+    let gl = unsafe { glow::Context::from_loader_function(&mut load) };
+    let version = gl.version();
+    let texture_view = if !version.is_embedded && (version.major, version.minor) >= (4, 3) {
+        let address = load("glTextureView");
+        // SAFETY: the current desktop GL context provides the core 4.3 signature.
+        (!address.is_null()).then(|| unsafe {
+            core::mem::transmute::<*const core::ffi::c_void, TextureViewFn>(address)
+        })
+    } else {
+        None
+    };
+    (gl, texture_view)
+}
+
 struct AdapterShared {
     context: AdapterContext,
     private_caps: PrivateCapabilities,
@@ -583,6 +605,8 @@ impl Texture {
 #[derive(Clone, Debug)]
 pub struct TextureView {
     inner: TextureInner,
+    #[cfg(not(webgl))]
+    storage_view: Option<glow::Texture>,
     aspects: crate::FormatAspects,
     mip_levels: Range<u32>,
     array_layers: Range<u32>,
@@ -608,12 +632,8 @@ impl crate::DynBindGroupLayout for BindGroupLayout {}
 #[derive(Debug)]
 struct BindGroupLayoutInfo {
     entries: Arc<[wgt::BindGroupLayoutEntry]>,
-    /// Mapping of resources, indexed by `binding`, into the whole layout space.
-    /// For texture resources, the value is the texture slot index.
-    /// For sampler resources, the value is the index of the sampler in the whole layout.
-    /// For buffers, the value is the uniform or storage slot index.
-    /// For unused bindings, the value is `!0`
-    binding_to_slot: Box<[u8]>,
+    /// GL slots parallel to `entries`. Binding numbers can be sparse up to u32::MAX.
+    slots: Box<[u8]>,
 }
 
 #[derive(Debug)]
@@ -629,8 +649,7 @@ impl PipelineLayout {
     /// If the pipeline layout does not contain a bind group layout used by
     /// the resource binding.
     fn get_slot(&self, br: &naga::ResourceBinding) -> u8 {
-        let group_info = self.group_infos[br.group as usize].as_ref().unwrap();
-        group_info.binding_to_slot[br.binding as usize]
+        self.naga_options.binding_map[br]
     }
 }
 
@@ -788,7 +807,8 @@ struct ProgramStage {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ProgramCacheKey {
     stages: ArrayVec<ProgramStage, 3>,
-    group_to_binding_to_slot: Box<[Option<Box<[u8]>>]>,
+    // Include the binding numbers as well as the slots for sparse layouts.
+    bindings: Box<[(naga::ResourceBinding, u8)]>,
 }
 
 type ProgramCache = FastHashMap<ProgramCacheKey, Result<Arc<PipelineInner>, crate::PipelineError>>;

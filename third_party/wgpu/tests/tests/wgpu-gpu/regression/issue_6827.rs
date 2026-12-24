@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use wgpu_test::{
-    gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
+    gpu_test, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
 };
 
 pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
@@ -15,18 +15,7 @@ static TEST_SINGLE_WRITE: GpuTestConfiguration = GpuTestConfiguration::new()
 
 #[gpu_test]
 static TEST_SCATTER: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(
-        TestParameters::default()
-            // See https://github.com/gfx-rs/wgpu/issues/6827
-            .expect_fail(FailureCase::backend_adapter(
-                wgpu::Backends::METAL,
-                "Apple M", // M1,M2 etc
-            ))
-            .expect_fail(FailureCase::backend_adapter(
-                wgpu::Backends::METAL,
-                "Apple Paravirtual device", // CI on M1
-            )),
-    )
+    .parameters(TestParameters::default())
     .run_async(|ctx| async move { run_test(ctx, true).await });
 
 async fn run_test(ctx: TestingContext, use_many_writes: bool) {

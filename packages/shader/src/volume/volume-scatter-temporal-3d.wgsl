@@ -2,8 +2,8 @@
 // UE 5.9 VolumetricFog LightScatteringCS equivalent:
 // Evaluates directional (CSM/VSM + Cloud Shadow Beer map + Atmosphere transmittance + LF Atlas),
 // shadowed primary & local Point/Spot lights (Spot 2D-array + Point cube-array + Projector + LF Atlas),
-// SkyLight ambient + live Lumen GI volume, and 3D temporal reprojection into ping-pong 3D history.
-// Sampled textures = 10/16 (with Point cube-array) / 9/16 (without), SSBOs = 3 (+3 VSM = 6 <= 8).
+// SkyLight ambient + live Lumen 2-Band RGB SH 3D Translucency Volume GI, and 3D temporal reprojection.
+// Sampled textures = 12/16 (with Point cube-array) / 11/16 (without), SSBOs = 2 (+3 VSM = 5 <= 8).
 
 struct VolumeShadowArrayParams {
   // x: hasDirShadow (0|1), y: dirCascadeCount, z: hasSpotShadow (0|1), w: spotLayerCount
@@ -64,7 +64,8 @@ const DIRECT_LIGHT_TILE_MASK : u32 = 0x3fffffffu;
 @group(0) @binding(15) var<uniform> cluster_uniform : ClusterUniform;
 @group(0) @binding(16) var<uniform> shadow_params : VolumeShadowArrayParams;
 @group(0) @binding(17) var<storage, read> lightFunctionInfoBuffer : array<LightFunctionAtlasLightInfo>;
-@group(0) @binding(18) var<storage, read> lumen_gi_volume : array<vec4<u32>>;
+@group(0) @binding(18) var t_lumen_translucency_gi0 : texture_3d<f32>;
+@group(0) @binding(24) var t_lumen_translucency_gi1 : texture_3d<f32>;
 #ifdef VOLUME_POINT_SHADOW
 @group(0) @binding(19) var pointShadowMap : texture_depth_cube_array;
 #endif
@@ -270,74 +271,73 @@ fn evaluate_volume_light_function(world_position : vec3<f32>, lf_index : u32) ->
   );
 }
 
-fn unpack_lumen_gi_voxel(idx : u32) -> array<vec4<f32>, 2> {
-  let raw = lumen_gi_volume[idx];
-  let rg = unpack2x16float(raw.x);
-  let ba = unpack2x16float(raw.y);
-  let dxy = unpack2x16float(raw.z);
-  let dz0 = unpack2x16float(raw.w);
-  return array<vec4<f32>, 2>(vec4<f32>(rg, ba), vec4<f32>(dxy, dz0));
+struct LumenVolumetricShSample {
+  sh_r : vec4<f32>,
+  sh_g : vec4<f32>,
+  sh_b : vec4<f32>,
+  coverage : f32,
+};
+
+// UE 5.9.0 VolumetricFog.usf:1032-1039 & LumenTranslucencyVolumeShared.ush:40-58:
+// Hardware-trilinear dual 3D texture lookup hoisted ONCE per froxel outside the owner loop.
+fn sample_lumen_translucency_sh_3d(
+  screen_uv : vec2<f32>,
+  world_position : vec3<f32>,
+) -> LumenVolumetricShSample {
+  let gi_dims = textureDimensions(t_lumen_translucency_gi0);
+  if (gi_dims.z <= 1u) {
+    return LumenVolumetricShSample(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+  }
+  let view_z = camera_view_depth(world_position);
+  // Matches UE GetTranslucencyGridZParams (SI meters: logZScale=1.0, logZOffset=1.0, endDist=80m, gridZ=32).
+  let z_slice = log2(max(view_z, 0.0) + 1.0) * 5.04743757;
+  let norm_z = z_slice / f32(gi_dims.z);
+  if (norm_z >= 1.0) {
+    return LumenVolumetricShSample(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+  }
+  let half_tex = vec3<f32>(0.5) / vec3<f32>(gi_dims);
+  let vol_uvw = clamp(vec3<f32>(screen_uv, norm_z), half_tex, vec3<f32>(1.0) - half_tex);
+  let amb_valid = textureSampleLevel(t_lumen_translucency_gi0, linearSampler, vol_uvw, 0.0);
+  let dir_l1 = textureSampleLevel(t_lumen_translucency_gi1, linearSampler, vol_uvw, 0.0).xyz;
+  let fade = saturate((1.0 - norm_z) * 16.0);
+  let cov = saturate(amb_valid.a * fade);
+  if (cov <= 1e-4) {
+    return LumenVolumetricShSample(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+  }
+  let amb_rgb = max(amb_valid.rgb, vec3<f32>(0.0));
+  let amb_lum = dot(amb_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let norm_amb = amb_rgb / (amb_lum + 1e-5);
+  return LumenVolumetricShSample(
+    vec4<f32>(amb_rgb.r, dir_l1 * norm_amb.r),
+    vec4<f32>(amb_rgb.g, dir_l1 * norm_amb.g),
+    vec4<f32>(amb_rgb.b, dir_l1 * norm_amb.b),
+    cov,
+  );
 }
 
-fn sample_lumen_volumetric_gi(
-  world_position : vec3<f32>,
+// UE 5.9.0 VolumetricFog.usf:1020-1039:
+// Evaluates max(DotSH(TranslucencyGISH, RotatedHGZonalHarmonic(viewDir, anisotropy)), 0.0)
+// preserving per-channel RGB directional anisotropy and exact uniform-sky energy conservation.
+fn eval_lumen_volumetric_gi_sh(
+  lumen_sh : LumenVolumetricShSample,
   ray_direction : vec3<f32>,
   anisotropy : f32,
-) -> vec4<f32> {
-  let hdr = lumen_gi_volume[32768u];
-  let inv_ext = bitcast<f32>(hdr.w);
-  if (inv_ext <= 1e-6) { return vec4<f32>(0.0); }
-  let origin = vec3<f32>(bitcast<f32>(hdr.x), bitcast<f32>(hdr.y), bitcast<f32>(hdr.z));
-  let uvw = (world_position - origin) * inv_ext;
-  let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
-  if (edge <= 0.0) { return vec4<f32>(0.0); }
-  let gp = clamp(uvw * 32.0 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(31.0));
-  let p0 = vec3<u32>(floor(gp));
-  let p1 = min(p0 + vec3<u32>(1u), vec3<u32>(31u));
-  let f = fract(gp);
-
-  let i000 = (p0.z << 10u) | (p0.y << 5u) | p0.x;
-  let i100 = (p0.z << 10u) | (p0.y << 5u) | p1.x;
-  let i010 = (p0.z << 10u) | (p1.y << 5u) | p0.x;
-  let i110 = (p0.z << 10u) | (p1.y << 5u) | p1.x;
-  let i001 = (p1.z << 10u) | (p0.y << 5u) | p0.x;
-  let i101 = (p1.z << 10u) | (p0.y << 5u) | p1.x;
-  let i011 = (p1.z << 10u) | (p1.y << 5u) | p0.x;
-  let i111 = (p1.z << 10u) | (p1.y << 5u) | p1.x;
-
-  let v000 = unpack_lumen_gi_voxel(i000);
-  let v100 = unpack_lumen_gi_voxel(i100);
-  let v010 = unpack_lumen_gi_voxel(i010);
-  let v110 = unpack_lumen_gi_voxel(i110);
-  let v001 = unpack_lumen_gi_voxel(i001);
-  let v101 = unpack_lumen_gi_voxel(i101);
-  let v011 = unpack_lumen_gi_voxel(i011);
-  let v111 = unpack_lumen_gi_voxel(i111);
-
-  let irr00 = mix(v000[0], v100[0], f.x);
-  let irr10 = mix(v010[0], v110[0], f.x);
-  let irr01 = mix(v001[0], v101[0], f.x);
-  let irr11 = mix(v011[0], v111[0], f.x);
-  let irr = mix(mix(irr00, irr10, f.y), mix(irr01, irr11, f.y), f.z);
-
-  let dir00 = mix(v000[1].xyz, v100[1].xyz, f.x);
-  let dir10 = mix(v010[1].xyz, v110[1].xyz, f.x);
-  let dir01 = mix(v001[1].xyz, v101[1].xyz, f.x);
-  let dir11 = mix(v011[1].xyz, v111[1].xyz, f.x);
-  let l1_dir = mix(mix(dir00, dir10, f.y), mix(dir01, dir11, f.y), f.z);
-
-  let fade = smoothstep(0.0, 0.08, edge);
-  let cov = saturate(irr.a * fade);
-  if (cov <= 1e-4) { return vec4<f32>(0.0); }
-  let dir_len = length(l1_dir);
-  let iso_phase = 1.0 / FOUR_PI;
-  let dir_phase = select(
-    iso_phase,
-    hg(dot(l1_dir / max(dir_len, 1e-4), ray_direction), anisotropy),
-    dir_len > 1e-3,
+) -> vec3<f32> {
+  let g = clamp(anisotropy, -0.999, 0.999);
+  let rotated_hg = vec4<f32>(
+    0.28209479,
+    -0.48860251 * ray_direction.y * g,
+    0.48860251 * ray_direction.z * g,
+    -0.48860251 * ray_direction.x * g,
   );
-  let eff_phase = mix(iso_phase, dir_phase, saturate(dir_len));
-  return vec4<f32>(max(irr.rgb, vec3<f32>(0.0)) * eff_phase, cov);
+  return max(
+    vec3<f32>(
+      dot(lumen_sh.sh_r, rotated_hg),
+      dot(lumen_sh.sh_g, rotated_hg),
+      dot(lumen_sh.sh_b, rotated_hg),
+    ),
+    vec3<f32>(0.0),
+  );
 }
 
 fn eval_spot_primary(slot : DirectLightSlot, world_position : vec3<f32>) -> vec3<f32> {
@@ -409,7 +409,7 @@ fn volume_local_lights_inscatter(
 fn eval_owner_inscatter(
   world_position : vec3<f32>,
   ray_direction : vec3<f32>,
-  has_lumen_gi : bool,
+  lumen_sh : LumenVolumetricShSample,
 ) -> vec3<f32> {
   let mode = u32(round(volume_params.optics.z));
   let anisotropy = volume_params.optics.y;
@@ -444,9 +444,9 @@ fn eval_owner_inscatter(
     }
   }
   var ambient_inscatter = volume_view.lightColor;
-  if (has_lumen_gi) {
-    let lumen_gi = sample_lumen_volumetric_gi(world_position, ray_direction, anisotropy);
-    ambient_inscatter = mix(ambient_inscatter, lumen_gi.rgb, lumen_gi.a);
+  if (lumen_sh.coverage > 0.0) {
+    let lumen_gi_rgb = eval_lumen_volumetric_gi_sh(lumen_sh, ray_direction, anisotropy);
+    ambient_inscatter = mix(ambient_inscatter, lumen_gi_rgb, lumen_sh.coverage);
   }
   return primary_rad * phase + volume_local_lights_inscatter(world_position, ray_direction, anisotropy) + ambient_inscatter;
 }
@@ -501,7 +501,8 @@ fn volume_temporal(
     var current_scatter = emission;
     if (sigma_t > 1e-6 || any(sigma_s > vec3<f32>(1e-6))) {
       let owner_count = clamp(u32(volume_set.scene.bounds_min.w), 1u, 11u);
-      let has_lumen_gi = arrayLength(&lumen_gi_volume) >= 32769u;
+      // Hoist dual 3D TranslucencyGIVolume SH lookup ONCE per froxel outside the owner loop.
+      let froxel_lumen_sh = sample_lumen_translucency_sh_3d(uv, origin + ray_dir * cell_mid_dist);
       let safe_dir = select(ray_dir, vec3<f32>(EPSILON), abs(ray_dir) < vec3<f32>(EPSILON));
       let inv_dir = 1.0 / safe_dir;
       var light_sum = vec3<f32>(0.0);
@@ -532,7 +533,7 @@ fn volume_temporal(
         }
         let sample_pos = origin + ray_dir * sample_dist;
         let w = max(dot(volume_params.extinction.xyz, vec3<f32>(0.3333333)), 1e-4) * coverage;
-        light_sum += eval_owner_inscatter(sample_pos, ray_dir, has_lumen_gi) * w;
+        light_sum += eval_owner_inscatter(sample_pos, ray_dir, froxel_lumen_sh) * w;
         weight_sum += w;
       }
       if (weight_sum > 0.0) {

@@ -755,6 +755,8 @@ export interface RenderKernelExecutionTarget {
   peakMeshRetiringBytes?(): number | undefined;
   /** Whether this backend maintains a hardware-ray-traced scene TLAS (`BINDING_KIND_SCENE_TLAS`). */
   readonly supportsSceneAccel?: boolean | (() => boolean);
+  /** Updates runtime camera-centered TLAS culling policy for hardware ray tracing. */
+  setRtCullConfig?(config: KernelRtCullConfig | undefined): void;
   /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
   setSceneShadowArrays?(
     csmTexId: TextureId | 0,
@@ -839,6 +841,98 @@ export interface RenderKernelExecutionTarget {
   beginObserverFrame?(): void;
   /** Ends an observer frame scope and fires `frameSubmitted` once if any GPU work submitted. */
   endObserverFrame?(): void;
+}
+
+/** UE 5.9.0 `RayTracing::ECullingMode` (`r.RayTracing.Culling`). */
+export type KernelRtCullMode = 0 | 1 | 2 | 3;
+
+/** UE 5.9.0 `r.RayTracing.Culling.Radius = 30000 cm` (300 m). */
+export const DEFAULT_KERNEL_RT_CULL_MAX_DISTANCE = 300;
+/** UE 5.9.0 `r.RayTracing.Culling.Angle = 1.0 deg` (~0.0174533 rad). */
+export const DEFAULT_KERNEL_RT_CULL_MIN_SOLID_ANGLE_RAD = Math.PI / 180;
+/** UE 5.9.0 `Lumen::GetFarFieldMaxTraceDistance()` default (10,000 m). */
+export const DEFAULT_KERNEL_RT_FAR_FIELD_MAX_DISTANCE = 10_000;
+
+/** Zero-ABI-churn tagged pair keys embedded in `CMD_PREPARE_SURFACE_CACHE` (`0x35`). */
+export const RT_CULL_TAG_MAX_DISTANCE = 0xc000_0001;
+export const RT_CULL_TAG_MIN_SOLID_ANGLE_RAD = 0xc000_0002;
+export const RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE = 0xc000_0003;
+export const RT_CULL_TAG_FLAGS = 0xc000_0004;
+export const RT_CULL_TAG_VIEW_DIR_X = 0xc000_0005;
+export const RT_CULL_TAG_VIEW_DIR_Y = 0xc000_0006;
+export const RT_CULL_TAG_VIEW_DIR_Z = 0xc000_0007;
+
+/** Runtime camera-centered TLAS culling & dynamic BLAS budget policy (`SceneRtCullConfig`). */
+export interface KernelRtCullConfig {
+  readonly cameraPos: readonly [number, number, number];
+  /** NearField TLAS cull radius in meters (`0` disables; UE 5.9.0 default: `300`). */
+  readonly maxDistance?: number | undefined;
+  /** Minimum projected angular radius in radians (`0` disables; UE 5.9.0 default: `1 deg`). */
+  readonly minSolidAngleRad?: number | undefined;
+  /** FarField TLAS cull radius in meters (`0` disables; UE 5.9.0 default: `10000`). */
+  readonly farFieldMaxDistance?: number | undefined;
+  /** Distance to world AABB (`true`, UE default) vs bounding sphere (`false`). */
+  readonly useDistanceToBox?: boolean | undefined;
+  /** Per-instance culling for `InstancedMesh` batches (`true`, UE default). */
+  readonly perInstanceCulling?: boolean | undefined;
+  /** UE 5.9.0 `r.RayTracing.Culling` mode (`0`=off, `1`=behind, `2`=dist&angle, `3`=dist|angle). */
+  readonly cullingMode?: KernelRtCullMode | undefined;
+  /** Optional normalized camera forward direction for `cullingMode === 1`. */
+  readonly viewDir?: readonly [number, number, number] | undefined;
+  /** Optional dynamic BLAS / RT skinning primitive update cap (`0` = unlimited). */
+  readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
+  /** Whether RT skeletal mesh skinning is enabled (`r.RayTracing.Geometry.SkeletalMeshes`). */
+  readonly rtSkinningEnabled?: boolean | undefined;
+}
+
+const RT_CULL_F32_SCRATCH = new Float32Array(1);
+const RT_CULL_U32_SCRATCH = new Uint32Array(RT_CULL_F32_SCRATCH.buffer);
+
+function rtCullF32ToBits(value: number): number {
+  RT_CULL_F32_SCRATCH[0] = value;
+  return RT_CULL_U32_SCRATCH[0] ?? 0;
+}
+
+/**
+ * Encodes `KernelRtCullConfig` into zero-ABI-churn tagged `(queue, shaderId)` pairs
+ * consumed by Rust `executor_rt::parse_rt_cull_config_from_phys_cmds`.
+ */
+export function encodeRtCullConfigPairs(
+  config: KernelRtCullConfig,
+): readonly { readonly queue: number; readonly shaderId: ShaderProgramId }[] {
+  const maxDist = config.maxDistance ?? DEFAULT_KERNEL_RT_CULL_MAX_DISTANCE;
+  const minAngle = config.minSolidAngleRad ?? DEFAULT_KERNEL_RT_CULL_MIN_SOLID_ANGLE_RAD;
+  const ffDist = config.farFieldMaxDistance ?? DEFAULT_KERNEL_RT_FAR_FIELD_MAX_DISTANCE;
+  const mode = (config.cullingMode ?? 3) & 0x3;
+  const distToBox = config.useDistanceToBox !== false ? 1 << 2 : 0;
+  const perInst = config.perInstanceCulling !== false ? 1 << 3 : 0;
+  const rtSkin = config.rtSkinningEnabled !== false ? 1 << 4 : 0;
+  const dynCap = Math.max(
+    0,
+    Math.min(0x00ff_ffff, Math.floor(config.maxDynamicBlasUpdatesPerFrame ?? 0)),
+  );
+  const flags = (mode | distToBox | perInst | rtSkin | (dynCap << 8)) >>> 0;
+  const vd = config.viewDir;
+  const pairs: { readonly queue: number; readonly shaderId: ShaderProgramId }[] = [
+    { queue: RT_CULL_TAG_MAX_DISTANCE, shaderId: rtCullF32ToBits(maxDist) as ShaderProgramId },
+    {
+      queue: RT_CULL_TAG_MIN_SOLID_ANGLE_RAD,
+      shaderId: rtCullF32ToBits(minAngle) as ShaderProgramId,
+    },
+    {
+      queue: RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE,
+      shaderId: rtCullF32ToBits(ffDist) as ShaderProgramId,
+    },
+    { queue: RT_CULL_TAG_FLAGS, shaderId: flags as ShaderProgramId },
+  ];
+  if (vd !== undefined) {
+    pairs.push(
+      { queue: RT_CULL_TAG_VIEW_DIR_X, shaderId: rtCullF32ToBits(vd[0]) as ShaderProgramId },
+      { queue: RT_CULL_TAG_VIEW_DIR_Y, shaderId: rtCullF32ToBits(vd[1]) as ShaderProgramId },
+      { queue: RT_CULL_TAG_VIEW_DIR_Z, shaderId: rtCullF32ToBits(vd[2]) as ShaderProgramId },
+    );
+  }
+  return pairs;
 }
 
 /** Why an injected fault rejects a frame submit; see `RendererOptions.deviceFaults`. */

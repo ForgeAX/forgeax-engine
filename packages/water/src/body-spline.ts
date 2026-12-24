@@ -1794,9 +1794,100 @@ export class CompiledWaterSpline {
     return this.position.evalDerivative(inKey, ZERO_VEC3);
   }
 
+  private evaluateSegmentLimitDirection(segIdx: number, atEnd: boolean): Vec3 {
+    const pts = this.position.points;
+    const lastIdx = pts.length - 1;
+    const loopSeg = this.closed && segIdx === lastIdx;
+    const p0 = requireWaterValue(pts[segIdx]);
+    const p1 = requireWaterValue(pts[loopSeg ? 0 : segIdx + 1]);
+    const diff = loopSeg ? this.loopKeyOffset : p1.inVal - p0.inVal;
+    if (diff > 0.0 && p0.interpMode !== 'constant' && p0.interpMode !== 'linear') {
+      const secondDeriv = cubicInterpSecondDerivativeVec3(
+        p0.outVal,
+        vec3Scale(p0.leaveTangent, diff),
+        p1.outVal,
+        vec3Scale(p1.arriveTangent, diff),
+        atEnd ? 1.0 : 0.0,
+      );
+      const signedLimit = atEnd ? vec3Scale(secondDeriv, -1.0) : secondDeriv;
+      const limitDir = vec3SafeNormal(signedLimit);
+      if (vec3LengthSq(limitDir) > UE_SMALL_NUMBER) {
+        return limitDir;
+      }
+    }
+    const chord = freezeVec3(
+      p1.outVal[0] - p0.outVal[0],
+      p1.outVal[1] - p0.outVal[1],
+      p1.outVal[2] - p0.outVal[2],
+    );
+    return vec3SafeNormal(chord);
+  }
+
+  private findSegmentIndexForInputKey(inKey: number): number {
+    const pts = this.position.points;
+    const numPoints = pts.length;
+    const lastIdx = numPoints - 1;
+    let segIdx = 0;
+    for (let i = 0; i < numPoints; i++) {
+      if (requireWaterValue(pts[i]).inVal <= inKey) {
+        segIdx = i;
+      } else {
+        break;
+      }
+    }
+    return !this.closed && segIdx >= lastIdx ? lastIdx - 1 : segIdx;
+  }
+
   /** USplineComponent::GetDirectionAtSplineInputKey (SplineComponent.cpp:1031-1044). */
+  private resolveLimitingDirectionAtSplineInputKey(inKey: number): Vec3 {
+    const direct = vec3SafeNormal(this.position.evalDerivative(inKey, ZERO_VEC3));
+    if (vec3LengthSq(direct) > UE_SMALL_NUMBER) {
+      return direct;
+    }
+    const pts = this.position.points;
+    const numPoints = pts.length;
+    if (numPoints < 2 || Number.isNaN(inKey)) {
+      return ZERO_VEC3;
+    }
+    const lastIdx = numPoints - 1;
+    const firstKey = requireWaterValue(pts[0]).inVal;
+    const lastKey = requireWaterValue(pts[lastIdx]).inVal;
+    if (!this.closed && inKey <= firstKey + UE_KINDA_SMALL_NUMBER) {
+      for (let i = 0; i < lastIdx; i++) {
+        const dir = this.evaluateSegmentLimitDirection(i, false);
+        if (vec3LengthSq(dir) > UE_SMALL_NUMBER) return dir;
+      }
+      return ZERO_VEC3;
+    }
+    if (!this.closed && inKey >= lastKey - UE_KINDA_SMALL_NUMBER) {
+      for (let i = lastIdx - 1; i >= 0; i--) {
+        const dir = this.evaluateSegmentLimitDirection(i, true);
+        if (vec3LengthSq(dir) > UE_SMALL_NUMBER) return dir;
+      }
+      return ZERO_VEC3;
+    }
+    const segIdx = this.findSegmentIndexForInputKey(inKey);
+    const atSegEnd =
+      !this.closed &&
+      Math.abs(inKey - requireWaterValue(pts[Math.min(segIdx + 1, lastIdx)]).inVal) <=
+        UE_KINDA_SMALL_NUMBER;
+    const primary = this.evaluateSegmentLimitDirection(segIdx, atSegEnd);
+    if (vec3LengthSq(primary) > UE_SMALL_NUMBER) {
+      return primary;
+    }
+    if (segIdx > 0) {
+      const prev = this.evaluateSegmentLimitDirection(segIdx - 1, true);
+      if (vec3LengthSq(prev) > UE_SMALL_NUMBER) return prev;
+    }
+    if (segIdx + 1 < (this.closed ? numPoints : lastIdx)) {
+      const next = this.evaluateSegmentLimitDirection(segIdx + 1, false);
+      if (vec3LengthSq(next) > UE_SMALL_NUMBER) return next;
+    }
+    return ZERO_VEC3;
+  }
+
   getDirectionAtSplineInputKey(inKey: number): Vec3 {
-    return vec3SafeNormal(this.position.evalDerivative(inKey, ZERO_VEC3));
+    return this.resolveLimitingDirectionAtSplineInputKey(inKey);
   }
 
   /**
@@ -1850,7 +1941,7 @@ export class CompiledWaterSpline {
   evaluateAtSplineInputKey(inKey: number): WaterSplineEvaluation {
     const positionM = this.getLocationAtSplineInputKey(inKey);
     const tangentM = this.getTangentAtSplineInputKey(inKey);
-    const direction = vec3SafeNormal(tangentM);
+    const direction = this.resolveLimitingDirectionAtSplineInputKey(inKey);
     const curveQuat = waterQuaternionNormalize(this.rotation.eval(inKey, WATER_IDENTITY_QUAT));
     const upHint = rotateWaterSplineVector(curveQuat, WATER_SPLINE_DEFAULT_UP);
     const rotationQuat = makeWaterSplineQuaternionFromForwardAndUp(direction, upHint, curveQuat);

@@ -29,11 +29,16 @@ import type {
   KernelMeshDesc,
   KernelMeshVertexStreamDesc,
   KernelOwnedAssetApi,
+  KernelRtCullConfig,
   KernelSceneCulling,
   KernelSceneLightModifierIds,
   PendingFrameSubmission,
 } from '../contract.js';
-import { pendingFrameSubmission, TEXTURE_FORMAT_R64_UINT } from '../contract.js';
+import {
+  encodeRtCullConfigPairs,
+  pendingFrameSubmission,
+  TEXTURE_FORMAT_R64_UINT,
+} from '../contract.js';
 import { isByteDynamicSource } from '../dynamic-texture.js';
 import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
 import type {
@@ -593,6 +598,7 @@ export interface NativeAddonHandle {
   takeRhiCapture?(captureId: number): Uint8Array;
   stats(): NativeThreadStats;
   setPassLabels?(labels: readonly string[]): void;
+  setRtCullConfig?(config: KernelRtCullConfig | undefined): void;
   enablePassTiming?(maxPasses?: number, maxFrames?: number): boolean;
   takePassTimingJson?(): string;
   dispose(): void;
@@ -1305,6 +1311,7 @@ export class NativeRenderKernel {
   private boundLightFunctionAtlas = 0;
   private boundLightFunctionInfo = 0;
   private boundCloudShadow = 0;
+  private rtCullConfig: KernelRtCullConfig | undefined;
   private disposed = false;
   private readonly pendingRhiCaptures = new Map<
     number,
@@ -1317,6 +1324,7 @@ export class NativeRenderKernel {
     finish: NonNullable<NativeAddonHandle['finishFrame']>,
   ): NonNullable<NativeRenderKernel['enqueueFrame']> {
     return (recorder, culls) => {
+      this.appendRtCullConfigCarrier(recorder);
       const queued = this.wrap('enqueueFrame', () =>
         enqueue(
           this.pendingFrameId,
@@ -1788,7 +1796,44 @@ export class NativeRenderKernel {
     };
   }
 
+  /** Updates runtime camera-centered TLAS culling policy for hardware ray tracing. */
+  setRtCullConfig(config: KernelRtCullConfig | undefined): void {
+    this.rtCullConfig = config;
+    if (!this.disposed && typeof this.handle.setRtCullConfig === 'function') {
+      this.handle.setRtCullConfig(config);
+    }
+  }
+
+  getRtCullConfig(): KernelRtCullConfig | undefined {
+    return this.rtCullConfig;
+  }
+
+  /**
+   * Appends a zero-ABI-churn carrier `CMD_PREPARE_SURFACE_CACHE` (`atlasSize = 0`) carrying
+   * tagged `SceneRtCullConfig` pairs when hardware ray tracing is active and the native addon
+   * does not expose a direct `setRtCullConfig` entrypoint. Zero cost when RT is inactive.
+   */
+  private appendRtCullConfigCarrier(recorder: FrameRecorder): void {
+    const cfg = this.rtCullConfig;
+    if (
+      cfg === undefined ||
+      !this.supportsSceneAccel ||
+      typeof this.handle.setRtCullConfig === 'function'
+    ) {
+      return;
+    }
+    recorder.prepareSurfaceCache(
+      0,
+      0 as ShaderProgramId,
+      cfg.cameraPos,
+      1,
+      0,
+      encodeRtCullConfigPairs(cfg),
+    );
+  }
+
   submitFrame(recorder: FrameRecorder): Result<NativeFrameReceipt, KernelError> {
+    this.appendRtCullConfigCarrier(recorder);
     const submitted = this.wrap<NativeFrameReceipt>('submitFrame', () => {
       const r = this.handle.submitFrameSync(recorder.commandSlice, recorder.uniformDataSlice);
       return this.frameReceipt(r);
@@ -1838,6 +1883,7 @@ export class NativeRenderKernel {
   ): Result<number, KernelError> {
     const deltaBytes = options?.delta !== undefined ? options.delta.finish() : null;
     const cullsBytes = packPipelinedCullsBinary(options?.culls, this.cullBinaryScratch);
+    this.appendRtCullConfigCarrier(recorder);
     const res = this.wrap('submitPipelinedFrameAsync', () =>
       this.handle.submitPipelinedFrameAsync(
         this.pendingFrameId,

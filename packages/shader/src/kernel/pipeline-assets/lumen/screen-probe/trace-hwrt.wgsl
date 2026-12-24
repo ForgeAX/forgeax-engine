@@ -85,11 +85,11 @@ fn shade_hwrt_hit(
     let lighting_mode = u32(u_lumen.prev_cam_pos.w + 0.5);
     var used_sc = false;
     if (lighting_mode != 1u) {
-      let sc_fast = lumen_eval_surface_cache_fast(inst, prim_idx, rd, hit_pos, tri_len);
-      if (sc_fast.w < -0.5) {
+      let sc_fast = lumen_eval_surface_cache_fast_dist(inst, prim_idx, rd, hit_pos, hit_t, tri_len);
+      if (sc_fast.status < -0.5) {
         used_sc = true;
-      } else if (sc_fast.w > 0.5) {
-        rad = sc_fast.xyz;
+      } else if (sc_fast.status > 0.5) {
+        rad = sc_fast.radiance;
         used_sc = true;
       }
     }
@@ -119,8 +119,10 @@ fn shade_hwrt_hit(
     }
   }
   let pre_exp = lumen_pre_exposure(u_lumen);
-  let clamped = lumen_clamp_ray_intensity(rad * pre_exp, 10.0);
-  return vec4<f32>(clamped, select(hit_t, -hit_t, moving));
+  // UE 5.9.0 LumenScreenProbeFiltering.usf:79-85: defer MaxRayIntensity (10.0) clamp until
+  // post-weight accumulation in composite-oct.wgsl to preserve 4x energy on 16x16 subdivided rays.
+  let out_rad = max(rad * pre_exp, vec3<f32>(0.0));
+  return vec4<f32>(out_rad, select(hit_t, -hit_t, moving));
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -147,7 +149,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let wp = h0.xyz;
   let cam_d = max(h0.w, 0.25);
   let wn = h1.xyz;
+  // Detect flipped bias normal on Two-Sided Foliage / Subsurface backface rays (origin = wp - wn * 0.012).
+  let rc_bias_n = select(wn, -wn, dot(origin - wp, wn) < -0.001);
   let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
+  let pre_exp = lumen_pre_exposure(u_lumen);
 
   let hit = rt_trace_primary_masked(origin, rd, tmin, tmax, RT_MASK_OPAQUE_GI);
 
@@ -168,11 +173,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // UE 5.8.1 Screen Probe -> Sparse RC cutoff hit: sample parallax-corrected RC with CorrectionFactor
     // and write back RC hit distance for spatial filtering.
     let stoch_rc = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
-    let rc_dir = sample_rc_radiance_parallax(wp, wn, rd, stoch_rc, u_lumen);
+    let rc_dir = sample_rc_radiance_parallax(wp, rc_bias_n, rd, stoch_rc, u_lumen);
     if (rc_dir.a > 0.0005) {
-      let clamped_rc = lumen_clamp_ray_intensity(rc_dir.rgb * lumen_pre_exposure(u_lumen), 10.0);
       let rc_hit_t = clamp(max(rc_dir.a, tmax), tmax, max_dist);
-      result = vec4<f32>(clamped_rc, rc_hit_t);
+      result = vec4<f32>(max(rc_dir.rgb * pre_exp, vec3<f32>(0.0)), rc_hit_t);
     } else {
       // Rare uncovered RC edge: trace continuation segment [tmax - 0.05, max_dist] so there is no cliff.
       let hit2 = rt_trace_primary_masked(origin, rd, max(tmax - 0.05, 0.008), max_dist, RT_MASK_OPAQUE_GI);
@@ -186,10 +190,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let stoch_ff = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
         let ff = rt_trace_far_field_continuation(origin, rd, max_dist, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff);
         if (ff.w >= 0.0) {
-          let clamped_ff = lumen_clamp_ray_intensity(ff.rgb * lumen_pre_exposure(u_lumen), 10.0);
-          result = vec4<f32>(clamped_ff, min(ff.w, max_dist));
+          result = vec4<f32>(max(ff.rgb * pre_exp, vec3<f32>(0.0)), min(ff.w, max_dist));
         } else {
-          let sky = lumen_clamp_ray_intensity(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * lumen_pre_exposure(u_lumen), 10.0);
+          let sky = max(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * pre_exp, vec3<f32>(0.0));
           result = vec4<f32>(sky, max_dist);
         }
       }
@@ -198,10 +201,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stoch_ff = vec3<f32>(jit.x, jit.y, fract(jit.x * 1.6180339 + jit.y * 2.7182818));
     let ff = rt_trace_far_field_continuation(origin, rd, tmax, RT_MASK_OPAQUE_GI, 0.12, ray_seed, false, stoch_ff);
     if (ff.w >= 0.0) {
-      let clamped_ff = lumen_clamp_ray_intensity(ff.rgb * lumen_pre_exposure(u_lumen), 10.0);
-      result = vec4<f32>(clamped_ff, min(ff.w, max_dist));
+      result = vec4<f32>(max(ff.rgb * pre_exp, vec3<f32>(0.0)), min(ff.w, max_dist));
     } else {
-      let sky = lumen_clamp_ray_intensity(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * lumen_pre_exposure(u_lumen), 10.0);
+      let sky = max(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * pre_exp, vec3<f32>(0.0));
       result = vec4<f32>(sky, max_dist);
     }
   }

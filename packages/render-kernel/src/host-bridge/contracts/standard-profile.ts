@@ -139,7 +139,12 @@ export type StandardLumenHwrtGi = {
   readonly surfaceCacheMaxCapturesPerFrame?: number | undefined;
   readonly surfaceCacheMaxLightsPerTile?: 1 | 2 | 4 | 8 | 16 | 32 | undefined;
   readonly radiosityEnabled?: boolean | undefined;
+  readonly radiosityUpdateFactor?: number | undefined;
+  readonly rcTraceBudget?: number | undefined;
   readonly reflectionsEnabled?: boolean | undefined;
+  readonly secondaryReflectionsAllowed?: boolean | undefined;
+  readonly rtSkinningEnabled?: boolean | undefined;
+  readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
   readonly raysPerProbe?: 1 | 2 | 3 | 4 | undefined;
   readonly maxReflectionBounces?: 1 | 2 | undefined;
   readonly skyColor?: readonly [number, number, number] | undefined;
@@ -316,7 +321,12 @@ const LUMEN_FORWARDED_KEYS = [
   'surfaceCacheMaxCapturesPerFrame',
   'surfaceCacheMaxLightsPerTile',
   'radiosityEnabled',
+  'radiosityUpdateFactor',
+  'rcTraceBudget',
   'reflectionsEnabled',
+  'secondaryReflectionsAllowed',
+  'rtSkinningEnabled',
+  'maxDynamicBlasUpdatesPerFrame',
   'giIntensity',
   'reflectionsIntensity',
   'raysPerProbe',

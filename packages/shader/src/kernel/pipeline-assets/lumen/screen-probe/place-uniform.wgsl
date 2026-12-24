@@ -56,12 +56,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var cam_d = 0.0;
   var valid = 0.0;
   var probe_speed = 0.0;
+  var is_spherical = false;
 
   if (depth > 0.0) {
     let uv = (vec2<f32>(chosen) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
     let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-    let raw_n = textureLoad(t_normal, np, 0).xyz;
+    let raw_n4 = textureLoad(t_normal, np, 0);
+    let raw_n = raw_n4.xyz;
     if (dot(raw_n, raw_n) > 1e-4) {
+      let shading_model = u32(max(raw_n4.w, 0.0) + 0.5);
+      is_spherical = lumen_has_spherical_visibility(shading_model);
       wn = lumen_decode_normal(raw_n, n_mode, u_lumen.inv_view);
       wp = lumen_reconstruct_world(uv, depth, u_lumen.inv_view_proj);
       cam_d = length(wp - u_lumen.cam_pos_maxdist.xyz);
@@ -108,10 +112,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (valid_pts > 0u && f32(disocc_pts) >= f32(valid_pts) * 0.4) {
           valid = 2.0;
         }
-        // Estimate probe object world speed via velocity reprojection delta.
+        // Estimate probe object world speed via 3D velocity reprojection (prev_inv_view_proj + prev Z).
         let p_reproj = lumen_reproject_pixel(uv, depth, t_scene_velocity, u_lumen);
         if (p_reproj.has_obj_vel && p_reproj.valid) {
-          let prev_wp = lumen_reconstruct_world(p_reproj.prev_uv, depth, u_lumen.inv_view_proj);
+          let prev_wp = lumen_reconstruct_prev_world_3d(
+            uv,
+            p_reproj.prev_uv,
+            wp,
+            t_scene_velocity,
+            t_gi_geom_hist,
+            u_lumen,
+          );
           probe_speed = length(wp - prev_wp);
         }
       }
@@ -121,6 +132,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let hdr0 = vec4<f32>(wp, cam_d);
   sp_probe_hdr0[tile_idx] = hdr0;
   sp_probe_hdr1[tile_idx] = vec4<f32>(wn, valid);
-  sp_probe_speed[tile_idx] = probe_speed;
+  // Encode HasSphericalVisibility (TwoSidedFoliage / Subsurface) in the sign bit of sp_probe_speed.
+  sp_probe_speed[tile_idx] = select(max(probe_speed, 0.0), -(max(probe_speed, 0.0) + 1e-5), is_spherical);
   textureStore(out_sp_hdr0_hist, pc, hdr0);
 }

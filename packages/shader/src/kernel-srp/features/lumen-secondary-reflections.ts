@@ -3,6 +3,7 @@
 // pipeline for secondary water and front-most reflective translucent surfaces, strictly gated at
 // zero passes and zero memory when absent or when Lumen reflections are disabled.
 
+import { LUMEN_RC_SAMPLING_WGSL, LUMEN_SHARED_COMMON_WGSL } from '../../kernel/lumen-wgsl.js';
 import { STANDARD_GBUFFER_WGSL } from '../../kernel/shader-deps.js';
 import {
   type BindingSetBuilder,
@@ -138,6 +139,159 @@ fn cs_main() {
   refl_ctrl[1] = 0u;
   refl_ctrl[2] = 0u;
   refl_ctrl[3] = 0u;
+}
+`;
+
+export const LUMEN_TRANSLUCENCY_RC_ATLAS_WIDTH = 256;
+export const LUMEN_TRANSLUCENCY_RC_ATLAS_HEIGHT = 388;
+
+/**
+ * UE 5.9.0 LumenTranslucencyRadianceCache.cpp:13-53 & ForwardLightingCommon.ush:469-495:
+ * Packs a combined 256x388 rgba16float atlas for Forward Transparent & OIT passes (bound at
+ * `@group(2) @binding(19) t_ssao_mask` with zero BGL/SSBO changes):
+ * - y in [0, 128):   32x32x32 camera-centered diffuse translucency GI volume
+ * - y in [128, 256): Clipmap 0 (8x8x8 probes, 2.5m spacing, 6x6+2 octahedral) RC glossy radiance
+ * - y in [256, 384): Clipmap 1 (8x8x8 probes, 7.5m spacing, 6x6+2 octahedral) RC glossy radiance
+ * - y == 384, x == 0: live metadata `(maxReflectionRoughness, reflectionsIntensity, rcActive, 0)`
+ */
+export const WGSL_LUMEN_TRANSLUCENCY_RC_REFL = /* wgsl */ `
+${LUMEN_SHARED_COMMON_WGSL}
+
+@group(0) @binding(0) var<uniform> u_lumen: LumenUniforms;
+@group(0) @binding(1) var<uniform> u_rc: RcUniforms;
+@group(0) @binding(2) var<storage, read> rc_indir: array<u32>;
+@group(0) @binding(3) var<storage, read> rc_meta: array<RcProbeMeta>;
+@group(0) @binding(4) var t_rc_final_rad: texture_2d<f32>;
+@group(0) @binding(5) var t_rc_occ: texture_2d<f32>;
+@group(0) @binding(6) var t_translucency_gi: texture_2d<f32>;
+@group(0) @binding(7) var s_lin: sampler;
+@group(0) @binding(8) var out_rc_atlas: texture_storage_2d<rgba16float, write>;
+// Declared for LUMEN_RC_SAMPLING_WGSL parser visibility; pruned by wgpu auto-BGL when unused.
+@group(0) @binding(9) var t_rc_final_irr: texture_2d<f32>;
+
+${LUMEN_RC_SAMPLING_WGSL}
+
+fn tr_rc_sample_clipmap_radiance(wp: vec3<f32>, rd: vec3<f32>, clipmap: u32) -> vec4<f32> {
+  let res = i32(u_rc.params0.x);
+  let origin_f = u_rc.clipmap_origin[clipmap];
+  let origin_cell = vec3<i32>(round(origin_f.xyz));
+  let spacing = origin_f.w;
+  let f = wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+  let max_c = f32(res - 1);
+  if (f.x < 0.0 || f.x > max_c || f.y < 0.0 || f.y > max_c || f.z < 0.0 || f.z > max_c) {
+    return vec4<f32>(0.0);
+  }
+  let base = vec3<i32>(floor(f));
+  let frac = fract(f);
+  var rad_sum = vec3<f32>(0.0);
+  var w_sum = 0.0;
+  for (var dz = 0; dz <= 1; dz = dz + 1) {
+    let wz = select(1.0 - frac.z, frac.z, dz == 1);
+    for (var dy = 0; dy <= 1; dy = dy + 1) {
+      let wy = select(1.0 - frac.y, frac.y, dy == 1);
+      for (var dx = 0; dx <= 1; dx = dx + 1) {
+        let wx = select(1.0 - frac.x, frac.x, dx == 1);
+        let trilin = wx * wy * wz;
+        if (trilin <= 1e-5) {
+          continue;
+        }
+        let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(res - 1));
+        let p_idx = rc_lookup_probe_index(lc, clipmap);
+        if (p_idx == RC_INVALID_PROBE_INDEX || rc_meta[p_idx].world_offset_valid.w <= 0.1) {
+          continue;
+        }
+        let probe_pos = rc_probe_world_pos(origin_cell + lc, spacing, p_idx);
+        let vis_w = sample_rc_probe_visibility(p_idx, probe_pos, wp, spacing);
+        if (vis_w <= 1e-4) {
+          continue;
+        }
+        let samp = SampleRadianceCacheProbeWithParallaxCorrection(p_idx, probe_pos, wp, rd, spacing);
+        if (samp.a <= 0.0005) {
+          continue;
+        }
+        let w = trilin * vis_w * saturate(rc_meta[p_idx].world_offset_valid.w);
+        rad_sum += samp.rgb * w;
+        w_sum += w;
+      }
+    }
+  }
+  if (w_sum <= 1e-5) {
+    return vec4<f32>(0.0);
+  }
+  return vec4<f32>(rad_sum / w_sum, 1.0);
+}
+
+fn tr_rc_eval_world_radiance(wp: vec3<f32>, rd: vec3<f32>) -> vec4<f32> {
+  if (u_rc.params2.y == 0u) {
+    return vec4<f32>(0.0);
+  }
+  let num_clipmaps = u_rc.params0.y;
+  for (var c: u32 = 0u; c < num_clipmaps; c = c + 1u) {
+    let s = tr_rc_sample_clipmap_radiance(wp, rd, c);
+    if (s.a > 0.5) {
+      return s;
+    }
+  }
+  return vec4<f32>(0.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let px = vec2<i32>(gid.xy);
+  let out_dims = vec2<i32>(textureDimensions(out_rc_atlas));
+  if (px.x >= out_dims.x || px.y >= out_dims.y) {
+    return;
+  }
+  let gi_dims = vec2<i32>(textureDimensions(t_translucency_gi, 0));
+  if (px.y < gi_dims.y) {
+    if (px.x < gi_dims.x) {
+      textureStore(out_rc_atlas, px, textureLoad(t_translucency_gi, px, 0));
+    } else {
+      textureStore(out_rc_atlas, px, vec4<f32>(0.0));
+    }
+    return;
+  }
+  if (px.y == out_dims.y - 1) {
+    if (px.x == 0) {
+      let max_r = max(u_lumen.refl_params.y, 0.08);
+      let refl_i = max(u_lumen.refl_params.x, 0.0);
+      let refl_on = u_lumen.refl_params.z > 0.5;
+      let rc_on = select(0.0, 1.0, refl_on && u_rc.params2.y != 0u && u_lumen.gi_params.z > 0.5);
+      textureStore(out_rc_atlas, px, vec4<f32>(max_r, refl_i, rc_on, 1.0));
+    } else if (px.x == 1) {
+      textureStore(out_rc_atlas, px, vec4<f32>(f32(gi_dims.x), f32(gi_dims.y), 1337.0, 1.0));
+    } else {
+      textureStore(out_rc_atlas, px, vec4<f32>(0.0));
+    }
+    return;
+  }
+  let rc_y = px.y - gi_dims.y;
+  let mode_code = u32(u_lumen.gi_params.z + 0.5);
+  let refl_on = u_lumen.refl_params.z > 0.5;
+  if (!refl_on || mode_code == 0u || u_rc.params2.y == 0u || px.x >= 256 || rc_y >= 256) {
+    textureStore(out_rc_atlas, px, vec4<f32>(0.0));
+    return;
+  }
+  let is_outer = rc_y >= 128;
+  let local_y = select(rc_y, rc_y - 128, is_outer);
+  let spacing = select(2.5, 7.5, is_outer);
+  let half_ext = spacing * 4.0;
+  let origin = floor((u_lumen.cam_pos_maxdist.xyz - vec3<f32>(half_ext)) / spacing) * spacing;
+  let tile_x = px.x >> 3;
+  let tile_y = local_y >> 3;
+  let p_idx = tile_y * 32 + tile_x;
+  let vx = p_idx & 7;
+  let vy = (p_idx >> 3) & 7;
+  let vz = (p_idx >> 6) & 7;
+  let probe_wp = origin + (vec3<f32>(f32(vx), f32(vy), f32(vz)) + vec3<f32>(0.5)) * spacing;
+  let ox = (px.x & 7) - 1;
+  let oy = (local_y & 7) - 1;
+  let wrapped = oct_wrap_n(vec2<i32>(ox, oy), 6);
+  let oct_uv = (vec2<f32>(wrapped) + vec2<f32>(0.5)) * (1.0 / 6.0);
+  let rd = rc_equi_area_decode(oct_uv);
+  let s = tr_rc_eval_world_radiance(probe_wp, rd);
+  let rad = min(max(s.rgb * max(u_lumen.refl_params.x, 0.0), vec3<f32>(0.0)), vec3<f32>(65000.0));
+  textureStore(out_rc_atlas, px, vec4<f32>(rad, s.a));
 }
 `;
 
@@ -883,5 +1037,120 @@ export function installOptionalLumenSecondaryRefl(
     targets.setExtra?.('lumenFrontLayerRefl', res.value.reflTex);
     targets.setExtra?.('lumenFrontLayerDepth', res.value.frontDepthTex);
   }
+  return ok(res.value);
+}
+
+export interface LumenTranslucencyRcReflContext {
+  readonly name: string;
+  readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly getUbo: () => { readonly offset: number; readonly length: number };
+  readonly getShader: () => ShaderProgramId | 0;
+  readonly linearSampler: SamplerId;
+  readonly getRcAtlasTexture?: ((frame: KernelStandardPipelineFrame) => TextureId) | undefined;
+  readonly getRcAtlasExtent?: (() => readonly [number, number]) | undefined;
+  readonly handles: {
+    readonly translucencyGi: KernelGraphTextureHandle;
+    readonly rcFinalRad: KernelGraphTextureHandle;
+    readonly rcOcc: KernelGraphTextureHandle;
+    readonly rcUbo: KernelGraphBufferHandle;
+    readonly rcIndir: KernelGraphBufferHandle;
+    readonly rcMeta: KernelGraphBufferHandle;
+  };
+  readonly getBuffers: () => {
+    readonly rcUbo: BufferId;
+    readonly rcIndir: BufferId;
+    readonly rcMeta: BufferId;
+  };
+}
+
+export type LumenTranslucencyRcReflInstaller = (
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+) => Result<KernelGraphTextureHandle, KernelError>;
+
+/**
+ * Installs the combined Translucency Volume SH GI + 2-Clipmap World-Space Radiance Cache
+ * Glossy Reflection Atlas compute pass (UE 5.9.0 `LumenTranslucencyRadianceCache`).
+ */
+export function addLumenTranslucencyRcReflPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: LumenTranslucencyRcReflContext,
+): Result<KernelGraphTextureHandle, KernelError> {
+  const atlasRes =
+    ctx.getRcAtlasTexture !== undefined
+      ? builder.importTexture(
+          `${ctx.name}.translucency-rc-atlas`,
+          { format: 'rgba16float' },
+          ctx.getRcAtlasTexture,
+        )
+      : builder.createTexture(`${ctx.name}.translucency-rc-atlas`, {
+          format: 'rgba16float',
+          width: LUMEN_TRANSLUCENCY_RC_ATLAS_WIDTH,
+          height: LUMEN_TRANSLUCENCY_RC_ATLAS_HEIGHT,
+        });
+  if (!atlasRes.ok) return atlasRes;
+  const atlas = atlasRes.value;
+  const h = ctx.handles;
+  let bg: BindingSetId | 0 = 0;
+  const passRes = builder.addComputePass(`${ctx.name}.translucency-rc-refl`, {
+    when: ctx.isActive,
+    textureReads: [h.rcFinalRad, h.rcOcc, h.translucencyGi],
+    bufferReads: [h.rcUbo, h.rcIndir, h.rcMeta],
+    textureWrites: [atlas],
+    prepare(_frame, res) {
+      const bufs = ctx.getBuffers();
+      const u = ctx.getUbo();
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      b.bindBuffer(1, bufs.rcUbo, 0);
+      b.bindBuffer(2, bufs.rcIndir, 0);
+      b.bindBuffer(3, bufs.rcMeta, 0);
+      res.bindTexture(b, 4, h.rcFinalRad);
+      res.bindTexture(b, 5, h.rcOcc);
+      res.bindTexture(b, 6, h.translucencyGi);
+      b.bindSampler(7, ctx.linearSampler);
+      res.bindTexture(b, 8, atlas);
+      bg = b.finish();
+    },
+    encode(pass) {
+      const shader = ctx.getShader();
+      if (bg !== 0 && shader !== 0) {
+        const [w, ht] =
+          ctx.getRcAtlasExtent !== undefined
+            ? ctx.getRcAtlasExtent()
+            : [LUMEN_TRANSLUCENCY_RC_ATLAS_WIDTH, LUMEN_TRANSLUCENCY_RC_ATLAS_HEIGHT];
+        if (w > 0 && ht > 0) {
+          pass.dispatch(shader, bg, 0, 0, Math.ceil(w / 8), Math.ceil(ht / 8), 1);
+        }
+      }
+    },
+  });
+  if (!passRes.ok) return passRes;
+  return ok(atlas);
+}
+
+/**
+ * Lazily installs the Translucency Radiance Cache Glossy Reflection Atlas pass when transparent or
+ * OIT passes exist and Lumen HWRT is active (zero passes & zero memory when unused).
+ */
+export function installOptionalLumenTranslucencyRcRefl(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets: {
+    readonly extras?: Readonly<Record<string, KernelGraphTextureHandle | undefined>> | undefined;
+    readonly extraMeta?: Readonly<Record<string, unknown>> | undefined;
+    readonly setExtra?: ((key: string, handle: KernelGraphTextureHandle) => void) | undefined;
+  },
+  enabled: boolean,
+): Result<KernelGraphTextureHandle | undefined, KernelError> {
+  if (!enabled) return ok(undefined);
+  if (targets.extras?.lumenTranslucencyRcAtlas !== undefined) {
+    return ok(targets.extras.lumenTranslucencyRcAtlas);
+  }
+  const installer = targets.extraMeta?.lumenTranslucencyRcReflInstaller as
+    | LumenTranslucencyRcReflInstaller
+    | undefined;
+  if (installer === undefined) return ok(undefined);
+  const res = installer(builder);
+  if (!res.ok) return res;
+  targets.setExtra?.('lumenTranslucencyRcAtlas', res.value);
   return ok(res.value);
 }

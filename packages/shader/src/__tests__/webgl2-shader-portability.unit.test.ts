@@ -275,6 +275,7 @@ const KERNEL_PIPELINE_UNIFORM_HEADERS = [
   'kernel/pipeline-assets/lighting/baked-field/baked-view-struct.wgsl',
   'kernel/pipeline-assets/lumen/common/shared-common.wgsl',
   'kernel/pipeline-assets/lumen/surface-cache/direct-common.wgsl',
+  'kernel/pipeline-assets/lumen/translucency-volume/common.wgsl',
   'kernel/pipeline-assets/material/decal/deferred-view-struct.wgsl',
   'kernel/pipeline-assets/shadows/capsule/shadow-fallback-uniform.wgsl',
   'kernel/pipeline-assets/post/motion-blur/uniform-header.wgsl',
@@ -313,15 +314,16 @@ describe('built-in shaders on WebGL2', () => {
     );
     const bindings: string[] = [];
     const unaligned: string[] = [];
+    const resolveTpl = (wgsl: string) =>
+      wgsl.replace(/,\s*__FX_R?TPL_\d+__\s*>/g, ', 16>').replace(/__FX_R?TPL_\d+__/g, '');
+    const sharedKernelPrelude = resolveTpl(
+      `${KERNEL_STANDARD_VIEW_UNIFORM}\n${KERNEL_STANDARD_MATERIAL_UNIFORM}\n${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}\n${KERNEL_PIPELINE_UNIFORM_HEADERS.map((rel) => readFileSync(join(SRC, rel), 'utf8')).join('\n')}\n`,
+    );
     files.forEach((file, index) => {
       const name = relative(SRC, file);
-      const resolveTpl = (wgsl: string) =>
-        wgsl.replace(/,\s*__FX_R?TPL_\d+__\s*>/g, ', 16>').replace(/__FX_R?TPL_\d+__/g, '');
       const kernelPrelude =
         name.startsWith('kernel/pipeline-assets/') || name.startsWith('render-assets/')
-          ? resolveTpl(
-              `${KERNEL_STANDARD_VIEW_UNIFORM}\n${KERNEL_STANDARD_MATERIAL_UNIFORM}\n${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}\n${KERNEL_PIPELINE_UNIFORM_HEADERS.map((rel) => readFileSync(join(SRC, rel), 'utf8')).join('\n')}\n`,
-            )
+          ? sharedKernelPrelude
           : '';
       const stages = composedStages[name] ?? [
         name.startsWith('kernel/pipeline-assets/') || name.startsWith('render-assets/')

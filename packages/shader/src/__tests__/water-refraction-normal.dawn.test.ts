@@ -312,8 +312,8 @@ it('evaluates unit 3-tap near and distant detail normals without derivative roug
   const detailFn = functionSource(source, 'evaluateWaterTextureSurfaceNormalYUp');
   const texData = new Uint8Array(4 * 4 * 4);
   for (let i = 0; i < 16; i++) {
-    texData[i * 4] = 204; // unpacked normal.x = +0.6
-    texData[i * 4 + 1] = 153; // unpacked normal.z = +0.2
+    texData[i * 4] = 204; // centered rg - 0.5 slope.x = +0.3
+    texData[i * 4 + 1] = 153; // centered rg - 0.5 slope.z = +0.1
     texData[i * 4 + 2] = 255;
     texData[i * 4 + 3] = 255;
   }
@@ -419,10 +419,18 @@ ${detailFn}
     await readback.mapAsync(GPUMapMode.READ);
     const v = new Float32Array(readback.getMappedRange());
     const tilt = (i: number) => Math.hypot(v[i * 4] ?? 0, v[i * 4 + 2] ?? 0);
-    // Near (10m) and far (200m / 300m) retain normalized unit detail normals with non-zero tilt.
-    expect(tilt(0)).toBeGreaterThan(0.1);
-    expect(tilt(2)).toBeGreaterThan(0.1);
-    expect(tilt(3)).toBeGreaterThan(0.1);
+    // Near (10m), transition boundary (50m, zero dead-flat ring), and far (200m / 300m) follow rg - 0.5 contract.
+    const centeredMag = Math.hypot(204 / 255 - 0.5, 153 / 255 - 0.5);
+    const expectedTiltFromStrength = (s: number) => {
+      const m = centeredMag * s;
+      return m / Math.hypot(m, 1);
+    };
+    const farFresnel = (1 - 0.5) ** 5 * (1 - 0.04) + 0.04;
+    const farStrength = 0.25 + (0.35 - 0.25) * farFresnel;
+    expect(tilt(0)).toBeCloseTo(expectedTiltFromStrength(0.3 * (1 - 0.35 * (10 / 50))), 4);
+    expect(tilt(1)).toBeCloseTo(expectedTiltFromStrength(0.3 * 0.65), 4);
+    expect(tilt(2)).toBeCloseTo(expectedTiltFromStrength(farStrength), 4);
+    expect(tilt(3)).toBeCloseTo(expectedTiltFromStrength(farStrength), 4);
     for (let i = 0; i < 4; i++) {
       expect(v[i * 4 + 3]).toBeCloseTo(1.0, 4);
       expect(v[i * 4 + 1]).toBeGreaterThan(0.5);

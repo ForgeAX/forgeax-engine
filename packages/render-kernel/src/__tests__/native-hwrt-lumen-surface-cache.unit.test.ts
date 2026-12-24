@@ -759,11 +759,14 @@ describe('Native HWRT Lumen Surface Cache Cards (Phase 1, Phase 2 & Phase 3 Radi
             ]);
             expect(ins.ok).toBe(true);
             if (ins.ok) {
-              // Persistent sc_albedo (output 1) & sc_normal (output 2) must contain captured card texels.
-              const albedoOut = ins.value.outputs?.[1];
-              expect(albedoOut?.result.ok).toBe(true);
-              if (albedoOut?.result.ok) {
-                expect(albedoOut.result.value.bytes.some((b) => b !== 0)).toBe(true);
+              // When runtime BC5/BC6H/BC7 compression is enabled, `kernel.sc.card_copy_depth` writes
+              // persistent `sc_depth` (output 0) while albedo/normal/emissive copy via BC staging buffers.
+              // On uncompressed fallback (`kernel.sc.card_copy`), output 1 is persistent `sc_albedo`.
+              const isBcDepthOnly = (copyPass.label ?? '').includes('card_copy_depth');
+              const targetOut = ins.value.outputs?.[isBcDepthOnly ? 0 : 1];
+              expect(targetOut?.result.ok).toBe(true);
+              if (targetOut?.result.ok) {
+                expect(targetOut.result.value.bytes.some((b) => b !== 0)).toBe(true);
               }
             }
           }

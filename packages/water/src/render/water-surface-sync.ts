@@ -2237,6 +2237,7 @@ export class EcsWaterSurfaceSync {
             numDensities: traversal.constants.densityCount,
             numQuadsLod0: traversal.constants.numQuadsLod0,
             zoneIndex: zoneRecord.zoneSliceIndex,
+            quadTreeOriginXZ: quadTree.getTileRegionXZ().minM,
           },
           zoneSliceIndex: zoneRecord.zoneSliceIndex,
           zoneGuid: zoneRecord.guid,
@@ -2687,10 +2688,58 @@ export class EcsWaterSurfaceSync {
     return { fluidGridM, oceanMeta };
   }
 
+  private resolveSlwTemplateSources(
+    world: World,
+    handle: number | undefined,
+    asset: MaterialAsset | undefined,
+  ): CustomSurfaceModelResolveContext['templateSources'] {
+    if (!world.assets) return undefined;
+    type SlwProjectionLike = {
+      readonly sourceTemplate?: {
+        readonly sources?: CustomSurfaceModelResolveContext['templateSources'];
+      };
+    };
+    type SlwProjectionRegistryLike = {
+      readonly getMaterialProjectionForPayload?: (
+        payload: MaterialAsset,
+      ) => SlwProjectionLike | undefined;
+      readonly getMaterialProjection?: (
+        assetHandle: AssetHandle,
+      ) =>
+        | { readonly ok: true; readonly value: SlwProjectionLike | undefined }
+        | { readonly ok: false }
+        | SlwProjectionLike
+        | undefined;
+    };
+    const reg = world.assets as SlwProjectionRegistryLike;
+    try {
+      if (asset !== undefined) {
+        const byPayload = reg.getMaterialProjectionForPayload?.(asset);
+        if (byPayload?.sourceTemplate?.sources !== undefined) {
+          return byPayload.sourceTemplate.sources;
+        }
+      }
+      if (handle !== undefined && handle > 0 && typeof reg.getMaterialProjection === 'function') {
+        const raw = reg.getMaterialProjection(handle as AssetHandle);
+        if (raw !== undefined && 'ok' in raw) {
+          return raw.ok ? raw.value?.sourceTemplate?.sources : undefined;
+        }
+        return (raw as SlwProjectionLike | undefined)?.sourceTemplate?.sources;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
   private resolveStoredSlwMaterial(
     world: World,
     materialGuid: string,
-  ): { readonly asset: MaterialAsset | undefined; readonly revision: number } {
+  ): {
+    readonly asset: MaterialAsset | undefined;
+    readonly revision: number;
+    readonly handle?: number;
+  } {
     if (world.assets && materialGuid.length > 0) {
       const handle = runtimeAssetReference(world.assets, materialGuid);
       if (handle !== undefined && handle > 0) {
@@ -2707,9 +2756,9 @@ export class EcsWaterSurfaceSync {
               : 0;
         const mat = readWaterRegistryAsset<MaterialAsset>(world.assets, handle);
         if (mat !== undefined && isSingleLayerWaterMaterialAsset(mat)) {
-          return { asset: mat, revision };
+          return { asset: mat, revision, handle };
         }
-        return { asset: undefined, revision };
+        return { asset: undefined, revision, handle };
       }
     }
     return { asset: undefined, revision: 0 };
@@ -2732,6 +2781,22 @@ export class EcsWaterSurfaceSync {
     const surfaceMod = effectiveAsset.surface?.module ?? '';
     const deformSpec = effectiveAsset.surface?.deformation;
     const deformMod = deformSpec !== undefined ? (deformSpec.module ?? 'default') : 'none';
+    const resolveModSourceSignature = (modName: string): string => {
+      if (modName.length === 0) return '';
+      const reg = resolveContext.shaderRegistry;
+      const src =
+        reg?.materialTemplateModuleSource?.(modName) ??
+        reg?.shaderTemplateSources?.()?.[modName] ??
+        resolveContext.templateSources?.project?.[modName] ??
+        resolveContext.templateSources?.engine?.[modName];
+      if (typeof src !== 'string' || src.length === 0) return 'unloaded';
+      let hash = 2166136261;
+      for (let i = 0; i < src.length; i++) {
+        hash = Math.imul(hash ^ src.charCodeAt(i), 16777619) >>> 0;
+      }
+      return `${src.length}:${hash.toString(16)}`;
+    };
+    const templateSig = `${resolveModSourceSignature(surfaceMod)}:${deformMod === 'none' || deformMod === 'default' ? '' : resolveModSourceSignature(deformMod)}`;
     const schemaKey =
       effectiveAsset.parameters
         ?.map(
@@ -2739,7 +2804,7 @@ export class EcsWaterSurfaceSync {
             `${p.name}:${p.type}:${'sampleType' in p ? (p.sampleType ?? '') : ''}:${p.default === undefined ? '' : JSON.stringify(p.default)}`,
         )
         .join('|') ?? 'default';
-    const programCacheKey = `${surfaceMod}|${deformMod}|${vertexMode}|sw${switchKey}|${schemaKey}`;
+    const programCacheKey = `${surfaceMod}|${deformMod}|${templateSig}|${vertexMode}|sw${switchKey}|${schemaKey}`;
     let programs = this.compiledSlwPrograms.get(programCacheKey);
     if (programs === undefined) {
       programs = compileSingleLayerWaterProgramSet(
@@ -2774,6 +2839,7 @@ export class EcsWaterSurfaceSync {
     materialGuid: string,
     storedMat: MaterialAsset | undefined,
     storedRev: number,
+    storedHandle: number | undefined,
     presetKind: WaterMaterialKind,
     vertexMode: SlwVertexFactoryMode,
     switches: MaterialStaticSwitches,
@@ -2782,17 +2848,25 @@ export class EcsWaterSurfaceSync {
     const forwardExtras =
       (this.adapter.host.source as { readonly supportsForwardExtras?: boolean })
         .supportsForwardExtras ?? true;
-    const switchKey = `${switches.waterBakedSimulation ? 1 : 0}${switches.waterFluidSimulation ? 1 : 0}${hasFluidVelocity ? 1 : 0}${switches.waterOceanPatch ? 1 : 0}${forwardExtras ? 1 : 0}`;
-    const cacheKey = `${materialGuid}|r${storedRev}|${presetKind}|${vertexMode}|sw${switchKey}`;
-    const cached = this.compiledSlwMaterials.get(cacheKey);
-    if (cached !== undefined) return cached;
-
     const effectiveAsset =
       storedMat ??
       createWaterMaterialAsset({
         kind: presetKind,
         staticSwitches: switches,
       });
+    const templateSources = this.resolveSlwTemplateSources(world, storedHandle, effectiveAsset);
+    const hasTemplateMod =
+      templateSources !== undefined &&
+      ((effectiveAsset.surface?.module !== undefined &&
+        (templateSources.project?.[effectiveAsset.surface.module] !== undefined ||
+          templateSources.engine?.[effectiveAsset.surface.module] !== undefined)) ||
+        (effectiveAsset.surface?.deformation?.module !== undefined &&
+          (templateSources.project?.[effectiveAsset.surface.deformation.module] !== undefined ||
+            templateSources.engine?.[effectiveAsset.surface.deformation.module] !== undefined)));
+    const switchKey = `${switches.waterBakedSimulation ? 1 : 0}${switches.waterFluidSimulation ? 1 : 0}${hasFluidVelocity ? 1 : 0}${switches.waterOceanPatch ? 1 : 0}${forwardExtras ? 1 : 0}`;
+    const cacheKey = `${materialGuid}|r${storedRev}|ts${hasTemplateMod ? 1 : 0}|${presetKind}|${vertexMode}|sw${switchKey}`;
+    const cached = this.compiledSlwMaterials.get(cacheKey);
+    if (cached !== undefined) return cached;
 
     const shaderRegistry = (
       world.assets as
@@ -2805,7 +2879,7 @@ export class EcsWaterSurfaceSync {
       values: effectiveAsset.values ?? {},
       shaderRegistry,
       elapsedSeconds: 0,
-      templateSources: undefined,
+      templateSources,
     };
 
     const resolvedPrograms = this.resolveOrRegisterSlwPrograms(
@@ -2876,10 +2950,11 @@ export class EcsWaterSurfaceSync {
         : undefined;
     const hasFluidVelocity = bodyFluidField?.velocityTexture !== undefined;
     const isFarMesh = draw.presetKind === 'far-mesh';
-    const { asset: storedMat, revision: storedRev } = this.resolveStoredSlwMaterial(
-      world,
-      draw.materialGuid,
-    );
+    const {
+      asset: storedMat,
+      revision: storedRev,
+      handle: storedHandle,
+    } = this.resolveStoredSlwMaterial(world, draw.materialGuid);
     const oceanValid = oceanOutput !== undefined && oceanOutput.valid === true;
     const defaultRiverOceanPatch =
       draw.presetKind === 'river' ||
@@ -2902,6 +2977,7 @@ export class EcsWaterSurfaceSync {
       draw.materialGuid,
       storedMat,
       storedRev,
+      storedHandle,
       draw.presetKind,
       draw.vertexMode,
       switches,

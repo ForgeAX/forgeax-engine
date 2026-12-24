@@ -49,8 +49,13 @@ describe('Lumen HWRT feature topology on the standard kernel graph', () => {
     const passNames = info.passes.map((p) => p.name);
     expect(passNames).toContain('lumen-hwrt.hzb');
     expect(passNames).toContain('lumen-hwrt.short-ao');
-    expect(passNames).toContain('lumen-hwrt.short-ao-temporal');
+    // UE 5.9.0 LumenScreenProbeGatherTemporal.usf:511-534: single full-res Short-Range AO +
+    // Bent-Normal temporal pass inside gi-resolve (no redundant half-res short-ao-temporal EMA).
+    expect(passNames).not.toContain('lumen-hwrt.short-ao-temporal');
     expect(passNames).toContain('lumen-hwrt.rc-mark-used');
+    expect(passNames).toContain('lumen-hwrt.rc-mark-used-translucency');
+    expect(passNames).toContain('lumen-hwrt.tv-trace-hwrt');
+    expect(passNames).toContain('lumen-hwrt.tv-integrate');
     expect(passNames).toContain('lumen-hwrt.rc-probe-offset');
     expect(passNames).toContain('lumen-hwrt.rc-trace');
     expect(passNames).toContain('lumen-hwrt.rc-filter');

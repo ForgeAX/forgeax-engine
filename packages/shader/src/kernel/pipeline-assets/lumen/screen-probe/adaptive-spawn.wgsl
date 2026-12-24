@@ -19,6 +19,7 @@ __FX_TPL_0__
 
 var<workgroup> wg_cand_wp: array<vec4<f32>, 16>;   // xyz = wp, w = cam_d
 var<workgroup> wg_cand_wn: array<vec4<f32>, 16>;   // xyz = wn, w = error (0 if covered)
+var<workgroup> wg_cand_sph: array<u32, 16>;        // 1 if HasSphericalVisibility (foliage/subsurface)
 
 @compute @workgroup_size(4, 4, 1)
 fn cs_main(
@@ -44,12 +45,19 @@ fn cs_main(
   let depth = textureLoad(t_depth, px, 0);
   var cand_wp = vec4<f32>(0.0);
   var cand_wn = vec4<f32>(0.0);
+  var cand_sph = 0u;
 
   if (depth > 0.0) {
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
     let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
-    let raw_n = textureLoad(t_normal, np, 0).xyz;
+    let raw_n4 = textureLoad(t_normal, np, 0);
+    let raw_n = raw_n4.xyz;
     if (dot(raw_n, raw_n) > 1e-4) {
+      let is_foliage = lumen_has_spherical_visibility(u32(max(raw_n4.w, 0.0) + 0.5));
+      cand_sph = select(0u, 1u, is_foliage);
+      // UE 5.9.0 LumenScreenProbeGather.cpp:143,2243-2244:
+      // Relax foliage interpolation depth weight to 0.25x (-2500 vs -10000).
+      let depth_w_scale = select(-10000.0, -2500.0, is_foliage);
       let wn = lumen_decode_normal(raw_n, n_mode, u_lumen.inv_view);
       let wp = lumen_reconstruct_world(uv, depth, u_lumen.inv_view_proj);
       let cam_d = max(length(wp - u_lumen.cam_pos_maxdist.xyz), 0.25);
@@ -73,7 +81,7 @@ fn cs_main(
           let h0 = sp_probe_hdr0[nidx];
           let plane_d = abs(dot(h0.xyz - wp, wn));
           let rel_sq = (plane_d / cam_d) * (plane_d / cam_d);
-          w_sum += wx * wy * exp2(-10000.0 * rel_sq);
+          w_sum += wx * wy * exp2(depth_w_scale * rel_sq);
         }
       }
       if (w_sum < 0.005) {
@@ -85,6 +93,7 @@ fn cs_main(
 
   wg_cand_wp[flat] = cand_wp;
   wg_cand_wn[flat] = cand_wn;
+  wg_cand_sph[flat] = cand_sph;
   workgroupBarrier();
 
   if (flat == 0u) {
@@ -119,7 +128,8 @@ fn cs_main(
           let p1_wp = wg_cand_wp[i];
           let p1_wn = wg_cand_wn[i].xyz;
           let pd = abs(dot(p0_wp.xyz - p1_wp.xyz, p1_wn)) / max(p1_wp.w, 0.25);
-          if (exp2(-10000.0 * pd * pd) < 0.01 || dot(p0_wn, p1_wn) < 0.25) {
+          let dw = select(-10000.0, -2500.0, wg_cand_sph[i] != 0u);
+          if (exp2(dw * pd * pd) < 0.01 || dot(p0_wn, p1_wn) < 0.25) {
             err1 = e;
             best1 = i;
           }
@@ -139,7 +149,7 @@ fn cs_main(
         );
         sp_probe_hdr0[g_idx0] = p0_wp;
         sp_probe_hdr1[g_idx0] = vec4<f32>(p0_wn, 1.0);
-        sp_probe_speed[g_idx0] = 0.0;
+        sp_probe_speed[g_idx0] = select(0.0, -1e-5, wg_cand_sph[best0] != 0u);
         sp_adaptive_tile[a_idx0] = (u32(px0.x) & 0xffffu) | ((u32(px0.y) & 0xffffu) << 16u);
         sp_adaptive_indices[tile_idx * 2u + 0u] = a_idx0;
         written = 1u;
@@ -154,7 +164,7 @@ fn cs_main(
         );
         sp_probe_hdr0[g_idx1] = wg_cand_wp[best1];
         sp_probe_hdr1[g_idx1] = vec4<f32>(wg_cand_wn[best1].xyz, 1.0);
-        sp_probe_speed[g_idx1] = 0.0;
+        sp_probe_speed[g_idx1] = select(0.0, -1e-5, wg_cand_sph[best1] != 0u);
         sp_adaptive_tile[a_idx1] = (u32(px1.x) & 0xffffu) | ((u32(px1.y) & 0xffffu) << 16u);
         sp_adaptive_indices[tile_idx * 2u + 1u] = a_idx1;
         written = 2u;

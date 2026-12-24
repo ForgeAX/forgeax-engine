@@ -7,17 +7,20 @@ import {
   type KernelAssetApi,
   type KernelCullSummary,
   type KernelOwnedAssetApi,
+  type KernelRtCullConfig,
   kernelErr,
   LUMEN_HWRT_FEATURE_IDENTITY,
   ok,
   type RenderKernelExecutionTarget,
   renderProfileForQuality,
   renderProfileForRequirements,
+  resolveRenderQualityBudgets,
   type ShaderProgramId,
   type StandardGiProfile,
   type TextureId,
   validateRenderProfile,
 } from '@forgeax/engine-render-kernel';
+import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAutowireSync, resolveKernelHwrtCapability } from '../../bridge/feature-syncers';
 import { Camera, perspective } from '../../components/camera';
@@ -184,12 +187,18 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
     ).toContain("unsupported field 'diffuseGi'");
   });
 
-  it('freezes StandardProfile.gi and scales raysPerProbe with globalIllumination quality', () => {
+  it('freezes StandardProfile.gi and applies UE 5.9.0 Lumen HWRT scalability tiers', () => {
     const profile = renderProfileForRequirements({
       gi: {
         mode: 'lumen-hwrt',
         gather: 'screen-probe',
-        raysPerProbe: 4,
+        lightingMode: 'hit-lighting-for-reflections',
+        surfaceCacheAtlasSize: 4096,
+        surfaceCacheMaxLightsPerTile: 8,
+        surfaceCacheMaxCapturesPerFrame: 300,
+        rcTraceBudget: 150,
+        maxReflectionRoughness: 0.4,
+        maxReflectionBounces: 2,
         skyColor: [0.3, 0.5, 0.8],
       },
     });
@@ -203,13 +212,58 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
       resolution: 'high',
       shadows: 'high',
       ambientOcclusion: 'high',
-      reflections: 'high',
+      reflections: 'low',
       globalIllumination: 'low',
       volumetrics: 'high',
       textures: 'high',
       shading: 'high',
     });
-    expect(low.gi).toMatchObject({ mode: 'lumen-hwrt', raysPerProbe: 1 });
+    expect(validateRenderProfile(low)).toBeUndefined();
+    expect(low.gi).toMatchObject({
+      mode: 'lumen-hwrt',
+      gather: 'irradiance-field',
+      surfaceCacheAtlasSize: 2048,
+      surfaceCacheMaxLightsPerTile: 4,
+      surfaceCacheMaxCapturesPerFrame: 100,
+      radiosityEnabled: true,
+      radiosityUpdateFactor: 128,
+      rcTraceBudget: 64,
+      reflectionsEnabled: false,
+      maxReflectionRoughness: 0.25,
+      maxReflectionBounces: 1,
+      lightingMode: 'surface-cache',
+      secondaryReflectionsAllowed: false,
+      rtSkinningEnabled: false,
+      maxDynamicBlasUpdatesPerFrame: 1000,
+    });
+
+    const medium = renderProfileForQuality(profile, {
+      resolution: 'high',
+      shadows: 'high',
+      ambientOcclusion: 'high',
+      reflections: 'medium',
+      globalIllumination: 'medium',
+      volumetrics: 'high',
+      textures: 'high',
+      shading: 'high',
+    });
+    expect(validateRenderProfile(medium)).toBeUndefined();
+    expect(medium.gi).toMatchObject({
+      mode: 'lumen-hwrt',
+      gather: 'screen-probe',
+      surfaceCacheAtlasSize: 3584,
+      surfaceCacheMaxLightsPerTile: 4,
+      surfaceCacheMaxCapturesPerFrame: 200,
+      radiosityUpdateFactor: 128,
+      rcTraceBudget: 100,
+      reflectionsEnabled: true,
+      maxReflectionRoughness: 0.25,
+      maxReflectionBounces: 1,
+      lightingMode: 'surface-cache',
+      secondaryReflectionsAllowed: false,
+      rtSkinningEnabled: true,
+      maxDynamicBlasUpdatesPerFrame: 0,
+    });
 
     const off = renderProfileForQuality(profile, {
       resolution: 'high',
@@ -233,10 +287,22 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
       textures: 'high',
       shading: 'high',
     });
+    expect(validateRenderProfile(restored)).toBeUndefined();
     expect(restored.gi).toMatchObject({
       mode: 'lumen-hwrt',
       gather: 'screen-probe',
-      raysPerProbe: 4,
+      lightingMode: 'hit-lighting-for-reflections',
+      surfaceCacheAtlasSize: 4096,
+      surfaceCacheMaxLightsPerTile: 8,
+      surfaceCacheMaxCapturesPerFrame: 300,
+      radiosityUpdateFactor: 64,
+      rcTraceBudget: 150,
+      reflectionsEnabled: true,
+      maxReflectionRoughness: 0.4,
+      maxReflectionBounces: 2,
+      secondaryReflectionsAllowed: true,
+      rtSkinningEnabled: true,
+      maxDynamicBlasUpdatesPerFrame: 0,
     });
   });
 });
@@ -679,6 +745,125 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       expect(recoveredDiag.effectiveMode).toBe('lumen-hwrt');
       expect(recoveredDiag.fallbackReason).toBeNull();
       expect(recoveredDiag.activePasses).toContain('kernel.lumen-hwrt.composite');
+    } finally {
+      host.dispose();
+    }
+  });
+
+  it('wires KernelRenderHost per-frame camera + Lumen RT cull config with zero inactive overhead', () => {
+    const rtCullCalls: (KernelRtCullConfig | undefined)[] = [];
+    const { kernel } = createMockKernel({
+      backendKind: 'rust-wgpu-native',
+      supportsSceneAccel: true,
+    });
+    const kernelWithCull: RenderKernelExecutionTarget = {
+      ...kernel,
+      setRtCullConfig(cfg) {
+        rtCullCalls.push(cfg);
+      },
+    };
+    const host = createKernelRenderHost(kernelWithCull, {
+      headless: true,
+      autoSyncEcsFeatures: false,
+    }).unwrap();
+    const world = new World();
+    const camEntity = world
+      .spawn(
+        { component: Transform, data: { pos: [12, 3, -8] } },
+        {
+          component: Camera,
+          data: perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }),
+        },
+      )
+      .unwrap();
+    world
+      .spawn({
+        component: DirectionalLight,
+        data: {
+          direction: new Float32Array([0, -1, 0]),
+          color: new Float32Array([1, 1, 1]),
+          intensity: 2,
+        },
+      })
+      .unwrap();
+    try {
+      // Non-RT frame: zero setRtCullConfig calls.
+      expect(host.renderWorld(world, { width: 64, height: 64, renderPath: 'deferred' }).ok).toBe(
+        true,
+      );
+      expect(rtCullCalls).toHaveLength(0);
+
+      // Apply low quality budgets, then enable Lumen with explicit radius override.
+      host.setQualityBudgets(
+        resolveRenderQualityBudgets({
+          resolution: 'low',
+          shadows: 'low',
+          ambientOcclusion: 'low',
+          reflections: 'low',
+          globalIllumination: 'low',
+          volumetrics: 'low',
+          textures: 'low',
+          shading: 'low',
+        }),
+      );
+      const handle = host
+        .enableLumenHwrt({
+          nearFieldSceneRadius: 240,
+          farFieldMaxTraceDistance: 7500,
+          rtSkinningEnabled: true, // Explicit override wins over low-tier default (false)
+        })
+        .unwrap();
+      expect(handle.getRtCullParams()).toEqual({
+        maxDistance: 240,
+        farFieldMaxDistance: 7500,
+        rtSkinningEnabled: true,
+        maxDynamicBlasUpdatesPerFrame: 1000, // Inherited from low-tier scalability default
+      });
+
+      host
+        .setGiConfig({
+          mode: 'lumen-hwrt',
+          gather: 'screen-probe',
+          nearFieldSceneRadius: 240,
+          farFieldMaxTraceDistance: 7500,
+          rtSkinningEnabled: true,
+          maxDynamicBlasUpdatesPerFrame: 1000,
+        })
+        .unwrap();
+      expect(host.renderWorld(world, { width: 64, height: 64, renderPath: 'deferred' }).ok).toBe(
+        true,
+      );
+      expect(rtCullCalls).toHaveLength(1);
+      expect(rtCullCalls[0]).toMatchObject({
+        cameraPos: [12, 3, -8],
+        maxDistance: 240,
+        farFieldMaxDistance: 7500,
+        useDistanceToBox: true,
+        perInstanceCulling: true,
+        cullingMode: 3,
+        rtSkinningEnabled: true,
+        maxDynamicBlasUpdatesPerFrame: 1000,
+      });
+
+      // Move camera -> next frame immediately receives updated camera position (no stale culling).
+      world.set(camEntity, Transform, { pos: [50, 10, 25] }).unwrap();
+      expect(host.renderWorld(world, { width: 64, height: 64, renderPath: 'deferred' }).ok).toBe(
+        true,
+      );
+      expect(rtCullCalls).toHaveLength(2);
+      expect(rtCullCalls[1]?.cameraPos).toEqual([50, 10, 25]);
+
+      // Disable GI -> clears RT cull config once, then zero calls on subsequent inactive frames.
+      host.setGiConfig({ mode: 'off' }).unwrap();
+      expect(host.renderWorld(world, { width: 64, height: 64, renderPath: 'deferred' }).ok).toBe(
+        true,
+      );
+      expect(rtCullCalls).toHaveLength(3);
+      expect(rtCullCalls[2]).toBeUndefined();
+      expect(host.renderWorld(world, { width: 64, height: 64, renderPath: 'deferred' }).ok).toBe(
+        true,
+      );
+      expect(rtCullCalls).toHaveLength(3);
     } finally {
       host.dispose();
     }

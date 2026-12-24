@@ -461,3 +461,139 @@ fn sample_rc_irradiance_field(
   }
   return accum;
 }
+
+// UE 5.9.0 GetRadianceCacheCoverageWithClipmapBias for mid-air Translucency Volume froxels
+// (no surface normal; searches clipmaps starting at clipmap_bias).
+// Returns (cutoff_dist, covered_flag).
+fn rc_compute_volume_cutoff(wp: vec3<f32>, clipmap_bias: u32, u: LumenUniforms) -> vec2<f32> {
+  let max_dist = max(u.cam_pos_maxdist.w, 12.0);
+  if (u_rc.params2.y == 0u) {
+    return vec2<f32>(max_dist, 0.0);
+  }
+  let res = i32(u_rc.params0.x);
+  let num_clipmaps = u_rc.params0.y;
+  let start_c = min(clipmap_bias, num_clipmaps - 1u);
+  let max_c = f32(res - 1);
+
+  for (var c: u32 = start_c; c < num_clipmaps; c = c + 1u) {
+    let origin_f = u_rc.clipmap_origin[c];
+    let origin_cell = vec3<i32>(round(origin_f.xyz));
+    let spacing = origin_f.w;
+    let f = wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+    if (f.x < 0.5 || f.x > max_c - 0.5 || f.y < 0.5 || f.y > max_c - 0.5 || f.z < 0.5 || f.z > max_c - 0.5) {
+      continue;
+    }
+    let base = vec3<i32>(floor(f));
+    var any_valid = false;
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+      for (var dy = 0; dy <= 1; dy = dy + 1) {
+        for (var dx = 0; dx <= 1; dx = dx + 1) {
+          let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(res - 1));
+          let p_idx = rc_lookup_probe_index(lc, c);
+          if (p_idx != RC_INVALID_PROBE_INDEX && rc_meta[p_idx].world_offset_valid.w > 0.1) {
+            any_valid = true;
+          }
+        }
+      }
+    }
+    if (any_valid) {
+      return vec2<f32>(min(max_dist, 2.0 * RC_SQRT3 * spacing), 1.0);
+    }
+  }
+  return vec2<f32>(max_dist, 0.0);
+}
+
+fn sample_rc_radiance_parallax_volume_level(
+  wp: vec3<f32>,
+  rd: vec3<f32>,
+  stoch: vec3<f32>,
+  clipmap: u32,
+) -> vec4<f32> {
+  let res = i32(u_rc.params0.x);
+  let origin_f = u_rc.clipmap_origin[clipmap];
+  let origin_cell = vec3<i32>(round(origin_f.xyz));
+  let spacing = origin_f.w;
+  let f = wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+  let max_c = f32(res - 1);
+  if (f.x < 0.0 || f.x > max_c || f.y < 0.0 || f.y > max_c || f.z < 0.0 || f.z > max_c) {
+    return vec4<f32>(0.0);
+  }
+  let base = vec3<i32>(floor(f));
+  let frac = fract(f);
+
+  // Stochastic 1-probe fast path (mid-air volume: Chebyshev visibility without surface-normal rejection).
+  let sdx = select(0, 1, stoch.x < frac.x);
+  let sdy = select(0, 1, stoch.y < frac.y);
+  let sdz = select(0, 1, stoch.z < frac.z);
+  let slc = clamp(base + vec3<i32>(sdx, sdy, sdz), vec3<i32>(0), vec3<i32>(res - 1));
+  let sp_idx = rc_lookup_probe_index(slc, clipmap);
+  if (sp_idx != RC_INVALID_PROBE_INDEX && rc_meta[sp_idx].world_offset_valid.w > 0.1) {
+    let sp_pos = rc_probe_world_pos(origin_cell + slc, spacing, sp_idx);
+    if (sample_rc_probe_visibility(sp_idx, sp_pos, wp, spacing) > 0.25) {
+      let ssamp = SampleRadianceCacheProbeWithParallaxCorrection(sp_idx, sp_pos, wp, rd, spacing);
+      if (ssamp.a > 0.0005) {
+        return ssamp;
+      }
+    }
+  }
+
+  var rad_sum = vec3<f32>(0.0);
+  var dist_sum = 0.0;
+  var w_sum = 0.0;
+  for (var dz = 0; dz <= 1; dz = dz + 1) {
+    let wz = select(1.0 - frac.z, frac.z, dz == 1);
+    for (var dy = 0; dy <= 1; dy = dy + 1) {
+      let wy = select(1.0 - frac.y, frac.y, dy == 1);
+      for (var dx = 0; dx <= 1; dx = dx + 1) {
+        let wx = select(1.0 - frac.x, frac.x, dx == 1);
+        let trilin = wx * wy * wz;
+        if (trilin <= 1e-5) {
+          continue;
+        }
+        let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(res - 1));
+        let p_idx = rc_lookup_probe_index(lc, clipmap);
+        let p_valid = select(0.0, saturate(rc_meta[p_idx].world_offset_valid.w), p_idx != RC_INVALID_PROBE_INDEX);
+        if (p_valid <= 0.05) {
+          continue;
+        }
+        let probe_pos = rc_probe_world_pos(origin_cell + lc, spacing, p_idx);
+        let vis_w = sample_rc_probe_visibility(p_idx, probe_pos, wp, spacing);
+        if (vis_w <= 1e-4) {
+          continue;
+        }
+        let samp = SampleRadianceCacheProbeWithParallaxCorrection(p_idx, probe_pos, wp, rd, spacing);
+        if (samp.a <= 0.0005) {
+          continue;
+        }
+        let w = trilin * vis_w * p_valid;
+        rad_sum += samp.rgb * w;
+        dist_sum += samp.a * w;
+        w_sum += w;
+      }
+    }
+  }
+  if (w_sum <= 1e-5) {
+    return vec4<f32>(0.0);
+  }
+  return vec4<f32>(rad_sum / w_sum, dist_sum / w_sum);
+}
+
+fn sample_rc_radiance_parallax_volume(
+  wp: vec3<f32>,
+  rd: vec3<f32>,
+  stoch: vec3<f32>,
+  clipmap_bias: u32,
+) -> vec4<f32> {
+  if (u_rc.params2.y == 0u) {
+    return vec4<f32>(0.0);
+  }
+  let num_clipmaps = u_rc.params0.y;
+  let start_c = min(clipmap_bias, num_clipmaps - 1u);
+  for (var c: u32 = start_c; c < num_clipmaps; c = c + 1u) {
+    let s = sample_rc_radiance_parallax_volume_level(wp, rd, stoch, c);
+    if (s.a > 0.001) {
+      return s;
+    }
+  }
+  return vec4<f32>(0.0);
+}

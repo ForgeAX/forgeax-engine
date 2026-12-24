@@ -270,7 +270,36 @@ fn rt_eval_alpha_candidate(
   return alpha > inst.uv_xform1.w;
 }
 
-fn rt_trace_primary_masked(
+// UE 5.9.0 LumenHardwareRayTracingMaterials.cpp:25-38 & LumenHardwareRayTracingCommon.cpp:163 (meters):
+const RT_SKIP_BACKFACE_HIT_DIST: f32 = 0.05;
+const RT_SKIP_TWO_SIDED_HIT_DIST: f32 = 0.01;
+const RT_MIN_TRACE_DIST_SURFACE_CACHE: f32 = 0.10;
+
+fn rt_hit_sidedness(
+  inst_idx: u32,
+  prim_idx: u32,
+  ray_dir: vec3<f32>,
+  tri_len: u32,
+) -> vec2<u32> {
+  if (inst_idx >= arrayLength(&rt_instances)) {
+    return vec2<u32>(0u, 0u);
+  }
+  let inst = rt_instances[inst_idx];
+  let mat_flags = inst.geom.z;
+  let is_two_sided = (mat_flags & (RT_MAT_FLAG_DOUBLE_SIDED | RT_MAT_FLAG_TWO_SIDED_FOLIAGE)) != 0u;
+  let tri_off = inst.geom.x;
+  let tri_cnt = inst.geom.y;
+  var is_backface = false;
+  if (prim_idx < tri_cnt && (tri_off + prim_idx) < tri_len) {
+    let tri = rt_triangles[tri_off + prim_idx];
+    let face_ln = oct_unpack_snorm2x16(tri.w2.y);
+    let face_wn = rt_transform_normal(inst.world, face_ln).xyz;
+    is_backface = dot(face_wn, ray_dir) > 0.0;
+  }
+  return vec2<u32>(select(0u, 1u, is_two_sided), select(0u, 1u, is_backface));
+}
+
+fn rt_trace_primary_masked_once(
   origin: vec3<f32>,
   rd: vec3<f32>,
   tmin: f32,
@@ -295,6 +324,46 @@ fn rt_trace_primary_masked(
     }
   }
   return rayQueryGetCommittedIntersection(&rq);
+}
+
+// UE 5.9.0 AvoidSelfIntersections = 3 (LumenHardwareRayTracingCommon.ush:1196-1231,
+// LumenHardwareRayTracingMaterials.cpp:25-38):
+//   - Skip first two-sided hit within RT_SKIP_TWO_SIDED_HIT_DIST (0.01m) by advancing TMin.
+//   - Skip single-sided backface hits within RT_SKIP_BACKFACE_HIT_DIST (0.05m) via retrace.
+//   - Bounded retrace loop shared by Screen Probe HWRT and Reflections HWRT.
+fn rt_trace_primary_masked(
+  origin: vec3<f32>,
+  rd: vec3<f32>,
+  tmin: f32,
+  tmax: f32,
+  mask: u32,
+) -> RayIntersection {
+  var hit = rt_trace_primary_masked_once(origin, rd, tmin, tmax, mask);
+  if (hit.kind == RAY_QUERY_INTERSECTION_NONE || tmin >= RT_SKIP_BACKFACE_HIT_DIST) {
+    return hit;
+  }
+  let tri_len = arrayLength(&rt_triangles);
+  var skipped_two_sided = false;
+  for (var iter = 0u; iter < 2u; iter = iter + 1u) {
+    if (hit.kind == RAY_QUERY_INTERSECTION_NONE || hit.t >= RT_SKIP_BACKFACE_HIT_DIST) {
+      break;
+    }
+    let side = rt_hit_sidedness(hit.instance_custom_data, hit.primitive_index, rd, tri_len);
+    var skip_dist = -1.0;
+    if (side.x != 0u) {
+      if (!skipped_two_sided && hit.t < RT_SKIP_TWO_SIDED_HIT_DIST) {
+        skip_dist = hit.t + 0.0005;
+        skipped_two_sided = true;
+      }
+    } else if (side.y != 0u && hit.t < RT_SKIP_BACKFACE_HIT_DIST) {
+      skip_dist = max(hit.t + 0.0005, RT_SKIP_BACKFACE_HIT_DIST);
+    }
+    if (skip_dist <= 0.0 || skip_dist >= tmax) {
+      break;
+    }
+    hit = rt_trace_primary_masked_once(origin, rd, skip_dist, tmax, mask);
+  }
+  return hit;
 }
 
 fn rt_eval_hit_surface(
@@ -1336,7 +1405,14 @@ fn lumen_eval_hit_lighting(
   let rc_mb = sample_rc_sh_stoch_fast(hit_pos, hit_n, view_dir, min(hit_t * 0.45, 0.75), stoch);
   var mb_irr = rc_mb.rgb;
   if (rc_mb.a < 0.5) {
-    let sc_ind = sample_lumen_mesh_cards_indirect(surf.mc_idx, hit_pos, hit_n);
+    // UE 5.9.0 LumenHardwareRayTracingCommon.ush:651-656: zero Surface Cache lighting on hits
+    // closer than MinTraceDistanceToSampleSurfaceCache (0.10m) to prevent self-feedback loops.
+    var sc_ind = vec4<f32>(0.0);
+    if (hit_t < RT_MIN_TRACE_DIST_SURFACE_CACHE && surf.mc_idx != SC_INVALID_MESH_CARDS) {
+      sc_ind = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    } else {
+      sc_ind = sample_lumen_mesh_cards_indirect(surf.mc_idx, hit_pos, hit_n);
+    }
     let fb_irr = select(
       lumen_sample_sky(hit_n, 1.0, t_sky_env, s_lin, u_lumen),
       sc_ind.rgb,
@@ -1401,7 +1477,8 @@ fn lumen_eval_surface_cache_fast_ex(
   if (is_backface) {
     face_wn = -face_wn;
   }
-  let sc = sample_lumen_mesh_cards_final(mc_idx, hit_pos, face_wn);
+  let inv_pre_exp = select(1.0, u_lumen.far_field1.w, u_lumen.far_field1.w > 0.0);
+  let sc = sample_lumen_mesh_cards_final_ex(mc_idx, hit_pos, face_wn, inv_pre_exp);
   if (sc.valid) {
     out.radiance = sc.radiance;
     out.status = 1.0;
@@ -1410,6 +1487,24 @@ fn lumen_eval_surface_cache_fast_ex(
     out.card_max_ext = sc.best_card_max_ext;
   }
   return out;
+}
+
+// UE 5.9.0 LumenHardwareRayTracingCommon.cpp:163, .ush:651-656:
+// Enforce MinTraceDistanceToSampleSurfaceCache (0.10m) to zero Surface Cache radiance on
+// near-origin hits and prevent self-feedback loops.
+fn lumen_eval_surface_cache_fast_dist(
+  inst: SceneRtInstance,
+  prim_idx: u32,
+  ray_dir: vec3<f32>,
+  hit_pos: vec3<f32>,
+  hit_t: f32,
+  rt_triangles_len: u32,
+) -> ScFastResult {
+  let r = lumen_eval_surface_cache_fast_ex(inst, prim_idx, ray_dir, hit_pos, rt_triangles_len);
+  if (r.status > 0.5 && hit_t < RT_MIN_TRACE_DIST_SURFACE_CACHE) {
+    return ScFastResult(vec3<f32>(0.0), r.status, r.card_idx, r.page_xy, r.card_max_ext);
+  }
+  return r;
 }
 
 fn lumen_eval_surface_cache_fast(

@@ -84,15 +84,25 @@ fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
 
     // 4. WaveVelocityMask Exp[5, 6] (River->Lake / River->Ocean transitions):
     // Linearly masks wave WPO -> 0 and WaveNormal -> (0, 1, 0) without re-normalization as river speed reaches velocityToMaskWavesMps (1.0 m/s).
-    let isTransition = materialVelocityMaskEnabled || (waveBodyIndex != bodyIndex) || (input.displacementMode == 1u);
+    // Apply uniformly on WaterInfo-backed QuadTree vertices where decoded flow velocity is non-zero so shared
+    // transition <-> ocean/lake tile edges evaluate identical 3D WPO (open lake/ocean has exact 0 flow and skips).
+    let usesSharedWaterInfoFlow = (input.waterInfoEncoding & 1u) != 0u;
+    let isTransition =
+      materialVelocityMaskEnabled ||
+      usesSharedWaterInfoFlow ||
+      (waveBodyIndex != bodyIndex) ||
+      (input.displacementMode == 1u);
     if (isTransition) {
       let flowVelocityXZ = waterBodyVelocity(bodyIndex, input.positionM.xz, input.vertexFlowMPerSec);
-      let velocityMaskAlpha = clamp(length(flowVelocityXZ) / velocityMaskThresholdMps, 0.0, 1.0);
-      let upNormalYUp = vec3<f32>(0.0, 1.0, 0.0);
-      currentDisplacementM = mix(currentDisplacementM, vec3<f32>(0.0), velocityMaskAlpha);
-      previousDisplacementM = mix(previousDisplacementM, vec3<f32>(0.0), velocityMaskAlpha);
-      currentNormalYUp = mix(currentNormalYUp, upNormalYUp, velocityMaskAlpha);
-      previousNormalYUp = mix(previousNormalYUp, upNormalYUp, velocityMaskAlpha);
+      let flowSpeedMps = length(flowVelocityXZ);
+      if (flowSpeedMps > 1.0e-4) {
+        let velocityMaskAlpha = clamp(flowSpeedMps / velocityMaskThresholdMps, 0.0, 1.0);
+        let upNormalYUp = vec3<f32>(0.0, 1.0, 0.0);
+        currentDisplacementM = mix(currentDisplacementM, vec3<f32>(0.0), velocityMaskAlpha);
+        previousDisplacementM = mix(previousDisplacementM, vec3<f32>(0.0), velocityMaskAlpha);
+        currentNormalYUp = mix(currentNormalYUp, upNormalYUp, velocityMaskAlpha);
+        previousNormalYUp = mix(previousNormalYUp, upNormalYUp, velocityMaskAlpha);
+      }
     }
     // Taper Gerstner WPO & geometric normal smoothly across distant camera LODs and the outer WaterZone border
     // where WaterZone meets flat FarMesh, preventing coarse outer QuadTree grazing wave folding.

@@ -452,4 +452,77 @@ describe(' Water R1 Body Geometry, Spline Compilation, Pack Cooking & Physics Ca
     }).unwrap();
     expect(riverCand.sourceTransform?.sceneMatrix).toEqual(affineMatrix);
   });
+
+  it('resolves limiting tangent at zero-tangent endpoints so +Z rivers preserve width without 180-degree bowtie self-intersection', () => {
+    const rawPts = [
+      makePoint(0, 0, 0, {
+        interpMode: 'curve-clamped',
+        arriveTangentM: [0, 0, 0],
+        leaveTangentM: [0, 0, 0],
+        widthM: 12,
+      }),
+      makePoint(1, 0, 20, {
+        interpMode: 'curve-clamped',
+        arriveTangentM: [0, 0, 20],
+        leaveTangentM: [0, 0, 20],
+        widthM: 12,
+      }),
+      makePoint(2, 0, 40, {
+        interpMode: 'curve-clamped',
+        arriveTangentM: [0, 0, 0],
+        leaveTangentM: [0, 0, 0],
+        widthM: 12,
+      }),
+    ];
+    const resolved = resolveWaterSplinePoints({
+      closed: false,
+      autoComputeTangents: true,
+      stationaryEndpoints: true,
+      points: rawPts,
+    });
+    expect(resolved[0]?.leaveTangentM).toEqual([0, 0, 0]);
+    expect(resolved[2]?.arriveTangentM).toEqual([0, 0, 0]);
+
+    const riverSource = makeBodySource('river', resolved, false);
+    const geom = buildWaterBodyGeometry(riverSource, { riverStepDistanceM: 5 }).unwrap();
+    expect(geom.riverSegments).toHaveLength(2);
+
+    for (const seg of geom.riverSegments) {
+      const visWinding = countUpwardFacingTriangles(seg.visibleMesh);
+      expect(visWinding.total).toBeGreaterThan(0);
+      expect(visWinding.upward).toBe(visWinding.total);
+    }
+    for (const infoMesh of [geom.waterInfoMesh, geom.dilatedWaterInfoMesh]) {
+      const winding = countUpwardFacingTriangles(infoMesh);
+      expect(winding.total).toBeGreaterThan(0);
+      expect(winding.upward).toBe(winding.total);
+    }
+
+    // Start (z=0) and end (z=40) cross-sections keep full 12m width (+6 left, -6 right for +Z flow)
+    const firstPos = geom.riverSegments[0]?.visibleMesh.attributes.position as Float32Array;
+    expect(firstPos[0]).toBeCloseTo(6, 4);
+    expect(firstPos[2]).toBeCloseTo(0, 4);
+    expect(firstPos[3]).toBeCloseTo(-6, 4);
+    expect(firstPos[5]).toBeCloseTo(0, 4);
+
+    const lastPos = geom.riverSegments[1]?.visibleMesh.attributes.position as Float32Array;
+    const nVerts = lastPos.length / 3;
+    expect(lastPos[(nVerts - 2) * 3]).toBeCloseTo(6, 4);
+    expect(lastPos[(nVerts - 2) * 3 + 2]).toBeCloseTo(40, 4);
+    expect(lastPos[(nVerts - 1) * 3]).toBeCloseTo(-6, 4);
+    expect(lastPos[(nVerts - 1) * 3 + 2]).toBeCloseTo(40, 4);
+
+    // Fully coincident degenerate spline safely collapses right vector to zero without NaN
+    const degenerateSpline = compileWaterSpline({
+      closed: false,
+      points: [
+        makePoint(0, 5, 5, { arriveTangentM: [0, 0, 0], leaveTangentM: [0, 0, 0] }),
+        makePoint(1, 5, 5, { arriveTangentM: [0, 0, 0], leaveTangentM: [0, 0, 0] }),
+      ],
+    });
+    expect(degenerateSpline.getDirectionAtSplineInputKey(0)).toEqual([0, 0, 0]);
+    const degEval = degenerateSpline.evaluateAtSplineInputKey(0);
+    expect(degEval.direction).toEqual([0, 0, 0]);
+    expect(Number.isNaN(degEval.right[0])).toBe(false);
+  });
 });

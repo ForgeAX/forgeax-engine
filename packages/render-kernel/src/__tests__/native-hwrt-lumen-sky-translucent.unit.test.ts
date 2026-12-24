@@ -600,7 +600,8 @@ describe('Lumen P0: real sky/IBL cubemap & translucent/SLW consumption', () => {
       const off = renderScene(false);
       const on = renderScene(true);
 
-      expect(on.passes).toContain('lumen-hwrt.translucency-volume');
+      expect(on.passes).toContain('lumen-hwrt.tv-trace-hwrt');
+      expect(on.passes).toContain('lumen-hwrt.tv-integrate');
       expect(on.passes).toContain('water-slw-inner-color');
       expect(on.passes).toContain('standard-forward-transparent');
 

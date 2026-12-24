@@ -17,6 +17,7 @@ export const STANDARD_MATERIAL_STATIC_SWITCH_NAMES = [
   'subsurface',
   'preintegratedSkin',
   'transmission',
+  'thinTranslucent',
   'subsurfaceDiffusion',
   'alphaClipping',
   'alphaHash',

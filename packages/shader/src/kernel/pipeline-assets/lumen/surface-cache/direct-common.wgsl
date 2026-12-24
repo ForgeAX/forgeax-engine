@@ -7,9 +7,14 @@ const SC_SHADOW_DS_WORDS_PER_TILE: u32 = 8u;
 const SC_PAGE_FLAG_JUST_CAPTURED: u32 = 1u;
 const SC_PAGE_FLAG_LIGHT_DIRTY: u32 = 2u;
 const SC_PAGE_FLAG_UNCAPTURED: u32 = 4u;
+const SC_PAGE_FLAG_RESAMPLED: u32 = 8u;
 const SC_DEPTH_INVALID: f32 = 0.9995;
 const SC_TILE_EMPTY_DEPTH: u32 = 0xffffffffu;
 const SC_PI: f32 = 3.141592654;
+// UE 5.9.0 r.LumenScene.DirectLighting.HardwareRayTracing.ShadowRayBias = 1.0cm (0.01m), EndBias = 1.0cm.
+const SC_SHADOW_RAY_BIAS_M: f32 = 0.01;
+const SC_SHADOW_END_BIAS_M: f32 = 0.01;
+const SC_RAD_PLANE_WEIGHT_DEPTH_SCALE: f32 = -100.0;
 
 struct GpuCardData {
   rot0_origin_x: vec4<f32>,
@@ -90,12 +95,49 @@ struct ScLightTile {
   light_kind: u32,
 };
 
+// UE 5.9.0 LumenSceneDirectLighting.ush:15-40 `FShadowTrace` packed into 4 bytes (1 u32):
+// bits 0..23 = LightTileIndex, bits 24..26 = LightTileCoord.x, bits 27..29 = LightTileCoord.y, bits 30..31 = DownSampleLevel.
 struct ScShadowTrace {
   light_tile_idx: u32,
-  local_and_ds: u32, // bits 0..2 = lx, bits 3..5 = ly, bit 6 = downsample_level
-  card_tile_idx: u32,
-  light_idx: u32,
+  coord_x: u32,
+  coord_y: u32,
+  downsample_level: u32,
 };
+
+fn sc_pack_shadow_trace(
+  light_tile_idx: u32,
+  coord_x: u32,
+  coord_y: u32,
+  downsample_level: u32,
+) -> u32 {
+  return (light_tile_idx & 0xffffffu) |
+    ((coord_x & 7u) << 24u) |
+    ((coord_y & 7u) << 27u) |
+    ((downsample_level & 3u) << 30u);
+}
+
+fn sc_unpack_shadow_trace(packed: u32) -> ScShadowTrace {
+  return ScShadowTrace(
+    packed & 0xffffffu,
+    (packed >> 24u) & 7u,
+    (packed >> 27u) & 7u,
+    (packed >> 30u) & 3u,
+  );
+}
+
+// UE 5.9.0 LumenSceneLighting.ush:27-37 `GetCardBiasForShadowing` & `GetCardWorldPositionForShadowing`.
+fn sc_card_shadow_bias(l: vec3<f32>, world_n: vec3<f32>, bias_value: f32) -> f32 {
+  return bias_value + 2.0 * bias_value * saturate(1.0 - dot(l, world_n));
+}
+
+fn sc_card_world_pos_for_shadowing(
+  world_pos: vec3<f32>,
+  l: vec3<f32>,
+  world_n: vec3<f32>,
+  bias_value: f32,
+) -> vec3<f32> {
+  return world_pos + l * sc_card_shadow_bias(l, world_n, bias_value);
+}
 
 fn sc_shuffle_pick_abs(v: vec3<f32>, code: u32) -> f32 {
   let axis = (code >> 1u) & 3u;
@@ -306,7 +348,7 @@ fn sc_eval_light_irradiance(
     let solid_angle = area * cos_l / max(d_sq + area * (1.0 / SC_PI), 0.01);
     out.irradiance = lcol * (solid_angle * ndl);
     out.ray_dir = l;
-    out.ray_dist = max(dist - 0.02, 0.01);
+    out.ray_dist = dist;
     out.casts_shadow = casts_shadow;
     return out;
   }
@@ -338,7 +380,7 @@ fn sc_eval_light_irradiance(
   }
   out.irradiance = lcol * (atten * ndl);
   out.ray_dir = l;
-  out.ray_dist = max(dist - 0.02, 0.01);
+  out.ray_dist = dist;
   out.casts_shadow = casts_shadow;
   return out;
 }
@@ -353,4 +395,73 @@ fn sc_make_finite3(v: vec3<f32>) -> vec3<f32> {
   // Clamp NaN/Inf cleanly without backend-dependent isnan/isinf quirks.
   let ok = (v >= vec3<f32>(-65000.0)) & (v <= vec3<f32>(65000.0));
   return select(vec3<f32>(0.0), v, ok);
+}
+
+// Compact shared-exponent RGB9E5 (4 bytes/ray) for persistent full-atlas Radiosity TraceRadianceAtlas.
+fn sc_pack_rgb9e5(rgb_in: vec3<f32>) -> u32 {
+  let finite_ok = (rgb_in >= vec3<f32>(-1e20)) & (rgb_in <= vec3<f32>(1e20));
+  let rgb = clamp(select(vec3<f32>(0.0), rgb_in, finite_ok), vec3<f32>(0.0), vec3<f32>(65408.0));
+  let max_c = max(rgb.r, max(rgb.g, rgb.b));
+  if (max_c <= 0.0) {
+    return 0u;
+  }
+  var exp_s = clamp(i32(floor(log2(max_c))) + 16, 0, 31);
+  var denom = exp2(f32(exp_s - 24));
+  if (floor(max_c / denom + 0.5) >= 512.0 && exp_s < 31) {
+    exp_s += 1;
+    denom *= 2.0;
+  }
+  let rm = min(u32(floor(rgb.r / denom + 0.5)), 511u);
+  let gm = min(u32(floor(rgb.g / denom + 0.5)), 511u);
+  let bm = min(u32(floor(rgb.b / denom + 0.5)), 511u);
+  return rm | (gm << 9u) | (bm << 18u) | (u32(exp_s) << 27u);
+}
+
+fn sc_unpack_rgb9e5(p: u32) -> vec3<f32> {
+  if (p == 0u) {
+    return vec3<f32>(0.0);
+  }
+  let exp_s = i32((p >> 27u) & 31u);
+  let scale = exp2(f32(exp_s - 24));
+  return vec3<f32>(
+    f32(p & 511u),
+    f32((p >> 9u) & 511u),
+    f32((p >> 18u) & 511u),
+  ) * scale;
+}
+
+// Persistent per-probe metadata word (4B/probe): bit 0 = valid, bits 1..2 = jx, bits 3..4 = jy, bits 5..31 = rad_frame_tag.
+fn sc_rad_probe_meta_valid(pmeta: u32, last_rad_frame: u32) -> bool {
+  return (last_rad_frame != 0u) && ((pmeta & 1u) != 0u) && ((pmeta >> 5u) == (last_rad_frame & 0x7ffffffu));
+}
+
+fn sc_rad_probe_meta_jitter(pmeta: u32) -> vec2<u32> {
+  return vec2<u32>((pmeta >> 1u) & 3u, (pmeta >> 3u) & 3u);
+}
+
+// Resolves the card's page grid dimensions (pages_x, pages_y) for the res level owning `page`.
+fn sc_rad_card_res_pages(card: GpuCardData, page: GpuCardPageData) -> vec2<u32> {
+  let pt_off = page.card_meta.y;
+  let is_hires = (card.page_meta.w != 0xffffffffu) && (pt_off == card.page_meta.w);
+  let packed_meta = bitcast<u32>(card.mc_origin_axes.w);
+  return select(
+    vec2<u32>(max(card.page_meta.x & 0xffffu, 1u), max((card.page_meta.x >> 16u) & 0xffffu, 1u)),
+    vec2<u32>(max((packed_meta >> 9u) & 0x3fu, 1u), max((packed_meta >> 26u) & 0x3fu, 1u)),
+    is_hires,
+  );
+}
+
+// Recovers exact (local_page_x, local_page_y) inside `res_pages` using UV center (immune to 0.5-texel border expansion).
+fn sc_rad_page_coord_in_card(page: GpuCardPageData, res_pages: vec2<u32>) -> vec2<u32> {
+  let uv_center = (page.card_uv_rect.xy + page.card_uv_rect.zw) * 0.5;
+  let coord = vec2<u32>(floor(max(uv_center * vec2<f32>(res_pages), vec2<f32>(0.0))));
+  return min(coord, res_pages - vec2<u32>(1u));
+}
+
+// UE 5.9.0 LumenRadiosity.usf:175 CalculatePlaneWeight (adapted to meters: +1e-3m epsilon).
+fn sc_rad_plane_weight(world_pos: vec3<f32>, world_n: vec3<f32>, probe_pos: vec3<f32>) -> f32 {
+  let plane_dist = abs(dot(world_pos - probe_pos, world_n));
+  let rel_dist = max(plane_dist / (length(probe_pos - world_pos) + 0.001), 0.1);
+  let depth_w = exp2(SC_RAD_PLANE_WEIGHT_DEPTH_SCALE * (rel_dist * rel_dist));
+  return select(0.0, 1.0, depth_w > 0.01);
 }

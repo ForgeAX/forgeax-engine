@@ -97,18 +97,20 @@ impl super::CommandEncoder {
         }
         self.pass.dirty_root_elements = 0;
         self.pass.dirty_vertex_buffers = 0;
-        unsafe {
-            list.SetDescriptorHeaps(&[
-                Some(self.shared.heap_views.raw.clone()),
-                Some(self.shared.sampler_heap.heap().clone()),
-            ])
-        };
+        if !self.descriptor_heaps_bound {
+            unsafe {
+                list.SetDescriptorHeaps(&[
+                    Some(self.shared.heap_views.raw.clone()),
+                    Some(self.shared.sampler_heap.heap().clone()),
+                ])
+            };
+            self.descriptor_heaps_bound = true;
+        }
     }
 
     unsafe fn end_pass(&mut self) {
-        let list = self.list.as_ref().unwrap();
-        unsafe { list.SetDescriptorHeaps(&[]) };
         if self.pass.has_label {
+            let list = self.list.as_ref().unwrap();
             unsafe { list.EndEvent() };
         }
         self.pass.clear();
@@ -422,12 +424,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // Ensure clean state even if the last encoding did not complete normally.
         self.temp.clear();
         self.pass.clear();
+        self.descriptor_heaps_bound = false;
         self.end_of_pass_timer_query = None;
 
         self.list = Some(list);
         Ok(())
     }
     unsafe fn discard_encoding(&mut self) {
+        self.descriptor_heaps_bound = false;
         if let Some(list) = self.list.take() {
             if unsafe { list.Close() }.is_ok() {
                 self.free_lists.push(list);
@@ -435,6 +439,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
+        self.descriptor_heaps_bound = false;
         let raw = self.list.take().unwrap();
         unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close")?;
         Ok(super::CommandBuffer { raw })

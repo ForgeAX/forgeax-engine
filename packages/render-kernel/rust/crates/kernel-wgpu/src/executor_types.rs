@@ -987,11 +987,89 @@ pub(super) struct FrameBindingEntry {
     pub(super) offset: u32,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct FrameBgKey {
     pub(super) owner_tag: u64,
     pub(super) group_slot: u32,
     pub(super) entries: Vec<FrameBindingEntry>,
+}
+
+pub(super) struct FrameBgKeyRef<'a> {
+    pub(super) owner_tag: u64,
+    pub(super) group_slot: u32,
+    pub(super) entries: &'a [FrameBindingEntry],
+}
+
+pub(super) trait FrameBgKeyLookup {
+    fn owner_tag(&self) -> u64;
+    fn group_slot(&self) -> u32;
+    fn entries(&self) -> &[FrameBindingEntry];
+}
+
+impl FrameBgKeyLookup for FrameBgKey {
+    #[inline]
+    fn owner_tag(&self) -> u64 {
+        self.owner_tag
+    }
+    #[inline]
+    fn group_slot(&self) -> u32 {
+        self.group_slot
+    }
+    #[inline]
+    fn entries(&self) -> &[FrameBindingEntry] {
+        self.entries.as_slice()
+    }
+}
+
+impl FrameBgKeyLookup for FrameBgKeyRef<'_> {
+    #[inline]
+    fn owner_tag(&self) -> u64 {
+        self.owner_tag
+    }
+    #[inline]
+    fn group_slot(&self) -> u32 {
+        self.group_slot
+    }
+    #[inline]
+    fn entries(&self) -> &[FrameBindingEntry] {
+        self.entries
+    }
+}
+
+impl std::hash::Hash for FrameBgKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.owner_tag.hash(state);
+        self.group_slot.hash(state);
+        self.entries.as_slice().hash(state);
+    }
+}
+
+impl std::hash::Hash for dyn FrameBgKeyLookup + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.owner_tag().hash(state);
+        self.group_slot().hash(state);
+        self.entries().hash(state);
+    }
+}
+
+impl PartialEq for dyn FrameBgKeyLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.owner_tag() == other.owner_tag()
+            && self.group_slot() == other.group_slot()
+            && self.entries() == other.entries()
+    }
+}
+
+impl Eq for dyn FrameBgKeyLookup + '_ {}
+
+impl<'a> std::borrow::Borrow<dyn FrameBgKeyLookup + 'a> for FrameBgKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn FrameBgKeyLookup + 'a) {
+        self
+    }
 }
 
 pub(super) const MAX_DENSE_SLOT: usize = 65_536;

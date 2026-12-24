@@ -2303,9 +2303,16 @@ pub(super) fn encode_render_pass(
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
     let is_metal = device.backend() == wgt::Backend::Metal;
-    let coalesce_in_open_cb = is_metal
+    let can_coalesce_backend = matches!(
+        device.backend(),
+        wgt::Backend::Metal | wgt::Backend::Dx12 | wgt::Backend::Vulkan
+    );
+    let can_coalesce_pass = can_coalesce_backend
         && occlusion_query_set.is_none()
         && timestamp_writes.is_none()
+        && !depth_stencil_attachment
+            .as_ref()
+            .is_some_and(|att| att.depth.store_op() != att.stencil.store_op())
         && !base.commands.iter().any(|cmd| {
             matches!(
                 cmd,
@@ -2345,16 +2352,51 @@ pub(super) fn encode_render_pass(
                 )
             })));
 
+    // On DX12 and Vulkan, pre-collect the pass's UsageScope from attachments and
+    // commands before opening the render pass so barriers can be emitted directly
+    // into the single open HAL command buffer instead of splitting 2 CBs per pass.
+    // On any validation conflict or destroyed resource, fall back to the isolated
+    // path so normal validation reports the exact error and scope.
+    let pre_scope = if can_coalesce_pass && !is_metal {
+        try_build_render_pass_pre_scope(
+            device,
+            &color_attachments,
+            depth_stencil_attachment.as_ref(),
+            &base.commands,
+            parent_state.snatch_guard,
+        )
+    } else {
+        None
+    };
+    let pre_barriers_emitted = pre_scope.is_some();
+    let coalesce_in_open_cb = (can_coalesce_pass && is_metal) || pre_barriers_emitted;
+
     // On backends that require explicit pre-pass barriers (or passes with queries,
     // indirect validation, or pending discard init fixups), isolate the pass in its
-    // own HAL command buffer so a Pre Pass can be swapped ahead of it. On Metal
-    // (where HAL resource transitions are no-ops) passes without pre-pass work stay
-    // in the single open MTLCommandBuffer instead of splitting 2 CBs per render pass.
+    // own HAL command buffer unless barriers were pre-emitted into the open CB.
     let raw_encoder = if coalesce_in_open_cb {
-        parent_state
+        let raw = parent_state
             .raw_encoder
             .open_if_closed()
-            .map_pass_err(pass_scope)?
+            .map_pass_err(pass_scope)?;
+        if let Some(ref pre_scope) = pre_scope {
+            let indices = &device.tracker_indices;
+            parent_state
+                .tracker
+                .buffers
+                .set_size(indices.buffers.size());
+            parent_state
+                .tracker
+                .textures
+                .set_size(indices.textures.size());
+            CommandEncoder::insert_barriers_from_scope(
+                raw,
+                parent_state.tracker,
+                pre_scope,
+                parent_state.snatch_guard,
+            );
+        }
+        raw
     } else {
         parent_state
             .raw_encoder
@@ -2778,6 +2820,14 @@ pub(super) fn encode_render_pass(
         device.indirect_validation.is_some() && !indirect_draw_validation_batcher.is_empty();
     let has_discard_fixups = !pending_discard_init_fixups.is_empty();
 
+    if pre_barriers_emitted {
+        debug_assert!(
+            !has_discard_fixups && pending_query_resets.is_empty() && !has_indirect_validation,
+            "coalesced DX12/Vulkan render pass unexpectedly required a pre-pass"
+        );
+        return Ok(());
+    }
+
     // Only merge `scope` into `tracker` before opening a Pre Pass when `pending_discard_init_fixups`
     // is empty. When discard fixups exist, `fixup_discarded_surfaces` MUST run first so subsequent
     // scope barriers transition from the post-clear layout rather than a stale pre-clear state.
@@ -2938,6 +2988,123 @@ fn set_pipeline(
 }
 
 // This function is duplicative of `bundle::set_index_buffer`.
+fn try_build_render_pass_pre_scope<'a>(
+    device: &'a Device,
+    color_attachments: &[Option<ArcRenderPassColorAttachment>],
+    depth_stencil_attachment: Option<&ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
+    commands: &[ArcRenderCommand],
+    snatch_guard: &SnatchGuard<'_>,
+) -> Option<UsageScope<'a>> {
+    let mut scope = device.new_usage_scope();
+
+    for at in color_attachments.iter().flatten() {
+        let view = &at.view;
+        view.same_device(device).ok()?;
+        view.parent
+            .check_usage(TextureUsages::RENDER_ATTACHMENT)
+            .ok()?;
+        view.parent.try_raw(snatch_guard).ok()?;
+        unsafe {
+            scope.textures.merge_single(
+                &view.parent,
+                Some(view.selector.clone()),
+                wgt::TextureUses::COLOR_TARGET,
+            )
+        }
+        .ok()?;
+        if let Some(ref resolve) = at.resolve_target {
+            resolve.same_device(device).ok()?;
+            resolve
+                .parent
+                .check_usage(TextureUsages::RENDER_ATTACHMENT)
+                .ok()?;
+            resolve.parent.try_raw(snatch_guard).ok()?;
+            unsafe {
+                scope.textures.merge_single(
+                    &resolve.parent,
+                    Some(resolve.selector.clone()),
+                    wgt::TextureUses::COLOR_TARGET,
+                )
+            }
+            .ok()?;
+        }
+    }
+
+    if let Some(at) = depth_stencil_attachment {
+        let view = &at.view;
+        view.same_device(device).ok()?;
+        view.parent
+            .check_usage(TextureUsages::RENDER_ATTACHMENT)
+            .ok()?;
+        view.parent.try_raw(snatch_guard).ok()?;
+        let usage = if at.depth.is_readonly()
+            && at.stencil.is_readonly()
+            && device
+                .downlevel
+                .flags
+                .contains(wgt::DownlevelFlags::READ_ONLY_DEPTH_STENCIL)
+        {
+            if view.desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
+                wgt::TextureUses::DEPTH_STENCIL_READ | wgt::TextureUses::RESOURCE
+            } else {
+                wgt::TextureUses::DEPTH_STENCIL_READ
+            }
+        } else {
+            wgt::TextureUses::DEPTH_STENCIL_WRITE
+        };
+        unsafe {
+            scope
+                .textures
+                .merge_single(&view.parent, Some(view.selector.clone()), usage)
+        }
+        .ok()?;
+    }
+
+    let max_vertex_buffers = device.limits.max_vertex_buffers;
+    for cmd in commands {
+        match cmd {
+            ArcRenderCommand::SetBindGroup {
+                bind_group: Some(bg),
+                ..
+            } => {
+                bg.same_device(device).ok()?;
+                if !bg.used.all_alive(snatch_guard) {
+                    return None;
+                }
+                unsafe { scope.merge_bind_group(&bg.used) }.ok()?;
+            }
+            ArcRenderCommand::SetIndexBuffer { buffer, .. } => {
+                buffer.same_device(device).ok()?;
+                buffer.check_usage(BufferUsages::INDEX).ok()?;
+                buffer.try_raw(snatch_guard).ok()?;
+                scope
+                    .buffers
+                    .merge_single(buffer, wgt::BufferUses::INDEX)
+                    .ok()?;
+            }
+            ArcRenderCommand::SetVertexBuffer {
+                slot,
+                buffer: Some(buffer),
+                ..
+            } => {
+                if *slot >= max_vertex_buffers {
+                    return None;
+                }
+                buffer.same_device(device).ok()?;
+                buffer.check_usage(BufferUsages::VERTEX).ok()?;
+                buffer.try_raw(snatch_guard).ok()?;
+                scope
+                    .buffers
+                    .merge_single(buffer, wgt::BufferUses::VERTEX)
+                    .ok()?;
+            }
+            _ => {}
+        }
+    }
+
+    Some(scope)
+}
+
 fn set_index_buffer(
     state: &mut State,
     device: &Arc<Device>,

@@ -29,17 +29,35 @@ const RT_CULL_TAG_VIEW_DIR_X: u32 = 0xC000_0005;
 const RT_CULL_TAG_VIEW_DIR_Y: u32 = 0xC000_0006;
 #[cfg(not(target_arch = "wasm32"))]
 const RT_CULL_TAG_VIEW_DIR_Z: u32 = 0xC000_0007;
-
-/// Decodes zero-ABI-churn tagged RT cull config pairs embedded in `PHYS_PREPARE_SURFACE_CACHE`.
-/// Returns the last tagged config found in `phys_cmds` so explicit per-frame host overrides take
-/// precedence over feature defaults.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn parse_rt_cull_config_from_phys_cmds(
+const RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE: u32 = 0xC000_0008;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_SC_MIN_MAX_RES: u32 = 0xC000_0009;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS: u32 = 0xC000_000A;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_EXTRA_VIEW_BASE: u32 = 0xC000_0010;
+#[cfg(not(target_arch = "wasm32"))]
+const RT_CULL_TAG_EXTRA_VIEW_END: u32 = 0xC000_0018;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParsedRtAndScStreamConfig {
+    pub rt_cull: SceneRtCullConfig,
+    pub sc_scalability: crate::surface_cache::SurfaceCacheScalabilityConfig,
+    pub extra_camera_positions: Vec<[f32; 3]>,
+}
+
+/// Decodes zero-ABI-churn tagged RT cull, Surface Cache scalability, and multi-view origin
+/// pairs embedded in `PHYS_PREPARE_SURFACE_CACHE`. Returns the last tagged config found so
+/// explicit per-frame host overrides take precedence over feature defaults.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_rt_and_sc_config_from_phys_cmds(
     phys_cmds: &[u32],
-) -> Option<SceneRtCullConfig> {
+) -> Option<ParsedRtAndScStreamConfig> {
     use forgeax_render_kernel_core::planner::PHYS_PREPARE_SURFACE_CACHE;
     let mut cursor = 0usize;
-    let mut resolved: Option<SceneRtCullConfig> = None;
+    let mut resolved: Option<ParsedRtAndScStreamConfig> = None;
     while cursor < phys_cmds.len() {
         let hdr = phys_cmds[cursor];
         let opcode = (hdr & 0xFFFF) as u16;
@@ -55,6 +73,9 @@ pub(crate) fn parse_rt_cull_config_from_phys_cmds(
                 f32::from_bits(phys_cmds[cursor + 5]),
             ];
             let mut cfg = SceneRtCullConfig::ue5_default(cam_pos);
+            let mut sc = crate::surface_cache::SurfaceCacheScalabilityConfig::default();
+            let mut extra_views = [[0.0f32; 3]; 3];
+            let mut extra_view_mask = [0u8; 3];
             let mut has_tag = false;
             for i in 0..custom_count {
                 let base = cursor + 8 + i * 2;
@@ -67,10 +88,27 @@ pub(crate) fn parse_rt_cull_config_from_phys_cmds(
                 }
                 let val = phys_cmds[base + 1];
                 has_tag = true;
-                apply_rt_cull_tag(&mut cfg, raw_key, val);
+                apply_rt_cull_tag(
+                    &mut cfg,
+                    &mut sc,
+                    &mut extra_views,
+                    &mut extra_view_mask,
+                    raw_key,
+                    val,
+                );
             }
             if has_tag {
-                resolved = Some(cfg);
+                let mut extra_camera_positions = Vec::new();
+                for idx in 0..3 {
+                    if extra_view_mask[idx] == 0b111 {
+                        extra_camera_positions.push(extra_views[idx]);
+                    }
+                }
+                resolved = Some(ParsedRtAndScStreamConfig {
+                    rt_cull: cfg,
+                    sc_scalability: sc,
+                    extra_camera_positions,
+                });
             }
         }
         cursor += word_len;
@@ -78,8 +116,24 @@ pub(crate) fn parse_rt_cull_config_from_phys_cmds(
     resolved
 }
 
+/// Decodes zero-ABI-churn tagged RT cull config pairs embedded in `PHYS_PREPARE_SURFACE_CACHE`.
 #[cfg(not(target_arch = "wasm32"))]
-fn apply_rt_cull_tag(cfg: &mut SceneRtCullConfig, tag: u32, val: u32) {
+#[cfg(test)]
+pub(crate) fn parse_rt_cull_config_from_phys_cmds(
+    phys_cmds: &[u32],
+) -> Option<SceneRtCullConfig> {
+    parse_rt_and_sc_config_from_phys_cmds(phys_cmds).map(|p| p.rt_cull)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_rt_cull_tag(
+    cfg: &mut SceneRtCullConfig,
+    sc: &mut crate::surface_cache::SurfaceCacheScalabilityConfig,
+    extra_views: &mut [[f32; 3]; 3],
+    extra_view_mask: &mut [u8; 3],
+    tag: u32,
+    val: u32,
+) {
     match tag {
         RT_CULL_TAG_MAX_DISTANCE => {
             let f = f32::from_bits(val);
@@ -104,11 +158,45 @@ fn apply_rt_cull_tag(cfg: &mut SceneRtCullConfig, tag: u32, val: u32) {
             cfg.use_distance_to_box = (val & (1 << 2)) != 0;
             cfg.per_instance_culling = (val & (1 << 3)) != 0;
             cfg.rt_skinning_enabled = (val & (1 << 4)) != 0;
+            cfg.tlas_build_mode = (val >> 5) & 1;
+            sc.skeletal_mesh_cards = (val & (1 << 6)) == 0;
             cfg.max_dynamic_blas_updates_per_frame = val >> 8;
         }
         RT_CULL_TAG_VIEW_DIR_X => cfg.view_dir[0] = f32::from_bits(val),
         RT_CULL_TAG_VIEW_DIR_Y => cfg.view_dir[1] = f32::from_bits(val),
         RT_CULL_TAG_VIEW_DIR_Z => cfg.view_dir[2] = f32::from_bits(val),
+        RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE => {
+            let f = f32::from_bits(val);
+            if f.is_finite() && f > 0.0 {
+                sc.card_texel_density_scale = f;
+            }
+        }
+        RT_CULL_TAG_SC_MIN_MAX_RES => {
+            let min_res = val & 0xFFFF;
+            let max_res = (val >> 16) & 0xFFFF;
+            if min_res > 0 {
+                sc.card_min_resolution = min_res;
+            }
+            if max_res > 0 {
+                sc.card_max_resolution = max_res;
+            }
+        }
+        RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS => {
+            let f = f32::from_bits(val);
+            if f.is_finite() && f >= 0.0 {
+                sc.card_clip_sphere_radius = f;
+            }
+        }
+        RT_CULL_TAG_EXTRA_VIEW_BASE..=RT_CULL_TAG_EXTRA_VIEW_END => {
+            let off = (tag - RT_CULL_TAG_EXTRA_VIEW_BASE) as usize;
+            let view_idx = off / 3;
+            let axis = off % 3;
+            let f = f32::from_bits(val);
+            if view_idx < 3 && f.is_finite() {
+                extra_views[view_idx][axis] = f;
+                extra_view_mask[view_idx] |= 1u8 << axis;
+            }
+        }
         _ => {}
     }
 }
@@ -1049,11 +1137,13 @@ impl WgpuKernelExecutor {
         let sc_req = crate::surface_cache::parse_prepare_surface_cache_request(phys_cmds)
             .filter(|req| req.atlas_size > 0);
         #[cfg(not(target_arch = "wasm32"))]
-        let stream_rt_cull = if requests_accel {
-            parse_rt_cull_config_from_phys_cmds(phys_cmds)
+        let stream_rt_and_sc = if requests_accel || sc_req.is_some() {
+            parse_rt_and_sc_config_from_phys_cmds(phys_cmds)
         } else {
             None
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let stream_rt_cull = stream_rt_and_sc.as_ref().map(|p| p.rt_cull);
         #[cfg(not(target_arch = "wasm32"))]
         if (sc_req.is_some() || requests_accel) && self.ray_query_supported() {
             let obj_count = scene.object_count();
@@ -1073,6 +1163,12 @@ impl WgpuKernelExecutor {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref sc_req) = sc_req {
+            if let Some(ref parsed) = stream_rt_and_sc {
+                self.surface_cache
+                    .set_scalability_config(parsed.sc_scalability);
+                self.surface_cache
+                    .set_extra_camera_positions(&parsed.extra_camera_positions);
+            }
             let sc_caps = self.surface_cache_format_caps();
             if sc_caps.rg11b10_storage {
                 self.ensure_sc_lighting_storage_shaders();
@@ -1345,6 +1441,48 @@ mod tests {
             0,
             "texture-table dirtying must still invalidate frame_bg_cache"
         );
+
+        // Creating and destroying an unrelated material (not referenced via BINDING_KIND_MATERIAL_SLOT
+        // and not altering rt_tex_ids) must preserve cached frame bind groups.
+        let bg2 = exec.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test.rt-mat-param-bg2"),
+            layout: &dummy_bgl,
+            entries: &[],
+        });
+        exec.frame_bg_cache.push(bg2);
+        exec.create_material(
+            88_003,
+            &NativeMaterialDesc {
+                shader_program_id: 1,
+                layout_family_id: 1,
+                render_state_bits: 1,
+                variant_flags: 0,
+                queue: 2550,
+                base_color_texture_id: None,
+                normal_texture_id: None,
+                metallic_roughness_texture_id: None,
+                emissive_texture_id: None,
+                occlusion_texture_id: None,
+                sampler_id: None,
+                dynamic_texture_ids: Vec::new(),
+                custom_bindings: Vec::new(),
+                label: Some("test.transient-water-mat".to_owned()),
+            },
+            &param_bytes,
+        );
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 0xFFFF_FFFF)
+            .expect("prepare_scene_acceleration after unrelated create_material");
+        assert_eq!(
+            exec.gpu_resource_counts().frame_bg_cache_len,
+            1,
+            "creating an unrelated material without changing rt_tex_ids must preserve frame_bg_cache"
+        );
+        exec.destroy_material(88_003);
+        assert_eq!(
+            exec.gpu_resource_counts().frame_bg_cache_len,
+            1,
+            "destroying a material not bound via BINDING_KIND_MATERIAL_SLOT must preserve frame_bg_cache"
+        );
     }
 
     #[test]
@@ -1512,5 +1650,373 @@ mod tests {
         let sc_req = crate::surface_cache::parse_prepare_surface_cache_request(&carrier_only)
             .filter(|req| req.atlas_size > 0);
         assert!(sc_req.is_none());
+    }
+
+    #[test]
+    fn parse_rt_and_sc_stream_decodes_tlas_build_mode_scalability_and_extra_views() {
+        use super::{
+            parse_rt_and_sc_config_from_phys_cmds, RT_CULL_TAG_EXTRA_VIEW_BASE, RT_CULL_TAG_FLAGS,
+            RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS, RT_CULL_TAG_SC_MIN_MAX_RES,
+            RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE,
+        };
+        use forgeax_render_kernel_core::planner::{cmd_header, PHYS_PREPARE_SURFACE_CACHE};
+
+        // bit5 = 1 (PREFER_FAST_TRACE), bit6 = 1 (skeletal_mesh_cards = false), budget = 500
+        let flags = 3u32 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (500u32 << 8);
+        let pairs = [
+            (RT_CULL_TAG_FLAGS, flags),
+            (RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE, 50.0f32.to_bits()),
+            (RT_CULL_TAG_SC_MIN_MAX_RES, 2u32 | (256u32 << 16)),
+            (RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS, 25.0f32.to_bits()),
+            (RT_CULL_TAG_EXTRA_VIEW_BASE, 10.0f32.to_bits()),
+            (RT_CULL_TAG_EXTRA_VIEW_BASE + 1, 20.0f32.to_bits()),
+            (RT_CULL_TAG_EXTRA_VIEW_BASE + 2, 30.0f32.to_bits()),
+        ];
+        let word_len = (8 + pairs.len() * 2) as u16;
+        let mut stream = vec![
+            cmd_header(PHYS_PREPARE_SURFACE_CACHE, word_len),
+            2048,
+            1,
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+            1.0f32.to_bits(),
+            pairs.len() as u32,
+        ];
+        for (k, v) in pairs {
+            stream.push(k);
+            stream.push(v);
+        }
+
+        let parsed = parse_rt_and_sc_config_from_phys_cmds(&stream).expect("parsed rt+sc config");
+        assert_eq!(
+            parsed.rt_cull.tlas_build_mode,
+            crate::scene_accel::TLAS_BUILD_MODE_FAST_TRACE
+        );
+        assert_eq!(parsed.rt_cull.max_dynamic_blas_updates_per_frame, 500);
+        assert_eq!(parsed.sc_scalability.card_texel_density_scale, 50.0);
+        assert_eq!(parsed.sc_scalability.card_min_resolution, 2);
+        assert_eq!(parsed.sc_scalability.card_max_resolution, 256);
+        assert_eq!(parsed.sc_scalability.card_clip_sphere_radius, 25.0);
+        assert!(!parsed.sc_scalability.skeletal_mesh_cards);
+        assert_eq!(parsed.extra_camera_positions, vec![[10.0, 20.0, 30.0]]);
+
+        // Reserved 0xC000_00xx tags must not leak into custom_wpo_shader_by_material.
+        let sc_req = crate::surface_cache::parse_prepare_surface_cache_request(&stream)
+            .expect("sc_req");
+        assert!(sc_req.custom_wpo_shader_by_material.is_empty());
+    }
+
+    #[test]
+    fn dynamic_blas_budget_and_tlas_build_mode_enforced_in_executor() {
+        use crate::scene_accel::{
+            SceneRtCullConfig, TLAS_BUILD_MODE_FAST_BUILD, TLAS_BUILD_MODE_FAST_TRACE,
+        };
+        use forgeax_render_kernel_core::scene::OBJ_FLAG_VISIBLE;
+
+        let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+            return;
+        };
+        if !exec.ray_query_supported() {
+            return;
+        }
+        let make_tri_bytes = |offset_x: f32| -> Vec<u8> {
+            // 2 triangles (6 vertices) per mesh -> 2 primitives each
+            let verts: [f32; 18] = [
+                offset_x, 0.0, 0.0,
+                offset_x + 1.0, 0.0, 0.0,
+                offset_x, 1.0, 0.0,
+                offset_x, 0.0, 0.0,
+                offset_x + 1.0, 1.0, 0.0,
+                offset_x, 1.0, 0.0,
+            ];
+            let mut out = Vec::with_capacity(verts.len() * 4);
+            for v in verts {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let desc = crate::types::NativeMeshDesc {
+            vertex_layout_id: 0,
+            vertex_count: 6,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
+            label: Some("test.dyn.budget".to_owned()),
+        };
+        for mid in [1u32, 2u32] {
+            exec.create_mesh(mid, &desc, &make_tri_bytes(0.0), None);
+            // Bump version to 2 so both meshes enter the dynamic BLAS path on initial build.
+            exec.update_mesh_vertices(mid, &make_tri_bytes(0.1)).unwrap();
+        }
+        let mut scene = forgeax_render_kernel_core::scene::RetainedRenderScene::new();
+        // Both meshes stay within 1 deg solid-angle cull (r=0.866 at z=2m and z=20m).
+        for (oid, mid, dist_z) in [(1u32, 1u32, 2.0f32), (2u32, 2u32, 20.0f32)] {
+            scene.object_ids.push(oid);
+            scene.mesh_ids.push(mid);
+            scene.material_ids.push(1);
+            scene.layer_masks.push(1);
+            scene.obj_flags.push(OBJ_FLAG_VISIBLE);
+            scene.skin_slots.push(0);
+            scene.submesh_start.push(0);
+            scene.submesh_count.push(0);
+            scene.draw_params.push([0.0; 8]);
+            scene.local_aabb_min.push([0.0, 0.0, 0.0]);
+            scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+            scene.world_aabb_min.push([0.0, 0.0, dist_z]);
+            scene.world_aabb_max.push([1.0, 1.0, dist_z + 1.0]);
+            scene.transforms.push([
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, dist_z, 1.0,
+            ]);
+        }
+        let rt_cmd = [
+            (6u32 << 16) | u32::from(super::super::PHYS_DEF_BINDING_SET),
+            1u32,
+            1u32,
+            super::super::executor_types::BINDING_KIND_SCENE_TLAS << 16,
+            0u32,
+            0u32,
+        ];
+
+        // Frame 1: initial build of both dynamic BLASes (must build regardless of budget) + FAST_BUILD.
+        let mut cfg = SceneRtCullConfig::ue5_default([0.0, 0.0, 0.0]);
+        cfg.max_dynamic_blas_updates_per_frame = 2; // allows only 1 of the two 2-tri meshes per frame
+        cfg.tlas_build_mode = TLAS_BUILD_MODE_FAST_BUILD;
+        exec.set_rt_cull_config(cfg);
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+        let mut enc = exec.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        exec.scene_accel
+            .encode_pending_builds(&mut enc, &exec.meshes, &exec.buffers);
+        exec.queue.submit(std::iter::once(enc.finish()));
+        exec.scene_accel.mark_frame_submitted();
+
+        // Frame 2: dirty BOTH meshes; budget = 2 triangles => closer mesh refits, farther mesh is skipped!
+        exec.update_mesh_vertices(1, &make_tri_bytes(0.2)).unwrap();
+        exec.update_mesh_vertices(2, &make_tri_bytes(0.2)).unwrap();
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+        let st = exec.scene_accel_skinned_stats();
+        assert_eq!(st.total_blas_refits, 1, "only 1 of 2 dirty dynamic BLASes should refit under 2-tri budget");
+        assert_eq!(st.total_dynamic_blas_skipped, 1, "second dynamic BLAS must be throttled");
+        assert_eq!(st.total_dynamic_primitives_skipped, 2);
+
+        // Frame 3: switching TLAS BuildMode to PREFER_FAST_TRACE succeeds and recreates TLAS cleanly.
+        cfg.tlas_build_mode = TLAS_BUILD_MODE_FAST_TRACE;
+        exec.set_rt_cull_config(cfg);
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+        assert_eq!(exec.scene_accel.cull_config().tlas_build_mode, TLAS_BUILD_MODE_FAST_TRACE);
+    }
+
+    #[test]
+    fn camera_motion_preserves_frame_bg_cache_and_skips_unchanged_tlas_rebuild() {
+        use super::super::executor_types::{
+            FrameBindingEntry, BINDING_KIND_SCENE_RT_TEX_TABLE, BINDING_KIND_SCENE_TLAS,
+        };
+        use super::super::PHYS_DEF_BINDING_SET;
+        use crate::scene_accel_cull::{SceneRtCullConfig, RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE};
+        use crate::types::{NativeMaterialDesc, NativeMeshDesc, NativeTextureDesc};
+        use forgeax_render_kernel_core::scene::{RetainedRenderScene, OBJ_FLAG_VISIBLE};
+
+        let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+            return;
+        };
+        if !exec.ray_query_supported() {
+            return;
+        }
+
+        for tex_id in [91_001u32, 91_002u32] {
+            exec.create_texture(
+                tex_id,
+                &NativeTextureDesc {
+                    width: 4,
+                    height: 4,
+                    format_code: 2, // Rgba8Unorm
+                    usage: 0x04 | 0x02,
+                    mip_level_count: 1,
+                    array_layer_count: 1,
+                    sample_count: 1,
+                    ..Default::default()
+                },
+                Some(&[255u8; 4 * 4 * 4]),
+            );
+        }
+        let param_bytes = vec![0u8; 64];
+        for (mat_id, tex_id) in [(92_001u32, 91_001u32), (92_002u32, 91_002u32)] {
+            exec.create_material(
+                mat_id,
+                &NativeMaterialDesc {
+                    shader_program_id: 1,
+                    layout_family_id: 1,
+                    render_state_bits: 1,
+                    variant_flags: 0,
+                    queue: 1001,
+                    base_color_texture_id: Some(tex_id),
+                    normal_texture_id: None,
+                    metallic_roughness_texture_id: None,
+                    emissive_texture_id: None,
+                    occlusion_texture_id: None,
+                    sampler_id: None,
+                    dynamic_texture_ids: Vec::new(),
+                    custom_bindings: Vec::new(),
+                    label: Some("test.rt-cull-mat".to_owned()),
+                },
+                &param_bytes,
+            );
+        }
+        let tri_vb: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut vb_bytes = Vec::with_capacity(tri_vb.len() * 4);
+        for v in tri_vb {
+            vb_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        exec.create_mesh(
+            93_001,
+            &NativeMeshDesc {
+                vertex_layout_id: 0,
+                vertex_count: 3,
+                index_count: 0,
+                is_uint32_index: false,
+                topology: 0,
+                submeshes: Vec::new(),
+                vertex_streams: Vec::new(),
+                label: Some("test.rt-cull-tri".to_owned()),
+            },
+            &vb_bytes,
+            None,
+        );
+
+        let mut scene = RetainedRenderScene::new();
+        for (oid, mat_id, z) in [(1u32, 92_001u32, 5.0f32), (2u32, 92_002u32, 45.0f32)] {
+            scene.object_ids.push(oid);
+            scene.mesh_ids.push(93_001);
+            scene.material_ids.push(mat_id);
+            scene.layer_masks.push(1);
+            scene.obj_flags.push(OBJ_FLAG_VISIBLE);
+            scene.skin_slots.push(0);
+            scene.submesh_start.push(0);
+            scene.submesh_count.push(0);
+            scene.draw_params.push([0.0; 8]);
+            scene.local_aabb_min.push([0.0, 0.0, 0.0]);
+            scene.local_aabb_max.push([1.0, 1.0, 0.1]);
+            scene.world_aabb_min.push([0.0, 0.0, z]);
+            scene.world_aabb_max.push([1.0, 1.0, z + 0.1]);
+            scene.transforms.push([
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, z, 1.0,
+            ]);
+        }
+        let rt_cmd = [
+            (6u32 << 16) | u32::from(PHYS_DEF_BINDING_SET),
+            1u32,
+            1u32,
+            BINDING_KIND_SCENE_TLAS << 16,
+            0u32,
+            0u32,
+        ];
+
+        // Frame 1: both objects inside max_distance=50.
+        let mut cfg = SceneRtCullConfig {
+            camera_pos: [0.0, 0.0, 0.0],
+            max_distance: 50.0,
+            min_solid_angle_rad: 0.0,
+            culling_mode: RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE,
+            ..SceneRtCullConfig::default()
+        };
+        exec.set_rt_cull_config(cfg);
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+        let mut enc = exec
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        exec.scene_accel
+            .encode_pending_builds(&mut enc, &exec.meshes, &exec.buffers);
+        exec.queue.submit(std::iter::once(enc.finish()));
+        exec.scene_accel.mark_frame_submitted();
+        let initial_tex_ids = exec.scene_accel.rt_tex_ids().to_vec();
+
+        // Populate frame_bg_cache with a real bindless RT texture array bind group (exercising
+        // PARTIALLY_BOUND_BINDING_ARRAY and zero-alloc FrameBgKeyRef cache hits).
+        if exec.bindless_textures_supported() {
+            let bgl = exec
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("test.rt-partial-array-bgl"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: std::num::NonZeroU32::new(
+                            crate::scene_accel::SCENE_RT_TEX_TABLE_SIZE as u32,
+                        ),
+                    }],
+                });
+            exec.frame_binding_sets.insert(
+                77,
+                vec![FrameBindingEntry {
+                    slot: 0,
+                    kind: BINDING_KIND_SCENE_RT_TEX_TABLE,
+                    handle: 0,
+                    offset: 0,
+                }],
+            );
+            let slot_a = exec
+                .get_or_create_frame_bg_slot(0x1234, 0, &bgl, 77, None)
+                .expect("create partially-bound RT tex array bind group");
+            let slot_b = exec
+                .get_or_create_frame_bg_slot(0x1234, 0, &bgl, 77, None)
+                .expect("zero-alloc FrameBgKeyRef cache hit");
+            assert_eq!(slot_a, slot_b);
+            assert_eq!(exec.gpu_resource_counts().frame_bg_cache_len, 1);
+        } else {
+            let dummy_bgl = exec
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("test.rt-cull-bgl"),
+                    entries: &[],
+                });
+            let bg = exec.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("test.rt-cull-bg"),
+                layout: &dummy_bgl,
+                entries: &[],
+            });
+            exec.frame_bg_cache.push(bg);
+        }
+
+        // Frame 2: small camera move keeping both objects inside cull radius -> skips TLAS rebuild
+        // AND keeps frame_bg_cache intact.
+        cfg.camera_pos = [0.0, 0.0, 1.0];
+        exec.set_rt_cull_config(cfg);
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+        assert!(
+            !exec.scene_accel.has_pending_gpu_build(),
+            "camera move with identical cull membership must skip TLAS rebuild"
+        );
+        assert_eq!(exec.gpu_resource_counts().frame_bg_cache_len, 1);
+
+        // Frame 3: move camera to z=-10 so object 2 (z=45, dist=55 > 50) is culled.
+        // TLAS must rebuild (instance count drops 2 -> 1), yet rt_tex_ids stays stable so
+        // frame_bg_cache is NOT invalidated!
+        cfg.camera_pos = [0.0, 0.0, -10.0];
+        exec.set_rt_cull_config(cfg);
+        exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+        assert!(
+            exec.scene_accel.has_pending_gpu_build(),
+            "cull membership change must schedule TLAS rebuild"
+        );
+        assert_eq!(exec.scene_accel_stats().tlas_instance_count, 1);
+        assert_eq!(exec.scene_accel.rt_tex_ids(), initial_tex_ids.as_slice());
+        assert_eq!(
+            exec.gpu_resource_counts().frame_bg_cache_len,
+            1,
+            "culling an object in a non-overflow scene must not invalidate frame_bg_cache"
+        );
     }
 }

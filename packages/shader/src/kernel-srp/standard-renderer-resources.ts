@@ -219,6 +219,7 @@ import {
   canUseStandardOpaquePbr,
   standardForwardTextureMask,
   usesDefaultOpaqueInputs,
+  usesNonMetalPbr,
 } from './standard-material-features.js';
 import { GPU_TEX_RENDER_ATTACHMENT, GPU_TEX_TEXTURE_BINDING } from './standard-renderer-helpers.js';
 import type {
@@ -232,13 +233,9 @@ import type {
   StandardMaterialLayout,
   UniformPbrOitVariantKind,
   UniformPbrVariantKind,
+  UniformShading,
 } from './types.js';
 import { admittedCoatMap, resolveUniformMaterialLayers } from './uniform-material-layers.js';
-
-type UniformShading = Pick<
-  import('./types.js').KernelUniformFallbackDraw,
-  'specularAa' | 'mobileBrdf' | 'uniformLayers'
->;
 
 export function topologyToMeshCode(topology: KernelStandardMeshInput['topology']): number {
   if (topology === 'line-list') return 1;
@@ -861,11 +858,13 @@ function buildUniformPbrVariantProgramDesc(
   flatShading?: boolean,
   defaultOpaque?: boolean,
   shading?: UniformShading,
+  nonMetal = false,
 ): KernelShaderProgramDesc {
   const spec = UNIFORM_PBR_VARIANT_SPECS[kind];
   const coat = admittedCoatMap(shading?.uniformLayers, textureMask, flags);
   const base = {
     code: buildKernelUniformPbrWgsl({
+      nonMetal,
       layerBits: shading?.uniformLayers?.bits,
       coatMap: coat,
       textureMask,
@@ -895,7 +894,7 @@ function buildUniformPbrVariantProgramDesc(
       ? KERNEL_VERTEX_LAYOUT_SKINNED
       : KERNEL_VERTEX_LAYOUT_STANDARD,
     ...(spec.topology === undefined ? {} : { primitiveTopology: spec.topology }),
-    label: `${spec.label}.v${flags}${textureMask === undefined ? '' : `.t${textureMask}`}${filter ? `.f${filter}` : ''}${shading?.uniformLayers ? `.layers${shading.uniformLayers.bits}.${coat}` : ''}${standardOnly ? '.standard' : ''}${flatShading ? '.flat' : ''}${defaultOpaque ? '.opaque' : ''}`,
+    label: `${spec.label}.v${flags}${textureMask === undefined ? '' : `.t${textureMask}`}${filter ? `.f${filter}` : ''}${shading?.uniformLayers ? `.layers${shading.uniformLayers.bits}.${coat}` : ''}${standardOnly ? '.standard' : ''}${nonMetal ? '.nonmetal' : ''}${flatShading ? '.flat' : ''}${defaultOpaque ? '.opaque' : ''}`,
   };
   return spec.transparent
     ? { ...base, ...alphaState }
@@ -1050,6 +1049,24 @@ export interface StandardMaterialParent {
   ) => ShaderProgramId;
 }
 
+function withSceneDepthBias(
+  desc: KernelShaderProgramDesc,
+  depthBias: number,
+  depthBiasSlopeScale: number,
+  depthBiasClamp: number,
+): KernelShaderProgramDesc {
+  if (depthBias === 0 && depthBiasSlopeScale === 0 && depthBiasClamp === 0) return desc;
+  return {
+    ...desc,
+    depthStencil: {
+      format: 'depth32float',
+      depthBias,
+      depthBiasSlopeScale,
+      depthBiasClamp,
+    },
+  };
+}
+
 function standardPrograms(
   builtin: BuiltinResources,
   assets: KernelAssetApi,
@@ -1196,6 +1213,7 @@ function standardPrograms(
   const describe4BglPbr = (
     opts: {
       readonly standardPbrOnly?: boolean;
+      readonly nonMetal?: boolean;
       readonly specularAa?: boolean | undefined;
       readonly mobileBrdf?: boolean | undefined;
       readonly flatShading?: boolean;
@@ -1213,6 +1231,7 @@ function standardPrograms(
         skinned: opts.skinned,
         noDiscard: opts.noDiscard,
         standardPbrOnly: opts.standardPbrOnly,
+        nonMetal: opts.nonMetal,
         flatShading: opts.flatShading,
         specularAa: opts.specularAa,
         mobileBrdf: opts.mobileBrdf,
@@ -1257,14 +1276,14 @@ function standardPrograms(
     const depthBiasSlopeScale = input.depthBiasSlopeScale ?? 0;
     const depthBiasClamp = input.depthBiasClamp ?? 0;
     if (!supported) return;
-    const biased = depthBias !== 0 || depthBiasSlopeScale !== 0 || depthBiasClamp !== 0;
     const skinned = input.skinned === true;
     const standardPbrOnly = standardOnly && specialize;
+    const nonMetal = usesNonMetalPbr(standardPbrOnly, input.metallic ?? 0);
     const flatShading = input.flatShading === true;
     const specularAa = !flatShading && input.specularAa !== false;
     const mobileBrdf = usesMobileBrdf(input, textureMask);
     const defaultOpaque = noDiscard && standardPbrOnly && usesDefaultOpaqueInputs(input);
-    const key = `${+skinned}:${+noDiscard}:${+standardPbrOnly}:${depthBias}:${depthBiasSlopeScale}:${depthBiasClamp}${flatShading ? ':flat' : !specularAa ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${mobileBrdf ? ':mobile-brdf' : ''}`;
+    const key = `${+skinned}:${+noDiscard}:${+standardPbrOnly}${nonMetal ? ':nonmetal' : ''}:${depthBias}:${depthBiasSlopeScale}:${depthBiasClamp}${flatShading ? ':flat' : !specularAa ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${mobileBrdf ? ':mobile-brdf' : ''}`;
     const cached = variants.get(key);
     if (cached !== undefined) return cached;
     const { desc, passVariant } = describe4BglPbr(
@@ -1272,6 +1291,7 @@ function standardPrograms(
         skinned,
         noDiscard,
         standardPbrOnly,
+        nonMetal,
         textureMask,
         passShadowFilter: specialize,
         flatShading,
@@ -1282,17 +1302,7 @@ function standardPrograms(
       `standard.4bgl-material:${key}:t${textureMask}`,
     );
     const res = assets.registerShaderProgram(
-      !biased
-        ? desc
-        : {
-            ...desc,
-            depthStencil: {
-              format: 'depth32float',
-              depthBias,
-              depthBiasSlopeScale,
-              depthBiasClamp,
-            },
-          },
+      withSceneDepthBias(desc, depthBias, depthBiasSlopeScale, depthBiasClamp),
     );
     if (!res.ok || res.value === 0) return;
     const program = { shaderId: res.value, passVariant };
@@ -1831,11 +1841,12 @@ function standardPrograms(
         ? UNIFORM_OIT_PROGRAM_MASK
         : UNIFORM_PBR_PROGRAM_MASK;
     const flags = featureFlags & mask;
+    const nonMetal = usesNonMetalPbr(standardOnly, shading?.metallic);
     const layers = shading?.uniformLayers;
     const material = layers
       ? `:l${layers.bits}:${admittedCoatMap(layers, textureMask, flags)}`
       : '';
-    const variant = `${kind}:${flags}${material}:${filter}:${+standardOnly}${flatShading ? ':flat' : shading?.specularAa === false ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${shading?.mobileBrdf ? ':mobile-brdf' : ''}`;
+    const variant = `${kind}:${flags}${material}:${filter}:${+standardOnly}${nonMetal ? ':nonmetal' : ''}${flatShading ? ':flat' : shading?.specularAa === false ? ':no-aa' : ''}${defaultOpaque ? ':opaque' : ''}${shading?.mobileBrdf ? ':mobile-brdf' : ''}`;
     const key =
       depth === undefined
         ? variant
@@ -1854,6 +1865,7 @@ function standardPrograms(
       flatShading,
       defaultOpaque,
       shading,
+      nonMetal,
     );
     const res = assets.registerShaderProgram(
       depth === undefined ? desc : { ...desc, depthStencil: depth },
@@ -2979,7 +2991,7 @@ export function updateCachedMaterialRecord(
   existing.emissive[1] = input.emissive?.[1] ?? 0;
   existing.emissive[2] = input.emissive?.[2] ?? 0;
   existing.roughness = input.roughness ?? existing.roughness;
-  existing.metallic = input.metallic ?? existing.metallic;
+  existing.metallic = input.metallic ?? 0;
 }
 
 export function lookupOptionalTexture(
@@ -3103,7 +3115,7 @@ export function hasMaterialAlphaDiscard(input: KernelStandardMaterialInput): boo
   return input.alphaMode === 'mask' || (input.alphaCutoff ?? 0) > 0 || input.alphaHash === true;
 }
 
-function isPureOpaqueStandardMaterial(input: KernelStandardMaterialInput): boolean {
+export function isPureOpaqueStandardMaterial(input: KernelStandardMaterialInput): boolean {
   return (
     input.preserveFragmentDiscard !== true &&
     input.transparent !== true &&

@@ -119,6 +119,8 @@ struct RtHitSurface {
   mat_flags: u32,
   clearcoat: vec2<f32>,
   mc_idx: u32,
+  geometry_normal: vec3<f32>,
+  anisotropy: f32,
 };
 
 fn rt_effective_albedo(raw_albedo: vec3<f32>) -> vec3<f32> {
@@ -420,6 +422,8 @@ fn rt_eval_hit_surface(
       mat_flags,
       vec2<f32>(0.0),
       SC_INVALID_MESH_CARDS,
+      -face_wn,
+      0.0,
     );
   }
   let eff_front = !is_backface;
@@ -523,6 +527,8 @@ fn rt_eval_hit_surface(
     mat_flags,
     cc_val,
     inst.tex_slots.w,
+    face_wn,
+    0.0,
   );
 }
 
@@ -712,6 +718,53 @@ fn rt_eval_ggx_spec(
   let d_term = a2 / max(PI * denom * denom, 1e-7);
   let vis_v = ndl * sqrt(ndv * ndv * (1.0 - a2) + a2);
   let vis_l = ndv * sqrt(ndl * ndl * (1.0 - a2) + a2);
+  let vis = 0.5 / max(vis_v + vis_l, 1e-5);
+  let one_m = 1.0 - vdh;
+  let f5 = one_m * one_m * one_m * one_m * one_m;
+  let fres = f0 + (vec3<f32>(1.0) - f0) * f5;
+  return fres * (d_term * vis * ndl);
+}
+
+fn rt_eval_ggx_spec_aniso(
+  n: vec3<f32>,
+  v: vec3<f32>,
+  l: vec3<f32>,
+  f0: vec3<f32>,
+  roughness: f32,
+  anisotropy: f32,
+  ndl: f32,
+) -> vec3<f32> {
+  if (abs(anisotropy) <= 0.001) {
+    return rt_eval_ggx_spec(n, v, l, f0, roughness, ndl);
+  }
+  let h_raw = v + l;
+  let h_len2 = dot(h_raw, h_raw);
+  if (h_len2 < 1e-8 || ndl <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  let h = h_raw * inverseSqrt(h_len2);
+  let ndv = max(dot(n, v), 1e-3);
+  let ndh = max(dot(n, h), 0.0);
+  let vdh = max(dot(v, h), 0.0);
+  let onb = lumen_onb(n);
+  let t = onb[0];
+  let b = onb[1];
+  let a = max(roughness * roughness, 0.0016);
+  let aniso = clamp(anisotropy, -0.98, 0.98);
+  let ax = max(a * (1.0 + aniso), 0.0016);
+  let ay = max(a * (1.0 - aniso), 0.0016);
+  let xdh = dot(t, h);
+  let ydh = dot(b, h);
+  let a2 = ax * ay;
+  let v_d = vec3<f32>(ay * xdh, ax * ydh, a2 * ndh);
+  let v_d2 = dot(v_d, v_d);
+  let d_term = (a2 * a2 * a2) / max(PI * v_d2 * v_d2, 1e-7);
+  let xdv = dot(t, v);
+  let ydv = dot(b, v);
+  let xdl = dot(t, l);
+  let ydl = dot(b, l);
+  let vis_v = ndl * length(vec3<f32>(ax * xdv, ay * ydv, ndv));
+  let vis_l = ndv * length(vec3<f32>(ax * xdl, ay * ydl, ndl));
   let vis = 0.5 / max(vis_v + vis_l, 1e-5);
   let one_m = 1.0 - vdh;
   let f5 = one_m * one_m * one_m * one_m * one_m;
@@ -935,6 +988,7 @@ fn rt_eval_single_hit_light(
   f0: vec3<f32>,
   roughness: f32,
   clearcoat: vec2<f32>,
+  anisotropy: f32,
   is_foliage: bool,
   trans_a: f32,
   max_dist: f32,
@@ -982,7 +1036,7 @@ fn rt_eval_single_hit_light(
       }
       var brdf = (diffuse_albedo / PI) * signed_ndl;
       if (eval_specular) {
-        brdf += rt_eval_ggx_spec(hit_n, view_dir, l, f0, roughness, signed_ndl);
+        brdf += rt_eval_ggx_spec_aniso(hit_n, view_dir, l, f0, roughness, anisotropy, signed_ndl);
         brdf = rt_eval_clearcoat_layer(hit_n, view_dir, l, clearcoat, signed_ndl, brdf);
       }
       c_dir = brdf * lcol;
@@ -1111,7 +1165,7 @@ fn rt_eval_single_hit_light(
   if (front_lit) {
     var brdf = (diffuse_albedo / PI) * signed_ndl;
     if (eval_specular) {
-      brdf += rt_eval_ggx_spec(hit_n, view_dir, l, f0, roughness, signed_ndl);
+      brdf += rt_eval_ggx_spec_aniso(hit_n, view_dir, l, f0, roughness, anisotropy, signed_ndl);
       brdf = rt_eval_clearcoat_layer(hit_n, view_dir, l, clearcoat, signed_ndl, brdf);
     }
     c_loc = brdf * radiance;
@@ -1325,11 +1379,13 @@ fn lumen_eval_hit_lighting(
   let f0 = mix(vec3<f32>(0.04), surf.albedo, surf.metallic);
 
   // Align world-space RT hit position with translated-world s_lights / WorldLightGrid.
+  // UE 5.9.0 ApplyPositionBias: bias shadow rays along geometric normal (prevents normal-map self-shadowing).
   let tw_pos = hit_pos + u_lumen.rc_origin1.xyz;
   let wlg_origin = u_lumen.cam_pos_maxdist.xyz + u_lumen.rc_origin1.xyz;
   let sh_bias = 0.012 + hit_t * 0.0008;
-  let sh_origin_front = hit_pos + hit_n * sh_bias;
-  let sh_origin_back = hit_pos - hit_n * sh_bias;
+  let geom_n = select(hit_n, surf.geometry_normal, dot(surf.geometry_normal, surf.geometry_normal) > 0.5);
+  let sh_origin_front = hit_pos + geom_n * sh_bias;
+  let sh_origin_back = hit_pos - geom_n * sh_bias;
 
   let light_len = arrayLength(&s_lights);
   let frame_u = u32(u_lumen.screen_frame.z);
@@ -1344,7 +1400,7 @@ fn lumen_eval_hit_lighting(
       if (li < light_len) {
         direct += rt_eval_single_hit_light(
           li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, is_foliage, trans_a,
+          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, is_foliage, trans_a,
           max_dist, ray_seed, frame_u, eval_specular, false,
         );
       }
@@ -1361,7 +1417,7 @@ fn lumen_eval_hit_lighting(
         if (li < light_len) {
           direct += rt_eval_single_hit_light(
             li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-            diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, is_foliage, trans_a,
+            diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, is_foliage, trans_a,
             max_dist, ray_seed, frame_u, eval_specular, true,
           );
         }
@@ -1389,7 +1445,7 @@ fn lumen_eval_hit_lighting(
       if (li < light_len) {
         direct += rt_eval_single_hit_light(
           li, tw_pos, hit_n, view_dir, sh_origin_front, sh_origin_back,
-          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, is_foliage, trans_a,
+          diffuse_albedo, trans_albedo, f0, surf.roughness, surf.clearcoat, surf.anisotropy, is_foliage, trans_a,
           max_dist, ray_seed, frame_u, eval_specular, false,
         );
       }

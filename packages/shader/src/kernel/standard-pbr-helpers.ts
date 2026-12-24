@@ -316,6 +316,9 @@ export function buildStandardPbrPhysicalFinishWgsl(
   fsFinishLightingWgsl: string | undefined,
 ): string {
   if (standardPbrOnly) {
+    if (fsFinishLightingWgsl !== undefined && fsFinishLightingWgsl.length > 0) {
+      return `  var outgoing_lit = ambient + direct;\n${fsFinishLightingWgsl}\n  lit_raw = (outgoing_lit + emissive) * direct_exposure;`;
+    }
     return '  lit_raw = (ambient + direct + emissive) * direct_exposure;';
   }
   const litCombine =

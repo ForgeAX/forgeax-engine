@@ -1002,20 +1002,46 @@ export class EcsWaterInfoSync {
       });
     }
 
+    const providerCache = new Map<
+      number,
+      { readonly terrainHandle: number; readonly zoneOverride: string | undefined } | null
+    >();
     const findProvider = (
       entity: EntityHandle,
     ):
       | { readonly terrainHandle: number; readonly zoneOverride: string | undefined }
       | undefined => {
+      const rootNum = Number(entity);
+      const cached = providerCache.get(rootNum);
+      if (cached !== undefined) return cached ?? undefined;
+      const trail: number[] = [];
       let cur: EntityHandle | null = entity;
+      let resolved: {
+        readonly terrainHandle: number;
+        readonly zoneOverride: string | undefined;
+      } | null = null;
       for (let depth = 0; depth < 32 && cur !== null; depth++) {
         const currentEntity: EntityHandle = cur;
-        const hit = providerMap.get(Number(currentEntity));
-        if (hit !== undefined) return hit;
+        const curNum = Number(currentEntity);
+        const memo = providerCache.get(curNum);
+        if (memo !== undefined) {
+          resolved = memo;
+          break;
+        }
+        const hit = providerMap.get(curNum);
+        if (hit !== undefined) {
+          resolved = hit;
+          break;
+        }
+        trail.push(curNum);
+        if (!world.hasComponent(currentEntity, ChildOf)) break;
         const link = world.get(currentEntity, ChildOf);
         cur = link.ok ? link.value.parent : null;
       }
-      return undefined;
+      for (let i = 0; i < trail.length; i++) {
+        providerCache.set(trail[i] as number, resolved);
+      }
+      return resolved ?? undefined;
     };
 
     if (providerMap.size > 0) {

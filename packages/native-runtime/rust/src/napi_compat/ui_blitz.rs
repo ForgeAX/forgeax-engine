@@ -854,7 +854,7 @@ impl NativeUiDocument {
                 }
                 forgeax_ui_blitz::compositor::CompositorFrameOutput::RasterBatches(batches) => {
                     self.sync_window_cursor(kernel)?;
-                    for batch in batches {
+                    for mut batch in batches {
                         self.drain_recycled();
                         let Some((mut scene, mut resources)) = self.vello_pool.pop().or_else(|| {
                             self.recycle_rx

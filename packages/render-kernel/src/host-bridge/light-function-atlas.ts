@@ -503,6 +503,7 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
   private lastFormatFlags = 0;
   private lastPrimaryDirLfIndex = 0;
   private lastInfoBytes: Uint8Array | undefined;
+  private lastInfoHash = 0;
   private readonly lastLfIndexByEntity = new Map<number, number>();
 
   constructor(
@@ -514,20 +515,47 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
   }
 
   private recordVolumeLightFunctionPlan(plan: LightFunctionAtlasFramePlan): void {
-    this.lastUvSpan = plan.uvScale;
-    this.lastFormatFlags = plan.formatFlags;
-    this.lastLfIndexByEntity.clear();
     let primaryDirIdx = 0;
+    let mapChanged = false;
+    let activeCount = 0;
     for (const rec of plan.lightRecords) {
       const idx = this.slotByLight.get(rec.entityKey) ?? 0;
       if (idx > 0) {
-        this.lastLfIndexByEntity.set(rec.entityKey, idx);
+        activeCount += 1;
+        if (this.lastLfIndexByEntity.get(rec.entityKey) !== idx) mapChanged = true;
         if (rec.lightType === LightFunctionAtlasLightType.DIRECTIONAL && primaryDirIdx === 0) {
           primaryDirIdx = idx;
         }
       }
     }
+    if (activeCount !== this.lastLfIndexByEntity.size) mapChanged = true;
+
+    let infoHash = 2166136261 >>> 0;
+    if (this.lastInfoBytes !== undefined) {
+      for (let i = 0; i < this.lastInfoBytes.length; i++) {
+        infoHash = Math.imul(infoHash ^ (this.lastInfoBytes[i] ?? 0), 16777619) >>> 0;
+      }
+    }
+
+    const changed =
+      mapChanged ||
+      this.lastUvSpan !== plan.uvScale ||
+      this.lastFormatFlags !== plan.formatFlags ||
+      this.lastPrimaryDirLfIndex !== primaryDirIdx ||
+      this.lastInfoHash !== infoHash;
+    if (!changed) return;
+
+    this.lastUvSpan = plan.uvScale;
+    this.lastFormatFlags = plan.formatFlags;
     this.lastPrimaryDirLfIndex = primaryDirIdx;
+    this.lastInfoHash = infoHash;
+    if (mapChanged) {
+      this.lastLfIndexByEntity.clear();
+      for (const rec of plan.lightRecords) {
+        const idx = this.slotByLight.get(rec.entityKey) ?? 0;
+        if (idx > 0) this.lastLfIndexByEntity.set(rec.entityKey, idx);
+      }
+    }
     this.volumeLfRevision += 1;
   }
 
@@ -633,6 +661,7 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
       this.lastUvSpan = 0;
       this.lastFormatFlags = 0;
       this.lastInfoBytes = undefined;
+      this.lastInfoHash = 0;
       this.volumeLfRevision += 1;
     }
   }

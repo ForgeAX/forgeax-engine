@@ -1,8 +1,8 @@
 // Pass SC-RAD-4: LumenRadiosityIntegrateCS (UE 5.9.0 Expanded Bilinear 2x2 SH Integration + EMA).
 // 1 8x8 workgroup per updated Radiosity ScCardTile (`dispatchIndirect` at indirectArgsB offset 16).
-// - Interpolates surrounding 2x2 Radiosity Probes (crossing 8x8 tile boundaries cleanly via
-//   `s_rad_tile_map` within the same page) using UE 5.9.0 expanded bilinear weights +
-//   CalculatePlaneWeight (ProbeOcclusion = 0).
+// - Interpolates surrounding 2x2 Radiosity Probes across 128x128 page boundaries in card probe
+//   space via `s_page_table` + persistent physical-atlas `s_rad_probe_sh` (including neighbor
+//   pages updated on earlier frames!) using UE 5.9.0 expanded bilinear weights + CalculatePlaneWeight.
 // - Evaluates Ramamoorthi 2-Band SH irradiance (`A0*Y0 = 0.88622693`, `A1*Y1 = 1.02332671`).
 // - Applies UE 5.9.0 steady-state alpha = 0.20 EMA against `s_rad_prev_irr` with stochastic FP16
 //   quantization and writes pre-exposed indirect irradiance to `out_sc_indirect`.
@@ -11,35 +11,128 @@ __FX_TPL_0__
 
 const SH2_IRR_C0: f32 = 0.88622693; // PI * (1 / (2 * sqrt(PI)))
 const SH2_IRR_C1: f32 = 1.02332671; // (2 * PI / 3) * sqrt(3 / (4 * PI))
-const RAD_PLANE_WEIGHT_DEPTH_SCALE: f32 = -100.0;
 
 @group(0) @binding(0) var<uniform> u_sc_dir: ScDirectUniforms;
 @group(0) @binding(1) var<storage, read> s_cards: array<GpuCardData>;
 @group(0) @binding(2) var<storage, read> s_card_pages: array<GpuCardPageData>;
-@group(0) @binding(3) var<storage, read> s_page_state: array<vec4<u32>>;
-@group(0) @binding(4) var<storage, read> s_card_tiles: array<ScCardTile>;
-@group(0) @binding(5) var<storage, read> s_rad_tile_map: array<u32>;
-@group(0) @binding(6) var<storage, read> s_rad_probe_pos: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read> s_rad_probe_nrm: array<vec4<f32>>;
-@group(0) @binding(8) var<storage, read> s_rad_probe_sh: array<vec4<f32>>;
-@group(0) @binding(9) var<storage, read> s_rad_prev_irr: array<vec2<u32>>;
-@group(0) @binding(10) var t_sc_depth: texture_2d<f32>;
-@group(0) @binding(11) var t_sc_normal: texture_2d<f32>;
-@group(0) @binding(12) var out_sc_indirect: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<storage, read> s_page_table: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> s_page_state: array<vec4<u32>>;
+@group(0) @binding(5) var<storage, read> s_card_tiles: array<ScCardTile>;
+@group(0) @binding(6) var<storage, read> s_rad_probe_meta: array<u32>;
+@group(0) @binding(7) var<storage, read> s_rad_probe_sh: array<u32>;
+@group(0) @binding(8) var<storage, read> s_rad_prev_irr: array<vec2<u32>>;
+@group(0) @binding(9) var t_sc_depth: texture_2d<f32>;
+@group(0) @binding(10) var t_sc_normal: texture_2d<f32>;
+@group(0) @binding(11) var out_sc_indirect: texture_storage_2d<rgba16float, write>;
 
-fn rad_plane_weight(world_pos: vec3<f32>, world_n: vec3<f32>, probe_pos: vec3<f32>) -> f32 {
-  let plane_dist = abs(dot(world_pos - probe_pos, world_n));
-  let rel_dist = max(plane_dist / (length(probe_pos - world_pos) + 0.001), 0.1);
-  let depth_w = exp2(RAD_PLANE_WEIGHT_DEPTH_SCALE * (rel_dist * rel_dist));
-  return select(0.0, 1.0, depth_w > 0.01);
+struct RadProbeShSample {
+  valid: bool,
+  probe_atlas_idx: u32,
+  world_pos: vec3<f32>,
+  world_normal: vec3<f32>,
+};
+
+// UE 5.9.0 LumenRadiosity.usf:434-475 cross-page SH probe resolution through ResLevelPageTableOffset.
+fn rad_resolve_sh_probe(
+  card: GpuCardData,
+  cur_page: GpuCardPageData,
+  cur_page_coord: vec2<u32>,
+  res_pages: vec2<u32>,
+  page_probes: vec2<u32>,
+  res_size_in_probes: vec2<u32>,
+  nb_probe_in_card: vec2<i32>,
+  probe_atlas_w: u32,
+  depth_dims: vec2<u32>,
+) -> RadProbeShSample {
+  let zero = RadProbeShSample(false, 0u, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0));
+  if (
+    nb_probe_in_card.x < 0 ||
+    nb_probe_in_card.y < 0 ||
+    u32(nb_probe_in_card.x) >= res_size_in_probes.x ||
+    u32(nb_probe_in_card.y) >= res_size_in_probes.y
+  ) {
+    return zero;
+  }
+  let nb_u = vec2<u32>(u32(nb_probe_in_card.x), u32(nb_probe_in_card.y));
+  let safe_pp = max(page_probes, vec2<u32>(1u));
+  let nb_page_coord = nb_u / safe_pp;
+  var nb_probe_in_page = nb_u - nb_page_coord * safe_pp;
+  var nb_page = cur_page;
+  let pt_off = cur_page.card_meta.y;
+
+  if (nb_page_coord.x != cur_page_coord.x || nb_page_coord.y != cur_page_coord.y) {
+    let pt_idx = pt_off + nb_page_coord.y * res_pages.x + nb_page_coord.x;
+    if (pt_idx >= arrayLength(&s_page_table)) {
+      return zero;
+    }
+    let pt = s_page_table[pt_idx];
+    if (pt.x == 0u || pt.y >= arrayLength(&s_card_pages)) {
+      return zero;
+    }
+    nb_page = s_card_pages[pt.y];
+    // Sparse Hi-Res page table fallback to locked low-res parent page: remap UV cleanly.
+    if (nb_page.card_meta.y != pt_off) {
+      let card_uv = (vec2<f32>(nb_u) + vec2<f32>(0.5)) / vec2<f32>(res_size_in_probes);
+      let uv_span = max(nb_page.card_uv_rect.zw - nb_page.card_uv_rect.xy, vec2<f32>(1e-5));
+      let parent_uv = saturate((card_uv - nb_page.card_uv_rect.xy) / uv_span);
+      let parent_probes = max(
+        vec2<u32>((nb_page.card_meta.z & 0xffffu) >> 2u, (nb_page.card_meta.z >> 16u) >> 2u),
+        vec2<u32>(1u),
+      );
+      nb_probe_in_page = min(
+        vec2<u32>(floor(parent_uv * vec2<f32>(parent_probes))),
+        parent_probes - vec2<u32>(1u),
+      );
+    }
+  }
+
+  if ((nb_page.temporal.z & SC_PAGE_FLAG_UNCAPTURED) != 0u) {
+    return zero;
+  }
+  let nb_state_slot = nb_page.temporal.x;
+  if (nb_state_slot >= arrayLength(&s_page_state)) {
+    return zero;
+  }
+  let nb_last_rad_frame = s_page_state[nb_state_slot].y;
+  if (nb_last_rad_frame == 0u) {
+    return zero;
+  }
+
+  let nb_phys_x = nb_page.temporal.y & 0xffffu;
+  let nb_phys_y = nb_page.temporal.y >> 16u;
+  let nb_probe_ax = (nb_phys_x >> 2u) + nb_probe_in_page.x;
+  let nb_probe_ay = (nb_phys_y >> 2u) + nb_probe_in_page.y;
+  let nb_probe_atlas_idx = nb_probe_ay * probe_atlas_w + nb_probe_ax;
+  if (nb_probe_atlas_idx >= arrayLength(&s_rad_probe_meta)) {
+    return zero;
+  }
+  let nb_meta = s_rad_probe_meta[nb_probe_atlas_idx];
+  if (!sc_rad_probe_meta_valid(nb_meta, nb_last_rad_frame)) {
+    return zero;
+  }
+
+  let j = sc_rad_probe_meta_jitter(nb_meta);
+  let nb_texel_in_page = vec2<u32>((nb_probe_in_page.x << 2u) + j.x, (nb_probe_in_page.y << 2u) + j.y);
+  let nb_phys_coord = vec2<u32>(nb_phys_x + nb_texel_in_page.x, nb_phys_y + nb_texel_in_page.y);
+  if (nb_phys_coord.x >= depth_dims.x || nb_phys_coord.y >= depth_dims.y) {
+    return zero;
+  }
+  let nb_ic = vec2<i32>(i32(nb_phys_coord.x), i32(nb_phys_coord.y));
+  let nb_d = textureLoad(t_sc_depth, nb_ic, 0).r;
+  if (nb_d >= SC_DEPTH_INVALID) {
+    return zero;
+  }
+  let nb_wp = sc_reconstruct_world_pos(card, nb_page, vec2<f32>(nb_texel_in_page), nb_d);
+  let nb_wn = sc_decode_card_normal_world(card, textureLoad(t_sc_normal, nb_ic, 0).rg);
+  return RadProbeShSample(true, nb_probe_atlas_idx, nb_wp, nb_wn);
 }
 
 fn eval_sh2_irradiance(sh_base: u32, n: vec3<f32>) -> vec3<f32> {
   let basis = vec4<f32>(SH2_IRR_C0, SH2_IRR_C1 * n.x, SH2_IRR_C1 * n.y, SH2_IRR_C1 * n.z);
-  let r = max(dot(s_rad_probe_sh[sh_base + 0u], basis), 0.0);
-  let g = max(dot(s_rad_probe_sh[sh_base + 1u], basis), 0.0);
-  let b = max(dot(s_rad_probe_sh[sh_base + 2u], basis), 0.0);
-  return vec3<f32>(r, g, b);
+  let sh_r = vec4<f32>(unpack2x16float(s_rad_probe_sh[sh_base + 0u]), unpack2x16float(s_rad_probe_sh[sh_base + 1u]));
+  let sh_g = vec4<f32>(unpack2x16float(s_rad_probe_sh[sh_base + 2u]), unpack2x16float(s_rad_probe_sh[sh_base + 3u]));
+  let sh_b = vec4<f32>(unpack2x16float(s_rad_probe_sh[sh_base + 4u]), unpack2x16float(s_rad_probe_sh[sh_base + 5u]));
+  return vec3<f32>(max(dot(sh_r, basis), 0.0), max(dot(sh_g, basis), 0.0), max(dot(sh_b, basis), 0.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -49,8 +142,7 @@ fn cs_main(
   @builtin(local_invocation_index) lidx: u32,
 ) {
   let tid = wid.x;
-  let num_tiles = arrayLength(&s_card_tiles);
-  if (tid >= num_tiles) {
+  if (tid >= arrayLength(&s_card_tiles)) {
     return;
   }
   let tile = s_card_tiles[tid];
@@ -72,76 +164,63 @@ fn cs_main(
   let card = s_cards[page.card_meta.x];
   let ltx = tile.page_tile_xy & 0xffffu;
   let lty = tile.page_tile_xy >> 16u;
-  let texel_in_page = vec2<f32>(f32((ltx << 3u) + lid.x), f32((lty << 3u) + lid.y));
+  let texel_in_page_u = vec2<u32>((ltx << 3u) + lid.x, (lty << 3u) + lid.y);
   let raw_n = textureLoad(t_sc_normal, phys_coord, 0).rg;
   let wn = sc_decode_card_normal_world(card, raw_n);
-  let wp = sc_reconstruct_world_pos(card, page, texel_in_page, d);
+  let wp = sc_reconstruct_world_pos(card, page, vec2<f32>(texel_in_page_u), d);
 
   let frame_idx = max(u_sc_dir.params0.x, 1u);
-  // Match 030.wgsl per-page decorrelated GetProbeJitter & UE 5.9.0 expanded bilinear (BilinearExpand=1).
+  let res_pages = sc_rad_card_res_pages(card, page);
+  let cur_page_coord = sc_rad_page_coord_in_card(page, res_pages);
+  let page_size_tex = vec2<u32>(max(page.card_meta.z & 0xffffu, 4u), max(page.card_meta.z >> 16u, 4u));
+  let page_probes = max(page_size_tex >> vec2<u32>(2u), vec2<u32>(1u));
+  let res_size_in_probes = res_pages * page_probes;
+  let coord_in_card = cur_page_coord * page_size_tex + texel_in_page_u;
+
+  // UE 5.9.0 LumenRadiosity.usf:504-525 expanded bilinear in Card probe space (BilinearExpand = 1).
   let j_seq = ((frame_idx + tile.page_idx) * 5u) & 15u;
   let jx_tex = f32(j_seq & 3u);
   let jy_tex = f32((j_seq >> 2u) & 3u);
-  let full_x = max(f32(phys_coord.x) - jx_tex, 0.0);
-  let full_y = max(f32(phys_coord.y) - jy_tex, 0.0);
+  let full_x = max(f32(coord_in_card.x) - jx_tex, 0.0);
+  let full_y = max(f32(coord_in_card.y) - jy_tex, 0.0);
   let p0x = i32(floor(full_x * 0.25));
   let p0y = i32(floor(full_y * 0.25));
   let bx = clamp((full_x - f32(p0x * 4) + 1.0) / 6.0, 0.0, 1.0);
   let by = clamp((full_y - f32(p0y * 4) + 1.0) / 6.0, 0.0, 1.0);
 
-  let atlas_tiles = i32(max(u_sc_dir.params1.z, 1u));
-  let frame_tag = frame_idx & 0x3fffu;
-  let map_len = arrayLength(&s_rad_tile_map);
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
+  let sh_len = arrayLength(&s_rad_probe_sh);
 
   var irr_sum = vec3<f32>(0.0);
   var w_sum = 0.0;
 
   for (var dy = 0; dy <= 1; dy = dy + 1) {
     let wy = select(1.0 - by, by, dy == 1);
-    let gpy = p0y + dy;
-    if (gpy < 0 || gpy >= atlas_tiles * 2) {
-      continue;
-    }
-    let nty = gpy >> 1;
     for (var dx = 0; dx <= 1; dx = dx + 1) {
       let wx = select(1.0 - bx, bx, dx == 1);
-      let gpx = p0x + dx;
-      if (gpx < 0 || gpx >= atlas_tiles * 2) {
+      let nb = rad_resolve_sh_probe(
+        card,
+        page,
+        cur_page_coord,
+        res_pages,
+        page_probes,
+        res_size_in_probes,
+        vec2<i32>(p0x + dx, p0y + dy),
+        probe_atlas_w,
+        dims,
+      );
+      if (!nb.valid) {
         continue;
       }
-      let ntx = gpx >> 1;
-      let map_idx = u32(nty * atlas_tiles + ntx);
-      if (map_idx >= map_len) {
-        continue;
-      }
-      let entry = s_rad_tile_map[map_idx];
-      if ((entry >> 18u) != frame_tag) {
-        continue;
-      }
-      let ntid = entry & 0x3ffffu;
-      if (ntid >= num_tiles || s_card_tiles[ntid].page_idx != tile.page_idx) {
-        continue;
-      }
-      let np_local = u32(((gpy & 1) << 1) | (gpx & 1));
-      let np_slot = ntid * 4u + np_local;
-      if (np_slot >= arrayLength(&s_rad_probe_pos)) {
-        continue;
-      }
-      let npos4 = s_rad_probe_pos[np_slot];
-      if (npos4.w < 0.5) {
-        continue;
-      }
-      let nn = s_rad_probe_nrm[np_slot].xyz;
-      let ndot = clamp(dot(wn, nn), 0.0, 1.0);
+      let ndot = clamp(dot(wn, nb.world_normal), 0.0, 1.0);
       if (ndot <= 0.05) {
         continue;
       }
       // UE 5.9.0 LumenRadiosity.cpp:60,68: ProbePlaneWeighting = 1, ProbeOcclusion = 0 (default).
-      // Keeps plane-weighted bilinear interpolation stable without single-bin ray-jittered dropouts.
-      let w = min(wx * wy * ndot, rad_plane_weight(wp, wn, npos4.xyz));
+      let w = min(wx * wy * ndot, sc_rad_plane_weight(wp, wn, nb.world_pos));
       if (w > 0.0) {
-        let sh_base = np_slot * 3u;
-        if (sh_base + 2u < arrayLength(&s_rad_probe_sh)) {
+        let sh_base = nb.probe_atlas_idx * 6u;
+        if (sh_base + 5u < sh_len) {
           irr_sum += eval_sh2_irradiance(sh_base, wn) * w;
           w_sum += w;
         }
@@ -149,19 +228,20 @@ fn cs_main(
     }
   }
 
-  // UE 5.8.1 LumenRadiosity.usf:543-546: if all probes occluded, stay 0 (do NOT leak from occluded own_probe!).
+  // UE 5.9.0 LumenRadiosity.usf:543-546: if all probes occluded, stay 0 (never leak from occluded probe).
   var new_e = vec3<f32>(0.0);
   if (w_sum > 1e-5) {
     new_e = irr_sum / w_sum;
   }
 
-  // UE 5.9.0 steady-state alpha = 0.20 (MaxFramesAccumulated = 5) + stochastic FP16 quantization.
+  // UE 5.9.0 LumenRadiosity.usf:490,540: MaxFramesAccumulated = 5, Alpha = 1 / (1 + NumFramesAccumulated)
+  // (with alpha = 1.0 on the very first un-resampled frame hist_count == 1).
   let state_slot = page.temporal.x;
   var hist_count = 1u;
   if (state_slot < arrayLength(&s_page_state)) {
     hist_count = max(s_page_state[state_slot].z & 0xffffu, 1u);
   }
-  let alpha = 1.0 / min(f32(hist_count), 5.0);
+  let alpha = select(1.0 / (1.0 + min(f32(hist_count), 5.0)), 1.0, hist_count <= 1u);
 
   let prev_slot = tid * 64u + lidx;
   var prev_e = vec3<f32>(0.0);

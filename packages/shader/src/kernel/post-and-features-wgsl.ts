@@ -575,6 +575,7 @@ struct RtEvalSurface {
   emissive_metallic: vec4<f32>,
   normal_flags: vec4<u32>,
   subsurface: vec4<f32>,
+  clearcoat_aniso: vec4<f32>,
 };
 `;
 
@@ -650,6 +651,7 @@ export const HZB_MIP_COUNT = 4;
 
 const SCREEN_SPACE_TRACE_WGSL = PIPELINE_WGSL_ASSETS['lumen/screen-probe/screen-space-trace'];
 const GGX_VNDF_WGSL = PIPELINE_WGSL_ASSETS['lumen/screen-probe/ggx-vndf'];
+export const LUMEN_GGX_VNDF_WGSL = GGX_VNDF_WGSL;
 const LUMEN_COMMON_WGSL = String(LUMEN_SHARED_COMMON_WGSL);
 
 export const WGSL_LUMEN_HZB_BUILD = PIPELINE_WGSL_ASSETS['lumen/screen-probe/hzb-build'].replaceAll(
@@ -714,6 +716,10 @@ export const WGSL_LUMEN_GI_RESOLVE = PIPELINE_WGSL_ASSETS['lumen/screen-probe/gi
   .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)
   .replaceAll('__FX_TPL_1__', String(LUMEN_RC_SAMPLING_WGSL))
   .replaceAll('__FX_TPL_2__', String(GGX_VNDF_WGSL));
+
+export const WGSL_LUMEN_REFL_CLASSIFY_TILES = PIPELINE_WGSL_ASSETS[
+  'lumen/screen-probe/refl-classify-tiles'
+].replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL);
 
 export const WGSL_LUMEN_REFL_TRACE_V2 = PIPELINE_WGSL_ASSETS['lumen/screen-probe/refl-trace-v2']
   .replaceAll('__FX_TPL_0__', LUMEN_COMMON_WGSL)

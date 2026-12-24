@@ -25,6 +25,7 @@ import {
   GeometryBatcher,
   InstanceBatcher,
   meshAttributeWindow,
+  readMeshTriangles,
   orientGeometryBetween,
   projectBoxUvs,
   recomputeNormals,
@@ -93,6 +94,7 @@ const rock = displaceGeometry(createSphereGeometry(0.4, 24, 16).unwrap(), (p, n)
 }).unwrap();
 const creased = recomputeNormals(rock, { creaseAngleRad: Math.PI / 4 }).unwrap();
 const posWindow = meshAttributeWindow(rock, 'position');
+const faces = readMeshTriangles(rock, 0, 0, 1).unwrap();
 const tinted = withVertexColor(rock, [0.9, 0.85, 0.8, 1]).unwrap();
 const builder = createMeshBuilder();
 builder.appendVertices({
@@ -102,7 +104,7 @@ builder.appendVertices({
 builder.appendIndices([0, 1, 2]).unwrap();
 builder.addSubmesh({ indexOffset: 0, indexCount: 3, materialSlot: 0 }).unwrap();
 const tri = builder.build().unwrap();
-void [ground, root, canopy, strut, batchedMeshes, crate, pillar, flatPane, creased, posWindow, tinted, tri];
+void [ground, root, canopy, strut, batchedMeshes, crate, pillar, flatPane, creased, posWindow, faces, tinted, tri];
 ```
 
 ## Parameters & Defaults
@@ -116,13 +118,17 @@ void [ground, root, canopy, strut, batchedMeshes, crate, pillar, flatPane, creas
 | `createExtrusionGeometry(contour, depth, opts?)` | 2D contour extrusion | **Z-centered `[-depth/2, +depth/2]`**; supports `{ holes }` for flat walls with cutouts, arc-safe `bevelMode: 'inset' \| 'outset'` (default `'inset'`), `bevelThickness`, `creaseAngleRad` (default `Math.PI / 4`). With `bevelMode: 'inset'`, outer walls move inward and hole boundaries move outward by `bevelSize` each, shrinking hole-to-outer and hole-to-hole walls by `2 * bevelSize` (keep `bevelSize < minWallThickness / 2` or use `bevelMode: 'outset'`) |
 | `createSweepGeometry(path, radius, segs?, opts?)` | 3D path tube / root / branch | `radius` (number or `(t) => meters`) and `options.radiusFn(t)` are **absolute meters** (`radiusFn` overrides `radius`); `options.radiusScaleFn(t)` is a **dimensionless multiplier** (`>= 0`) on the base radius; `options.radialModulation(t, theta)` is an angular multiplier |
 | `createRevolutionGeometry(profile, segs?)` | Lathe / revolved surface | Revolves a 2D `(x = radius, y = height)` profile around **`+Y`** |
-| `createParametricGridGeometry(uSegs, vSegs, evalFn, opts?)` | Parametric quad-grid surface | Evaluates `(u, v) => { position, uv?, color? }`; supports `{ closedU, closedV, flipWinding, creaseAngleRad, computeTangents }`, welded normals, tangents, and AABB |
+| `createParametricGridGeometry(uSegs, vSegs, evalFn, opts?)` | Parametric quad-grid surface | Evaluates `(u, v) => { position, uv?, color? }`; supports `{ closedU, closedV, flipWinding, creaseAngleRad, computeTangents }`, welded normals, tangents, and AABB. The default winding corresponds to ∂P/∂v × ∂P/∂u. `flipWinding: true` reverses it. `transformGeometry` reverses winding and tangent handedness for a negative determinant |
 | `transformGeometry(mesh, matrixOrTrs)` / `orientGeometryBetween(mesh, from, to, opts?)` | Pure-TS mesh transforms | Accepts column-major 4x4 matrix OR `{ pos, quat \| euler, eulerOrder, scale }`; `orientGeometryBetween` aligns local `+axis` (default `'y'`) from `from` to `to` with `{ radiusScale }` and midpoint placement |
 | `InstanceBatcher` | Repeated placements of one mesh and material | `add({ pos, euler, scale, color })` accepts `quat` in place of `euler`. `addBetween(from, to, { axis, radiusScale, color })` expects a centered mesh of unit length along the selected axis (default Y). Both return a Result and leave the batch unchanged on failure. `build()` returns a snapshot of local column-major `Float32Array` transforms and optional linear RGB colors for `Instances` from `@forgeax/engine/render`. Untinted rows use white in mixed batches. `clear()` resets the batch. |
 | `GeometryBatcher<K>` / `mergeGeometries(meshes)` | Multi-bucket batching & merge | Pure-data `add`, `addTransformed`, `addBetween`, `build` (`Map<K, MeshAsset>`, omits empty buckets, returns single-mesh buckets directly, merges multi-mesh buckets), `keys`, `count`, `clear` |
 | `displaceGeometry` / `recomputeNormals(mesh, { creaseAngleRad? })` / `projectBoxUvs(mesh, { scale?, offset?, alignAxis?, origin? })` / `remapBoxFaceUvs` | Deformation, normals & UVs | Non-mutating; `recomputeNormals` computes smooth angle-weighted or crease-preserving normals/tangents/AABB; `projectBoxUvs` projects metric box UVs (`scale`, `offset`, `alignAxis`, `origin`); `remapBoxFaceUvs` remaps per-face atlas rects |
 | `createMeshBuilder` / `meshFromInterleaved` / `meshAttributeWindow(mesh, key)` | Multi-submesh & stream access | `meshAttributeWindow(mesh, 'position')` reads/modifies vertex streams (`position`, `normal`, `uv`, `tangent`, `color`); `PROCEDURAL_FLOATS_PER_VERTEX` = 12 |
 | `withVertexColor` / `withVertexColors` / `buildMeshCollision` / `bakeClothSurface` / `geometry/skinning` | Colors, physics, cloth & skinning | Linear RGBA vertex colors, convex-hull/trimesh cooking, cloth proxy weights, and 4-joint skinning helpers |
+
+`readMeshTriangles(mesh, submeshIndex = 0, firstTriangle = 0, triangleCount?)` returns a `Result` containing rows in draw order. The range is zero-based within a triangle-list submesh and defaults to all remaining triangles. An unsupported topology or out-of-range request returns an asset error. The query reads the selected range from authored, interleaved or static streams without expanding the full mesh.
+
+Each row carries `triangleIndex`, mesh-global vertex `indices`, mesh-local `centroid`, `area` in squared local units, and `normal` from the normalized cross product `(b − a) × (c − a)` (`null` for zero area). `tangentW` holds the three corner handedness values in the same order, including decoded packed tangent frames, or `null` without tangents. Neither the scene transform nor vertex shading normals enter the face calculation.
 
 ## Limits & Diagnostics
 

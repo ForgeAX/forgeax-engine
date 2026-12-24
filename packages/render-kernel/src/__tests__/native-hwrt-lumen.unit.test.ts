@@ -687,7 +687,8 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('const FULL_RES_JITTER_WIDTH: f32 = 1.0;');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('(raw_fast - 0.2) / 0.8');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('h_fast_sum * inv_hw');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('bent_normal_sg_visibility(');
+    // UE 5.9.0 ShortRangeAO.ApplyDuringIntegration = 0: no pre-temporal rough-spec SO in gi-resolve.
+    expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('bent_normal_sg_visibility(');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('lumen_tonemap_lighting(');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('sp_adaptive_header');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('var t_scene_velocity: texture_2d<u32>;');
@@ -1794,6 +1795,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
+        lightingMode: 'hit-lighting-for-reflections',
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -2286,6 +2288,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
+        lightingMode: 'hit-lighting-for-reflections',
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -2646,6 +2649,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
+        lightingMode: 'hit-lighting-for-reflections',
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -2772,6 +2776,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       const lumen = createLumenHwrtKernelFeature(kernel.assets, {
         historyPool: hp,
         mode: 'screen-probe',
+        lightingMode: 'hit-lighting-for-reflections',
         reflectionsEnabled: true,
         giIntensity: 0.0,
         reflectionsIntensity: 1.0,
@@ -2851,8 +2856,10 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
         let r = 0;
         let b = 0;
         let n = 0;
-        for (let y = 36; y < 60; y++) {
-          for (let x = 36; x < 60; x++) {
+        // Sample inside the exact double-mirror reflection footprint of `red-behind`
+        // ([39.3..56.7] x [36.2..50.8] on 96x96) so crisp 1x1 full-res mirrors aren't diluted by black sky margin.
+        for (let y = 37; y < 50; y++) {
+          for (let x = 41; x < 55; x++) {
             const idx = (y * 96 + x) * 4;
             r += lastPixels[idx] ?? 0;
             b += lastPixels[idx + 2] ?? 0;

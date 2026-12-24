@@ -50,6 +50,10 @@ The compute path without coverage or secondary reactivity stores dilated motion 
 
 - Planar reflections (`samplePlanarReflection`), SSR, reflection probes, and transmission/refraction evaluate in consistent right-handed world space with Unreal Engine 5.9 precedence (`Planar > SSR > Probe > Skylight IBL`).
 
+## Standard material programs
+
+Built-in Standard Forward programs specialize a known zero metallic factor on both the uniform and scene layouts. Nonzero factors share the dynamic program. Changing the factor across zero selects a program from the same parent. The packed roughness channel, dielectric highlights, environment lighting and energy compensation remain active. Unknown factors and custom surfaces retain their existing behavior.
+
 ## Mobile Forward
 
 With a fixed sub-native scene size and spatial FXAA, grading and FXAA use the scene extent. The display pass upsamples and dithers before native UI composition. Temporal reconstruction, lens flare and direct output keep their own routes.

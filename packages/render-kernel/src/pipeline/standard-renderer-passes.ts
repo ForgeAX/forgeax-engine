@@ -156,6 +156,7 @@ import {
   KERNEL_VIEW_LUMEN_OPAQUE_REFL_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
+  KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KernelViewUniform,
 } from './shared-shaders.js';
 import {
@@ -701,18 +702,25 @@ export class StandardRendererPasses {
     isMainView: boolean,
     externalOpaqueFog: boolean,
     hwrtDirectionalShadowActive = false,
+    vsmProjectedShadowActive = false,
   ) {
+    const vsmFlag =
+      vsmProjectedShadowActive &&
+      isMainView &&
+      !directTargetOutput &&
+      input.compositeOnly !== true &&
+      this.host.supportsScene4Bgl &&
+      this.host.supportsForwardExtras
+        ? KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT
+        : 0;
     return {
       externalOpaqueFog,
       solarTransmittance: input.atmosphereAerial !== undefined,
       surfaceMipBias: input.surfaceMipBias ?? input.camera.surfaceMipBias ?? 0,
       outputDither: input.outputDither ?? input.camera.outputDither,
       premultipliedAlpha: input.premultipliedAlpha ?? input.camera.premultipliedAlpha,
-      lumenTranslucencyFlags: this.resolveLumenTranslucencyFlags(
-        input,
-        directTargetOutput,
-        isMainView,
-      ),
+      lumenTranslucencyFlags:
+        this.resolveLumenTranslucencyFlags(input, directTargetOutput, isMainView) | vsmFlag,
       prevElapsedSeconds: this.resolvePrevElapsedSeconds(input, isMainView),
       hwrtDirectionalShadowActive: isMainView && hwrtDirectionalShadowActive,
       volumetricFogMaxDist: isMainView ? input.volumetricFogMaxDist : undefined,
@@ -738,6 +746,7 @@ export class StandardRendererPasses {
     directEncodeSrgb = false,
     externalOpaqueFog = false,
     hwrtDirectionalShadowActive?: boolean,
+    vsmProjectedShadowActive = false,
   ): void {
     const f = view.f32;
     view.begin(input.camera);
@@ -824,6 +833,7 @@ export class StandardRendererPasses {
         view === this.viewUniform,
         externalOpaqueFog,
         Boolean(hwrtDirectionalShadowActive),
+        vsmProjectedShadowActive,
       ),
     );
     this.packCloudShadow(f, input.camera.position);
@@ -905,6 +915,7 @@ export class StandardRendererPasses {
   ): void {
     // The primary sun is shadowed even when no atlas layer is allocated.
     const forwardVsm = topology.virtualShadowMap === true && !topology.deferredPath;
+    const deferredVsm = topology.virtualShadowMap === true && topology.deferredPath === true;
     this.packViewUniformsInto(
       this.viewUniform,
       input,
@@ -924,6 +935,7 @@ export class StandardRendererPasses {
       directEncodeSrgb,
       this.isExternalOpaqueFogActive(topology),
       screenDirectionalShadowActive || forwardVsm,
+      deferredVsm,
     );
   }
 

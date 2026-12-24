@@ -1506,6 +1506,7 @@ export class EcsWaterSurfaceSync {
   private readonly freeDrawEntityIds: number[] = [];
   private nextDrawEntityOffset = 0;
   private activeDrawEntityIds = new Set<number>();
+  private readonly lastEmittedDrawSigByEntityId = new Map<number, string>();
   private pendingRemovedEntityIds: number[] = [];
   private frameZones: readonly WaterResolvedZoneFrameRecord[] = [];
   private frameBodies: readonly WaterResolvedBodyFrameRecord[] = [];
@@ -1879,6 +1880,7 @@ export class EcsWaterSurfaceSync {
       this.pendingRemovedEntityIds.push(id);
     }
     this.activeDrawEntityIds.clear();
+    this.lastEmittedDrawSigByEntityId.clear();
     this.drawEntityIdByKey.clear();
     this.freeDrawEntityIds.length = 0;
     this.nextDrawEntityOffset = 0;
@@ -1928,6 +1930,7 @@ export class EcsWaterSurfaceSync {
     this.registeredSlwProgramKeys.clear();
     this.opaqueDepthTextureId = undefined;
     this.activeDrawMaterialInstances = [];
+    this.lastEmittedDrawSigByEntityId.clear();
   }
 
   private acquireBodyRenderIndex(guid: string): number {
@@ -1993,6 +1996,7 @@ export class EcsWaterSurfaceSync {
       this.freeDrawEntityIds.push(id);
     }
     this.activeDrawEntityIds.clear();
+    this.lastEmittedDrawSigByEntityId.clear();
     this.clearStaleEntityOverrides(world, new Set());
     this.pruneStaleMaterialInstances([]);
     this.activeDrawMaterialInstances = [];
@@ -2937,6 +2941,7 @@ export class EcsWaterSurfaceSync {
   ):
     | {
         readonly instanceKey: string;
+        readonly materialId: number;
         readonly baseKey: string;
         readonly drawSliceIndex: number;
         readonly zoneSliceIndex: number;
@@ -3013,6 +3018,7 @@ export class EcsWaterSurfaceSync {
 
     return {
       instanceKey,
+      materialId: instRes.value,
       baseKey: compiledMat.baseMaterialKey,
       drawSliceIndex: drawIdx,
       zoneSliceIndex: draw.zoneSliceIndex,
@@ -3157,24 +3163,34 @@ export class EcsWaterSurfaceSync {
       const derivedEntityId = this.acquireDrawEntityId(draw.drawKey);
       nextDrawEntityIds.add(derivedEntityId);
 
-      upserts.push({
-        entityId: derivedEntityId,
-        meshKey: draw.meshKey,
-        materialKey: matInstance.instanceKey,
-        worldMatrix: draw.worldMatrix,
-        submeshIndex: draw.submeshIndex,
-        visible: true,
-        castShadow: draw.castShadow,
-        receiveShadow: draw.receiveShadow,
-        frustumCulled: draw.frustumCulled,
-        queue: SINGLE_LAYER_WATER_KERNEL_QUEUE,
-        ...(draw.instanceCount !== undefined ? { instanceCount: draw.instanceCount } : {}),
-      });
+      const wm = draw.worldMatrix;
+      const matSig =
+        wm === IDENTITY_MATRIX_F32
+          ? 'I'
+          : `${wm[0]},${wm[1]},${wm[2]},${wm[4]},${wm[5]},${wm[6]},${wm[8]},${wm[9]},${wm[10]},${wm[12]},${wm[13]},${wm[14]}`;
+      const drawSig = `${draw.meshKey}|${matInstance.instanceKey}#${matInstance.materialId}|${draw.submeshIndex}|${draw.castShadow ? 1 : 0}${draw.receiveShadow ? 1 : 0}${draw.frustumCulled ? 1 : 0}|${draw.instanceCount ?? -1}|${matSig}`;
+      if (this.lastEmittedDrawSigByEntityId.get(derivedEntityId) !== drawSig) {
+        this.lastEmittedDrawSigByEntityId.set(derivedEntityId, drawSig);
+        upserts.push({
+          entityId: derivedEntityId,
+          meshKey: draw.meshKey,
+          materialKey: matInstance.instanceKey,
+          worldMatrix: draw.worldMatrix,
+          submeshIndex: draw.submeshIndex,
+          visible: true,
+          castShadow: draw.castShadow,
+          receiveShadow: draw.receiveShadow,
+          frustumCulled: draw.frustumCulled,
+          queue: SINGLE_LAYER_WATER_KERNEL_QUEUE,
+          ...(draw.instanceCount !== undefined ? { instanceCount: draw.instanceCount } : {}),
+        });
+      }
     }
 
     for (const prevEntityId of this.activeDrawEntityIds) {
       if (!nextDrawEntityIds.has(prevEntityId)) {
         removed.push(prevEntityId);
+        this.lastEmittedDrawSigByEntityId.delete(prevEntityId);
       }
     }
     for (const [drawKey, entityId] of this.drawEntityIdByKey) {

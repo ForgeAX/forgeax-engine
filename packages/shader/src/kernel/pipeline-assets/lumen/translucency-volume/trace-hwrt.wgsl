@@ -131,12 +131,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var out_dist = max_dist;
 
   if (u_tv.rc_params.z != 0u && tv_is_froxel_visible(grid_coord, t_hzb)) {
-    var local_jitter = u_tv.frame_jitter.xyz;
+    // Per-froxel 3D Cranley-Patterson shift decorrelates the Halton(2,3,5) temporal offset across
+    // neighboring froxels so the 7x7x7 spatial filter cancels sub-froxel lighting gradients instead
+    // of shifting every froxel in lockstep across sunlit/shadow boundaries every frame.
+    let cell_h = lumen_pcg3d(grid_coord + vec3<u32>(17u, 31u, 53u));
+    let cell_shift = vec3<f32>(cell_h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
+    var local_jitter = fract(u_tv.frame_jitter.xyz + cell_shift);
     tv_apply_depth_constraints(grid_coord, t_depth, &local_jitter);
     let wp = tv_cell_world_pos(grid_coord, local_jitter);
 
     let dir_frame = u32(max(u_tv.frame_jitter.w, 0.0) + 0.5);
-    let texel_center = lumen_probe_texel_center(vec2<i32>(grid_coord.xy), dir_frame);
+    let tv_noise_coord = vec2<i32>(grid_coord.xy) + vec2<i32>(i32(grid_coord.z) * 19, i32(grid_coord.z) * 37);
+    let texel_center = lumen_probe_texel_center(tv_noise_coord, dir_frame);
     let probe_uv = (vec2<f32>(texel_coord) + texel_center) / f32(oct_res);
     let rd = rc_equi_area_decode(probe_uv);
 

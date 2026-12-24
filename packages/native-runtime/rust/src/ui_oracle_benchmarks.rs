@@ -488,7 +488,7 @@ impl BenchPipelineRunner {
                 CompositorFrameOutput::RasterBatches(batches) => {
                     emitted_dl = true;
                     let t_rep = Instant::now();
-                    for batch in batches {
+                    for mut batch in batches {
                         self.accumulated_raster_area_px = self
                             .accumulated_raster_area_px
                             .saturating_add(batch_raster_area_px(&batch.raster_plan));

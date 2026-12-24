@@ -2,6 +2,7 @@ import {
   bindFallbackCustomSurfaceResources,
   buildKernelUniformCustomSurfaceWgsl,
   buildUniformCustomSurfaceBindGroupLayouts,
+  getOrRegisterFallbackBiasedOrCustomShader,
   type KernelSceneSource,
   type KernelUniformFallbackSurfaceSpec,
 } from '@forgeax/engine-shader/kernel-srp';
@@ -60,4 +61,54 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
     { customSurface: spec, customBindingTexIds: [17] } as unknown as Args[3],
   );
   expect(bindTextureView).toHaveBeenCalledWith(Number(slot), 17, { dimension: '2d-array' });
+});
+
+it('shares the WebGL2 texture budget between six surface layers and authored core maps', () => {
+  type Args = Parameters<typeof getOrRegisterFallbackBiasedOrCustomShader>;
+  type Register = Args[1]['assets']['registerShaderProgram'];
+  const programs: Parameters<Register>[0][] = [];
+  const host = {
+    hdrFormat: 'rgba16float',
+    float16Filterable: true,
+    assets: {
+      registerShaderProgram(program: Parameters<Register>[0]) {
+        programs.push(program);
+        return { ok: true, value: programs.length };
+      },
+    },
+  } as unknown as Args[1];
+  const customSurface = {
+    key: 'layers',
+    extraVec4Count: 1,
+    helperWgsl: '',
+    fsSurfaceWgsl: '  base = textureSample(layer5, layer5_sampler, vec2<f32>(0.5), 0).rgb;',
+    customTextures: Array.from({ length: 6 }, (_, index) => ({
+      name: `layer${index}`,
+      wgslType: 'texture_2d_array<f32>',
+    })),
+  };
+  const cache: Args[0] = new Map();
+  const register = (baseColorTexId?: number) =>
+    getOrRegisterFallbackBiasedOrCustomShader(cache, host, {
+      skinned: true,
+      customSurface,
+      baseColorTexId,
+    } as unknown as Args[2]);
+  expect(register()).toBe(1);
+  expect(register(42)).toBe(2);
+  expect(register(43)).toBe(2);
+  expect(programs).toHaveLength(2);
+  for (const [index, program] of programs.entries()) {
+    const textures = program.bindGroupLayouts?.[0]?.filter((entry) => entry.texture);
+    expect(textures?.length).toBeLessThanOrEqual(16);
+    expect(textures?.filter((entry) => entry.binding >= 30)).toHaveLength(6);
+    expect(textures?.some((entry) => entry.binding === 1)).toBe(index === 1);
+    expect(program.code.includes('var t_albedo:')).toBe(index === 1);
+    expect(program.code).toContain('let mat_uv = fb_transform_uv(in.uv);');
+    expect(program.code).toContain('let duv_dx = dpdx(mat_uv);');
+    expect(program.code).toContain('let duv_dy = dpdy(mat_uv);');
+    expect(program.code).toContain('let surface_mip_bias = u_scene.shadow_pcss_params.w;');
+    expect(program.code).toContain(customSurface.fsSurfaceWgsl);
+    expect(program.code).toContain('var alpha_cutoff =');
+  }
 });

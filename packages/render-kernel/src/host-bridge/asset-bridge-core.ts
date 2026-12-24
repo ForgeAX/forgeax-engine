@@ -82,6 +82,7 @@ import {
 } from './scene-helpers.js';
 import {
   buildLegacyVertexColorCompanionMesh,
+  meshStreamUvMask,
   patchLegacyVertexColorInterleavedAll,
 } from './vertex-streams.js';
 import { isLegacyFiveSlotMaterialInput } from './wave-e-material-extract.js';
@@ -386,6 +387,7 @@ export class KernelAssetBridgeCore {
   >();
   private readonly samplerDescs = new Map<number, KernelSamplerDesc>();
   private readonly uv1Materials = new Set<number>();
+  private readonly meshUvMasks = new Map<number, number>();
   private readonly meshHasUv1 = new Set<number>();
   private readonly uv1MeshVariants = new Set<string>();
   private readonly meshLegacyVcSources = new Map<
@@ -451,6 +453,10 @@ export class KernelAssetBridgeCore {
   private readonly materialBaseInputs = new Map<number, KernelStandardMaterialInput>();
   private readonly extraPassKeys = new Map<number, readonly KernelResourceKey[]>();
   private readonly stencilMaterialRefs = new Map<number, number>();
+  private readonly customMeshVariants = new Map<
+    number,
+    Map<number, Partial<KernelStandardMaterialInput> & { key: string }>
+  >();
   private readonly meshFormatVariants = new Map<string, KernelResourceKey>();
   private readonly subsurfaceProfileSlots = new Map<number, number>();
   private readonly materialSubsurfaceSlots = new Map<
@@ -738,6 +744,7 @@ export class KernelAssetBridgeCore {
     this.meshMeta.hyst.delete(key);
     this.meshMeta.vcols.delete(key);
     this.meshMeta.skinned.delete(key);
+    this.meshUvMasks.delete(key);
     this.meshHasUv1.delete(key);
     this.meshLegacyVcSources.delete(key);
     this.retireMeshCompanions(key);
@@ -952,6 +959,25 @@ export class KernelAssetBridgeCore {
     this.ensureCoreMesh(reg, handle);
     return this.manual.meshes.has(key) || (this.revs.mesh.get(key) ?? -1) >= 0 ? key : undefined;
   }
+  private recordMeshStreams(
+    key: number,
+    input: ReturnType<typeof buildAssetBridgeMeshInput>['meshInput'],
+    skinned: boolean,
+    useSplit: boolean,
+  ) {
+    const mask = meshStreamUvMask(input.vertexStreams);
+    if (mask) this.meshUvMasks.set(key, mask);
+    else this.meshUvMasks.delete(key);
+    // A conventional skinned row stays interleaved even with a UV tail.
+    const splitActive =
+      useSplit && !skinned && Boolean(input.splitVertexData && input.vertexStreams?.length);
+    const streamBacked = splitActive || (skinned && input.vertexStreams?.[0]?.arrayStride === 80);
+    return {
+      splitActive,
+      uploadVertices: streamBacked ? (input.splitVertexData ?? input.vertices) : input.vertices,
+      vertexStreams: streamBacked ? input.vertexStreams : undefined,
+    };
+  }
   private recordFullMeshUpload(
     key: number,
     rev: number,
@@ -985,13 +1011,12 @@ export class KernelAssetBridgeCore {
       this.meshMeta.lods.delete(key);
       this.meshMeta.hyst.delete(key);
     }
-    const splitActive =
-      useSplit &&
-      !packed.skinned &&
-      Boolean(built.meshInput.splitVertexData && built.meshInput.vertexStreams?.length);
-    const uploadVertices = splitActive
-      ? (built.meshInput.splitVertexData as Float32Array)
-      : built.meshInput.vertices;
+    const { splitActive, uploadVertices, vertexStreams } = this.recordMeshStreams(
+      key,
+      built.meshInput,
+      packed.skinned,
+      useSplit,
+    );
     const rangeHooks = this.hooks.meshRanges;
     if (rangeHooks) {
       const sig = buildTrackedMeshSignature(asset, rangeHooks, {
@@ -1007,7 +1032,7 @@ export class KernelAssetBridgeCore {
         this.trackedMeshStates.set(key, {
           signature: sig,
           uploadVertices,
-          vertexStreams: splitActive ? built.meshInput.vertexStreams : undefined,
+          vertexStreams,
           localAabb: built.aabb.slice(),
         });
       } else {
@@ -2381,6 +2406,23 @@ export class KernelAssetBridgeCore {
     }
     return false;
   }
+  private refreshCustomVariants(
+    mk: number,
+    input: KernelStandardMaterialInput,
+    paramsOnly: boolean,
+  ): void {
+    const variants = this.customMeshVariants.get(mk);
+    if (!variants) return;
+    for (const fields of variants.values()) {
+      if (
+        paramsOnly &&
+        input.extraParams &&
+        this.source.updateMaterialExtraParams(fields.key, input.extraParams)
+      )
+        continue;
+      this.source.ensureMaterial({ ...input, ...fields });
+    }
+  }
   private applyCustomMaterialRepackedParams(mk: number, nextExtra: Float32Array): boolean {
     const baseInput = this.materialBaseInputs.get(mk);
     if (!baseInput) return false;
@@ -2391,12 +2433,15 @@ export class KernelAssetBridgeCore {
       prevExtra.length === nextExtra.length &&
       this.source.updateMaterialExtraParams(mk, nextExtra)
     ) {
-      this.materialBaseInputs.set(mk, { ...baseInput, extraParams: nextExtra });
+      const updated = { ...baseInput, extraParams: nextExtra };
+      this.materialBaseInputs.set(mk, updated);
+      this.refreshCustomVariants(mk, updated, true);
       return true;
     }
     const updatedInput: KernelStandardMaterialInput = { ...baseInput, extraParams: nextExtra };
     if (this.source.ensureMaterial(updatedInput).ok) {
       this.materialBaseInputs.set(mk, updatedInput);
+      this.refreshCustomVariants(mk, updatedInput, false);
       return true;
     }
     return false;
@@ -2475,7 +2520,10 @@ export class KernelAssetBridgeCore {
       if (!baseInput) continue;
       const uvTransform = computeScrolledUvTransform(spec, elapsedSeconds);
       const updated: KernelStandardMaterialInput = { ...baseInput, uvTransform };
-      if (this.source.ensureMaterial(updated).ok) this.materialBaseInputs.set(key, updated);
+      if (this.source.ensureMaterial(updated).ok) {
+        this.materialBaseInputs.set(key, updated);
+        this.refreshCustomVariants(key, updated, false);
+      }
     }
   }
   private tryEnsureUv1SubmeshVariant(
@@ -2952,10 +3000,18 @@ export class KernelAssetBridgeCore {
         ...base,
         customBindings: [...nonMed, ...bindings],
       };
-      if (this.source.ensureMaterial(updated).ok) this.materialBaseInputs.set(key, updated);
+      if (this.source.ensureMaterial(updated).ok) {
+        this.materialBaseInputs.set(key, updated);
+        this.refreshCustomVariants(key, updated, false);
+      }
     }
   }
   private retireMeshFormatVariants(matKey: number): void {
+    const custom = this.customMeshVariants.get(matKey);
+    if (custom) {
+      for (const fields of custom.values()) this.source.removeMaterial?.(fields.key);
+      this.customMeshVariants.delete(matKey);
+    }
     const prefix = `meshfmt:${matKey}:`;
     for (const k of [...this.meshFormatVariants.keys()]) {
       if (k.startsWith(prefix)) {
@@ -3004,21 +3060,33 @@ export class KernelAssetBridgeCore {
     if (doubleSided === true || cull === 'none') return 'none';
     return cull === 'front' ? 'back' : 'front';
   }
-  private ensureMirroredCustomVariant(
+  private ensureCustomVariant(
     baseInput: KernelStandardMaterialInput,
     baseMatKey: number,
     rev: number,
+    mirrored: boolean,
+    mask: number,
   ): KernelResourceKey {
-    const vk = `meshfmt:${baseMatKey}:r${rev}:mr1`;
-    const hit = this.meshFormatVariants.get(vk);
-    if (hit !== undefined) return hit;
-    const res = this.source.ensureMaterial({
-      ...baseInput,
+    // Live parameter revisions reuse these entries. Full material publication
+    // retires every variant together with its base shader and texture bindings.
+    const format = mask | Number(mirrored);
+    const variants = this.customMeshVariants.get(baseMatKey);
+    const hit = variants?.get(format);
+    if (hit) return hit.key;
+    const vk = `meshfmt:${baseMatKey}:r${rev}${mask ? `:uv${mask}` : ''}${mirrored ? ':mr1' : ''}`;
+    const fields =
+      mask && baseInput.customShaderKey !== undefined
+        ? this.customSurface.resolveMeshUvs(this.source, baseInput.customShaderKey, mask)
+        : undefined;
+    if (mask && !fields) return baseMatKey;
+    const overrides: Partial<KernelStandardMaterialInput> & { key: string } = {
       key: vk,
-      frontFace: baseInput.frontFace === 'cw' ? 'ccw' : 'cw',
-    });
-    if (!res.ok) return baseMatKey;
-    this.meshFormatVariants.set(vk, vk);
+      ...fields,
+      ...(mirrored ? { frontFace: baseInput.frontFace === 'cw' ? 'ccw' : 'cw' } : {}),
+    };
+    if (!this.source.ensureMaterial({ ...baseInput, ...overrides }).ok) return baseMatKey;
+    if (variants) variants.set(format, overrides);
+    else this.customMeshVariants.set(baseMatKey, new Map([[format, overrides]]));
     return vk;
   }
   private resolveMeshVariantSpec(
@@ -3094,7 +3162,14 @@ export class KernelAssetBridgeCore {
     if (!baseInput) return baseMatKey;
     const rev = this.revs.mat.get(baseMatKey) ?? 0;
     if (baseInput.customShaderKey !== undefined) {
-      return mirrored ? this.ensureMirroredCustomVariant(baseInput, baseMatKey, rev) : baseMatKey;
+      const mask =
+        !isInterleavedDynamic && typeof meshKey === 'number'
+          ? (this.meshUvMasks.get(meshKey) ?? 0) &
+            this.customSurface.meshUvMask(baseInput.customShaderKey)
+          : 0;
+      return mask || mirrored
+        ? this.ensureCustomVariant(baseInput, baseMatKey, rev, mirrored, mask)
+        : baseMatKey;
     }
     const spec = this.resolveMeshVariantSpec(baseInput, meshKey, isInterleavedDynamic, forceVc);
     if (spec.same && !mirrored) return baseMatKey;
@@ -3144,6 +3219,7 @@ export class KernelAssetBridgeCore {
     this.materialBaseInputs.clear();
     this.extraPassKeys.clear();
     this.meshFormatVariants.clear();
+    this.customMeshVariants.clear();
     this.subsurfaceProfileSlots.clear();
     this.materialSubsurfaceSlots.clear();
     this.mediumCustomBindings = undefined;
@@ -3171,6 +3247,7 @@ export class KernelAssetBridgeCore {
     this.textureEmbeddedSamplers.clear();
     this.samplerDescs.clear();
     this.uv1Materials.clear();
+    this.meshUvMasks.clear();
     this.meshHasUv1.clear();
     this.uv1MeshVariants.clear();
     this.meshLegacyVcSources.clear();

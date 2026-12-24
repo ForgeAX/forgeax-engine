@@ -140,6 +140,12 @@ test('splits the reference into a directory and small domain files it links', ()
     '`Submesh {',
     '`VertexAttributeMap {',
     'query(',
+    'compose(',
+    'fromUnitVectors(',
+    'fromLookAt(',
+    'fromEuler(',
+    '`Transform {',
+    '`rng {',
   ])
     assert.ok(files['api/core.md'].includes(snippet), `api/core.md missing ${snippet}`);
   for (const snippet of [
@@ -155,10 +161,15 @@ test('splits the reference into a directory and small domain files it links', ()
     'createRoundedBoxGeometry(',
     'createShape2D(',
     'createShapeGeometry(',
+    'createParametricGridGeometry(',
+    'orientGeometryBetween(',
+    '`GeometryTransformTRS {',
+    '`GeometryBatcher {',
     'displaceGeometry(',
     'recomputeNormals(',
     'remapBoxFaceUvs(',
     'mergeGeometries(',
+    'radiusScaleFn',
   ])
     assert.ok(files['api/geometry.md'].includes(snippet), `api/geometry.md missing ${snippet}`);
   for (const snippet of ['model(', 'loadModelingKernelPoly('])

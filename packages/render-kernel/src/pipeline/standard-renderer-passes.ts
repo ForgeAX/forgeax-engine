@@ -21,6 +21,7 @@ import {
   encodeDirectOutputClearColor,
   encodePlanarCaptureGeometryPass,
   evaluateTypedShadowFrameCache,
+  FALLBACK_SCENE_DIRECT_OFFSET,
   FALLBACK_SCENE_UBO_FLOATS,
   FORWARD_SCREEN_SKYLIGHT_UBO_FLOATS,
   FORWARD_SHADOW_PROJ_UBO_FLOATS,
@@ -2885,6 +2886,24 @@ export class StandardRendererPasses {
     }
   }
 
+  private populateUniformForwardFrameFieldsInto(
+    out: {
+      -readonly [K in keyof KernelStandardPipelineFrame]: KernelStandardPipelineFrame[K];
+    },
+  ): void {
+    const isUniform = !this.host.supportsScene4Bgl;
+    out.uniformSceneColorOnly =
+      isUniform && this.fallbackSceneUboF32[FALLBACK_SCENE_DIRECT_OFFSET] === 0;
+    out.uniformPerPixelSun = isUniform && fallbackUsesPerPixelSun(this.fallbackSceneUboF32);
+    out.uniformShadowGatherSampler =
+      isUniform && this.host.kernel.supportsUniformShadowGather === true
+        ? this.host.resources.getUniformShadowGatherSampler(
+            out.forwardShadowFilter,
+            out.forwardPrimaryCascades,
+          )
+        : undefined;
+  }
+
   private populateWaveBcdFrameFieldsInto(
     out: { -readonly [K in keyof KernelStandardPipelineFrame]: KernelStandardPipelineFrame[K] },
     input: Omit<KernelStandardFrameInput, 'objects'>,
@@ -2988,15 +3007,7 @@ export class StandardRendererPasses {
       sh.shadowLightIdx >= 0 ? input.lights?.[sh.shadowLightIdx] : undefined,
       this.host.supportsScene4Bgl,
     );
-    out.uniformPerPixelSun =
-      !this.host.supportsScene4Bgl && fallbackUsesPerPixelSun(this.fallbackSceneUboF32);
-    out.uniformShadowGatherSampler =
-      !this.host.supportsScene4Bgl && this.host.kernel.supportsUniformShadowGather === true
-        ? this.host.resources.getUniformShadowGatherSampler(
-            out.forwardShadowFilter,
-            out.forwardPrimaryCascades,
-          )
-        : undefined;
+    this.populateUniformForwardFrameFieldsInto(out);
     out.getStandardOutputV2Shader = this.host.resources.getStandardOutputV2Shader;
     out.getPresentBlitMsaaShader = this.host.resources.getPresentBlitMsaaShader;
     out.getBloomDownsampleComputeShader = this.host.resources.getBloomDownsampleComputeShader;

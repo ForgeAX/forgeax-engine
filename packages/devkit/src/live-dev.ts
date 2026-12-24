@@ -79,6 +79,7 @@ import {
   type LookResult,
   lookAtLive,
   parseLookRequest,
+  resolveLookStartupWaitMs,
 } from './live-look.js';
 import { liveProjectReadyLogLine, readLiveProjectInputs } from './live-project-inputs.js';
 import { probeLoopbackPort, readLoopbackJson, writeLoopbackJson } from './loopback.js';
@@ -1165,7 +1166,15 @@ async function runWhenReady(
   try {
     const remaining = () => Math.max(0, deadline - Date.now());
     const run = () =>
-      runLiveOperation(state, operation, args, request, response, caller.signal, remaining());
+      runLiveOperation(
+        state,
+        operation,
+        args,
+        request,
+        response,
+        caller.signal,
+        resolveLookStartupWaitMs(remaining(), budgetMs),
+      );
     let outcome = await run();
     let waited = false;
     while (budgetMs > 0 && retryable(outcome, operation, args)) {

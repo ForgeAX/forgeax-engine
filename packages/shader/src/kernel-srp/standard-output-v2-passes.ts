@@ -561,9 +561,10 @@ function resolveV2ShaderId(
   frame: KernelStandardPipelineFrame,
   entryPoint: StandardOutputV2EntryPoint,
   destFormat: GPUTextureFormat,
+  packedToneMode: number | undefined,
 ): ShaderProgramId {
   if (frame.getStandardOutputV2Shader !== undefined) {
-    const id = frame.getStandardOutputV2Shader(entryPoint, destFormat);
+    const id = frame.getStandardOutputV2Shader(entryPoint, destFormat, packedToneMode);
     if (id !== 0) return id;
   }
   if (entryPoint === STANDARD_OUTPUT_V2_ENTRY_POINTS.finalFxaa) {
@@ -687,7 +688,13 @@ function addStandardOutputV2Pass(
     },
     encode(pass, frame) {
       if (bg0 === 0) return;
-      const shader = resolveV2ShaderId(frame, desc.entryPoint, desc.destination.format);
+      // The graph can outlive the camera mode. Select from the bytes bound by this prepare.
+      const shader = resolveV2ShaderId(
+        frame,
+        desc.entryPoint,
+        desc.destination.format,
+        desc.uboKind === 'grade' ? passUboF32[3] : undefined,
+      );
       if (shader === 0) return;
       if (desc.preserveOutsidePixels && frame.camera.scissor !== undefined) {
         const sc = frame.camera.scissor;

@@ -87,7 +87,7 @@ const tex = assets.create(texAsset).unwrap();
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `baseColor` / `baseColorTexture` | `[1, 1, 1, 1]` | Linear albedo RGBA (`baseColorTexture` must use `rgba8unorm-srgb`) |
-| `metallic` / `roughness` / `metallicRoughnessTexture` | `0` / `0.5` | glTF convention: **G = roughness**, **B = metallic**, linear (`rgba8unorm`) |
+| `metallic` / `roughness` / `metallicRoughnessTexture` | `0` / `0.5` | glTF convention: **G = roughness**, **B = metallic**, linear (`rgba8unorm`). Each channel multiplies its scalar. Set `roughness: 1` and `metallic: 1` to preserve both authored channels. A scalar roughness of 0.5 halves G. |
 | `normalTexture` / `normalScale` | unset / `[1, 1]` | Tangent-space OpenGL normal map (`rgba8unorm`, linear) |
 | `clearcoat` / `clearcoatRoughness` / `clearcoatNormalTexture` | `0` / `0` / unset | Secondary glossy coat lobe; `clearcoatNormalTexture` accepts its own `coordinates.transform.scale` for dual-scale macro + micro normals |
 | `emissive` / `emissiveIntensity` / `emissiveTexture` | `[0, 0, 0]` / `1` | Unclamped scene-linear HDR emission (`2.0–8.0` drives clear HDR Bloom) |

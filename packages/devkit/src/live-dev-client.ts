@@ -24,6 +24,7 @@ import {
   type RequestedOwnerOptions,
   terminateLiveDaemon,
 } from './live-dev-owner.js';
+import { LOOK_FIRST_FRAME_FLOOR_MS } from './live-look.js';
 import { materializeViteDevPort } from './loopback.js';
 import { runStateDirectory } from './run-snapshot.js';
 import { DEV_PREPARATION_TIMEOUT_MS } from './startup-budget.js';
@@ -165,6 +166,24 @@ export async function readSession(root: string, snapshot = false): Promise<LiveD
   return JSON.parse(await readFile(sessionPath(root, snapshot), 'utf8')) as LiveDevSessionFile;
 }
 
+export function resolveLiveRequestTimeoutMs(
+  path: string,
+  value: unknown,
+  timeoutMs?: number,
+): number {
+  if (timeoutMs !== undefined) return timeoutMs;
+  if (path === '/status') return 5_000;
+  const readyTimeoutMs =
+    value !== null &&
+    typeof value === 'object' &&
+    typeof Reflect.get(value, 'readyTimeoutMs') === 'number'
+      ? (Reflect.get(value, 'readyTimeoutMs') as number)
+      : LIVE_READY_WAIT_MS;
+  const lookFirstFrameHeadroomMs =
+    path === '/look' && readyTimeoutMs >= LOOK_FIRST_FRAME_FLOOR_MS ? LOOK_FIRST_FRAME_FLOOR_MS : 0;
+  return 330_000 + readyTimeoutMs + lookFirstFrameHeadroomMs;
+}
+
 async function requestJson(
   session: LiveDevSessionFile,
   path: string,
@@ -197,13 +216,7 @@ async function requestJson(
         });
       },
     );
-    const readyTimeoutMs =
-      value !== null &&
-      typeof value === 'object' &&
-      typeof Reflect.get(value, 'readyTimeoutMs') === 'number'
-        ? (Reflect.get(value, 'readyTimeoutMs') as number)
-        : LIVE_READY_WAIT_MS;
-    request.setTimeout(timeoutMs ?? (path === '/status' ? 5_000 : 330_000 + readyTimeoutMs), () =>
+    request.setTimeout(resolveLiveRequestTimeoutMs(path, value, timeoutMs), () =>
       request.destroy(new Error(LIVE_DEV_REQUEST_TIMEOUT)),
     );
     request.on('error', rejectResponse);

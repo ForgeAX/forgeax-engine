@@ -811,6 +811,7 @@ export class KernelSkinPaletteManager {
   ):
     | {
         readonly currJointsBuf: BufferId;
+        readonly sceneJointOffset?: number;
         readonly prevJointsBuf: BufferId;
         readonly jointCount: number;
         readonly moved: boolean;
@@ -864,6 +865,9 @@ export class KernelSkinPaletteManager {
     st.pendingCpuManaged = palette.cpuManaged;
     st.prepared = true;
     return {
+      // The CPU copy remains the transactional history for the next frame.
+      // For scene-backed draws the raster position must use the published slab.
+      ...(!palette.cpuManaged && supportsCompute ? { sceneJointOffset: palette.jointOffset } : {}),
       currJointsBuf: currBuf,
       prevJointsBuf: prevBuf,
       jointCount: jc,

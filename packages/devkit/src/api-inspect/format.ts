@@ -445,9 +445,44 @@ function formatSearchMatches(v: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
+function formatCombinedQueryAndSearch(v: Record<string, unknown>): string {
+  const queryResult = v.queryResult;
+  const queryText =
+    queryResult !== null &&
+    typeof queryResult === 'object' &&
+    Reflect.get(queryResult, 'error') !== undefined
+      ? formatBatchItemError(
+          String(Reflect.get(queryResult, 'query') ?? v.query ?? ''),
+          Reflect.get(queryResult, 'error'),
+        )
+      : formatApiInspectOutput(queryResult);
+  const searchResult = v.searchResult;
+  const searchText =
+    searchResult !== null &&
+    typeof searchResult === 'object' &&
+    Reflect.get(searchResult, 'error') !== undefined
+      ? formatBatchItemError(
+          String(Reflect.get(searchResult, 'search') ?? ''),
+          Reflect.get(searchResult, 'error'),
+        )
+      : formatApiInspectOutput(searchResult);
+  const separator = '\n\n---\n\n';
+  const combined = `${queryText}${separator}${searchText}`;
+  if (utf8Bytes(combined) <= HARD_TEXT_BUDGET_BYTES) return combined;
+  const budget = HARD_TEXT_BUDGET_BYTES - utf8Bytes(separator);
+  const maxSearchBytes = Math.min(utf8Bytes(searchText), Math.floor(budget * 0.4));
+  const clippedSearch = clipToUtf8Bytes(searchText, Math.max(128, maxSearchBytes));
+  const remainingForQuery = Math.max(128, budget - utf8Bytes(clippedSearch));
+  const clippedQuery = clipToUtf8Bytes(queryText, remainingForQuery);
+  return `${clippedQuery}${separator}${clippedSearch}`;
+}
+
 export function formatApiInspectOutput(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   const v = value as Record<string, unknown>;
+  if (v.queryResult !== undefined && v.searchResult !== undefined) {
+    return formatCombinedQueryAndSearch(v);
+  }
   if (v.batch === true && Array.isArray(v.results)) {
     return formatBatchOutput(v);
   }

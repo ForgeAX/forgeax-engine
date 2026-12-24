@@ -238,6 +238,7 @@ describe('Velocity submission history and batch settlement', () => {
       matrices: new Float32Array(16),
       jointWorlds: new Float32Array(16),
       cpuManaged: false,
+      jointOffset: 13,
       revision: 1,
       affinePoint: false,
     };
@@ -253,6 +254,7 @@ describe('Velocity submission history and batch settlement', () => {
     );
     expect(f1).toBeDefined();
     expect(f1?.moved).toBe(false);
+    expect(f1?.sceneJointOffset).toBe(13);
     mgr.finishVelocity(true);
 
     // Frame 2: move to x=5, then fail/discard
@@ -265,6 +267,7 @@ describe('Velocity submission history and batch settlement', () => {
       readJoint,
     );
     expect(f2Fail?.moved).toBe(true);
+    expect(f2Fail?.sceneJointOffset).toBe(13);
     if (!f2Fail) throw new Error('Expected f2Fail');
     expect(bufData.get(f2Fail.currJointsBuf)?.[12]).toBe(5);
     expect(bufData.get(f2Fail.prevJointsBuf)?.[12]).toBe(1);

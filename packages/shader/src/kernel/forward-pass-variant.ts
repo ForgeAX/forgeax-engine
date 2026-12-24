@@ -16,6 +16,8 @@ export const UNIFORM_GATHER_CSM = 256;
 export const UNIFORM_PER_PIXEL_SUN = 512;
 // The plain opaque path omits the pair together. Either producer keeps the shared layout.
 export const UNIFORM_NO_SCREEN_MASKS = 1024;
+// Program-only bit. Scene color and direct output have identical bindings.
+export const UNIFORM_SCENE_COLOR_ONLY = 2048;
 
 export function uniformUsesScreenMasks(flags: number): boolean {
   return (flags & UNIFORM_NO_SCREEN_MASKS) === 0;

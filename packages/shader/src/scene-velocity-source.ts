@@ -140,7 +140,8 @@ export const TAA_SCENE_VELOCITY_KERNEL_WGSL = TAA_SCENE_VELOCITY_WGSL.replaceAll
 
 const SCENE_VELOCITY_TEMPORAL_BODY = temporal.replace(/^#define_import_path.*$/gm, '');
 
-const SCENE_VELOCITY_DRAW_COMMON_WGSL = /* wgsl */ `
+function velocityDrawCommonWgsl(skinned: boolean): string {
+  return /* wgsl */ `
 struct SceneVelocityDrawParams {
   jitteredCurrViewProj : mat4x4<f32>,
   currViewProj : mat4x4<f32>,
@@ -157,6 +158,7 @@ struct SceneVelocityDrawParams {
   uvXform1 : vec4<f32>,
   // x: flipY (1 or 0), y: hasAlphaTex (1 or 0), z: alphaChannel (0..3), w: hasPixelAnimation (1 or 0)
   maskFlags : vec4<f32>,
+${skinned ? '  skinBase : vec4<f32>,' : ''}
 };
 
 @group(0) @binding(0) var<uniform> u_vel : SceneVelocityDrawParams;
@@ -202,7 +204,9 @@ fn sceneVelocityTemporalFromDelta(pos : vec4<f32>, clipDelta : vec4<f32>) -> vec
   );
 }
 `;
-
+}
+const SCENE_VELOCITY_DRAW_COMMON_WGSL = velocityDrawCommonWgsl(false);
+const SCENE_VELOCITY_DRAW_SKINNED_WGSL = velocityDrawCommonWgsl(true);
 const SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL = /* wgsl */ `
 @fragment
 fn fs_scene_velocity(in : VelocityVsOut) -> @location(0) vec2<u32> {
@@ -302,14 +306,14 @@ fn vs_scene_velocity(in : VelocityInstancedVsIn) -> VelocityVsOut {
   SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL,
 ].join('\n');
 
-function buildSkinnedSceneVelocityWgsl(useUniformPalette: boolean): string {
-  const paletteDecls = useUniformPalette
+function velocityPaletteDecls(useUniformPalette: boolean): string {
+  return useUniformPalette
     ? /* wgsl */ `
 @group(0) @binding(1) var<uniform> u_curr_joints : array<mat4x4<f32>, 255>;
 @group(0) @binding(2) var<uniform> u_prev_joints : array<mat4x4<f32>, 255>;
 
 fn velocitySkinJointIndex(raw : f32) -> u32 {
-  return min(u32(max(raw, 0.0)), 254u);
+  return min(u32(max(raw, 0.0) + 0.5), 254u);
 }
 `
     : /* wgsl */ `
@@ -318,13 +322,59 @@ fn velocitySkinJointIndex(raw : f32) -> u32 {
 
 fn velocitySkinJointIndex(raw : f32) -> u32 {
   let count = max(min(arrayLength(&u_curr_joints), arrayLength(&u_prev_joints)), 1u);
-  return min(u32(max(raw, 0.0)), count - 1u);
+  return min(u32(max(raw, 0.0) + 0.5), count - 1u);
 }
 `;
+}
 
+// Keep the raster position invariant with the skinned color pass. Weighting
+// transformed positions, renormalizing the uploaded weights, or multiplying
+// the model after the position can move reverse-Z depth by a few ULPs.
+const VELOCITY_SKIN_INPUTS = /* wgsl */ `
+  let j0 = velocitySkinJointIndex(in.joints.x);
+  let j1 = velocitySkinJointIndex(in.joints.y);
+  let j2 = velocitySkinJointIndex(in.joints.z);
+  let j3 = velocitySkinJointIndex(in.joints.w);
+  let w = in.weights;
+  let hasWeights = w.x + w.y + w.z + w.w > 1e-6;
+`;
+
+function velocitySkinWorld(frame: 'curr' | 'prev', position: string): string {
+  const joints = `u_${frame}_joints`;
+  const offset = frame === 'curr' ? 'u32(u_vel.skinBase.x) + ' : '';
+  const blend = `${frame}Blended`;
+  return /* wgsl */ `
+  var ${blend} =
+    ${joints}[${offset}j0] * w.x +
+    ${joints}[${offset}j1] * w.y +
+    ${joints}[${offset}j2] * w.z +
+    ${joints}[${offset}j3] * w.w;
+${skinDualQuaternionWgsl(
+  [
+    `${joints}[${offset}j0]`,
+    `${joints}[${offset}j1]`,
+    `${joints}[${offset}j2]`,
+    `${joints}[${offset}j3]`,
+  ],
+  'w',
+  (matrix) => `${blend} = ${matrix};`,
+)}
+  var ${frame}Skin = u_vel.${frame}Model;
+  if (hasWeights) {
+    let affine = mat4x4<f32>(
+      vec4<f32>(${blend}[0].xyz, 0.0), vec4<f32>(${blend}[1].xyz, 0.0),
+      vec4<f32>(${blend}[2].xyz, 0.0), vec4<f32>(${blend}[3].xyz, 1.0));
+    ${frame}Skin = u_vel.${frame}Model * affine;
+  }
+  let ${frame}World = ${frame}Skin * ${position};
+`;
+}
+
+function buildSkinnedSceneVelocityWgsl(useUniformPalette: boolean): string {
+  const paletteDecls = velocityPaletteDecls(useUniformPalette);
   return [
     SCENE_VELOCITY_TEMPORAL_BODY,
-    SCENE_VELOCITY_DRAW_COMMON_WGSL,
+    SCENE_VELOCITY_DRAW_SKINNED_WGSL,
     paletteDecls,
     /* wgsl */ `
 struct VelocitySkinnedVsIn {
@@ -335,36 +385,10 @@ struct VelocitySkinnedVsIn {
 
 @vertex
 fn vs_scene_velocity(in : VelocitySkinnedVsIn) -> VelocityVsOut {
-  let j0 = velocitySkinJointIndex(in.joints.x);
-  let j1 = velocitySkinJointIndex(in.joints.y);
-  let j2 = velocitySkinJointIndex(in.joints.z);
-  let j3 = velocitySkinJointIndex(in.joints.w);
-  let wSum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
-  let hasWeights = wSum > 1e-6;
-  let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), in.weights / max(wSum, 1e-6), hasWeights);
+${VELOCITY_SKIN_INPUTS}
   let localPos = vec4<f32>(in.position, 1.0);
-  var currSkinned =
-    (u_curr_joints[j0] * localPos) * w.x +
-    (u_curr_joints[j1] * localPos) * w.y +
-    (u_curr_joints[j2] * localPos) * w.z +
-    (u_curr_joints[j3] * localPos) * w.w;
-${skinDualQuaternionWgsl(
-  ['u_curr_joints[j0]', 'u_curr_joints[j1]', 'u_curr_joints[j2]', 'u_curr_joints[j3]'],
-  'w',
-  (matrix) => `currSkinned = ${matrix} * localPos;`,
-)}
-  var prevSkinned =
-    (u_prev_joints[j0] * localPos) * w.x +
-    (u_prev_joints[j1] * localPos) * w.y +
-    (u_prev_joints[j2] * localPos) * w.z +
-    (u_prev_joints[j3] * localPos) * w.w;
-${skinDualQuaternionWgsl(
-  ['u_prev_joints[j0]', 'u_prev_joints[j1]', 'u_prev_joints[j2]', 'u_prev_joints[j3]'],
-  'w',
-  (matrix) => `prevSkinned = ${matrix} * localPos;`,
-)}
-  let currWorld = u_vel.currModel * select(localPos, vec4<f32>(currSkinned.xyz, 1.0), hasWeights);
-  let prevWorld = u_vel.prevModel * select(localPos, vec4<f32>(prevSkinned.xyz, 1.0), hasWeights);
+${velocitySkinWorld('curr', 'localPos')}
+${velocitySkinWorld('prev', 'localPos')}
   let currentClip = u_vel.currViewProj * currWorld;
   let previousClip = u_vel.prevViewProj * prevWorld;
   var out : VelocityVsOut;
@@ -530,26 +554,7 @@ struct CustomVelocityParams {
 @group(0) @binding(3) var<uniform> u_custom_vel : CustomVelocityParams;
 `;
   const paletteDecls =
-    options.mode !== 'skinned'
-      ? ''
-      : options.useUniformPalette === true
-        ? /* wgsl */ `
-@group(0) @binding(1) var<uniform> u_curr_joints : array<mat4x4<f32>, 255>;
-@group(0) @binding(2) var<uniform> u_prev_joints : array<mat4x4<f32>, 255>;
-
-fn velocitySkinJointIndex(raw : f32) -> u32 {
-  return min(u32(max(raw, 0.0)), 254u);
-}
-`
-        : /* wgsl */ `
-@group(0) @binding(1) var<storage, read> u_curr_joints : array<mat4x4<f32>>;
-@group(0) @binding(2) var<storage, read> u_prev_joints : array<mat4x4<f32>>;
-
-fn velocitySkinJointIndex(raw : f32) -> u32 {
-  let count = max(min(arrayLength(&u_curr_joints), arrayLength(&u_prev_joints)), 1u);
-  return min(u32(max(raw, 0.0)), count - 1u);
-}
-`;
+    options.mode === 'skinned' ? velocityPaletteDecls(options.useUniformPalette === true) : '';
 
   const vsInStruct =
     options.mode === 'skinned'
@@ -608,40 +613,8 @@ struct CustomVelocityVsIn {
   let transformCurrOnly: string;
   let transformCurrPrev: string;
   if (options.mode === 'skinned') {
-    const skinPrep = /* wgsl */ `
-  let j0 = velocitySkinJointIndex(in.joints.x);
-  let j1 = velocitySkinJointIndex(in.joints.y);
-  let j2 = velocitySkinJointIndex(in.joints.z);
-  let j3 = velocitySkinJointIndex(in.joints.w);
-  let wSum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
-  let hasWeights = wSum > 1e-6;
-  let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), in.weights / max(wSum, 1e-6), hasWeights);
-  var currSkinned =
-    (u_curr_joints[j0] * currLocalPos) * w.x +
-    (u_curr_joints[j1] * currLocalPos) * w.y +
-    (u_curr_joints[j2] * currLocalPos) * w.z +
-    (u_curr_joints[j3] * currLocalPos) * w.w;
-${skinDualQuaternionWgsl(
-  ['u_curr_joints[j0]', 'u_curr_joints[j1]', 'u_curr_joints[j2]', 'u_curr_joints[j3]'],
-  'w',
-  (matrix) => `currSkinned = ${matrix} * currLocalPos;`,
-)}
-  let currWorld = u_vel.currModel * select(currLocalPos, vec4<f32>(currSkinned.xyz, 1.0), hasWeights);
-`;
-    transformCurrOnly = skinPrep;
-    transformCurrPrev = `${skinPrep}
-  var prevSkinned =
-    (u_prev_joints[j0] * prevLocalPos) * w.x +
-    (u_prev_joints[j1] * prevLocalPos) * w.y +
-    (u_prev_joints[j2] * prevLocalPos) * w.z +
-    (u_prev_joints[j3] * prevLocalPos) * w.w;
-${skinDualQuaternionWgsl(
-  ['u_prev_joints[j0]', 'u_prev_joints[j1]', 'u_prev_joints[j2]', 'u_prev_joints[j3]'],
-  'w',
-  (matrix) => `prevSkinned = ${matrix} * prevLocalPos;`,
-)}
-  let prevWorld = u_vel.prevModel * select(prevLocalPos, vec4<f32>(prevSkinned.xyz, 1.0), hasWeights);
-`;
+    transformCurrOnly = VELOCITY_SKIN_INPUTS + velocitySkinWorld('curr', 'currLocalPos');
+    transformCurrPrev = transformCurrOnly + velocitySkinWorld('prev', 'prevLocalPos');
   } else if (options.mode === 'instanced') {
     transformCurrOnly = /* wgsl */ `
   let currInst = mat4x4<f32>(in.currInst0, in.currInst1, in.currInst2, in.currInst3);
@@ -687,7 +660,7 @@ ${currDeformWgsl}${transformCurrOnly}
 
   return [
     SCENE_VELOCITY_TEMPORAL_BODY,
-    SCENE_VELOCITY_DRAW_COMMON_WGSL,
+    options.mode === 'skinned' ? SCENE_VELOCITY_DRAW_SKINNED_WGSL : SCENE_VELOCITY_DRAW_COMMON_WGSL,
     customUniformDecl,
     paletteDecls,
     options.helperWgsl,

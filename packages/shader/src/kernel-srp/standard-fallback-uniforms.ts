@@ -3,6 +3,7 @@ import {
   UNIFORM_GATHER_CSM,
   UNIFORM_NO_SCREEN_MASKS,
   UNIFORM_PER_PIXEL_SUN,
+  UNIFORM_SCENE_COLOR_ONLY,
   uniformCascadeFlags,
 } from '../kernel/forward-pass-variant.js';
 import {
@@ -42,6 +43,25 @@ import type {
   KernelUniformFallbackDraw,
 } from './types.js';
 
+function resolveOpaqueUniformMaskAndOutputFlags(
+  frame: KernelStandardPipelineFrame,
+  contactMask?: KernelGraphTextureHandle,
+  forwardSsaoMask?: KernelGraphTextureHandle,
+): number {
+  // Follow actual pass inputs. Route B also uses the contact slot for packed decals.
+  // Hosts with fixed fallback shaders must retain the full layout.
+  const masks =
+    contactMask === undefined &&
+    forwardSsaoMask === undefined &&
+    frame.forwardScreenRoute !== 'route-b' &&
+    frame.getUniformPbrShader !== undefined &&
+    frame.getFallbackBiasedShader !== undefined
+      ? UNIFORM_NO_SCREEN_MASKS
+      : 0;
+  const output = frame.uniformSceneColorOnly ? UNIFORM_SCENE_COLOR_ONLY : 0;
+  return masks | output;
+}
+
 export function resolveUniformPbrFeatureFlags(
   frame: KernelStandardPipelineFrame,
   transparent: boolean,
@@ -69,18 +89,10 @@ export function resolveUniformPbrFeatureFlags(
       ? UNIFORM_GATHER_CSM
       : 0;
   const sun = frame.uniformPerPixelSun ? UNIFORM_PER_PIXEL_SUN : 0;
-  // Follow actual pass inputs. Route B also uses the contact slot for packed decals.
-  // Hosts with fixed fallback shaders must retain the full layout.
-  const masks =
-    !transparent &&
-    contactMask === undefined &&
-    forwardSsaoMask === undefined &&
-    frame.forwardScreenRoute !== 'route-b' &&
-    frame.getUniformPbrShader !== undefined &&
-    frame.getFallbackBiasedShader !== undefined
-      ? UNIFORM_NO_SCREEN_MASKS
-      : 0;
-  return ssr | planar | ltc | noLocal | csm | gather | sun | masks;
+  const opaqueExtras = transparent
+    ? 0
+    : resolveOpaqueUniformMaskAndOutputFlags(frame, contactMask, forwardSsaoMask);
+  return ssr | planar | ltc | noLocal | csm | gather | sun | opaqueExtras;
 }
 
 export const MAX_FALLBACK_LIGHTS = 32;

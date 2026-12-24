@@ -70,6 +70,10 @@ fn sampleBloom(uv: vec2<f32>) -> vec3<f32> {
   return output.bloom.x * textureSampleLevel(secondaryImage, sourceSampler, uv, 0.0).rgb;
 }
 
+fn gradeToneMode() -> u32 {
+  return u32(output.exposureTone.w);
+}
+
 fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
   // Working Rec.709 can be negative for valid wide-gamut colors. Bound
   // binary16 magnitude here; the selected output gamut owns the LDR clamp.
@@ -84,7 +88,7 @@ fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
     dot(output.whiteBalanceB.xyz, exposed),
   );
   return mapTone(balanced, output.exposureTone.y, output.exposureTone.z,
-    u32(output.exposureTone.w), output.policy.x);
+    gradeToneMode(), output.policy.x);
 }
 
 fn gradeSource(scene: vec4<f32>, bloom: vec3<f32>) -> vec3<f32> {

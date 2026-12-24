@@ -265,6 +265,8 @@ export interface SceneVelocityDrawItem {
   readonly instanceDepthBounds?: Float32Array | undefined;
   /** Optional dual joint palette buffers for skinned velocity (`currJoints` + `prevJoints`). */
   readonly currJointsBuf?: BufferId | undefined;
+  /** Zero-based joint offset in the scene palette for the current pose. History is draw-local. */
+  readonly sceneJointOffset?: number | undefined;
   readonly prevJointsBuf?: BufferId | undefined;
   readonly jointCount?: number | undefined;
   /** Optional alpha-masked cutout threshold (`> 0` enables alpha-masked velocity/depth discard). */
@@ -1080,9 +1082,10 @@ export function createSceneVelocityKernelFeature(
   const viewUboF32 = new Float32Array(SCENE_VELOCITY_VIEW_BYTES / 4);
   const viewUboBytes = new Uint8Array(viewUboF32.buffer);
 
-  // Per-draw uniform: 5 mat4 (80 floats) + 5 vec4 (20 floats) = 100 floats = 400 bytes
-  const drawUboF32 = new Float32Array(100);
-  const drawUboBytes = new Uint8Array(drawUboF32.buffer);
+  // Keep the common 400-byte ABI. Only skinned draws bind the extra joint offset vec4.
+  const drawUboF32 = new Float32Array(104);
+  const drawUboBytes = new Uint8Array(drawUboF32.buffer, 0, 400);
+  const skinnedDrawUboBytes = new Uint8Array(drawUboF32.buffer);
 
   interface PreparedVelDraw {
     depthPartition?: { buffer: BufferId; offset: number } | undefined;
@@ -1172,6 +1175,7 @@ export function createSceneVelocityKernelFeature(
         drawUboF32[98] =
           ((item.alphaTextureChannel ?? 3) & 3) | (((item.materialClass ?? 0) & 7) << 2);
         drawUboF32[99] = item.hasPixelAnimation === true ? 1 : 0;
+        drawUboF32[100] = item.sceneJointOffset ?? 0;
       };
 
       const buildItemBindingSet = (
@@ -1186,7 +1190,7 @@ export function createSceneVelocityKernelFeature(
         prevElapsed: number,
       ): BindingSetId => {
         writeItemMaskUniform(item, invW, invH, surfaceMipBias);
-        const slice = res.writeUniform(drawUboBytes);
+        const slice = res.writeUniform(kind === 'skinned' ? skinnedDrawUboBytes : drawUboBytes);
         const b = res.beginBindingSet();
         b.bindUniformSlice(0, slice.offset, slice.length);
         if (
@@ -1194,7 +1198,8 @@ export function createSceneVelocityKernelFeature(
           item.currJointsBuf !== undefined &&
           item.prevJointsBuf !== undefined
         ) {
-          b.bindBuffer(1, item.currJointsBuf);
+          if (item.sceneJointOffset !== undefined) b.bindSceneSkinJoints(1);
+          else b.bindBuffer(1, item.currJointsBuf);
           b.bindBuffer(2, item.prevJointsBuf);
         } else if (kind === 'masked') {
           const maskedRes = ensureMaskedResources();

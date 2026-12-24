@@ -40,7 +40,12 @@ const fixtures = vi.hoisted(() => {
   let closed = false;
   const page = {
     isClosed: vi.fn(() => closed),
-    waitForFunction: vi.fn(async () => ({ jsonValue: async () => true, dispose: async () => {} })),
+    waitForFunction: vi.fn(
+      async (_fn?: unknown, _arg?: unknown, _options?: { readonly timeout?: number }) => ({
+        jsonValue: async () => true,
+        dispose: async () => {},
+      }),
+    ),
     evaluate: vi.fn(async (): Promise<unknown> => 7),
     bringToFront: vi.fn(async () => undefined),
   };
@@ -148,6 +153,9 @@ const fixtures = vi.hoisted(() => {
 
   const fixtures = {
     diskVersion: 'v1',
+    setClosed(value: boolean) {
+      closed = value;
+    },
     setConsoleErrors(errs: string[]) {
       consoleErrors = errs;
     },
@@ -225,7 +233,13 @@ const tempDirs: string[] = [];
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   vi.clearAllMocks();
+  fixtures.browser.warmup.mockImplementation(async () => undefined);
+  fixtures.page.waitForFunction.mockImplementation(async () => ({
+    jsonValue: async () => true,
+    dispose: async () => {},
+  }));
   fixtures.diskVersion = 'v1';
+  fixtures.setClosed(false);
   fixtures.reloadUrls.length = 0;
   fixtures.setConsoleErrors([]);
   fixtures.setNextReloadMode('ready');
@@ -386,6 +400,99 @@ describe('live-dev warm BrowserContext/Page reuse and structured error recovery'
       });
     } finally {
       releaseWarmup?.();
+      controller.abort();
+      await daemon;
+    }
+  });
+
+  it('grants /look at least the 25s first-frame floor after a slow reload while honoring short explicit readyTimeoutMs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-live-look-floor-'));
+    tempDirs.push(root);
+    await mkdir(join(root, '.forgeax'), { recursive: true });
+    const port = await freePort();
+
+    let activeBridge: WebSocket | undefined;
+    let worldSeq = 0;
+    const realDateNow = Date.now;
+    let clockOffsetMs = 0;
+    const dateNowSpy = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => realDateNow() + clockOffsetMs);
+
+    const startupOverlayTimeouts: number[] = [];
+    fixtures.page.waitForFunction.mockImplementation(
+      async (_fn: unknown, arg?: unknown, options?: { readonly timeout?: number }) => {
+        if (arg === undefined) {
+          startupOverlayTimeouts.push(options?.timeout ?? -1);
+          const timeoutError = Object.assign(
+            new Error(`page.waitForFunction: Timeout ${options?.timeout ?? 0}ms exceeded.`),
+            { name: 'TimeoutError' },
+          );
+          throw timeoutError;
+        }
+        return { jsonValue: async () => true, dispose: async () => {} };
+      },
+    );
+
+    fixtures.browser.open.mockImplementation(async (opts?: { serverUrl?: string }) => {
+      const token = opts?.serverUrl ? extractBridgeToken(opts.serverUrl) : '';
+      activeBridge?.close();
+      activeBridge = connectBridge(port, token, `world-${++worldSeq}`);
+      await new Promise<void>((done) => activeBridge?.once('open', () => done()));
+      await new Promise((r) => setTimeout(r, 40));
+      return fixtures.session;
+    });
+    fixtures.session.reload.mockImplementation(async (nextUrl: string) => {
+      // Simulate an in-flight reload consuming 108.4s of the 120s /look readiness budget.
+      clockOffsetMs += 108_407;
+      fixtures.reloadUrls.push(nextUrl);
+      fixtures.setConsoleErrors([]);
+      const token = extractBridgeToken(nextUrl);
+      activeBridge?.close();
+      activeBridge = connectBridge(port, token, `world-${++worldSeq}`);
+      await new Promise<void>((done) => activeBridge?.once('open', () => done()));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    const controller = new AbortController();
+    const daemon = runLiveDevDaemon(root, port, join(root, '.forgeax/session.json'), {
+      headless: true,
+      signal: controller.signal,
+    });
+
+    try {
+      await vi.waitFor(
+        async () => {
+          expect(await httpJson(port, '/status', 'GET')).toMatchObject({
+            ok: true,
+            value: { phase: 'ready', bridgeConnected: true },
+          });
+        },
+        { timeout: 5_000 },
+      );
+
+      // Trigger an edit reload and send /look with default 120s budget.
+      fixtures.diskVersion = 'v2';
+      const slowReloadLook = await httpJson(port, '/look', 'POST', {});
+      expect(fixtures.session.reload).toHaveBeenCalledTimes(1);
+      expect(slowReloadLook).toMatchObject({
+        ok: false,
+        error: { code: 'live-not-ready', detail: { startupWaited: true } },
+      });
+      // Remaining budget was ~11.6s, so the 25s first-frame floor must have been granted.
+      expect(startupOverlayTimeouts[0]).toBe(25_000);
+
+      // Short explicit readyTimeoutMs (500ms) must still be strictly respected without inflation.
+      const shortLook = await httpJson(port, '/look', 'POST', { readyTimeoutMs: 500 });
+      expect(shortLook).toMatchObject({
+        ok: false,
+        error: { code: 'live-not-ready', detail: { startupWaited: true } },
+      });
+      expect(startupOverlayTimeouts[1]).toBeGreaterThan(0);
+      expect(startupOverlayTimeouts[1]).toBeLessThanOrEqual(500);
+    } finally {
+      dateNowSpy.mockRestore();
+      activeBridge?.close();
       controller.abort();
       await daemon;
     }

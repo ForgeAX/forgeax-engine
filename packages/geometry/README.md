@@ -4,6 +4,7 @@ Pure TypeScript procedural geometry generators, mesh attribute builders, indexed
 
 ## Feature Documentation
 
+- [Geometry primitives and batching](features/geometry-primitives.md) covers merging different meshes with `GeometryBatcher` and placing one shared mesh with `InstanceBatcher`.
 - [Procedural & Hard-Surface Modeling](../modeling/features/procedural-modeling.md) (`assets.modeling`)
 - Consumer guide: [Modeling Skill](../modeling/features/procedural-modeling.md)
 

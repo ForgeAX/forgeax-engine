@@ -2,7 +2,13 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { type LookDriver, lookAtLive } from '../live-look.js';
+import { LIVE_READY_WAIT_MS, resolveLiveRequestTimeoutMs } from '../live-dev-client.js';
+import {
+  LOOK_FIRST_FRAME_FLOOR_MS,
+  type LookDriver,
+  lookAtLive,
+  resolveLookStartupWaitMs,
+} from '../live-look.js';
 
 vi.mock('../browser-capture.js', () => ({
   captureBrowserExecutionSurface: (
@@ -73,6 +79,37 @@ describe('look waits for a starting game on its own budget', () => {
       (error: unknown) => error,
     );
     expect(outcome).toBe(closed);
+  });
+
+  it('guarantees a minimum first-frame wait floor for standard budgets while preserving short explicit timeouts', async () => {
+    // 108.4s consumed by reload out of a 120s budget leaves 11.6s -> floor raises wait to 25s.
+    expect(resolveLookStartupWaitMs(11_593, LIVE_READY_WAIT_MS)).toBe(LOOK_FIRST_FRAME_FLOOR_MS);
+    // Reload finishing right at the 120s deadline (0ms remaining) still gets the 25s first-frame floor.
+    expect(resolveLookStartupWaitMs(0, LIVE_READY_WAIT_MS)).toBe(LOOK_FIRST_FRAME_FLOOR_MS);
+    // Plenty of remaining budget (> 25s) is preserved without shrinking.
+    expect(resolveLookStartupWaitMs(90_000, LIVE_READY_WAIT_MS)).toBe(90_000);
+    // Explicit budgets below the 25s floor (e.g. test timeouts or 0) are strictly honored.
+    expect(resolveLookStartupWaitMs(500, 500)).toBe(500);
+    expect(resolveLookStartupWaitMs(200, 5_000)).toBe(200);
+    expect(resolveLookStartupWaitMs(0, 0)).toBe(0);
+
+    // Client socket timeout grants matching headroom for /look when the floor applies.
+    expect(resolveLiveRequestTimeoutMs('/look', {})).toBe(
+      330_000 + LIVE_READY_WAIT_MS + LOOK_FIRST_FRAME_FLOOR_MS,
+    );
+    expect(resolveLiveRequestTimeoutMs('/look', { readyTimeoutMs: 500 })).toBe(330_000 + 500);
+    expect(resolveLiveRequestTimeoutMs('/look', {}, 15_000)).toBe(15_000);
+
+    // Verify lookAtLive passes the floored timeout directly to waitForFunction.
+    const waits: number[] = [];
+    const outputDir = await mkdtemp(join(tmpdir(), 'look-startup-floor-'));
+    await lookAtLive(
+      startingDriver(outputDir, waits),
+      {},
+      60_000,
+      resolveLookStartupWaitMs(11_593, LIVE_READY_WAIT_MS),
+    ).catch(() => undefined);
+    expect(waits).toEqual([LOOK_FIRST_FRAME_FLOOR_MS]);
   });
 });
 

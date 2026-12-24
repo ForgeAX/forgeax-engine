@@ -3,6 +3,7 @@ import {
   linkForwardPass,
   mobileForwardBrdf,
   type SceneShaderSource,
+  UNIFORM_SCENE_COLOR_ONLY,
   uniformUsesScreenMasks,
 } from './forward-pass-variant.js';
 import { FORWARD_CAPTURE_FUNCS_WGSL } from './ltc-planar-wgsl.js';
@@ -188,6 +189,8 @@ export interface Kernel4BglCustomVarying {
 }
 
 export interface Kernel4BglCustomSurfaceOptions {
+  /** Mesh-backed UV1..UV7 inputs. Locations 4 and 5 are reserved for skinning. */
+  readonly meshUvChannels?: readonly number[];
   readonly skinned: boolean;
   readonly extraVec4Count: number;
   /**
@@ -484,6 +487,12 @@ export function buildStandardVertexWgsl(
   opaqueInputs?: { readonly uv: boolean; readonly gradient: boolean },
 ): string {
   let vs = kernelPbrVertex(skinned, true, custom?.passVertexIndex === true, opaqueInputs);
+  if (custom?.meshUvChannels?.length) {
+    const fields = custom.meshUvChannels.map(
+      (k) => `  @location(${5 + k}) _fx_mesh_uv${k}: vec2<f32>,`,
+    );
+    vs = vs.replace('fn vs_main(', `fn vs_main(\n${fields.join('\n')}`);
+  }
   if (custom?.vsDeformWgsl !== undefined && custom.vsDeformWgsl.length > 0) {
     const matExpr = skinned ? 'skin_mat' : 'obj.world';
     vs = vs
@@ -2060,6 +2069,8 @@ export function buildKernel4BglCustomShadowWgsl(
 }
 
 export interface KernelUniformPbrOptions {
+  /** Custom surfaces consume UV derivatives and mip bias independently of the core maps. */
+  readonly surfaceInputs?: boolean | undefined;
   readonly specularAa?: boolean | undefined;
   readonly mobileBrdf?: boolean | undefined;
   readonly shadowFilter?: number | undefined;
@@ -2185,6 +2196,7 @@ function uniformMaterialReads(options: KernelUniformPbrOptions, standardOnly: bo
     options.textureMask,
     true,
     defaultOpaque,
+    options.surfaceInputs,
   );
   const spread = 'max(unitNormalSpread(geom_n), shadingNormalSpread(n))';
   const normalSpread =
@@ -2196,13 +2208,46 @@ function uniformMaterialReads(options: KernelUniformPbrOptions, standardOnly: bo
   return { defaultOpaque, reads, normalSpread };
 }
 
+function uniformPbrExposureWgsl(defaultOpaque: boolean, sceneColorOnly: boolean): string {
+  return defaultOpaque || sceneColorOnly
+    ? '  let fb_exposure = u_scene.camera_pos_exposure.w;'
+    : `  let fb_direct_flags = u32(max(u_scene.direct_output_params.w, 0.0) + 0.5);
+  let fb_skip_tm = (mat_flags & 262144u) != 0u && u_scene.direct_output_params.x >= 0.5 && (fb_direct_flags & 8u) != 0u;
+  let fb_exposure = select(u_scene.camera_pos_exposure.w, 1.0, fb_skip_tm);`;
+}
+
+function uniformPbrOutputWgsl(defaultOpaque: boolean, sceneColorOnly: boolean): string {
+  if (defaultOpaque) {
+    return `  var hdr = lit_raw;
+  if (!external_opaque_fog) {
+    hdr = fb_apply_fog(lit_raw, in.world_pos, false);
+  }
+  return ${
+    sceneColorOnly
+      ? 'vec4<f32>(kernel_sanitize_hdr(hdr), alpha)'
+      : 'kernel_encode_direct_output_rgba(kernel_sanitize_hdr(hdr), alpha, u_scene.direct_output_params, in.pos.xy)'
+  };`;
+  }
+  return PIPELINE_WGSL_ASSETS['core/uniform-material-output'].replaceAll(
+    '__FX_MATERIAL_ENCODING__',
+    sceneColorOnly
+      ? `  const direct_premul = false;
+  let enc_rgba = vec4<f32>(lit_safe, alpha);`
+      : `  let direct_premul = (fb_direct_flags & 4u) != 0u && u_scene.direct_output_params.x > 0.5;
+  let fb_eff_direct_params = select(u_scene.direct_output_params, vec4<f32>(1.0, u_scene.direct_output_params.yzw), fb_skip_tm);
+  let enc_rgba = kernel_encode_direct_output_rgba(lit_safe, alpha, fb_eff_direct_params, in.pos.xy);`,
+  );
+}
+
 function uniformPbrSections(
   defaultOpaque: boolean,
   standardOnly: boolean,
   mobileBrdf: boolean,
   screenMasks: boolean,
+  sceneColorOnly: boolean,
   fsSetup: ReturnType<typeof buildUniformPbrForwardScreenSetup>,
 ) {
+  const exposure = uniformPbrExposureWgsl(defaultOpaque, sceneColorOnly);
   return {
     dfg: mobileBrdf ? 'mobile_env_dfg(roughness, ndotv)' : 'dfgFromTerms(fb_dfg)',
     dfgSetup: mobileBrdf
@@ -2218,21 +2263,13 @@ function uniformPbrSections(
   const is_transparent = false;`
       : PIPELINE_WGSL_ASSETS['core/uniform-material-base'],
     lightBegin: defaultOpaque
-      ? `  let fb_exposure = u_scene.camera_pos_exposure.w;
+      ? `${exposure}
   var lit_raw: vec3<f32>;
   {`
-      : `  let fb_direct_flags = u32(max(u_scene.direct_output_params.w, 0.0) + 0.5);
-  let fb_skip_tm = (mat_flags & 262144u) != 0u && u_scene.direct_output_params.x >= 0.5 && (fb_direct_flags & 8u) != 0u;
-  let fb_exposure = select(u_scene.camera_pos_exposure.w, 1.0, fb_skip_tm);
+      : `${exposure}
   var lit_raw = base * fb_exposure;
   if (!is_unlit) {`,
-    output: defaultOpaque
-      ? `  var hdr = lit_raw;
-  if (!external_opaque_fog) {
-    hdr = fb_apply_fog(lit_raw, in.world_pos, false);
-  }
-  return kernel_encode_direct_output_rgba(kernel_sanitize_hdr(hdr), alpha, u_scene.direct_output_params, in.pos.xy);`
-      : PIPELINE_WGSL_ASSETS['core/uniform-material-output'],
+    output: uniformPbrOutputWgsl(defaultOpaque, sceneColorOnly),
     contactBinding: screenMasks
       ? '@group(0) @binding(10) var t_contact_mask: texture_2d<f32>;'
       : '',
@@ -2274,6 +2311,7 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
   const vsSetup = buildUniformPbrVertexSetup(skinned, instanced);
   const fsSetup = buildUniformPbrForwardScreenSetup(routeB);
   const screenMasks = uniformUsesScreenMasks(featureFlags);
+  const sceneColorOnly = (featureFlags & UNIFORM_SCENE_COLOR_ONLY) !== 0;
   const standardOnly = options.standardPbrOnly === true;
   const { defaultOpaque, reads, normalSpread } = uniformMaterialReads(options, standardOnly);
   const sampling = standardSamplingHelpers(reads, 'u_draw', false);
@@ -2287,6 +2325,7 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
     standardOnly,
     options.mobileBrdf === true,
     screenMasks,
+    sceneColorOnly,
     fsSetup,
   );
   const body = PIPELINE_WGSL_ASSETS['core/passes/ext-opaque-fog-expr']
@@ -2307,7 +2346,7 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
     .replaceAll('__FX_TPL_8__', sampling.uv)
     .replaceAll('__FX_TPL_9__', sampling.biased)
     .replaceAll('__FX_TPL_10__', sampling.normal)
-    .replaceAll('__FX_TPL_11__', String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE))
+    .replaceAll('__FX_TPL_11__', sceneColorOnly ? '' : KERNEL_WGSL_DIRECT_OUTPUT_ENCODE)
     .replaceAll('__FX_TPL_12__', String(KERNEL_WGSL_HDR_GUARD))
     .replaceAll('__FX_TPL_13__', defaultOpaque ? '' : KERNEL_WGSL_ALPHA_HASH)
     .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_SPECULAR_AA))

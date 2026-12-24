@@ -19,6 +19,7 @@ import {
   deriveVertexCount,
   deriveVertexLayoutProjection,
   meshAttributeChannels,
+  meshAttributeLayout,
 } from '@forgeax/engine-geometry';
 import {
   Camera,
@@ -1946,6 +1947,8 @@ export function trimToPackedRows(
     vertices: copyData(mesh.vertices),
     ...(mesh.indices === undefined ? {} : { indices: copyData(mesh.indices) }),
     ...(mesh.aabb === undefined ? {} : { aabb: copyData(mesh.aabb) }),
-    attributes: {},
+    // Drop channel data, not the schema needed to interpret the transferred rows.
+    attributeStorage: mesh.attributeStorage ?? 'interleaved',
+    attributes: meshAttributeLayout(mesh.attributes),
   };
 }

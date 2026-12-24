@@ -5,6 +5,7 @@ import smaaBlendSource from './smaa-blend.wgsl?raw';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output.js';
 import standardOutputV2Source from './standard-output-v2.wgsl?raw';
 import toneMappingSource from './tone-mapping.wgsl?raw';
+import { TONEMAP_SHADER_MODE } from './tonemap.js';
 
 function stripDirectives(source: string): string {
   return source.replace(/^\s*#(?:define_import_path|import)[^\n]*\n?/gm, '');
@@ -148,6 +149,31 @@ export const STANDARD_OUTPUT_V2_WGSL = [
   stripDirectives(smaaBlendSource),
   stripDirectives(standardOutputV2Source),
 ].join('\n');
+
+type GradeToneMode = (typeof TONEMAP_SHADER_MODE)[keyof typeof TONEMAP_SHADER_MODE];
+const gradeModes: ReadonlySet<number> = new Set(Object.values(TONEMAP_SHADER_MODE));
+
+/** Bound the program domain even when a host supplies its own uniform bytes. */
+export function standardOutputGradeMode(
+  entryPoint: StandardOutputV2EntryPoint,
+  mode: number | undefined,
+): GradeToneMode | undefined {
+  return mode !== undefined &&
+    entryPoint.startsWith(STANDARD_OUTPUT_V2_ENTRY_POINTS.grade) &&
+    gradeModes.has(mode)
+    ? (mode as GradeToneMode)
+    : undefined;
+}
+
+/** Specialize the mode provider only. All curves still use the same mapTone implementation. */
+export function standardOutputProgramWgsl(mode: GradeToneMode | undefined): string {
+  if (mode === undefined) return STANDARD_OUTPUT_V2_WGSL;
+  const provider = extractSection(STANDARD_OUTPUT_V2_WGSL, 'fn gradeToneMode(', 'fn gradeScene(');
+  return STANDARD_OUTPUT_V2_WGSL.replace(
+    provider,
+    `fn gradeToneMode() -> u32 { return ${mode}u; }\n`,
+  );
+}
 
 export type StandardOutputV2StageSelection =
   | {

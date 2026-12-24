@@ -87,14 +87,16 @@ ForgeAX 专注于 3D 游戏。Agent 在项目里编写游戏特有的行为。�
 <a id="get-started"></a>
 ## 开始使用
 
-准备好 Node.js 和 pnpm 后，从开发通道安装 Engine，创建项目并启动开发环境。
+准备好 Node.js 和 pnpm 后，安装最新的稳定版 Engine，创建项目并启动开发环境。
 
 ```bash
-npm install -g @forgeax/engine@next
+npm install -g @forgeax/engine
 forgeax project new my-game --template game-3d
 cd my-game
 forgeax dev start
 ```
+
+如需体验最新开发进展，可安装开发版通道：`npm install -g @forgeax/engine@next`。
 
 需要可视化工作区时，在项目中执行 `forgeax project view --json` 并打开返回的网址。项目创建时会安装 Agent 指南和技能。
 

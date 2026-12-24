@@ -318,6 +318,7 @@ const VELOCITY_SKIN_ID_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
 
 export interface PreparedSkinVelocityDrawLike {
   readonly currJointsBuf: BufferId;
+  readonly sceneJointOffset?: number;
   readonly prevJointsBuf: BufferId;
   readonly jointCount: number;
   readonly moved: boolean;
@@ -437,6 +438,7 @@ function buildVelocityOptionalDrawSpread(
     ...(customVel?.spec !== undefined ? { customSurfaceVelocity: customVel.spec } : {}),
     ...(skinDraw
       ? {
+          sceneJointOffset: skinDraw.sceneJointOffset,
           currJointsBuf: skinDraw.currJointsBuf,
           prevJointsBuf: skinDraw.prevJointsBuf,
           jointCount: skinDraw.jointCount,

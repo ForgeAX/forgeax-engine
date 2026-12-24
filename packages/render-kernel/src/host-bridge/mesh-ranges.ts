@@ -653,8 +653,7 @@ function patchSplitNormalTangentSection(
 
 function patchSplitExtraUvsSection(
   target: Float32Array,
-  vertexCount: number,
-  hasVertexColors: boolean,
+  extraBase: number,
   extraUvKeys: readonly MeshAttributeKey[],
   mesh: MeshAsset,
   attributeIntervals: ReadonlyMap<MeshAttributeKey, readonly MeshVertexInterval[]>,
@@ -664,7 +663,6 @@ function patchSplitExtraUvsSection(
   if (extraUvKeys.length === 0) return 0;
   const extraIntervals = mergeIntervalsFromKeys(attributeIntervals, extraUvKeys);
   if (extraIntervals.length === 0) return 0;
-  const extraBase = vertexCount * (hasVertexColors ? 16 : 12);
   const strideFloats = extraUvKeys.length * 2;
   let packedBytes = 0;
   for (let a = 0; a < extraUvKeys.length; a++) {
@@ -746,8 +744,7 @@ function patchLegacySplitStreamsInPlace(
   }
   packedBytes += patchSplitExtraUvsSection(
     target,
-    vertexCount,
-    state.signature.hasVertexColors,
+    vertexCount * (state.signature.hasVertexColors ? 16 : 12),
     state.signature.extraUvKeys,
     mesh,
     attributeIntervals,
@@ -938,6 +935,17 @@ function patchInterleavedVerticesInPlace(
   }
   const rowIntervals = mergeAllAttributeIntervals(attributeIntervals);
   const dirty: MeshByteRange[] = [];
+  if (skinned && state.vertexStreams?.[0]?.arrayStride === 80) {
+    packedBytes += patchSplitExtraUvsSection(
+      target,
+      state.signature.vertexCount * rowStride,
+      state.signature.extraUvKeys,
+      mesh,
+      attributeIntervals,
+      hooks,
+      dirty,
+    );
+  }
   for (const { first, end } of rowIntervals) {
     dirty.push({ byteOffset: first * rowBytes, byteLength: (end - first) * rowBytes });
   }

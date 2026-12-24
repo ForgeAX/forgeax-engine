@@ -4,11 +4,13 @@ import {
   needsForwardInDeferred,
   standardForwardTextureMask,
   usesDefaultOpaqueInputs,
+  usesNonMetalPbr,
 } from './standard-material-features.js';
 import { collectExtendedMapSlotsFromMaterialInput } from './standard-material-shader.js';
 import {
   type CachedMaterialRecord,
   customBindingsEqual,
+  isPureOpaqueStandardMaterial,
   lookupOptionalTexture,
 } from './standard-renderer-resources.js';
 import type {
@@ -405,6 +407,20 @@ function materialDepthOrRasterChanged(
   );
 }
 
+// Uniform programs are selected from the current draw. Scene programs are
+// retained by the material, so a transition across zero must reselect one.
+function sceneMetalVariantChanged(
+  existing: CachedMaterialRecord,
+  input: KernelStandardMaterialInput,
+): boolean {
+  if (input.customShaderKey !== undefined) return false;
+  return (
+    usesNonMetalPbr(true, existing.metallic) !== usesNonMetalPbr(true, input.metallic ?? 0) &&
+    isPureOpaqueStandardMaterial(input) &&
+    canUseStandardOpaquePbr(input)
+  );
+}
+
 export function materialRequiresRebuild(
   textures: ReadonlyMap<KernelResourceKey, TextureId>,
   samplers: ReadonlyMap<KernelResourceKey, SamplerId>,
@@ -416,6 +432,7 @@ export function materialRequiresRebuild(
 ): boolean {
   return (
     materialShaderOrAlphaChanged(existing.input, input, specializeOpaquePbr) ||
+    (specializeOpaquePbr && !uniformForward && sceneMetalVariantChanged(existing, input)) ||
     materialQueueOrFogChanged(existing.input, input) ||
     materialDepthOrRasterChanged(existing.input, input) ||
     existing.params.length !== params.length ||

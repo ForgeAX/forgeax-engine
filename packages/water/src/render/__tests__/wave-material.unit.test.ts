@@ -98,6 +98,51 @@ describe('4-BGL SLW Material Layout, Frame Pool & Shader Lowering', () => {
     pool.dispose();
   });
 
+  it('keeps waterMeshInstances binding size stable across per-frame quadtree instance count fluctuations', () => {
+    const { assets } = makeMockAssets();
+    const pool = new WaterKernelMaterialFramePool(assets);
+    const baseTextures = {
+      waterInfoTexture: { textureId: 101 as never },
+      foamTexture: { textureId: 102 as never },
+      normalTexture: { textureId: 103 as never },
+    };
+
+    const uploadWithCount = (count: number) =>
+      pool.uploadFrame(assets, {
+        bodies: [],
+        zones: [],
+        drawSlices: [],
+        meshInstances: { instanceBytes: new Uint8Array(count * 32), instanceCount: count },
+      });
+
+    expect(uploadWithCount(18)).toBeDefined();
+    const b1 = pool
+      .buildMaterialBindings(0, 0, baseTextures)
+      .find((b) => b.binding === WATER_MATERIAL_GROUP1_SLOTS.waterMeshInstances);
+
+    expect(uploadWithCount(16)).toBeDefined();
+    const b2 = pool
+      .buildMaterialBindings(0, 0, baseTextures)
+      .find((b) => b.binding === WATER_MATERIAL_GROUP1_SLOTS.waterMeshInstances);
+
+    expect(uploadWithCount(19)).toBeDefined();
+    const b3 = pool
+      .buildMaterialBindings(0, 0, baseTextures)
+      .find((b) => b.binding === WATER_MATERIAL_GROUP1_SLOTS.waterMeshInstances);
+
+    expect(b1?.kind).toBe('buffer');
+    expect(b2?.kind).toBe('buffer');
+    expect(b3?.kind).toBe('buffer');
+    if (b1?.kind === 'buffer' && b2?.kind === 'buffer' && b3?.kind === 'buffer') {
+      expect(b2.bufferId).toBe(b1.bufferId);
+      expect(b3.bufferId).toBe(b1.bufferId);
+      expect(b2.size).toBe(b1.size);
+      expect(b3.size).toBe(b1.size);
+      expect(b1.size).toBeGreaterThanOrEqual(19 * 32);
+    }
+    pool.dispose();
+  });
+
   it('compiles Forward and Deferred GBuffer SLW shaders with 3-tap normal sampling, aerial perspective, and shadow-safe BeachFoam', () => {
     const mat = createWaterMaterialAsset({
       kind: 'ocean',

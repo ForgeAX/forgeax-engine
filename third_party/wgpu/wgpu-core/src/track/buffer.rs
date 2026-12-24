@@ -14,7 +14,7 @@ use wgt::{strict_assert, strict_assert_eq, BufferUses};
 
 use super::{PendingTransition, TrackerIndex};
 use crate::{
-    resource::{Buffer, Trackable},
+    resource::{Buffer, RawResourceAccess, Trackable},
     snatch::SnatchGuard,
     track::{
         invalid_resource_state, skip_barrier, ResourceMetadata, ResourceMetadataProvider,
@@ -55,6 +55,12 @@ impl BufferBindGroupState {
     pub(crate) fn optimize(&mut self) {
         self.buffers
             .sort_unstable_by_key(|(b, _)| b.tracker_index());
+    }
+
+    pub(crate) fn all_alive(&self, snatch_guard: &SnatchGuard<'_>) -> bool {
+        self.buffers
+            .iter()
+            .all(|(b, _)| b.try_raw(snatch_guard).is_ok())
     }
 
     /// Returns an iterator over the tracked buffers. May contain duplicates.

@@ -544,6 +544,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       return;
     }
     const lumenRt = this.srp.lumen.getRtCullParams?.();
+    const lumenBudget = this.qualityBudgets?.lumen;
     const viewDir: readonly [number, number, number] | undefined =
       viewMatrix !== undefined && viewMatrix.length >= 11
         ? [-(viewMatrix[2] ?? 0), -(viewMatrix[6] ?? 0), -(viewMatrix[10] ?? 0)]
@@ -558,12 +559,19 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       perInstanceCulling: true,
       cullingMode: 3,
       ...(viewDir !== undefined ? { viewDir } : {}),
-      rtSkinningEnabled:
-        lumenRt?.rtSkinningEnabled ?? this.qualityBudgets?.lumen?.rtSkinningEnabled ?? true,
+      rtSkinningEnabled: lumenRt?.rtSkinningEnabled ?? lumenBudget?.rtSkinningEnabled ?? true,
       maxDynamicBlasUpdatesPerFrame:
-        lumenRt?.maxDynamicBlasUpdatesPerFrame ??
-        this.qualityBudgets?.lumen?.maxDynamicBlasUpdatesPerFrame ??
-        0,
+        lumenRt?.maxDynamicBlasUpdatesPerFrame ?? lumenBudget?.maxDynamicBlasUpdatesPerFrame ?? 0,
+      tlasBuildMode: lumenBudget?.tlasBuildMode ?? 'fast-build',
+      skeletalMeshCards: lumenBudget?.skeletalMeshCards ?? true,
+      ...(lumenBudget !== undefined
+        ? {
+            cardTexelDensityScale: lumenBudget.cardTexelDensityScale,
+            cardMinResolution: lumenBudget.cardMinResolution,
+            cardMaxResolution: lumenBudget.cardMaxResolution,
+            cardClipSphereRadius: lumenBudget.cardClipSphereRadius,
+          }
+        : {}),
     });
     this.rtCullConfigBound = true;
   }

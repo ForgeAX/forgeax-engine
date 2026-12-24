@@ -27,6 +27,22 @@ const programs = [
   { name: 'uniform', build: buildKernelUniformPbrWgsl },
 ];
 describe.each(programs)('Standard Forward $name texture reads', ({ build }) => {
+  it('keeps packed roughness and the dielectric response when metallic is statically zero', () => {
+    const options = {
+      textureMask: 1 << Slot.metallicRoughness,
+      standardPbrOnly: true,
+      nonMetal: true,
+    };
+    const shader = build(options);
+    expect(shader).toContain('metallic = 0.0;');
+    expect(shader).toContain('sample_material_tex_biased(t_metallic_roughness');
+    expect(shader).toContain('pbr_params.x * mr_tex.g');
+    expect(shader).not.toContain('pbr_params.y * mr_tex.b');
+    expect(shader).toContain('eval_ibl_multiscatter_dfg(');
+    expect(build({ ...options, standardPbrOnly: false })).toContain('pbr_params.y * mr_tex.b');
+    expect(build({ ...options, nonMetal: false })).toContain('pbr_params.y * mr_tex.b');
+  });
+
   it('generates only the requested reads and their UV and normal work for all five-slot subsets', () => {
     for (let textureMask = 0; textureMask < 32; textureMask++) {
       const code = build({ textureMask });
@@ -142,6 +158,10 @@ it('specializes only provably shared clearcoat samples and keeps the material sl
     },
   } as const;
   const shared = buildStandardMaterial4BglWgsl(input);
+  expect(shared.wgsl.replaceAll('/*__FX_SIMPLE_VIEW__*/false', '')).not.toContain(
+    '__FX_SIMPLE_VIEW__',
+  );
+  expect(shared.wgsl).not.toContain('__FX_TPL_');
   expect(shared.wgsl).toContain('let coat_rg =');
   expect(shared.wgsl).toContain('coat_rg.r');
   expect(shared.wgsl).toContain('coat_rg.g');

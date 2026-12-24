@@ -572,7 +572,10 @@ export class WaterKernelMaterialFramePool {
         slot.id = undefined;
         slot.capacityBytes = 0;
       }
-      const nextCapacity = Math.max(requiredBytes, 256);
+      // Grow pooled GPU buffers by power-of-2 so dynamic per-frame quadtree tile count
+      // fluctuations do not repeatedly destroy/recreate buffers and invalidate material bindings.
+      let nextCapacity = Math.max(256, slot.capacityBytes * 2);
+      while (nextCapacity < requiredBytes) nextCapacity *= 2;
       const created = assets.createBuffer({
         size: nextCapacity,
         usage: usage | GPU_BUF_COPY_DST,
@@ -861,7 +864,10 @@ export class WaterKernelMaterialFramePool {
         kind: 'buffer',
         bufferId: this.instanceBuffer.id,
         offset: 0,
-        size: this.instanceBufferBytes,
+        // Bind the stable allocated buffer capacity rather than the fluctuating per-frame tile
+        // byte count so camera-driven quadtree instance count changes do not destroy/recreate
+        // SLW material bind groups (`firstInstance + instanceIndex` stays bounded by draw count).
+        size: Math.max(this.instanceBuffer.capacityBytes, this.instanceBufferBytes),
       },
       {
         binding: WATER_MATERIAL_GROUP1_SLOTS.exclusionVolumes,

@@ -1,9 +1,10 @@
-// Pass SC-9: DirectLightingHardwareRayTracingCS (UE 5.8.1 LumenSceneDirectLighting).
+// Pass SC-9: DirectLightingHardwareRayTracingCS (UE 5.9.0 LumenSceneDirectLighting).
 // 1D indirect dispatch (`dispatchIndirect` at byte offset 48, workgroup_size 64) over compacted
-// `s_shadow_traces`. Traces inline HWRT shadow rays (RAY_FLAG_TERMINATE_ON_FIRST_HIT + alpha-masked
-// cutouts via `t_rt_textures`) using UE's normal+light bias `b + 2*b*saturate(1 - dot(N, L))`,
-// writes 7-bit shadow factor + complete bit into `s_shadow_mask_tiles`, and broadcasts to the
-// 2x2 quad when `DownSampleLevel == 1`.
+// 4-byte packed `s_shadow_traces`. Traces inline HWRT shadow rays
+// (RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_CULL_FRONT_FACING + alpha-masked cutouts via
+// `t_rt_textures`) using UE's light-direction bias `GetCardWorldPositionForShadowing`, writes
+// 7-bit shadow factor + complete bit into `s_shadow_mask_tiles`, and broadcasts to the 2x2 quad
+// when `DownSampleLevel == 1`.
 
 enable wgpu_ray_query;
 enable wgpu_binding_array;
@@ -14,6 +15,11 @@ const SC_RT_TEX_TABLE_SIZE: u32 = 4096u;
 const SC_RT_MAT_ALPHA_MASKED: u32 = 1u << 1u;
 const SC_RT_MAT_FLIP_Y_BASE: u32 = 1u << 4u;
 const SC_RT_MAT_HAS_ALPHA_TEX: u32 = 1u << 6u;
+// Naga/SPIR-V/HLSL RayFlag values:
+//   FORCE_OPAQUE = 0x01u, TERMINATE_ON_FIRST_HIT = 0x04u, CULL_FRONT_FACING = 0x20u.
+const SC_RAY_FLAG_FORCE_OPAQUE: u32 = 0x01u;
+const SC_RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 0x04u;
+const SC_RAY_FLAG_CULL_FRONT_FACING: u32 = 0x20u;
 
 struct ScRtInstance {
   world: mat4x4<f32>,
@@ -45,13 +51,14 @@ struct ScRtTriangle {
 @group(0) @binding(7) var<storage, read> s_card_pages: array<GpuCardPageData>;
 @group(0) @binding(8) var<storage, read> s_card_tiles: array<ScCardTile>;
 @group(0) @binding(9) var<storage, read> s_lights: array<SceneLightGpu>;
-@group(0) @binding(10) var<storage, read> s_shadow_traces: array<ScShadowTrace>;
+@group(0) @binding(10) var<storage, read> s_shadow_traces: array<u32>;
 @group(0) @binding(11) var<storage, read> ctx_raw: array<u32>; // ScUpdateContext[22] = shadow_trace_count (plain read avoids DXC ByteAddressBuffer.InterlockedOr)
 @group(0) @binding(12) var t_sc_depth: texture_2d<f32>;
 @group(0) @binding(13) var t_sc_normal: texture_2d<f32>;
 @group(0) @binding(14) var<storage, read_write> s_shadow_mask_tiles: array<u32>;
 @group(0) @binding(15) var s_rt_rep: sampler;
 @group(0) @binding(16) var far_field_tlas: acceleration_structure;
+@group(0) @binding(17) var<storage, read> s_light_tiles: array<ScLightTile>;
 
 fn sc_rt_mirror_coord(c: f32) -> f32 {
   return 1.0 - abs(fract(c * 0.5) * 2.0 - 1.0);
@@ -126,9 +133,15 @@ fn sc_rt_eval_alpha(inst_idx: u32, prim_idx: u32, bary: vec2<f32>, tri_len: u32)
 }
 
 fn sc_trace_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
+  if (tmax <= tmin) {
+    return 1.0;
+  }
   var rq: ray_query;
-  // RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u), UE RAY_TRACING_MASK_OPAQUE_SHADOW (0x08u).
-  rayQueryInitialize(&rq, scene_tlas, RayDesc(0x04u, 0x08u, tmin, tmax, origin, dir));
+  // UE 5.9.0 LumenSceneDirectLightingHardwareRayTracing.usf:160:
+  // RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u) | RAY_FLAG_CULL_FRONT_FACING (0x20u),
+  // instance mask RAY_TRACING_MASK_OPAQUE_SHADOW (0x08u).
+  let ray_flags = SC_RAY_FLAG_TERMINATE_ON_FIRST_HIT | SC_RAY_FLAG_CULL_FRONT_FACING;
+  rayQueryInitialize(&rq, scene_tlas, RayDesc(ray_flags, 0x08u, tmin, tmax, origin, dir));
   let tri_len = arrayLength(&rt_triangles);
   var steps = 0u;
   while (rayQueryProceed(&rq)) {
@@ -153,8 +166,10 @@ fn sc_trace_far_field_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax:
     return 1.0;
   }
   var rq: ray_query;
-  // RAY_FLAG_FORCE_OPAQUE (0x01u) | RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u), UE RAY_TRACING_MASK_OPAQUE_SHADOW (0x08u).
-  rayQueryInitialize(&rq, far_field_tlas, RayDesc(0x05u, 0x08u, tmin, tmax, origin, dir));
+  // RAY_FLAG_FORCE_OPAQUE (0x01u) | RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u) | RAY_FLAG_CULL_FRONT_FACING (0x20u),
+  // instance mask RAY_TRACING_MASK_OPAQUE_SHADOW (0x08u).
+  let ray_flags = SC_RAY_FLAG_FORCE_OPAQUE | SC_RAY_FLAG_TERMINATE_ON_FIRST_HIT | SC_RAY_FLAG_CULL_FRONT_FACING;
+  rayQueryInitialize(&rq, far_field_tlas, RayDesc(ray_flags, 0x08u, tmin, tmax, origin, dir));
   rayQueryProceed(&rq);
   let hit = rayQueryGetCommittedIntersection(&rq);
   return select(0.0, 1.0, hit.kind == RAY_QUERY_INTERSECTION_NONE);
@@ -168,15 +183,22 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let tr = s_shadow_traces[trace_idx];
-  let tile = s_card_tiles[tr.card_tile_idx];
+  let tr = sc_unpack_shadow_trace(s_shadow_traces[trace_idx]);
+  if (tr.light_tile_idx >= arrayLength(&s_light_tiles)) {
+    return;
+  }
+  let lt = s_light_tiles[tr.light_tile_idx];
+  if (lt.card_tile_idx >= arrayLength(&s_card_tiles) || lt.light_idx >= arrayLength(&s_lights)) {
+    return;
+  }
+  let tile = s_card_tiles[lt.card_tile_idx];
   let page = s_card_pages[tile.page_idx];
   let card = s_cards[page.card_meta.x];
-  let light = s_lights[tr.light_idx];
+  let light = s_lights[lt.light_idx];
 
-  let lx = tr.local_and_ds & 7u;
-  let ly = (tr.local_and_ds >> 3u) & 7u;
-  let ds_level = (tr.local_and_ds >> 6u) & 1u;
+  let lx = tr.coord_x;
+  let ly = tr.coord_y;
+  let ds_level = tr.downsample_level;
 
   let ptx = tile.phys_tile_xy & 0xffffu;
   let pty = tile.phys_tile_xy >> 16u;
@@ -192,7 +214,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let wp = sc_reconstruct_world_pos(card, page, texel_in_page, d);
   let ev = sc_eval_light_irradiance(
     light,
-    tr.light_idx,
+    lt.light_idx,
     wp,
     wn,
     u_sc_dir.pre_view_translation.xyz,
@@ -200,15 +222,15 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     u_sc_dir.solar_transmittance.rgb,
   );
 
-  var vis = 0.0;
-  if (ev.ray_dist > 0.01) {
-    let texel_m = max(card.mc_extent_texel.w, 0.01);
-    let base_bias = max(u_sc_dir.tuning.y, texel_m * 0.35);
-    let ndl = saturate(dot(wn, ev.ray_dir));
-    // UE 5.9.0 slope-scaled normal bias: b + 2*b*saturate(1 - dot(N, L))
-    let n_bias = base_bias + 2.0 * base_bias * (1.0 - ndl);
-    let origin = wp + wn * n_bias + ev.ray_dir * (base_bias * 0.5);
-    let light_tmax = max(ev.ray_dist - base_bias, 0.01);
+  var vis = 1.0;
+  let is_directional = light.flags_meta.x == 0u;
+  // UE 5.9.0 LumenSceneDirectLightingHardwareRayTracing.usf:134,151:
+  // Origin = GetCardWorldPositionForShadowing(WorldPosition, L, WorldNormal, ShadowRayBias (1.0 cm));
+  // Local-light TMax = max(length(ToLight) - HardwareRayTracingEndBias (1.0 cm), 0.0).
+  let shadow_ray_bias = select(SC_SHADOW_RAY_BIAS_M, u_sc_dir.tuning.y, u_sc_dir.tuning.y > 0.0);
+  let light_tmax = select(max(ev.ray_dist - SC_SHADOW_END_BIAS_M, 0.0), ev.ray_dist, is_directional);
+  if (light_tmax > 0.0) {
+    let origin = sc_card_world_pos_for_shadowing(wp, ev.ray_dir, wn, shadow_ray_bias);
     let is_far_field_card = ((bitcast<u32>(card.mc_origin_axes.w) >> 25u) & 1u) != 0u;
     let ff_enabled = u_sc_dir.far_field_params.x > 0.5;
     let ff_max_dist = max(u_sc_dir.far_field_params.y, 100.0);
@@ -219,13 +241,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 2. FarField cards skip near-field scene_tlas completely.
     var occluded = false;
     if (ff_enabled) {
-      let ff_tmin = select(max(0.005, ff_bias), 0.005, is_far_field_card);
+      let ff_tmin = select(ff_bias, 0.0, is_far_field_card);
       let ff_tmax = min(light_tmax, ff_max_dist);
       occluded = sc_trace_far_field_shadow(origin, ev.ray_dir, ff_tmin, ff_tmax) < 0.5;
     }
     if (!occluded && !is_far_field_card) {
       let nf_tmax = min(light_tmax, nf_max_dist);
-      occluded = sc_trace_shadow(origin, ev.ray_dir, 0.005, nf_tmax) < 0.5;
+      occluded = sc_trace_shadow(origin, ev.ray_dir, 0.0, nf_tmax) < 0.5;
     }
     vis = select(1.0, 0.0, occluded);
   }

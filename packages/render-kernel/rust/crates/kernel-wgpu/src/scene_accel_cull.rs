@@ -16,6 +16,16 @@ pub const DEFAULT_RT_CULL_MIN_SOLID_ANGLE_RAD: f32 = std::f32::consts::PI / 180.
 /// UE 5.9.0 `Lumen::GetFarFieldMaxTraceDistance()` default (10,000.0 m).
 pub const DEFAULT_RT_FAR_FIELD_MAX_DISTANCE: f32 = 10_000.0;
 
+/// UE 5.9.0 `r.RayTracing.Scene.BuildMode = 0`: prefer fast TLAS build (`@0..@2`).
+pub const TLAS_BUILD_MODE_FAST_BUILD: u32 = 0;
+/// UE 5.9.0 `r.RayTracing.Scene.BuildMode = 1`: prefer fast TLAS trace (`@3/Ultra`).
+pub const TLAS_BUILD_MODE_FAST_TRACE: u32 = 1;
+
+/// UE 5.9.0 `r.RayTracing.DynamicGeometry.PriorityBasedUpdate.MaxFramesSinceLastUpdate = 60`.
+pub const DYNAMIC_BLAS_MAX_FRAMES_SINCE_LAST_UPDATE: u32 = 60;
+/// UE 5.9.0 `r.RayTracing.DynamicGeometry.PriorityBasedUpdate.LastUpdateWeight = 0.01`.
+pub const DYNAMIC_BLAS_LAST_UPDATE_WEIGHT: f32 = 0.01;
+
 /// Optional camera-centered distance and solid-angle TLAS culling policy aligned with
 /// UE 5.9.0 `RayTracingInstanceCulling.cpp` (`r.RayTracing.Culling = 3`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,6 +49,8 @@ pub struct SceneRtCullConfig {
     pub max_dynamic_blas_updates_per_frame: u32,
     /// Whether RT skeletal mesh skinning is enabled (`r.RayTracing.Geometry.SkeletalMeshes`).
     pub rt_skinning_enabled: bool,
+    /// UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`0` = `PREFER_FAST_BUILD`, `1` = `PREFER_FAST_TRACE`).
+    pub tlas_build_mode: u32,
 }
 
 impl Default for SceneRtCullConfig {
@@ -54,8 +66,109 @@ impl Default for SceneRtCullConfig {
             view_dir: [0.0; 3],
             max_dynamic_blas_updates_per_frame: 0,
             rt_skinning_enabled: true,
+            tlas_build_mode: TLAS_BUILD_MODE_FAST_BUILD,
         }
     }
+}
+
+/// Resolves `wgpu::AccelerationStructureFlags` from UE 5.9.0 `r.RayTracing.Scene.BuildMode`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub fn tlas_build_flags(tlas_build_mode: u32) -> wgpu::AccelerationStructureFlags {
+    if tlas_build_mode == TLAS_BUILD_MODE_FAST_TRACE {
+        wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+    } else {
+        wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD
+    }
+}
+
+/// Priority-scheduling descriptor for a dirty dynamic BLAS update (skinned, WPO, or raw-VB).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicBlasCandidate {
+    /// Squared distance from the camera to the instance bounds (or world origin).
+    pub world_dist_sq: f32,
+    /// Bounding radius in meters (used as size tie-breaker alongside camera proximity).
+    pub approx_radius: f32,
+    /// Number of consecutive frames this dirty dynamic instance was deferred by the budget.
+    pub frames_since_last_update: u32,
+    /// Triangle / primitive count consumed against `max_dynamic_blas_updates_per_frame`.
+    pub primitive_count: u32,
+    /// Initial unbuilt BLAS must always build so TLAS never binds an unbuilt handle.
+    pub must_build: bool,
+}
+
+/// Computes UE 5.9.0-aligned dynamic BLAS update priority score:
+/// `score = size_or_proximity + frames_since_last_update * 0.01` (higher = higher priority).
+#[inline]
+pub fn compute_dynamic_blas_priority_score(
+    candidate: DynamicBlasCandidate,
+    max_distance: f32,
+) -> f32 {
+    let radius_m = if max_distance > 1.0 && max_distance.is_finite() {
+        max_distance
+    } else {
+        DEFAULT_RT_CULL_MAX_DISTANCE
+    };
+    let inv_max_dist_sq = 1.0 / (radius_m * radius_m);
+    let dist_norm = (candidate.world_dist_sq.max(0.0) * inv_max_dist_sq).clamp(0.0, 1.0);
+    let proximity = 1.0 - dist_norm;
+    let r = candidate.approx_radius.max(0.0);
+    let size_bonus = if r.is_finite() {
+        (r / (r + 1.0)) * 0.25
+    } else {
+        0.0
+    };
+    let age_bonus = (candidate.frames_since_last_update as f32) * DYNAMIC_BLAS_LAST_UPDATE_WEIGHT;
+    proximity + size_bonus + age_bonus
+}
+
+/// Selects which dirty dynamic BLAS candidates execute this frame under UE 5.9.0
+/// `r.RayTracing.DynamicGeometry.MaxUpdatePrimitivesPerFrame` (`budget == 0` = unlimited).
+///
+/// - Unbuilt BLASes (`must_build`) and starved entries (`frames_since_last_update >= 60`)
+///   are always forced to update so no dynamic instance can starve or bind an unbuilt BLAS.
+/// - Remaining refit candidates are sorted descending by priority score and admitted until
+///   the frame's triangle/primitive budget is exhausted.
+pub fn select_dynamic_blas_updates(
+    candidates: &[DynamicBlasCandidate],
+    budget: u32,
+    max_distance: f32,
+) -> Vec<bool> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    if budget == 0 {
+        return vec![true; candidates.len()];
+    }
+    let mut order: Vec<(usize, bool, f32)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, &c)| {
+            let forced = c.must_build
+                || c.frames_since_last_update >= DYNAMIC_BLAS_MAX_FRAMES_SINCE_LAST_UPDATE;
+            let score = compute_dynamic_blas_priority_score(c, max_distance);
+            (idx, forced, score)
+        })
+        .collect();
+    order.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut admitted = vec![false; candidates.len()];
+    let mut used_primitives: u32 = 0;
+    for (idx, forced, _) in order {
+        let prims = candidates[idx].primitive_count;
+        if forced {
+            admitted[idx] = true;
+            used_primitives = used_primitives.saturating_add(prims);
+        } else if used_primitives < budget && used_primitives.saturating_add(prims) <= budget {
+            admitted[idx] = true;
+            used_primitives = used_primitives.saturating_add(prims);
+        }
+    }
+    admitted
 }
 
 impl SceneRtCullConfig {
@@ -301,4 +414,110 @@ pub(crate) fn count_passing_batch_members(
     crate::scene_gpu::batch_worlds(root, batch)
         .filter(|world| member_passes_tlas_cull(lmin, lmax, world, cfg, is_far_field))
         .count()
+}
+
+#[cfg(test)]
+mod p0_round2_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_blas_budget_zero_is_unlimited() {
+        let candidates = [
+            DynamicBlasCandidate {
+                world_dist_sq: 400.0,
+                approx_radius: 1.0,
+                frames_since_last_update: 0,
+                primitive_count: 5000,
+                must_build: false,
+            },
+            DynamicBlasCandidate {
+                world_dist_sq: 10000.0,
+                approx_radius: 0.5,
+                frames_since_last_update: 0,
+                primitive_count: 5000,
+                must_build: false,
+            },
+        ];
+        assert_eq!(select_dynamic_blas_updates(&candidates, 0, 300.0), vec![true, true]);
+    }
+
+    #[test]
+    fn dynamic_blas_throttling_prioritizes_proximity_age_and_forces_starved_entries() {
+        let candidates = [
+            // Far & young (lowest priority)
+            DynamicBlasCandidate {
+                world_dist_sq: 200.0 * 200.0,
+                approx_radius: 1.0,
+                frames_since_last_update: 0,
+                primitive_count: 600,
+                must_build: false,
+            },
+            // Near & young (higher proximity score than index 0)
+            DynamicBlasCandidate {
+                world_dist_sq: 4.0,
+                approx_radius: 2.0,
+                frames_since_last_update: 0,
+                primitive_count: 600,
+                must_build: false,
+            },
+            // Far & starved (>= 60 frames) -> MUST be forced even if budget is tight!
+            DynamicBlasCandidate {
+                world_dist_sq: 250.0 * 250.0,
+                approx_radius: 1.0,
+                frames_since_last_update: DYNAMIC_BLAS_MAX_FRAMES_SINCE_LAST_UPDATE,
+                primitive_count: 600,
+                must_build: false,
+            },
+        ];
+        // Budget = 1000: index 2 is forced (600 prims used), remaining budget = 400 -> neither 600-prim
+        // candidate fits without exceeding 1000.
+        assert_eq!(
+            select_dynamic_blas_updates(&candidates, 1000, 300.0),
+            vec![false, false, true]
+        );
+        // Budget = 1200: index 2 forced (600) + index 1 nearer (600) = 1200; index 0 skipped!
+        assert_eq!(
+            select_dynamic_blas_updates(&candidates, 1200, 300.0),
+            vec![false, true, true]
+        );
+
+        // Age bonus (`frames_since_last_update * 0.01`) eventually promotes a deferred far mesh.
+        let mut aging = [
+            DynamicBlasCandidate {
+                world_dist_sq: 200.0 * 200.0,
+                approx_radius: 1.0,
+                frames_since_last_update: 55, // +0.55 age score
+                primitive_count: 500,
+                must_build: false,
+            },
+            DynamicBlasCandidate {
+                world_dist_sq: 10.0 * 10.0,
+                approx_radius: 1.0,
+                frames_since_last_update: 0,
+                primitive_count: 500,
+                must_build: false,
+            },
+        ];
+        // At 55 frames age, aging[0] outscores aging[1] (~0.555 + 0.125 + 0.55 = 1.23 vs ~0.998 + 0.125 = 1.123).
+        assert_eq!(select_dynamic_blas_updates(&aging, 600, 300.0), vec![true, false]);
+        aging[0].frames_since_last_update = 0;
+        assert_eq!(select_dynamic_blas_updates(&aging, 600, 300.0), vec![false, true]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tlas_build_mode_maps_to_wgpu_acceleration_flags() {
+        assert_eq!(
+            tlas_build_flags(TLAS_BUILD_MODE_FAST_BUILD),
+            wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            tlas_build_flags(TLAS_BUILD_MODE_FAST_TRACE),
+            wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            SceneRtCullConfig::default().tlas_build_mode,
+            TLAS_BUILD_MODE_FAST_BUILD
+        );
+    }
 }

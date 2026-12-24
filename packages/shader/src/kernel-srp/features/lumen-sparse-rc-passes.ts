@@ -106,6 +106,15 @@ export interface SparseRcState {
   readonly maxProbes: number;
   readonly traceBudget: number;
   readonly framesToKeep: number;
+  /**
+   * Requested UE 5.9.0 `r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution` (`16` or `32`).
+   * Note: current `radiance-cache/setup-indirect.wgsl` (fixed `4u` workgroups = 16x16) and
+   * `finalize.wgsl` (fixed 2x2 downsample -> 8x8 shared irradiance & `num_back < 26u`) require
+   * `effectiveProbeResolution === 16` until WGSL dispatch/downsample loops are parameterized.
+   */
+  readonly requestedProbeResolution: 16 | 32;
+  /** Runtime-safe active octahedral resolution bound to GPU atlases & `u_rc.params0.w` (`16`). */
+  readonly effectiveProbeResolution: 16;
   rcFrameNumber: number;
   needsClear: boolean;
   indirFlip: 0 | 1;
@@ -133,6 +142,8 @@ export interface SparseRcResources {
   readonly buffers: SparseRcBuffers;
   readonly textures: SparseRcTextures;
   readonly state: SparseRcState;
+  /** False when this view's RC instance borrows compiled shaders from a shared registry/primary view. */
+  readonly ownsShaders?: boolean | undefined;
 }
 
 export interface SparseRcGraphHandles {
@@ -208,12 +219,15 @@ function createRecord<K extends string, V>(
 export function createSparseRcState(
   maxProbes = RC_DEFAULT_MAX_PROBES,
   traceBudget = RC_DEFAULT_TRACE_BUDGET,
+  probeResolution: 16 | 32 = RC_OCT_RES as 16,
 ): SparseRcState {
   const uboBuf = new ArrayBuffer(256);
   return {
     maxProbes: Math.max(16, Math.min(RC_DEFAULT_MAX_PROBES, Math.floor(maxProbes))),
     traceBudget: Math.max(8, Math.min(RC_MAX_TRACE_PER_FRAME, Math.floor(traceBudget))),
     framesToKeep: RC_FRAMES_TO_KEEP,
+    requestedProbeResolution: probeResolution === 32 ? 32 : 16,
+    effectiveProbeResolution: RC_OCT_RES as 16,
     rcFrameNumber: 1,
     needsClear: true,
     indirFlip: 0,
@@ -242,21 +256,32 @@ export function createSparseRcResources(
   name: string,
   maxProbes?: number,
   traceBudget?: number,
+  options?: {
+    readonly probeResolution?: 16 | 32 | undefined;
+    readonly sharedShaders?: SparseRcShaders | undefined;
+  },
 ): Result<SparseRcResources, KernelError> {
-  const shaders = createRecord(
-    SHADER_SPECS.map((s) => s[0]),
-    (i) => {
-      const [, code, tag] = SHADER_SPECS[i] as (typeof SHADER_SPECS)[number];
-      return assets.registerShaderProgram({
-        code,
-        computeEntryPoint: 'cs_main',
-        layoutFamilyId: 0,
-        label: `${name}.${tag}`,
-      });
-    },
-    (id) => assets.destroyShaderProgram(id),
-  );
-  if (!shaders.ok) return shaders;
+  const ownsShaders = options?.sharedShaders === undefined;
+  let resolvedShaders: SparseRcShaders;
+  if (options?.sharedShaders !== undefined) {
+    resolvedShaders = options.sharedShaders;
+  } else {
+    const shaders = createRecord(
+      SHADER_SPECS.map((s) => s[0]),
+      (i) => {
+        const [, code, tag] = SHADER_SPECS[i] as (typeof SHADER_SPECS)[number];
+        return assets.registerShaderProgram({
+          code,
+          computeEntryPoint: 'cs_main',
+          layoutFamilyId: 0,
+          label: `${name}.${tag}`,
+        });
+      },
+      (id) => assets.destroyShaderProgram(id),
+    );
+    if (!shaders.ok) return shaders;
+    resolvedShaders = shaders.value;
+  }
 
   const buffers = createRecord(
     BUFFER_SPECS.map((b) => b[0]),
@@ -267,7 +292,9 @@ export function createSparseRcResources(
     (id) => assets.destroyBuffer(id),
   );
   if (!buffers.ok) {
-    for (const id of Object.values(shaders.value)) assets.destroyShaderProgram(id);
+    if (ownsShaders) {
+      for (const id of Object.values(resolvedShaders)) assets.destroyShaderProgram(id);
+    }
     return buffers;
   }
 
@@ -287,20 +314,25 @@ export function createSparseRcResources(
   );
   if (!textures.ok) {
     for (const id of Object.values(buffers.value)) assets.destroyBuffer(id);
-    for (const id of Object.values(shaders.value)) assets.destroyShaderProgram(id);
+    if (ownsShaders) {
+      for (const id of Object.values(resolvedShaders)) assets.destroyShaderProgram(id);
+    }
     return textures;
   }
 
   return ok({
-    shaders: shaders.value,
+    shaders: resolvedShaders,
     buffers: buffers.value,
     textures: textures.value,
-    state: createSparseRcState(maxProbes, traceBudget),
+    state: createSparseRcState(maxProbes, traceBudget, options?.probeResolution),
+    ownsShaders,
   });
 }
 
 export function destroySparseRcResources(assets: KernelAssetApi, rc: SparseRcResources): void {
-  for (const id of Object.values(rc.shaders)) assets.destroyShaderProgram(id);
+  if (rc.ownsShaders !== false) {
+    for (const id of Object.values(rc.shaders)) assets.destroyShaderProgram(id);
+  }
   for (const id of Object.values(rc.buffers)) assets.destroyBuffer(id);
   for (const id of Object.values(rc.textures)) assets.destroyTexture(id);
 }
@@ -370,7 +402,7 @@ export function packAndUploadSparseRcUniforms(
   u[32] = RC_CLIPMAP_RES;
   u[33] = RC_NUM_CLIPMAPS;
   u[34] = s.maxProbes;
-  u[35] = RC_OCT_RES;
+  u[35] = s.effectiveProbeResolution;
   u[36] = s.rcFrameNumber;
   u[37] = s.traceBudget;
   u[38] = RC_MAX_TRACE_PER_FRAME;
@@ -402,30 +434,33 @@ export function importSparseRcHandles(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   name: string,
   rc: SparseRcResources,
+  getActiveRc?: () => SparseRcResources,
 ): Result<SparseRcGraphHandles, KernelError> {
-  const b = rc.buffers;
+  const resolveRc = getActiveRc ?? (() => rc);
   const bufSpecs: readonly (readonly [string, () => BufferId])[] = [
-    ['rc-ubo', () => b.ubo],
+    ['rc-ubo', () => resolveRc().buffers.ubo],
     [
       'rc-indir-curr',
       () => {
-        beginSparseRcFrame(rc.state);
-        return getSparseRcCurrIndirId(rc);
+        const active = resolveRc();
+        beginSparseRcFrame(active.state);
+        return getSparseRcCurrIndirId(active);
       },
     ],
     [
       'rc-indir-prev',
       () => {
-        beginSparseRcFrame(rc.state);
-        return getSparseRcPrevIndirId(rc);
+        const active = resolveRc();
+        beginSparseRcFrame(active.state);
+        return getSparseRcPrevIndirId(active);
       },
     ],
-    ['rc-free-list', () => b.freeList],
-    ['rc-ctrl', () => b.ctrl],
-    ['rc-meta', () => b.meta],
-    ['rc-trace-list', () => b.traceList],
-    ['rc-indirect-args', () => b.indirectArgs],
-    ['rc-stats', () => b.stats],
+    ['rc-free-list', () => resolveRc().buffers.freeList],
+    ['rc-ctrl', () => resolveRc().buffers.ctrl],
+    ['rc-meta', () => resolveRc().buffers.meta],
+    ['rc-trace-list', () => resolveRc().buffers.traceList],
+    ['rc-indirect-args', () => resolveRc().buffers.indirectArgs],
+    ['rc-stats', () => resolveRc().buffers.stats],
   ];
   const bufs: KernelGraphBufferHandle[] = [];
   for (const [tag, fn] of bufSpecs) {
@@ -435,11 +470,10 @@ export function importSparseRcHandles(
   }
   const texs: KernelGraphTextureHandle[] = [];
   for (const [key, width, height, tag] of TEXTURE_SPECS) {
-    const texId = rc.textures[key];
     const r = builder.importTexture(
       `${name}.${tag}`,
       { format: 'rgba16float', width, height },
-      () => texId as never,
+      () => resolveRc().textures[key] as never,
     );
     if (!r.ok) return r;
     texs.push(r.value);
@@ -465,6 +499,8 @@ export function importSparseRcHandles(
 export interface SparseRcPassContext {
   readonly name: string;
   readonly rc: SparseRcResources;
+  /** Optional per-frame resolver returning the active view's `SparseRcResources` (multi-view P0-9). */
+  readonly getActiveRc?: (() => SparseRcResources) | undefined;
   readonly h: SparseRcGraphHandles;
   readonly depthView: KernelGraphTextureViewHandle;
   readonly gbufNormal: KernelGraphTextureHandle;
@@ -482,7 +518,7 @@ export interface SparseRcPassContext {
   readonly getWlgBufferId: () => BufferId;
   readonly getLumenUbo: () => { readonly offset: number; readonly length: number };
   readonly getProbeGrid: () => { readonly w: number; readonly h: number };
-  readonly isActive?: (() => boolean) | undefined;
+  readonly isActive?: ((frame: KernelStandardPipelineFrame) => boolean) | undefined;
   readonly markTranslucencyPass?:
     | ((
         builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
@@ -501,7 +537,7 @@ function addBufferOnlyComputePass(
   bufferWrites: readonly KernelGraphBufferHandle[],
   getBuffers: () => readonly BufferId[],
   dispatchX: number,
-  when?: () => boolean,
+  when?: (frame: KernelStandardPipelineFrame) => boolean,
 ): Result<void, KernelError> {
   let bgId: BindingSetId | 0 = 0;
   return builder.addComputePass(passName, {
@@ -525,7 +561,8 @@ function addSparseRcSchedulingPasses(
   ctx: SparseRcPassContext,
 ): Result<void, KernelError> {
   const { name, rc, h, depthView, gbufNormal, getLumenUbo, getProbeGrid, isActive } = ctx;
-  const { buffers: b, shaders: s } = rc;
+  const resolveRc = ctx.getActiveRc ?? (() => rc);
+  const { shaders: s } = rc;
   const indirWgs = Math.ceil(RC_INDIR_CELLS / 256);
 
   const p0 = addBufferOnlyComputePass(
@@ -534,7 +571,16 @@ function addSparseRcSchedulingPasses(
     s.clear,
     [h.ubo],
     [h.indirCurr, h.indirPrev, h.meta, h.ctrl],
-    () => [b.ubo, getSparseRcCurrIndirId(rc), getSparseRcPrevIndirId(rc), b.meta, b.ctrl],
+    () => {
+      const a = resolveRc();
+      return [
+        a.buffers.ubo,
+        getSparseRcCurrIndirId(a),
+        getSparseRcPrevIndirId(a),
+        a.buffers.meta,
+        a.buffers.ctrl,
+      ];
+    },
     indirWgs,
     isActive,
   );
@@ -547,13 +593,14 @@ function addSparseRcSchedulingPasses(
     bufferReads: [h.ubo],
     bufferWrites: [h.indirCurr],
     prepare(_frame, res) {
+      const a = resolveRc();
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
-      bg.bindBuffer(1, b.ubo, 0);
+      bg.bindBuffer(1, a.buffers.ubo, 0);
       res.bindTexture(bg, 2, depthView);
       res.bindTexture(bg, 3, gbufNormal);
-      bg.bindBuffer(4, getSparseRcCurrIndirId(rc), 0);
+      bg.bindBuffer(4, getSparseRcCurrIndirId(a), 0);
       markBg = bg.finish();
     },
     encode(pass) {
@@ -582,14 +629,17 @@ function addSparseRcSchedulingPasses(
       s.updateUsed,
       [h.ubo, h.indirPrev],
       [h.indirCurr, h.meta, h.freeList, h.ctrl],
-      () => [
-        b.ubo,
-        getSparseRcPrevIndirId(rc),
-        getSparseRcCurrIndirId(rc),
-        b.meta,
-        b.freeList,
-        b.ctrl,
-      ],
+      () => {
+        const a = resolveRc();
+        return [
+          a.buffers.ubo,
+          getSparseRcPrevIndirId(a),
+          getSparseRcCurrIndirId(a),
+          a.buffers.meta,
+          a.buffers.freeList,
+          a.buffers.ctrl,
+        ];
+      },
       indirWgs,
     ],
     [
@@ -597,16 +647,38 @@ function addSparseRcSchedulingPasses(
       s.allocHist,
       [h.ubo, h.freeList],
       [h.indirCurr, h.meta, h.ctrl],
-      () => [b.ubo, getSparseRcCurrIndirId(rc), b.meta, b.freeList, b.ctrl],
+      () => {
+        const a = resolveRc();
+        return [
+          a.buffers.ubo,
+          getSparseRcCurrIndirId(a),
+          a.buffers.meta,
+          a.buffers.freeList,
+          a.buffers.ctrl,
+        ];
+      },
       indirWgs,
     ],
-    ['rc-select-bucket', s.selectBucket, [h.ubo], [h.ctrl], () => [b.ubo, b.ctrl], 1],
+    [
+      'rc-select-bucket',
+      s.selectBucket,
+      [h.ubo],
+      [h.ctrl],
+      () => {
+        const a = resolveRc();
+        return [a.buffers.ubo, a.buffers.ctrl];
+      },
+      1,
+    ],
     [
       'rc-enqueue-traces',
       s.enqueueTraces,
       [h.ubo],
       [h.meta, h.ctrl, h.traceList],
-      () => [b.ubo, b.meta, b.ctrl, b.traceList],
+      () => {
+        const a = resolveRc();
+        return [a.buffers.ubo, a.buffers.meta, a.buffers.ctrl, a.buffers.traceList];
+      },
       Math.ceil(rc.state.maxProbes / 64),
     ],
     [
@@ -614,7 +686,10 @@ function addSparseRcSchedulingPasses(
       s.setupIndirect,
       [h.ubo],
       [h.ctrl, h.indirectArgs, h.stats],
-      () => [b.ubo, b.ctrl, b.indirectArgs, b.stats],
+      () => {
+        const a = resolveRc();
+        return [a.buffers.ubo, a.buffers.ctrl, a.buffers.indirectArgs, a.buffers.stats];
+      },
       1,
     ],
   ];
@@ -649,27 +724,31 @@ function addSparseRcTraceAndFinalizePasses(
     getLumenUbo,
     isActive,
   } = ctx;
-  const { buffers: b, shaders: s } = rc;
+  const resolveRc = ctx.getActiveRc ?? (() => rc);
+  const { shaders: s } = rc;
 
   let offBg: BindingSetId | 0 = 0;
+  let offIndirectBuf: BufferId = rc.buffers.indirectArgs;
   const pOff = builder.addComputePass(`${name}.rc-probe-offset`, {
     ...(isActive !== undefined ? { when: isActive } : {}),
     textureReads: [depthView, gbufNormal],
     bufferReads: [h.ubo, h.traceList, h.indirectArgs],
     bufferWrites: [h.meta],
     prepare(_frame, res) {
+      const a = resolveRc();
+      offIndirectBuf = a.buffers.indirectArgs;
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
-      bg.bindBuffer(1, b.ubo, 0);
+      bg.bindBuffer(1, a.buffers.ubo, 0);
       res.bindTexture(bg, 2, depthView);
       res.bindTexture(bg, 3, gbufNormal);
-      bg.bindBuffer(4, b.traceList, 0);
-      bg.bindBuffer(5, b.meta, 0);
+      bg.bindBuffer(4, a.buffers.traceList, 0);
+      bg.bindBuffer(5, a.buffers.meta, 0);
       offBg = bg.finish();
     },
     encode(pass) {
-      if (offBg !== 0) pass.dispatchIndirect(s.probeOffset, offBg, b.indirectArgs, 0);
+      if (offBg !== 0) pass.dispatchIndirect(s.probeOffset, offBg, offIndirectBuf, 0);
     },
   });
   if (!pOff.ok) return pOff;
@@ -680,6 +759,7 @@ function addSparseRcTraceAndFinalizePasses(
   }
 
   let trBg: BindingSetId | 0 = 0;
+  let trIndirectBuf: BufferId = rc.buffers.indirectArgs;
   const rcTraceReads: readonly KernelGraphTextureHandle[] = [
     h.finalIrr,
     h.occ,
@@ -704,16 +784,18 @@ function addSparseRcTraceAndFinalizePasses(
     bufferReads: rcTraceBufReads,
     ...(rcTraceBufWrites.length > 0 ? { bufferWrites: rcTraceBufWrites } : {}),
     prepare(frame, res) {
+      const a = resolveRc();
+      trIndirectBuf = a.buffers.indirectArgs;
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
-      bg.bindBuffer(1, b.ubo, 0);
+      bg.bindBuffer(1, a.buffers.ubo, 0);
       res.bindSceneTlas(bg, 2);
       res.bindSceneRtInstances(bg, 3);
       res.bindSceneRtTriangles(bg, 4);
-      bg.bindBuffer(5, getSparseRcCurrIndirId(rc), 0);
-      bg.bindBuffer(6, b.meta, 0);
-      bg.bindBuffer(7, b.traceList, 0);
+      bg.bindBuffer(5, getSparseRcCurrIndirId(a), 0);
+      bg.bindBuffer(6, a.buffers.meta, 0);
+      bg.bindBuffer(7, a.buffers.traceList, 0);
       res.bindTexture(bg, 8, h.finalIrr);
       res.bindTexture(bg, 10, h.occ);
       bg.bindSampler(11, linearSampler);
@@ -744,7 +826,7 @@ function addSparseRcTraceAndFinalizePasses(
       trBg = bg.finish();
     },
     encode(pass) {
-      if (trBg !== 0) pass.dispatchIndirect(s.trace, trBg, b.indirectArgs, 16);
+      if (trBg !== 0) pass.dispatchIndirect(s.trace, trBg, trIndirectBuf, 16);
     },
   });
   if (!pTrace.ok) return pTrace;
@@ -755,31 +837,35 @@ function addSparseRcTraceAndFinalizePasses(
   }
 
   let filtBg: BindingSetId | 0 = 0;
+  let filtIndirectBuf: BufferId = rc.buffers.indirectArgs;
   const pFilt = builder.addComputePass(`${name}.rc-filter`, {
     ...(isActive !== undefined ? { when: isActive } : {}),
     textureReads: [h.rawRad, h.finalRad],
     textureWrites: [h.tempRad],
     bufferReads: [h.ubo, h.indirCurr, h.meta, h.traceList, h.indirectArgs],
     prepare(_frame, res) {
+      const a = resolveRc();
+      filtIndirectBuf = a.buffers.indirectArgs;
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
-      bg.bindBuffer(1, b.ubo, 0);
-      bg.bindBuffer(2, getSparseRcCurrIndirId(rc), 0);
-      bg.bindBuffer(3, b.meta, 0);
-      bg.bindBuffer(4, b.traceList, 0);
+      bg.bindBuffer(1, a.buffers.ubo, 0);
+      bg.bindBuffer(2, getSparseRcCurrIndirId(a), 0);
+      bg.bindBuffer(3, a.buffers.meta, 0);
+      bg.bindBuffer(4, a.buffers.traceList, 0);
       res.bindTexture(bg, 5, h.rawRad);
       res.bindTexture(bg, 6, h.tempRad);
       res.bindTexture(bg, 7, h.finalRad);
       filtBg = bg.finish();
     },
     encode(pass) {
-      if (filtBg !== 0) pass.dispatchIndirect(s.filter, filtBg, b.indirectArgs, 16);
+      if (filtBg !== 0) pass.dispatchIndirect(s.filter, filtBg, filtIndirectBuf, 16);
     },
   });
   if (!pFilt.ok) return pFilt;
 
   let finBg: BindingSetId | 0 = 0;
+  let finIndirectBuf: BufferId = rc.buffers.indirectArgs;
   return builder.addComputePass(`${name}.rc-finalize`, {
     ...(isActive !== undefined ? { when: isActive } : {}),
     textureReads: [h.tempRad],
@@ -787,10 +873,12 @@ function addSparseRcTraceAndFinalizePasses(
     bufferReads: [h.ubo, h.traceList, h.indirectArgs],
     bufferWrites: [h.meta],
     prepare(_frame, res) {
+      const a = resolveRc();
+      finIndirectBuf = a.buffers.indirectArgs;
       const bg = res.beginBindingSet();
-      bg.bindBuffer(0, b.ubo, 0);
-      bg.bindBuffer(1, b.traceList, 0);
-      bg.bindBuffer(2, b.meta, 0);
+      bg.bindBuffer(0, a.buffers.ubo, 0);
+      bg.bindBuffer(1, a.buffers.traceList, 0);
+      bg.bindBuffer(2, a.buffers.meta, 0);
       res.bindTexture(bg, 3, h.tempRad);
       res.bindTexture(bg, 4, h.finalRad);
       res.bindTexture(bg, 5, h.occ);
@@ -798,7 +886,7 @@ function addSparseRcTraceAndFinalizePasses(
       finBg = bg.finish();
     },
     encode(pass) {
-      if (finBg !== 0) pass.dispatchIndirect(s.finalize, finBg, b.indirectArgs, 0);
+      if (finBg !== 0) pass.dispatchIndirect(s.finalize, finBg, finIndirectBuf, 0);
     },
   });
 }

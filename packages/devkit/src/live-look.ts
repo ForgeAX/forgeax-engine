@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { sha256 as contentSha256 } from '@forgeax/engine-types';
 import { isFilesystemPathWithin } from './filesystem-path.js';
+import type { LookRegion, LookRegionData } from './look-regions.js';
 import {
   type LuminanceObservation,
   legendLines,
@@ -50,6 +51,7 @@ export interface LookRequest {
   readonly view?: LookViewMode;
   /** Pixels of each requested view to sample, in that view's PNG coordinates. */
   readonly samples?: readonly LookSamplePoint[];
+  readonly regions?: readonly LookRegion[];
 }
 
 /** A pixel of one captured view: column from the left, row from the top. */
@@ -87,6 +89,7 @@ export interface LookView {
   readonly luminance?: LookLuminance;
   /** One entry per requested sample point, taken through this view's camera. */
   readonly samples?: readonly LookSample[];
+  readonly regions?: readonly LookRegionData[];
 }
 
 export interface LookResult {
@@ -265,6 +268,21 @@ function parseSample(value: unknown): LookSamplePoint {
   return { x: value[0], y: value[1] };
 }
 
+function parseRegion(value: unknown): LookRegion {
+  if (
+    !Array.isArray(value) ||
+    value.length !== 4 ||
+    !value.every((v) => Number.isSafeInteger(v) && v >= 0) ||
+    value[2] <= value[0] ||
+    value[3] <= value[1]
+  )
+    throw new LookRequestError(
+      'live-look-invalid-regions',
+      'Each region is a non-empty [x0,y0,x1,y1] rectangle in integer PNG pixels, upper bounds exclusive.',
+    );
+  return [value[0], value[1], value[2], value[3]];
+}
+
 /** The `project play` viewport form, `WxH[,WxH...]`. */
 function parseViewports(value: unknown): readonly LookViewport[] | undefined {
   if (value === undefined) return undefined;
@@ -349,6 +367,9 @@ export function parseLookRequest(input: Readonly<Record<string, unknown>>): Look
   const settleFrames = parseSettleFramesOption(input.settleFrames);
   const view = parseLookViewMode(input.view);
   assertUniqueCameraFiles(cameras, viewportCount);
+  const regions = parseList(input.regions, 'regions', parseRegion);
+  if (regions && regions.length > 32)
+    throw new LookRequestError('live-look-too-many-regions', 'At most 32 rectangles per view.');
   return {
     ...(cameras ? { cameras } : {}),
     ...(viewports ? { viewports } : {}),
@@ -357,6 +378,7 @@ export function parseLookRequest(input: Readonly<Record<string, unknown>>): Look
     ...(settleFrames === undefined ? {} : { settleFrames }),
     ...(view === undefined ? {} : { view }),
     ...(samples ? { samples } : {}),
+    ...(regions ? { regions } : {}),
   };
 }
 
@@ -567,11 +589,20 @@ async function captureView(
   deadline: number,
   mode: LookViewMode = 'final',
   points: readonly LookSamplePoint[] = [],
+  requestedRegions?: readonly LookRegion[],
 ): Promise<LookView> {
   // Loaded on use, like every browser owner the live daemon reaches.
   const { captureBrowserExecutionSurface } = await import('./browser-capture.js');
   const png = await captureBrowserExecutionSurface(driver.execution, deadline, extent);
   const size = pngExtent(png);
+  if (requestedRegions?.some(([, , x1, y1]) => x1 > size.width || y1 > size.height))
+    throw new LookRequestError(
+      'live-look-region-outside-view',
+      `Region outside ${size.width}x${size.height} PNG for ${output.name}.`,
+    );
+  const regions = requestedRegions
+    ? (await import('./look-regions.js')).measurePngRegions(png, requestedRegions)
+    : undefined;
   await mkdir(dirname(output.screenshot), { recursive: true });
   await writeFile(output.screenshot, png);
   const luminance =
@@ -585,6 +616,7 @@ async function captureView(
     height: size.height,
     ...(luminance === undefined ? {} : { luminance }),
     ...(samples.length === 0 ? {} : { samples }),
+    ...(regions === undefined ? {} : { regions }),
   };
 }
 
@@ -789,7 +821,15 @@ export async function lookAtLive(
           }
           const extent = viewport ?? original;
           views.push(
-            await captureView(driver, output, extent, deadline, request.view, request.samples),
+            await captureView(
+              driver,
+              output,
+              extent,
+              deadline,
+              request.view,
+              request.samples,
+              request.regions,
+            ),
           );
         }
       }

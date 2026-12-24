@@ -83,14 +83,6 @@ fn sample_sp_oct_mip(pc: vec2<i32>, dir: vec3<f32>, mip: f32, atlas_f: vec2<f32>
   return max(textureSampleLevel(t_sp_oct_mip, s_lin, atlas_uv, clamp(mip, 0.0, 2.0)).rgb, vec3<f32>(0.0));
 }
 
-// UE 5.9.0 Bent-Normal Spherical-Gaussian directional visibility ratio.
-fn bent_normal_sg_visibility(dir: vec3<f32>, wn: vec3<f32>, bent_n: vec3<f32>, ao: f32) -> f32 {
-  let sharp_vis = 2.0 / max(ao, 0.08);
-  let vis_sg = exp(sharp_vis * (dot(bent_n, dir) - 1.0));
-  let hemi_sg = exp(2.0 * (dot(wn, dir) - 1.0));
-  return clamp(vis_sg / max(hemi_sg, 1e-4), 0.0, 1.0);
-}
-
 fn sample_bilateral_short_ao(uv: vec2<f32>, cam_dist: f32, wn: vec3<f32>) -> vec4<f32> {
   let ao_dims = vec2<i32>(textureDimensions(t_short_ao, 0));
   let af = uv * vec2<f32>(ao_dims) - vec2<f32>(0.25);
@@ -172,18 +164,18 @@ fn eval_irradiance_field_sample(
   px: vec2<i32>,
   wp: vec3<f32>,
   wn: vec3<f32>,
-  eval_n: vec3<f32>,
   view_dir: vec3<f32>,
   ndv: f32,
-  bent_n: vec3<f32>,
-  short_ao: f32,
   roughness: f32,
   want_rough_spec: bool,
   is_clearcoat: bool,
   has_backface_diffuse: bool,
   pre_exp: f32,
 ) -> GiEvalSample {
-  let rc = sample_rc_irradiance_field(wp, wn, eval_n, u_lumen);
+  // UE 5.9.0 r.Lumen.ScreenProbeGather.ShortRangeAO.ApplyDuringIntegration = 0:
+  // integrate clean un-occluded diffuse & rough specular at geometric/shading normal wn;
+  // Short-Range AO and cone-cone bent-normal SpecularOcclusion are applied once post-temporal.
+  let rc = sample_rc_irradiance_field(wp, wn, wn, u_lumen);
   let curr_irr = rc.rgb * pre_exp;
   var curr_bf = vec3<f32>(0.0);
   if (has_backface_diffuse) {
@@ -211,8 +203,7 @@ fn eval_irradiance_field_sample(
       let stoch_s = vec3<f32>(h2.x, h2.y, fract(h2.x * 1.6180339 + h2.y * 2.7182818));
       let rc_s = sample_rc_radiance_parallax(wp, wn, rd_s, stoch_s, u_lumen);
       let tap_rad = select(curr_irr, rc_s.rgb * pre_exp, rc_s.a > 0.0005);
-      let sg_vis = bent_normal_sg_visibility(rd_s, wn, bent_n, short_ao);
-      spec_tm += lumen_tonemap_lighting(tap_rad * sg_vis);
+      spec_tm += lumen_tonemap_lighting(tap_rad);
     }
     let dir_spec = lumen_inverse_tonemap_lighting(spec_tm * 0.25);
     let diffuse_lerp = saturate((roughness - 0.70) / 0.10);
@@ -296,8 +287,6 @@ fn eval_sp_rough_spec(
   wn: vec3<f32>,
   view_dir: vec3<f32>,
   ndv: f32,
-  bent_n: vec3<f32>,
-  short_ao: f32,
   roughness: f32,
   is_clearcoat: bool,
   atlas_f: vec2<f32>,
@@ -320,8 +309,9 @@ fn eval_sp_rough_spec(
     }
     rd_s = normalize(rd_s);
     let tap_rad = sample_sp_oct_mip(picked_pc, rd_s, spec_mip, atlas_f);
-    let sg_vis = bent_normal_sg_visibility(rd_s, wn, bent_n, short_ao);
-    spec_tm += lumen_tonemap_lighting(tap_rad * sg_vis);
+    // UE 5.9.0 r.Lumen.ScreenProbeGather.ShortRangeAO.ApplyDuringIntegration = 0:
+    // accumulate un-occluded rough specular; composite-v2 applies cone-cone SpecularOcclusion once post-temporal.
+    spec_tm += lumen_tonemap_lighting(tap_rad);
   }
   return lumen_inverse_tonemap_lighting(spec_tm * 0.25);
 }
@@ -333,12 +323,9 @@ fn eval_screen_probe_sample(
   depth_uv: vec2<f32>,
   wp: vec3<f32>,
   wn: vec3<f32>,
-  eval_n: vec3<f32>,
   cam_dist_now: f32,
   view_dir: vec3<f32>,
   ndv: f32,
-  bent_n: vec3<f32>,
-  short_ao: f32,
   roughness: f32,
   want_rough_spec: bool,
   is_clearcoat: bool,
@@ -423,7 +410,7 @@ fn eval_screen_probe_sample(
     for (var c = 0; c < 4; c = c + 1) {
       let cw = select(cand_fb_w[c], cand_w[c], use_strict) * inv_tw;
       if (cw > 1e-4) {
-        curr_irr += sample_sp_irradiance_6x6(cand_pc[c], eval_n, irr_dims) * cw;
+        curr_irr += sample_sp_irradiance_6x6(cand_pc[c], wn, irr_dims) * cw;
         if (has_backface_diffuse) {
           // UE 5.9.0 LumenScreenProbeGather.usf:1012,1027: evaluate backface diffuse at -WorldNormal.
           curr_bf += sample_sp_irradiance_6x6(cand_pc[c], -wn, irr_dims) * cw;
@@ -437,12 +424,12 @@ fn eval_screen_probe_sample(
     }
     curr_rough_spec = select(
       curr_irr,
-      eval_sp_rough_spec(px, picked_pc, wn, view_dir, ndv, bent_n, short_ao, roughness, is_clearcoat, atlas_f, frame_u),
+      eval_sp_rough_spec(px, picked_pc, wn, view_dir, ndv, roughness, is_clearcoat, atlas_f, frame_u),
       want_rough_spec,
     );
   } else {
     if (nearest_rel_pd < 1e8) {
-      curr_irr = sample_sp_irradiance_6x6(nearest_pc, eval_n, irr_dims);
+      curr_irr = sample_sp_irradiance_6x6(nearest_pc, wn, irr_dims);
       if (has_backface_diffuse) {
         curr_bf = sample_sp_irradiance_6x6(nearest_pc, -wn, irr_dims);
       }
@@ -498,12 +485,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let view_dir = normalize(u_lumen.cam_pos_maxdist.xyz - wp);
   let ndv = clamp(dot(wn, view_dir), 0.0, 1.0);
 
+  // UE 5.9.0 LumenScreenSpaceBentNormal.cpp:137-143 (r.Lumen.ScreenProbeGather.ShortRangeAO.ApplyDuringIntegration = 0):
+  // keep raw half-res Short-Range AO + Bent Normal strictly out of pre-temporal GI / rough-specular integration
+  // to avoid streaking on moving objects and double specular occlusion; accumulate them cleanly in parallel
+  // so composite-v2 applies AOMultiBounce and cone-cone SpecularOcclusion once post-temporal.
   let bent_ao = sample_bilateral_short_ao(depth_uv, cam_dist_now, wn);
   let bent_n = bent_ao.xyz;
   let short_ao = bent_ao.w;
   let curr_bn_occ = bent_n * short_ao;
-  // UE 5.9.0 LumenScreenProbeGather.usf:977: blend bent normal toward surface normal as AO approaches 1.
-  let eval_n = normalize(mix(bent_n, wn, short_ao));
 
   let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
   let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
@@ -520,12 +509,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var sample_gi: GiEvalSample;
   if (mode_code == 1u) {
     sample_gi = eval_irradiance_field_sample(
-      px, wp, wn, eval_n, view_dir, ndv, bent_n, short_ao, roughness,
+      px, wp, wn, view_dir, ndv, roughness,
       want_rough_spec, is_clearcoat, has_backface_diffuse, pre_exp,
     );
   } else {
     sample_gi = eval_screen_probe_sample(
-      px, dp, d_dims, depth_uv, wp, wn, eval_n, cam_dist_now, view_dir, ndv, bent_n, short_ao,
+      px, dp, d_dims, depth_uv, wp, wn, cam_dist_now, view_dir, ndv,
       roughness, want_rough_spec, is_clearcoat, is_foliage, has_backface_diffuse,
     );
   }

@@ -51,6 +51,7 @@ pub(crate) fn convert_comp_raster_target(
             width,
             height,
             partial_rect,
+            ink,
         } => forgeax_render_kernel_wgpu::UiRasterTarget::Tile {
             key: forgeax_render_kernel_wgpu::UiTileKey {
                 slice_id: key.slice_id,
@@ -60,6 +61,7 @@ pub(crate) fn convert_comp_raster_target(
             width,
             height,
             partial_rect,
+            ink,
         },
         CompRasterTarget::VectorLayer {
             layer_id,
@@ -451,7 +453,7 @@ impl UiRasterWorker {
                             revision,
                             batches,
                         } => {
-                            for batch in batches {
+                            for mut batch in batches {
                                 let needs_init = pools
                                     .get(&doc)
                                     .is_none_or(|p| p.kernel_id != kernel_id);

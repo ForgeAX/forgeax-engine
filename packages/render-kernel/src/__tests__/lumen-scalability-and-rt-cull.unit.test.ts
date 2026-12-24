@@ -4,6 +4,19 @@ import {
   type ShaderProgramId,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
+import { createSparseRcState } from '../../../shader/src/kernel-srp/features/lumen-sparse-rc-passes.js';
+import { deriveTranslucencyVolumeExtent } from '../../../shader/src/kernel-srp/features/lumen-translucency-volume-passes.js';
+import {
+  commitLumenViewStateSubmitted,
+  DEFAULT_LUMEN_VIEW_KEY,
+  discardLumenViewStatePrepared,
+  LUMEN_MAX_VIEWS,
+  LumenViewStateRegistry,
+  lumenViewHistoryKey,
+  resetLumenViewStateHistory,
+  resolveLumenViewKey,
+  shouldSkipLumenForView,
+} from '../../../shader/src/kernel-srp/features/lumen-view-state.js';
 import {
   type NativeAddonHandle,
   type NativeAddonModule,
@@ -17,10 +30,14 @@ import {
   encodeRtCullConfigPairs,
   freezeRenderProfile,
   type KernelRtCullConfig,
+  RT_CULL_TAG_EXTRA_VIEW_BASE,
   RT_CULL_TAG_FAR_FIELD_MAX_DISTANCE,
   RT_CULL_TAG_FLAGS,
   RT_CULL_TAG_MAX_DISTANCE,
   RT_CULL_TAG_MIN_SOLID_ANGLE_RAD,
+  RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS,
+  RT_CULL_TAG_SC_MIN_MAX_RES,
+  RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE,
   RT_CULL_TAG_VIEW_DIR_X,
   RT_CULL_TAG_VIEW_DIR_Y,
   RT_CULL_TAG_VIEW_DIR_Z,
@@ -116,6 +133,9 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       secondaryReflectionsAllowed: false,
       hitLightingAllowed: false,
       rtSkinningEnabled: false,
+      reflFrontLayerEnable: false,
+      tlasBuildMode: 'fast-build',
+      skeletalMeshCards: false,
     });
 
     const low = resolveLumenScalabilityBudgets('low', 'low');
@@ -135,6 +155,27 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       secondaryReflectionsAllowed: false,
       rtSkinningEnabled: false,
       maxDynamicBlasUpdatesPerFrame: 1000,
+      reflectionsDownsampleFactor: 2,
+      spDownsampleFactor: 32,
+      spTracingOctahedronResolution: 8,
+      spNumAdaptiveProbes: 16,
+      rcProbeResolution: 16,
+      cardTexelDensityScale: 50,
+      cardMinResolution: 2,
+      cardMaxResolution: 256,
+      cardClipSphereRadius: 25,
+      directLightingUpdateFactor: 128,
+      radiosityProbeSpacing: 4,
+      radiosityHemisphereProbeResolution: 3,
+      shortRangeAoDownsampleFactor: 1,
+      shortRangeAoSliceCount: 1,
+      shortRangeAoBentNormal: false,
+      tvGridPixelSize: 64,
+      tvSpatialFilter: false,
+      reflMaxRoughnessForFoliage: 0.2,
+      reflFrontLayerEnable: false,
+      tlasBuildMode: 'fast-build',
+      skeletalMeshCards: false,
     });
 
     const medium = resolveLumenScalabilityBudgets('medium', 'medium');
@@ -154,6 +195,27 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       secondaryReflectionsAllowed: false,
       rtSkinningEnabled: true,
       maxDynamicBlasUpdatesPerFrame: 0,
+      reflectionsDownsampleFactor: 2,
+      spDownsampleFactor: 32,
+      spTracingOctahedronResolution: 8,
+      spNumAdaptiveProbes: 16,
+      rcProbeResolution: 16,
+      cardTexelDensityScale: 100,
+      cardMinResolution: 4,
+      cardMaxResolution: 512,
+      cardClipSphereRadius: 0,
+      directLightingUpdateFactor: 64,
+      radiosityProbeSpacing: 8,
+      radiosityHemisphereProbeResolution: 3,
+      shortRangeAoDownsampleFactor: 2,
+      shortRangeAoSliceCount: 2,
+      shortRangeAoBentNormal: false,
+      tvGridPixelSize: 64,
+      tvSpatialFilter: true,
+      reflMaxRoughnessForFoliage: 0.2,
+      reflFrontLayerEnable: false,
+      tlasBuildMode: 'fast-build',
+      skeletalMeshCards: true,
     });
 
     const high = resolveLumenScalabilityBudgets('high', 'high');
@@ -173,6 +235,27 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       secondaryReflectionsAllowed: true,
       rtSkinningEnabled: true,
       maxDynamicBlasUpdatesPerFrame: 0,
+      reflectionsDownsampleFactor: 1,
+      spDownsampleFactor: 16,
+      spTracingOctahedronResolution: 8,
+      spNumAdaptiveProbes: 8,
+      rcProbeResolution: 32,
+      cardTexelDensityScale: 100,
+      cardMinResolution: 2,
+      cardMaxResolution: 512,
+      cardClipSphereRadius: 0,
+      directLightingUpdateFactor: 32,
+      radiosityProbeSpacing: 4,
+      radiosityHemisphereProbeResolution: 4,
+      shortRangeAoDownsampleFactor: 1,
+      shortRangeAoSliceCount: 2,
+      shortRangeAoBentNormal: true,
+      tvGridPixelSize: 32,
+      tvSpatialFilter: true,
+      reflMaxRoughnessForFoliage: 0.4,
+      reflFrontLayerEnable: false,
+      tlasBuildMode: 'fast-trace',
+      skeletalMeshCards: true,
     });
 
     const ultra = resolveLumenScalabilityBudgets('ultra', 'ultra');
@@ -192,6 +275,27 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       secondaryReflectionsAllowed: true,
       rtSkinningEnabled: true,
       maxDynamicBlasUpdatesPerFrame: 0,
+      reflectionsDownsampleFactor: 1,
+      spDownsampleFactor: 8,
+      spTracingOctahedronResolution: 16,
+      spNumAdaptiveProbes: 4,
+      rcProbeResolution: 32,
+      cardTexelDensityScale: 100,
+      cardMinResolution: 2,
+      cardMaxResolution: 512,
+      cardClipSphereRadius: 0,
+      directLightingUpdateFactor: 32,
+      radiosityProbeSpacing: 4,
+      radiosityHemisphereProbeResolution: 4,
+      shortRangeAoDownsampleFactor: 1,
+      shortRangeAoSliceCount: 2,
+      shortRangeAoBentNormal: true,
+      tvGridPixelSize: 32,
+      tvSpatialFilter: true,
+      reflMaxRoughnessForFoliage: 0.4,
+      reflFrontLayerEnable: true,
+      tlasBuildMode: 'fast-trace',
+      skeletalMeshCards: true,
     });
   });
 
@@ -344,5 +448,120 @@ describe('Runtime TLAS Culling transport (contract.ts + NativeRenderKernel)', ()
     direct.kernel.submitFrame(rec).unwrap();
     expect(direct.submittedCmds[0]?.length).toBe(0);
     void (0 as ShaderProgramId);
+  });
+
+  it('encodes tlasBuildMode, Surface Cache scalability, and up to 3 extra multi-view origins', () => {
+    const pairs = encodeRtCullConfigPairs({
+      cameraPos: [1, 2, 3],
+      tlasBuildMode: 'fast-trace',
+      skeletalMeshCards: false,
+      maxDynamicBlasUpdatesPerFrame: 500,
+      cardTexelDensityScale: 50,
+      cardMinResolution: 2,
+      cardMaxResolution: 256,
+      cardClipSphereRadius: 25,
+      extraCameraPositions: [
+        [10, 20, 30],
+        [40, 50, 60],
+        [70, 80, 90],
+        [100, 110, 120], // 4th extra exceeds LUMEN_MAX_VIEWS (4 total) -> ignored
+      ],
+    });
+    const byTag = new Map<number, number>(pairs.map((p) => [p.queue, p.shaderId as number]));
+    expect(byTag.get(RT_CULL_TAG_FLAGS)).toBe(
+      (3 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (500 << 8)) >>> 0,
+    );
+    expect(bitsToF32(byTag.get(RT_CULL_TAG_SC_TEXEL_DENSITY_SCALE) ?? 0)).toBeCloseTo(50, 5);
+    expect(byTag.get(RT_CULL_TAG_SC_MIN_MAX_RES)).toBe((2 | (256 << 16)) >>> 0);
+    expect(bitsToF32(byTag.get(RT_CULL_TAG_SC_CLIP_SPHERE_RADIUS) ?? 0)).toBeCloseTo(25, 5);
+    expect(bitsToF32(byTag.get(RT_CULL_TAG_EXTRA_VIEW_BASE) ?? 0)).toBe(10);
+    expect(bitsToF32(byTag.get(RT_CULL_TAG_EXTRA_VIEW_BASE + 1) ?? 0)).toBe(20);
+    expect(bitsToF32(byTag.get(RT_CULL_TAG_EXTRA_VIEW_BASE + 2) ?? 0)).toBe(30);
+    expect(bitsToF32(byTag.get(RT_CULL_TAG_EXTRA_VIEW_BASE + 8) ?? 0)).toBe(90);
+    expect(byTag.has(RT_CULL_TAG_EXTRA_VIEW_BASE + 9)).toBe(false);
+  });
+});
+
+describe('P0-9 Per-View FLumenViewState Isolation & P0-10 RC/TV Scalability Helpers', () => {
+  it('isolates per-view temporal state, shares scene lighting tracker, and evicts idle views', () => {
+    const registry = new LumenViewStateRegistry();
+    expect(registry.size).toBe(0);
+
+    // Single-view scene allocates exactly 1 state with legacy history key format.
+    const main = registry.acquire(DEFAULT_LUMEN_VIEW_KEY, 1);
+    expect(registry.size).toBe(1);
+    expect(lumenViewHistoryKey('lumen-hwrt', main.viewKey, 'gi-history')).toBe(
+      'lumen-hwrt.gi-history',
+    );
+    expect(registry.collectExtraCameraOrigins(main.viewKey)).toEqual([]);
+
+    // Secondary view gets isolated temporal matrices, frameIndex, and history keys while
+    // sharing the scene-level LumenGlobalLightingTracker (UE FLumenSceneData semantics).
+    const rightEye = registry.acquire('eye-right', 1);
+    expect(registry.size).toBe(2);
+    expect(rightEye.lightingTracker).toBe(main.lightingTracker);
+    expect(lumenViewHistoryKey('lumen-hwrt', rightEye.viewKey, 'gi-history')).toBe(
+      'lumen-hwrt.view.eye-right.gi-history',
+    );
+
+    main.pendingPrevCamPos[0] = 5;
+    main.hasPendingFrame = true;
+    expect(commitLumenViewStateSubmitted(main)).toBe(true);
+    expect(main.frameIndex).toBe(1);
+    expect(main.prevCamPos).toEqual([5, 0, 0]);
+    expect(rightEye.frameIndex).toBe(0);
+
+    rightEye.pendingPrevCamPos[0] = 6;
+    rightEye.hasPendingFrame = true;
+    commitLumenViewStateSubmitted(rightEye);
+    expect(registry.collectExtraCameraOrigins(main.viewKey, LUMEN_MAX_VIEWS)).toEqual([[6, 0, 0]]);
+
+    // Discarding prepared state does not advance frameIndex.
+    rightEye.hasPendingFrame = true;
+    discardLumenViewStatePrepared(rightEye);
+    expect(commitLumenViewStateSubmitted(rightEye)).toBe(false);
+    expect(rightEye.frameIndex).toBe(1);
+
+    // Resetting one view leaves the other view's history untouched.
+    resetLumenViewStateHistory(rightEye);
+    expect(rightEye.hasPrevVp).toBe(false);
+    expect(main.hasPrevVp).toBe(true);
+
+    // Evicting unused views after maxIdleFrames = 8 reclaims rightEye while keeping active main.
+    registry.acquire(DEFAULT_LUMEN_VIEW_KEY, 10);
+    const evictedKeys: string[] = [];
+    const count = registry.evictUnused(10, 8, (st) => evictedKeys.push(st.viewKey));
+    expect(count).toBe(1);
+    expect(evictedKeys).toEqual(['eye-right']);
+    expect(registry.size).toBe(1);
+
+    registry.disposeAll();
+    expect(registry.size).toBe(0);
+  });
+
+  it('skips PlanarReflection and ReflectionCapture views per UE Lumen.cpp:231-250', () => {
+    expect(shouldSkipLumenForView(undefined)).toBe(false);
+    expect(shouldSkipLumenForView({ viewKey: 'main' })).toBe(false);
+    expect(shouldSkipLumenForView({ isPlanarReflection: true })).toBe(true);
+    expect(shouldSkipLumenForView({ isReflectionCapture: true })).toBe(true);
+    expect(shouldSkipLumenForView({ camera: { planarPrefilter: {} } })).toBe(true);
+    expect(shouldSkipLumenForView({ viewRole: 'planar-reflection' })).toBe(true);
+    expect(shouldSkipLumenForView({ camera: { viewRole: 'reflection-capture' } })).toBe(true);
+    expect(resolveLumenViewKey({ camera: { viewKey: 'split-1' } })).toBe('split-1');
+    expect(resolveLumenViewKey({})).toBe(DEFAULT_LUMEN_VIEW_KEY);
+  });
+
+  it('wires rcProbeResolution safely and scales Translucency Volume extent by tvGridPixelSize', () => {
+    const rc16 = createSparseRcState(2048, 100, 16);
+    expect(rc16.requestedProbeResolution).toBe(16);
+    expect(rc16.effectiveProbeResolution).toBe(16);
+    const rc32 = createSparseRcState(2048, 150, 32);
+    expect(rc32.requestedProbeResolution).toBe(32);
+    expect(rc32.effectiveProbeResolution).toBe(16);
+
+    const tv64 = deriveTranslucencyVolumeExtent(1920, 1080, 64);
+    expect(tv64).toEqual({ gridW: 30, gridH: 17, gridZ: 32 });
+    const tv32 = deriveTranslucencyVolumeExtent(1920, 1080, 32);
+    expect(tv32).toEqual({ gridW: 60, gridH: 34, gridZ: 32 });
   });
 });

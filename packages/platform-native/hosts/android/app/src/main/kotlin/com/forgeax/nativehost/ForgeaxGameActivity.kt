@@ -14,7 +14,6 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
-import org.json.JSONObject
 
 /**
  * ForgeAX standard Android Game Activity enforcing the Mobile 3-Thread Model:
@@ -237,57 +236,24 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
         )
     }
 
-    private fun emitTouchPointer(action: String, pointerId: Int, px: Double, py: Double, density: Double) {
-        val scale = if (density > 0.0) density else 1.0
-        val payload = JSONObject().apply {
-            put("action", action)
-            put("pointerId", pointerId)
-            put("x", px)
-            put("y", py)
-            put("logicalX", px / scale)
-            put("logicalY", py / scale)
-        }
-        ForgeaxNativeBridge.emitToJs("forgeax.input", "touch", payload.toString())
-    }
-
     private fun dispatchTouchEventToNative(ev: MotionEvent) {
-        val density = resources.displayMetrics.density.toDouble()
-        when (ev.actionMasked) {
+        val action = ev.actionMasked
+        val density = resources.displayMetrics.density
+        when (action) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_CANCEL -> {
-                val action = if (ev.actionMasked == MotionEvent.ACTION_MOVE) "move" else "cancel"
-                for (i in 0 until ev.pointerCount) {
-                    emitTouchPointer(
-                        action,
-                        ev.getPointerId(i) + 1,
-                        ev.getX(i).toDouble(),
-                        ev.getY(i).toDouble(),
-                        density,
-                    )
-                }
+                for (i in 0 until ev.pointerCount) emitTouchPointer(ev, action, i, density)
             }
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                val idx = ev.actionIndex
-                emitTouchPointer(
-                    "down",
-                    ev.getPointerId(idx) + 1,
-                    ev.getX(idx).toDouble(),
-                    ev.getY(idx).toDouble(),
-                    density,
-                )
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                val idx = ev.actionIndex
-                emitTouchPointer(
-                    "up",
-                    ev.getPointerId(idx) + 1,
-                    ev.getX(idx).toDouble(),
-                    ev.getY(idx).toDouble(),
-                    density,
-                )
-            }
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                emitTouchPointer(ev, action, ev.actionIndex, density)
         }
     }
 
+    private fun emitTouchPointer(ev: MotionEvent, action: Int, index: Int, density: Float) {
+        nativeTouch(action, ev.getPointerId(index) + 1, ev.getX(index), ev.getY(index), density)
+    }
+
+    private external fun nativeTouch(action: Int, pointerId: Int, x: Float, y: Float, density: Float)
     private external fun nativeRegisterAssetManager(assetManager: AssetManager)
     private external fun nativeSetDirectories(dataDir: String, cacheDir: String)
     private external fun nativeSetAssetRoot(assetDir: String)

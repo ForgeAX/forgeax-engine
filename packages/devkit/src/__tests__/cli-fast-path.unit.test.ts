@@ -58,6 +58,8 @@ describe('CLI fast-path dispatch', () => {
       '[{"position":[0,2,5],"target":[0,0,0]}]',
       '--samples',
       '[[100,200]]',
+      '--regions',
+      '[[0,1,30,40]]',
       '--ready-timeout-ms',
       '5000',
       '--json',
@@ -71,6 +73,7 @@ describe('CLI fast-path dispatch', () => {
         settleFrames: 4,
         cameras: [{ position: [0, 2, 5], target: [0, 0, 0] }],
         samples: [[100, 200]],
+        regions: [[0, 1, 30, 40]],
         readyTimeoutMs: 5000,
       },
     });

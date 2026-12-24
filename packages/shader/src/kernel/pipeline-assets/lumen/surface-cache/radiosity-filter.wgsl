@@ -1,27 +1,123 @@
-// Pass SC-RAD-2: LumenRadiositySpatialFilterCS (UE 5.8.1 5-tap cross-pattern probe filter).
+// Pass SC-RAD-2: LumenRadiositySpatialFilterCS (UE 5.9.0 5-tap cross-pattern probe filter).
 // Filters each probe's 4x4 hemisphere ray radiance with its 4 cross neighbors ((0,0), (-1,0),
-// (+1,0), (0,-1), (0,+1)) across tile boundaries within the same Surface Cache page using
-// UE 5.8.1 CalculatePlaneWeight + symmetric CalculateProbeVisibility (HWRT ProbeOcclusion)
-// to eliminate noise without leaking across thin partition walls.
+// (+1,0), (0,-1), (0,+1)) across 128x128 page boundaries via `s_page_table` + persistent
+// physical-atlas-indexed `s_rad_probe_meta` & `s_rad_trace_rad`, using UE 5.9.0
+// CalculatePlaneWeight (ProbeOcclusion = 0) to eliminate seams and noise without wall leaking.
 
 __FX_TPL_0__
 
-const RAD_PLANE_WEIGHT_DEPTH_SCALE: f32 = -100.0;
-
 @group(0) @binding(0) var<uniform> u_sc_dir: ScDirectUniforms;
-@group(0) @binding(1) var<storage, read> s_card_tiles: array<ScCardTile>;
-@group(0) @binding(2) var<storage, read> s_rad_tile_map: array<u32>;
-@group(0) @binding(3) var<storage, read> s_rad_probe_pos: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> s_rad_probe_nrm: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read> s_rad_trace_rad: array<vec4<f32>>;
-@group(0) @binding(6) var<storage, read_write> s_rad_trace_filt: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> s_cards: array<GpuCardData>;
+@group(0) @binding(2) var<storage, read> s_card_pages: array<GpuCardPageData>;
+@group(0) @binding(3) var<storage, read> s_page_table: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> s_page_state: array<vec4<u32>>;
+@group(0) @binding(5) var<storage, read> s_card_tiles: array<ScCardTile>;
+@group(0) @binding(6) var<storage, read> s_rad_probe_meta: array<u32>;
+@group(0) @binding(7) var<storage, read> s_rad_trace_rad: array<u32>;
+@group(0) @binding(8) var t_sc_depth: texture_2d<f32>;
+@group(0) @binding(9) var t_sc_normal: texture_2d<f32>;
+@group(0) @binding(10) var<storage, read_write> s_rad_trace_filt: array<u32>;
 
-// UE 5.9.0 LumenRadiosity.usf:175 CalculatePlaneWeight (adapted to meters: +1e-3m epsilon).
-fn rad_plane_weight(world_pos: vec3<f32>, world_n: vec3<f32>, probe_pos: vec3<f32>) -> f32 {
-  let plane_dist = abs(dot(world_pos - probe_pos, world_n));
-  let rel_dist = max(plane_dist / (length(probe_pos - world_pos) + 0.001), 0.1);
-  let depth_w = exp2(RAD_PLANE_WEIGHT_DEPTH_SCALE * (rel_dist * rel_dist));
-  return select(0.0, 1.0, depth_w > 0.01);
+struct RadNeighborSample {
+  valid: bool,
+  probe_atlas_idx: u32,
+  world_pos: vec3<f32>,
+  world_normal: vec3<f32>,
+};
+
+// UE 5.9.0 LumenRadiosity.usf:185-235 cross-page probe resolution through ResLevelPageTableOffset.
+fn rad_resolve_neighbor_probe(
+  card: GpuCardData,
+  cur_page: GpuCardPageData,
+  cur_page_coord: vec2<u32>,
+  res_pages: vec2<u32>,
+  page_probes: vec2<u32>,
+  res_size_in_probes: vec2<u32>,
+  nb_probe_in_card: vec2<i32>,
+  probe_atlas_w: u32,
+  depth_dims: vec2<u32>,
+) -> RadNeighborSample {
+  let zero = RadNeighborSample(false, 0u, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0));
+  if (
+    nb_probe_in_card.x < 0 ||
+    nb_probe_in_card.y < 0 ||
+    u32(nb_probe_in_card.x) >= res_size_in_probes.x ||
+    u32(nb_probe_in_card.y) >= res_size_in_probes.y
+  ) {
+    return zero;
+  }
+  let nb_u = vec2<u32>(u32(nb_probe_in_card.x), u32(nb_probe_in_card.y));
+  let safe_pp = max(page_probes, vec2<u32>(1u));
+  let nb_page_coord = nb_u / safe_pp;
+  var nb_probe_in_page = nb_u - nb_page_coord * safe_pp;
+  var nb_page = cur_page;
+  let pt_off = cur_page.card_meta.y;
+
+  if (nb_page_coord.x != cur_page_coord.x || nb_page_coord.y != cur_page_coord.y) {
+    let pt_idx = pt_off + nb_page_coord.y * res_pages.x + nb_page_coord.x;
+    if (pt_idx >= arrayLength(&s_page_table)) {
+      return zero;
+    }
+    let pt = s_page_table[pt_idx];
+    if (pt.x == 0u || pt.y >= arrayLength(&s_card_pages)) {
+      return zero;
+    }
+    nb_page = s_card_pages[pt.y];
+    // Sparse Hi-Res page table fallback to locked low-res parent page: remap UV cleanly.
+    if (nb_page.card_meta.y != pt_off) {
+      let card_uv = (vec2<f32>(nb_u) + vec2<f32>(0.5)) / vec2<f32>(res_size_in_probes);
+      let uv_span = max(nb_page.card_uv_rect.zw - nb_page.card_uv_rect.xy, vec2<f32>(1e-5));
+      let parent_uv = saturate((card_uv - nb_page.card_uv_rect.xy) / uv_span);
+      let parent_probes = max(
+        vec2<u32>((nb_page.card_meta.z & 0xffffu) >> 2u, (nb_page.card_meta.z >> 16u) >> 2u),
+        vec2<u32>(1u),
+      );
+      nb_probe_in_page = min(
+        vec2<u32>(floor(parent_uv * vec2<f32>(parent_probes))),
+        parent_probes - vec2<u32>(1u),
+      );
+    }
+  }
+
+  if ((nb_page.temporal.z & SC_PAGE_FLAG_UNCAPTURED) != 0u) {
+    return zero;
+  }
+  let nb_state_slot = nb_page.temporal.x;
+  if (nb_state_slot >= arrayLength(&s_page_state)) {
+    return zero;
+  }
+  let nb_last_rad_frame = s_page_state[nb_state_slot].y;
+  if (nb_last_rad_frame == 0u) {
+    return zero;
+  }
+
+  let nb_phys_x = nb_page.temporal.y & 0xffffu;
+  let nb_phys_y = nb_page.temporal.y >> 16u;
+  let nb_probe_ax = (nb_phys_x >> 2u) + nb_probe_in_page.x;
+  let nb_probe_ay = (nb_phys_y >> 2u) + nb_probe_in_page.y;
+  let nb_probe_atlas_idx = nb_probe_ay * probe_atlas_w + nb_probe_ax;
+  if (nb_probe_atlas_idx >= arrayLength(&s_rad_probe_meta)) {
+    return zero;
+  }
+  let nb_meta = s_rad_probe_meta[nb_probe_atlas_idx];
+  if (!sc_rad_probe_meta_valid(nb_meta, nb_last_rad_frame)) {
+    return zero;
+  }
+
+  let j = sc_rad_probe_meta_jitter(nb_meta);
+  let nb_texel_in_page = vec2<u32>((nb_probe_in_page.x << 2u) + j.x, (nb_probe_in_page.y << 2u) + j.y);
+  let nb_phys_coord = vec2<u32>(nb_phys_x + nb_texel_in_page.x, nb_phys_y + nb_texel_in_page.y);
+  if (nb_phys_coord.x >= depth_dims.x || nb_phys_coord.y >= depth_dims.y) {
+    return zero;
+  }
+  let nb_ic = vec2<i32>(i32(nb_phys_coord.x), i32(nb_phys_coord.y));
+  let nb_d = textureLoad(t_sc_depth, nb_ic, 0).r;
+  if (nb_d >= SC_DEPTH_INVALID) {
+    return zero;
+  }
+  let nb_wp = sc_reconstruct_world_pos(card, nb_page, vec2<f32>(nb_texel_in_page), nb_d);
+  let nb_wn = sc_decode_card_normal_world(card, textureLoad(t_sc_normal, nb_ic, 0).rg);
+  return RadNeighborSample(true, nb_probe_atlas_idx, nb_wp, nb_wn);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -30,45 +126,73 @@ fn cs_main(
   @builtin(local_invocation_index) lidx: u32,
 ) {
   let tid = wid.x;
-  let num_tiles = arrayLength(&s_card_tiles);
-  if (tid >= num_tiles) {
+  if (tid >= arrayLength(&s_card_tiles)) {
     return;
   }
   let trace_slot = tid * 64u + lidx;
+  if (trace_slot >= arrayLength(&s_rad_trace_filt)) {
+    return;
+  }
+
+  let tile = s_card_tiles[tid];
   let probe_idx = lidx >> 4u;
   let ray_idx = lidx & 15u;
-  let probe_slot = tid * 4u + probe_idx;
-  if (probe_slot >= arrayLength(&s_rad_probe_pos) || trace_slot >= arrayLength(&s_rad_trace_filt)) {
+  let px = probe_idx & 1u;
+  let py = probe_idx >> 1u;
+  let ptx = tile.phys_tile_xy & 0xffffu;
+  let pty = tile.phys_tile_xy >> 16u;
+  let ltx = tile.page_tile_xy & 0xffffu;
+  let lty = tile.page_tile_xy >> 16u;
+
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
+  let probe_atlas_idx = ((pty << 1u) + py) * probe_atlas_w + ((ptx << 1u) + px);
+  let center_ray_idx = (probe_atlas_idx << 4u) | ray_idx;
+  if (probe_atlas_idx >= arrayLength(&s_rad_probe_meta) || center_ray_idx >= arrayLength(&s_rad_trace_rad)) {
+    s_rad_trace_filt[trace_slot] = 0u;
     return;
   }
 
-  let center_pos4 = s_rad_probe_pos[probe_slot];
-  let center_rad4 = s_rad_trace_rad[trace_slot];
-  if (center_pos4.w < 0.5) {
-    s_rad_trace_filt[trace_slot] = vec4<f32>(0.0);
+  let center_meta = s_rad_probe_meta[probe_atlas_idx];
+  if ((center_meta & 1u) == 0u) {
+    s_rad_trace_filt[trace_slot] = 0u;
     return;
   }
 
-  let center_pos = center_pos4.xyz;
-  let center_n = s_rad_probe_nrm[probe_slot].xyz;
-  let center_trace_base = tid * 64u + probe_idx * 16u;
-  let tile = s_card_tiles[tid];
+  let page = s_card_pages[tile.page_idx];
+  let card = s_cards[page.card_meta.x];
+  let depth_dims = textureDimensions(t_sc_depth, 0);
+  let cj = sc_rad_probe_meta_jitter(center_meta);
+  let center_lx = (px << 2u) + cj.x;
+  let center_ly = (py << 2u) + cj.y;
+  let center_phys = vec2<i32>(i32((ptx << 3u) + center_lx), i32((pty << 3u) + center_ly));
+  if (center_phys.x >= i32(depth_dims.x) || center_phys.y >= i32(depth_dims.y)) {
+    s_rad_trace_filt[trace_slot] = 0u;
+    return;
+  }
+  let center_d = textureLoad(t_sc_depth, center_phys, 0).r;
+  if (center_d >= SC_DEPTH_INVALID) {
+    s_rad_trace_filt[trace_slot] = 0u;
+    return;
+  }
 
-  let ptx = i32(tile.phys_tile_xy & 0xffffu);
-  let pty = i32(tile.phys_tile_xy >> 16u);
-  let px = i32(probe_idx & 1u);
-  let py = i32(probe_idx >> 1u);
-  let gpx = ptx * 2 + px;
-  let gpy = pty * 2 + py;
+  let center_texel_in_page = vec2<f32>(f32((ltx << 3u) + center_lx), f32((lty << 3u) + center_ly));
+  let center_pos = sc_reconstruct_world_pos(card, page, center_texel_in_page, center_d);
+  let center_n = sc_decode_card_normal_world(card, textureLoad(t_sc_normal, center_phys, 0).rg);
+  let center_rad = sc_unpack_rgb9e5(s_rad_trace_rad[center_ray_idx]);
 
-  let atlas_tiles = i32(max(u_sc_dir.params1.z, 1u));
-  let frame_idx = max(u_sc_dir.params0.x, 1u);
-  let frame_tag = frame_idx & 0x3fffu;
-  let map_len = arrayLength(&s_rad_tile_map);
-
-  // UE 5.8.1 LumenRadiosity.usf:271 CenterWeight = 2.0
-  var rad_sum = center_rad4.rgb * 2.0;
+  // UE 5.9.0 LumenRadiosity.usf:271 CenterWeight = 2.0
+  var rad_sum = center_rad * 2.0;
   var w_sum = 2.0;
+
+  let res_pages = sc_rad_card_res_pages(card, page);
+  let cur_page_coord = sc_rad_page_coord_in_card(page, res_pages);
+  let page_probes = max(
+    vec2<u32>((page.card_meta.z & 0xffffu) >> 2u, (page.card_meta.z >> 16u) >> 2u),
+    vec2<u32>(1u),
+  );
+  let res_size_in_probes = res_pages * page_probes;
+  let probe_in_card = cur_page_coord * page_probes + vec2<u32>((ltx << 1u) + px, (lty << 1u) + py);
+  let trace_rad_len = arrayLength(&s_rad_trace_rad);
 
   var offs = array<vec2<i32>, 4>(
     vec2<i32>(-1, 0),
@@ -77,51 +201,34 @@ fn cs_main(
     vec2<i32>(0, 1),
   );
   for (var k = 0u; k < 4u; k = k + 1u) {
-    let npx = gpx + offs[k].x;
-    let npy = gpy + offs[k].y;
-    if (npx < 0 || npy < 0 || npx >= atlas_tiles * 2 || npy >= atlas_tiles * 2) {
+    let nb = rad_resolve_neighbor_probe(
+      card,
+      page,
+      cur_page_coord,
+      res_pages,
+      page_probes,
+      res_size_in_probes,
+      vec2<i32>(i32(probe_in_card.x), i32(probe_in_card.y)) + offs[k],
+      probe_atlas_w,
+      depth_dims,
+    );
+    if (!nb.valid) {
       continue;
     }
-    let ntx = npx >> 1;
-    let nty = npy >> 1;
-    let map_idx = u32(nty * atlas_tiles + ntx);
-    if (map_idx >= map_len) {
-      continue;
-    }
-    let entry = s_rad_tile_map[map_idx];
-    if ((entry >> 18u) != frame_tag) {
-      continue;
-    }
-    let ntid = entry & 0x3ffffu;
-    if (ntid >= num_tiles || s_card_tiles[ntid].page_idx != tile.page_idx) {
-      continue;
-    }
-    let np_local = u32(((npy & 1) << 1) | (npx & 1));
-    let np_slot = ntid * 4u + np_local;
-    if (np_slot >= arrayLength(&s_rad_probe_pos)) {
-      continue;
-    }
-    let npos4 = s_rad_probe_pos[np_slot];
-    if (npos4.w < 0.5) {
-      continue;
-    }
-    let nn = s_rad_probe_nrm[np_slot].xyz;
-    let ndot = dot(center_n, nn);
+    let ndot = dot(center_n, nb.world_normal);
     if (ndot <= 0.05) {
       continue;
     }
     // UE 5.9.0 LumenRadiosity.cpp:60,68: ProbePlaneWeighting = 1, ProbeOcclusion = 0 (default).
-    // Disabling noisy single-bin 4x4 hemisphere visibility eliminates frame-jittered neighbor drops.
-    let n_trace_base = ntid * 64u + np_local * 16u;
-    let w = rad_plane_weight(center_pos, center_n, npos4.xyz) * ndot;
+    let w = sc_rad_plane_weight(center_pos, center_n, nb.world_pos) * ndot;
     if (w > 0.0) {
-      let n_trace_slot = n_trace_base + ray_idx;
-      if (n_trace_slot < arrayLength(&s_rad_trace_rad)) {
-        rad_sum += s_rad_trace_rad[n_trace_slot].rgb * w;
+      let nb_ray_idx = (nb.probe_atlas_idx << 4u) | ray_idx;
+      if (nb_ray_idx < trace_rad_len) {
+        rad_sum += sc_unpack_rgb9e5(s_rad_trace_rad[nb_ray_idx]) * w;
         w_sum += w;
       }
     }
   }
 
-  s_rad_trace_filt[trace_slot] = vec4<f32>(sc_make_finite3(rad_sum / max(w_sum, 1e-4)), center_rad4.w);
+  s_rad_trace_filt[trace_slot] = sc_pack_rgb9e5(rad_sum / max(w_sum, 1e-4));
 }

@@ -1980,3 +1980,99 @@ fn p0b_bc_compression_and_rg11b10_vram_footprint_and_gpu_validation() {
         assert_eq!(stats.estimated_atlas_vram_bytes * 64, 272 * 1024 * 1024);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ue59_locked_mip_realloc_preserves_state_slot_and_sets_resampled_flag() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let caps = exec.surface_cache_format_caps();
+    let meshes = SlotVec::<NativeMesh>::new();
+    let scene = build_test_scene_range(1..2, 0.0);
+
+    // Frame 1 (far): initial locked mip allocation must NOT set SC_PAGE_FLAG_RESAMPLED.
+    let req_far = SurfaceCachePrepareRequest {
+        atlas_size: 512,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 9.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 300,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req_far,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let mut enc1 = exec
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test.sc.resample_flag_f1"),
+        });
+    let mut deferred = Vec::new();
+    exec.encode_surface_cache_captures(&mut enc1, &mut deferred);
+    exec.queue.submit([enc1.finish()]);
+    exec.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    let card0_far = &exec.surface_cache.resident_by_object[&single_owner(1)].cards[0];
+    assert_eq!(card0_far.pages.len(), 1);
+    let initial_slot = card0_far.pages[0].state_slot;
+    let initial_res_x = card0_far.pages[0].rect.w;
+    assert_ne!(initial_slot, u32::MAX);
+    // Initial capture record (64 bytes per page; word 14 = page_flags):
+    let f1_flags = u32::from_le_bytes(
+        exec.surface_cache.scratch_card_pages_bytes[56..60]
+            .try_into()
+            .unwrap(),
+    );
+    assert_ne!(f1_flags & SC_PAGE_FLAG_JUST_CAPTURED, 0);
+    assert_eq!(
+        f1_flags & SC_PAGE_FLAG_RESAMPLED,
+        0,
+        "brand-new initial capture must NOT set SC_PAGE_FLAG_RESAMPLED",
+    );
+
+    // Frame 2 (near): upgrade locked mip resolution -> must reuse old state_slot & set SC_PAGE_FLAG_RESAMPLED.
+    let req_near = SurfaceCachePrepareRequest {
+        camera_pos: [0.0, 0.0, 1.5],
+        ..req_far
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req_near,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let card0_near = &exec.surface_cache.resident_by_object[&single_owner(1)].cards[0];
+    assert!(
+        card0_near.pages[0].rect.w > initial_res_x,
+        "expected locked mip resolution upgrade from {initial_res_x} -> {}",
+        card0_near.pages[0].rect.w,
+    );
+    assert_eq!(
+        card0_near.pages[0].state_slot, initial_slot,
+        "locked mip reallocation must preserve state_slot to retain GPU radiosity temporal history",
+    );
+    let f2_flags = u32::from_le_bytes(
+        exec.surface_cache.scratch_card_pages_bytes[56..60]
+            .try_into()
+            .unwrap(),
+    );
+    assert_ne!(f2_flags & SC_PAGE_FLAG_JUST_CAPTURED, 0);
+    assert_ne!(
+        f2_flags & SC_PAGE_FLAG_RESAMPLED,
+        0,
+        "resampled mip reallocation must set SC_PAGE_FLAG_RESAMPLED so build-update-list preserves history",
+    );
+}

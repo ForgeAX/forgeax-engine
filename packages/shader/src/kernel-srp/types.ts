@@ -1543,6 +1543,11 @@ export interface KernelUniformFallbackDraw {
   readonly clippingIntersection?: boolean | undefined;
 }
 
+/** Unknown material values keep the shared, fully dynamic response. */
+export type UniformShading = Partial<
+  Pick<KernelUniformFallbackDraw, 'specularAa' | 'mobileBrdf' | 'uniformLayers' | 'metallic'>
+>;
+
 /** Per-frame context passed to every built-in pass and installed `KernelRenderFeature`. */
 export interface KernelStandardPipelineFrame {
   readonly width: number;
@@ -2068,7 +2073,7 @@ export interface KernelStandardPipelineFrame {
         standardOnly?: boolean,
         flatShading?: boolean,
         defaultOpaque?: boolean,
-        shading?: Pick<KernelUniformFallbackDraw, 'specularAa' | 'mobileBrdf' | 'uniformLayers'>,
+        shading?: UniformShading,
       ) => ShaderProgramId)
     | undefined;
   readonly getUniformPbrOitShader?:

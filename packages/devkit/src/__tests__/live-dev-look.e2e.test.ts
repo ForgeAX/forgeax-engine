@@ -2,18 +2,21 @@
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { parseImage } from '@forgeax/engine-image/parse-image';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
+import { srgbChannelToLinear } from '@forgeax/engine-types';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { withoutEngineContentLibrary } from '../../../../scripts/test/reduce-test-project.mjs';
 import {
   createLiveSyncProjectDirectory,
   prepareLiveSyncSharedInputs,
 } from '../../scripts/live-sync-inputs.mjs';
+import { sessionPath } from '../live-dev-client.js';
 import { pngExtent } from '../live-look.js';
 import type { PlayReport } from '../play.js';
 
 // The detached owner runs the built CLI next to the library it is loaded from.
-const { liveDevControl, playCommand, startLiveDev } = (await import(
+const { liveDevControl, liveDevStatus, playCommand, startLiveDev } = (await import(
   new URL('../../dist/index.mjs', import.meta.url).href
 )) as typeof import('../live-dev.js') & typeof import('../play.js');
 
@@ -113,14 +116,18 @@ function ownerBrowsers(ownerPid: number): readonly string[] {
     .map(([pid]) => pid ?? '');
 }
 
-/** The owner's project child: its Vite server and built project inputs. */
-function ownerProject(ownerPid: number): string | undefined {
-  return execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8' })
+// A dedicated, non-snapshot owner hosts Vite in-process. Each project start
+// and in-place refresh publishes a ready record alongside the session file.
+async function projectGenerations(pid: number) {
+  expect(await liveDevStatus(root)).toMatchObject({ ok: true, value: { pid, phase: 'ready' } });
+  const log = await readFile(resolve(sessionPath(root), '../dev.log'), 'utf8');
+  return log
     .split('\n')
-    .map((line) => line.trim().split(/\s+/))
-    .find(
-      ([, ppid, ...args]) => Number(ppid) === ownerPid && args.includes('--__forgeax-live-project'),
-    )?.[0];
+    .filter((line) => line.startsWith('{"ready":true,'))
+    .map((line) => {
+      const { generation, inPlace, url } = JSON.parse(line);
+      return { generation, inPlace, url };
+    });
 }
 
 const readReport = async () =>
@@ -136,6 +143,10 @@ interface LookValue {
     readonly screenshot: string;
     readonly width: number;
     readonly height: number;
+    readonly regions?: readonly {
+      readonly pixels: number;
+      readonly meanLinearRgb: readonly number[];
+    }[];
     readonly samples?: readonly {
       readonly x: number;
       readonly y: number;
@@ -248,8 +259,9 @@ it(
     const pid = await ensureOwner();
     const browsers = ownerBrowsers(pid);
     expect(browsers.length).toBeGreaterThan(0);
-    const project = ownerProject(pid);
-    expect(project).toBeDefined();
+    const initial = await projectGenerations(pid);
+    expect(initial).toHaveLength(1);
+    expect(initial[0]?.url).toEqual(expect.any(String));
 
     phase('session-play');
     const warm = await playCommand({ ...options, session: true });
@@ -267,9 +279,9 @@ it(
       value: { mode: 'session', returned: { presses: 3 } },
     });
     const editedReport = await readReport();
-    // Unchanged project inputs keep the running project child and replace only the page.
-    expect(ownerProject(pid)).toBe(project);
-    // An ordinary game source edit refreshes the running project child in-place.
+    // Unchanged project inputs replace only the page.
+    expect(await projectGenerations(pid)).toEqual(initial);
+    // An ordinary game source edit refreshes the project in-place.
     await writeFile(
       resolve(root, 'assets/play/game.ts'),
       GAME.replace('const state = { presses: 0 };', 'const state = { presses: 0, edition: 2 };'),
@@ -281,7 +293,14 @@ it(
       value: { mode: 'session', returned: { presses: 3, edition: 2 } },
     });
     const rebuiltReport = await readReport();
-    expect(ownerProject(pid)).toBe(project);
+    const refreshed = await projectGenerations(pid);
+    expect(refreshed.slice(0, initial.length)).toEqual(initial);
+    expect(refreshed.length).toBeGreaterThan(initial.length);
+    for (const latest of refreshed.slice(initial.length)) {
+      expect(latest.inPlace).toBe(true);
+      expect(latest.url).toBe(initial[0]?.url);
+      expect(latest.generation).toBeGreaterThan(initial[0]?.generation);
+    }
     // Both plays reused the owner's browser, and the owner still serves live commands.
     expect(ownerBrowsers(pid)).toEqual(browsers);
     process.stderr.write(
@@ -356,7 +375,21 @@ it(
       ],
       hideUi: true,
       samples: [[200, 150]],
+      regions: [
+        [200, 150, 201, 151],
+        [0, 0, 400, 300],
+      ],
     });
+    for (const view of sampled.views) {
+      const png = await readFile(view.screenshot);
+      const { bytes } = parseImage(png, 'image/png', { mipmap: false }).unwrap();
+      const start = (150 * 400 + 200) * 4;
+      const rgb = Array.from(bytes.subarray(start, start + 3), (value) =>
+        srgbChannelToLinear(value / 255),
+      );
+      expect(view.regions?.[0]).toMatchObject({ pixels: 1, meanLinearRgb: rgb });
+      expect(view.regions?.[1]?.pixels).toBe(400 * 300);
+    }
     const [front, away] = sampled.views.map((view) => view.samples?.[0]);
     expect(sampled.views.map((view) => view.samples?.length)).toEqual([1, 1]);
     expect(front).toMatchObject({ x: 200, y: 150 });
@@ -364,6 +397,10 @@ it(
     expect(away?.entity).toBeUndefined();
     // The edited clear colour is brighter than the lit box.
     expect(away?.hdr.luminance).toBeGreaterThan((front?.hdr.luminance ?? Number.NaN) * 2);
+    expect(await liveDevControl(root, 'look', { regions: [[0, 0, 100_000, 1]] })).toMatchObject({
+      ok: false,
+      error: { code: 'live-look-region-outside-view' },
+    });
     const outside = (await liveDevControl(root, 'look', { samples: [[100_000, 0]] })) as {
       readonly ok: boolean;
       readonly error?: { readonly code: string };

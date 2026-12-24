@@ -17,7 +17,7 @@ use forgeax_render_kernel_core::planner::{
     TEMP_TEXTURE_TAG_BIT,
 };
 use forgeax_render_kernel_core::pso::{
-    PsoKey, BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, PASS_TAG_FORWARD_OPAQUE,
+    PsoKey, BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_FORWARD_OPAQUE,
     PASS_TAG_FORWARD_TRANSPARENT, SURFACE_SWAPCHAIN_HANDLE,
 };
 use std::collections::{HashMap, HashSet};
@@ -983,6 +983,8 @@ impl WgpuKernelExecutor {
         let mut pool_formats: HashMap<u32, wgpu::TextureFormat> = HashMap::new();
         let mut remaining_shader_uses: Option<HashMap<u32, u32>> = None;
         let mut compiled_in_stream: u32 = 0;
+        let mut saw_opaque = false;
+        let mut saw_transparent = false;
         while cursor < phys_cmds.len() {
             let hdr = phys_cmds[cursor];
             let opcode = (hdr & 0xFFFF) as u16;
@@ -1088,13 +1090,35 @@ impl WgpuKernelExecutor {
                     active_vb0_split_mesh = None;
                 }
                 PHYS_SET_PSO if word_len >= 6 => {
-                    if !active_color_formats.is_empty() {
-                        let pass_tag = (phys_cmds[cursor + 1] & 0xFF) as u8;
-                        let pass_att_id = ((phys_cmds[cursor + 1] >> 8) & 0xFFFF) as u16;
+                    // Direct screen shaders and raw RHI slots also encode tag
+                    // zero. Only scene surfaces can supply a forward hint.
+                    let [w0, w1, w2, w3, slot] = [
+                        phys_cmds[cursor + 1],
+                        phys_cmds[cursor + 2],
+                        phys_cmds[cursor + 3],
+                        phys_cmds[cursor + 4],
+                        phys_cmds[cursor + 5],
+                    ];
+                    let pass_tag = (w0 & 0xFF) as u8;
+                    if !active_color_formats.is_empty()
+                        && matches!(
+                            pass_tag,
+                            PASS_TAG_FORWARD_OPAQUE | PASS_TAG_FORWARD_TRANSPARENT
+                        )
+                        && ((w3 >> 16) == u32::from(LAYOUT_FAMILY_SCENE_4BGL)
+                            || (w1 != 0
+                                && self.resolve_pso_layout_kind(w0, w1, w2, w3)
+                                    == PsoLayoutKind::Scene4Bgl))
+                    {
+                        let pass_att_id = ((w0 >> 8) & 0xFFFF) as u16;
                         let target_samples = if active_sample_count > 1 { 4 } else { 1 };
                         let slot_opt = match pass_tag {
-                            PASS_TAG_FORWARD_OPAQUE => Some(&mut self.observed_opaque_pass),
+                            PASS_TAG_FORWARD_OPAQUE => {
+                                saw_opaque = true;
+                                Some(&mut self.observed_opaque_pass)
+                            }
                             PASS_TAG_FORWARD_TRANSPARENT => {
+                                saw_transparent = true;
                                 Some(&mut self.observed_transparent_pass)
                             }
                             _ => None,
@@ -1120,13 +1144,7 @@ impl WgpuKernelExecutor {
                             }
                         }
                     }
-                    active_pso_cmd = Some([
-                        phys_cmds[cursor + 1],
-                        phys_cmds[cursor + 2],
-                        phys_cmds[cursor + 3],
-                        phys_cmds[cursor + 4],
-                        phys_cmds[cursor + 5],
-                    ]);
+                    active_pso_cmd = Some([w0, w1, w2, w3, slot]);
                 }
                 PHYS_SET_BIND_GROUP if word_len >= 3 => {
                     if let Some([w0, w1, w2, w3, pso_slot]) = active_pso_cmd {
@@ -1314,8 +1332,30 @@ impl WgpuKernelExecutor {
         if eager_reclaim && compiled_in_stream > 0 {
             let _ = self.reclaim_compiled_shader_modules_now();
         }
+        // When only one forward pass is visible, use its sample count for
+        // speculative prewarming. Keep the hidden pass's own attachment ID
+        // and formats: e.g. transparent effects may still require stencil.
+        if saw_opaque != saw_transparent {
+            if let (Some((_, opaque, ..)), Some((_, transparent, ..))) = (
+                &mut self.observed_opaque_pass,
+                &mut self.observed_transparent_pass,
+            ) {
+                if opaque != transparent {
+                    if saw_opaque {
+                        *transparent = *opaque;
+                    } else {
+                        *opaque = *transparent;
+                    }
+                    self.last_prewarmed_resource_gen = 0;
+                }
+            }
+        }
         self.prewarm_render_batch(jobs);
         self.prewarm_auxiliary_batch(aux_jobs);
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "executor_forward_samples_tests.rs"]
+mod forward_samples_tests;

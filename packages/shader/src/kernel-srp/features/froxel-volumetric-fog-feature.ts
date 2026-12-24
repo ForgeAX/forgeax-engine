@@ -936,10 +936,13 @@ function computeOpticalSignature(
   frame: KernelStandardPipelineFrame,
   hasSpotShadow: boolean,
 ): string {
+  // UE 5.9.0 VolumetricFog.cpp:331: animated Light Function updates inside the same atlas
+  // converge naturally via HistoryWeight = 0.9; only reset history when the bound atlas texture
+  // or directional slot binding changes, not on routine per-frame metadata revisions.
   const parts: string[] = [
     String(media.length),
     String(aerial),
-    String(lfBindings?.revision ?? 0),
+    String(lfBindings?.atlasTextureId ?? 0),
     String(lfBindings?.primaryDirLfIndex ?? 0),
   ];
   for (let i = 0; i < media.length; i++) {

@@ -2768,7 +2768,7 @@ impl WgpuKernelExecutor {
         if let Some(prev_mat) = self.materials.remove(&mat_id) {
             let prev_bytes = prev_mat.uniform_size;
             self.defer_or_destroy_buffer(prev_mat.uniform_buffer);
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_bg_cache_for_material(mat_id);
             self.note_destroyed_gpu_bytes(prev_bytes);
         }
         self.materials.insert(
@@ -2791,7 +2791,10 @@ impl WgpuKernelExecutor {
                 override_custom_bind_groups: HashMap::new(),
             },
         );
-        self.scene_accel.mark_textures_dirty();
+        // Material creation updates material->texture mappings without recreating GPU texture
+        // handles; mark RT material params dirty so `stage_from_scene` re-evaluates `rt_tex_ids`
+        // and only invalidates `frame_bg_cache` when the bindless texture table actually changes.
+        self.scene_accel.mark_material_params_dirty();
         self.pso_prewarm_resource_gen = self.pso_prewarm_resource_gen.wrapping_add(1);
     }
 
@@ -3007,7 +3010,7 @@ impl WgpuKernelExecutor {
         if let Some(mat) = self.materials.remove(&mat_id) {
             let bytes = mat.uniform_size;
             self.defer_or_destroy_buffer(mat.uniform_buffer);
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_bg_cache_for_material(mat_id);
             self.note_destroyed_gpu_bytes(bytes);
         }
     }

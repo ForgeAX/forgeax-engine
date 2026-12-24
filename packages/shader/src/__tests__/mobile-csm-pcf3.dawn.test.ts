@@ -8,6 +8,14 @@ const mobile = readFileSync(
   'utf8',
 );
 
+const gradient = readFileSync(
+  new URL(
+    '../kernel/pipeline-assets/lighting/ltc-planar/receiver-plane-gradient.wgsl',
+    import.meta.url,
+  ),
+  'utf8',
+);
+
 // Nine separate bilinear lookups form a reference independent of the optimized 4x4 weights.
 function reference(x: number, y: number, z: number, slope: number): number {
   const depth = (u: number, v: number) => {
@@ -48,14 +56,14 @@ it.each([
       [0, 0.3, 0.75, 1].flatMap((z) => [0, 0.2, -0.1].map((slope) => [x, y, z, slope] as const)),
     ),
   );
-  const size = points.length * 4;
+  const size = points.length * 4 * Float32Array.BYTES_PER_ELEMENT;
   const texture = device.createTexture({
     size: [8, 8, 2],
     format: 'depth32float',
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
   });
   const inputs = device.createBuffer({
-    size: size * 4,
+    size,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   const results = device.createBuffer({
@@ -72,7 +80,8 @@ it.each([
       code: `
 @group(0) @binding(0) var t_shadow_csm: texture_depth_2d_array;
 @group(0) @binding(1) var<storage, read> points: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> result: array<f32>;
+@group(0) @binding(2) var<storage, read_write> result: array<vec4<f32>>;
+${gradient}
 ${mobilePcf3Shader(mobile, gather, 0, 3)}
 @vertex fn vs(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
   return vec4<f32>(f32((i << 1u) & 2u)*2.0-1.0,f32(i & 2u)*2.0-1.0,0.0,1.0);
@@ -83,7 +92,11 @@ ${mobilePcf3Shader(mobile, gather, 0, 3)}
 @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id:vec3<u32>) {
   let p=points[id.x];
   let inv_transition = ${mobileCsmInvTransition(new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]), 0, 8)};
-  result[id.x]=mobile_csm_pcf3(p.xy,vec2<f32>(8.0),1,p.z,inv_transition,vec2<f32>(p.w,-0.5*p.w));
+  let visibility=mobile_csm_pcf3(p.xy,vec2<f32>(8.0),1,p.z,inv_transition,vec2<f32>(p.w,-0.5*p.w));
+  let normal = vec3<f32>(p.z, 0.5 * p.z, p.w);
+  let scale = select(1.0, 0.0, p.x < 0.75);
+  let grad = directionalReceiverGradient(vec3<f32>(1,0,0), vec3<f32>(0,1,0), normal, p.w, vec3<f32>(scale));
+  result[id.x]=vec4<f32>(visibility, grad, 0.0);
 }`,
     });
     const draw = await device.createRenderPipelineAsync({
@@ -157,7 +170,16 @@ ${mobilePcf3Shader(mobile, gather, 0, 3)}
     expect(await device.popErrorScope()).toBeNull();
     const values = new Float32Array(read.getMappedRange());
     for (const [i, [x, y, z, slope]] of points.entries()) {
-      expect(values[i], JSON.stringify([x, y, z, slope])).toBeCloseTo(reference(x, y, z, slope), 5);
+      expect(values[4 * i], JSON.stringify([x, y, z, slope])).toBeCloseTo(
+        reference(x, y, z, slope),
+        5,
+      );
+      // Scalar reference retains the original length and division, including
+      // grazing directions, opposite faces and degenerate projection scales.
+      const denom = Math.max(Math.abs(slope), Math.hypot(-2 * z, z, slope) * 0.0872665);
+      const inv = x < 0.75 || denom <= 1e-6 ? 0 : (slope < 0 ? -1 : 1) / denom;
+      expect(values[4 * i + 1]).toBeCloseTo(-2 * z * inv, 5);
+      expect(values[4 * i + 2]).toBeCloseTo(z * inv, 5);
     }
     read.unmap();
   } finally {

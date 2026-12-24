@@ -1,4 +1,5 @@
 import { computeAtmosphereHeightFogContribution } from './atmosphere-height-fog.js';
+import { writeCascadeScales } from './cascade-projection.js';
 import type {
   KernelStandardAtmosphereAerialInput,
   KernelStandardCameraInput,
@@ -23,6 +24,7 @@ export {
   KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL,
   KERNEL_LTC_CORE_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL,
+  KERNEL_LUMEN_TRANSLUCENCY_GI_ONLY_WGSL,
   KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
   KERNEL_MATERIAL_CLIP_HELPER,
   KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
@@ -46,6 +48,7 @@ export {
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT,
   KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT,
   KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  KERNEL_VIEW_VSM_PROJECTED_SHADOW_BIT,
   KERNEL_WGSL_DIRECT_OUTPUT_ENCODE,
   KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES,
   KERNEL_WGSL_HDR_GUARD,
@@ -255,14 +258,7 @@ export class KernelViewUniform {
       // A depth-array layer needs no atlas rectangle. Encode its three row lengths
       // and negative depth span here. Read the admitted VP, including cached maps.
       if (c < typedCascades) {
-        const m = 16 + c * 16;
-        for (let row = 0; row < 3; ++row) {
-          const i = m + row;
-          const x = f[i] ?? 0;
-          const y = f[i + 4] ?? 0;
-          const z = f[i + 8] ?? 0;
-          f[base + row] = Math.max(1e-6, Math.sqrt(x * x + y * y + z * z));
-        }
+        writeCascadeScales(f, 16 + c * 16, base);
         f[base + 3] = -1 / (f[base + 2] ?? 1);
         continue;
       }

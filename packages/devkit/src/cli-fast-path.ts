@@ -69,6 +69,7 @@ const COMMAND_FLAG_SPECS: Readonly<Record<FastExecCommandId, Readonly<Record<str
       '--samples': { key: 'samples', type: 'array' },
       '--flat-names': { key: 'flatNames', type: 'boolean' },
       '--settle-frames': { key: 'settleFrames', type: 'integer', min: 0, max: 120 },
+      '--regions': { key: 'regions', type: 'array' },
     },
     'project check': {},
   };
@@ -350,7 +351,7 @@ const STATIC_BUILTIN_HELP: Readonly<Record<string, ToolCommandHelp>> = {
   'dev look': liveLeafHelp(
     'dev look',
     'Look at live project',
-    'Waits for the edited revision and captures fresh frames of the requested views, with optional pixel samples taken through each view.',
+    'Waits for the edited revision and captures fresh frames of the requested views, with optional HDR pixel samples and final PNG region data.',
     objSchema({
       ...liveReadyProps,
       output: descSchema(strSchema, 'Directory for the view PNGs.'),
@@ -381,6 +382,14 @@ const STATIC_BUILTIN_HELP: Readonly<Record<string, ToolCommandHelp>> = {
         enumSchema(['final', 'luminance']),
         'luminance also writes a pre-tonemap HDR luminance heat map banded in stops around the bloom threshold.',
       ),
+      regions: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 32,
+        description:
+          'Final PNG rectangles [x0,y0,x1,y1], top-left origin, right and bottom exclusive. Per rectangle: mean linear RGB, luminance mean and percentiles, contrast, mean OKLab chroma, and four-neighbour luma residual.',
+        items: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 4, maxItems: 4 },
+      },
       samples: {
         type: 'array',
         maxItems: 32,

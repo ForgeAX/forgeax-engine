@@ -1,8 +1,10 @@
-// Pass SC-RAD-1: LumenRadiosityTraceCS (UE 5.8.1 LumenRadiosityHardwareRayTracing).
+// Pass SC-RAD-1: LumenRadiosityTraceCS (UE 5.9.0 LumenRadiosityHardwareRayTracing).
 // 1 workgroup (64 threads = 4 probes x 16 hemisphere rays) per updated 8x8 Radiosity ScCardTile
 // (`dispatchIndirect` from indirectArgsB at byte offset 16).
 // - Places 2x2 probes per 8x8 tile (`ProbeSpacing = 4`) with temporal 4x4 sub-texel jitter.
-// - Writes generation-stamped tile-to-tid map `s_rad_tile_map` for O(1) cross-tile neighbor lookup.
+// - Writes persistent physical-atlas-indexed `s_rad_probe_meta` (4B/probe) and RGB9E5
+//   `s_rad_trace_rad` (4B/ray) so cross-page filtering can sample neighbor pages updated on
+//   earlier frames with zero 128x128 page seams.
 // - Traces 4x4 stratified uniform-hemisphere HWRT rays (`p(w) = 1/(2*PI)`):
 //     * On hit: evaluates `sample_lumen_mesh_cards_final` (Direct + Prev-Frame Indirect -> infinite bounce!).
 //     * On miss: samples `lumen_sample_sky` (real sky visibility inside every card!).
@@ -57,10 +59,8 @@ struct ScCardTile {
 @group(0) @binding(12) var t_sc_final: texture_2d<f32>;
 @group(0) @binding(13) var t_sky_env: texture_cube<f32>;
 @group(0) @binding(14) var s_lin: sampler;
-@group(0) @binding(15) var<storage, read_write> s_rad_tile_map: array<u32>;
-@group(0) @binding(16) var<storage, read_write> s_rad_probe_pos: array<vec4<f32>>;
-@group(0) @binding(17) var<storage, read_write> s_rad_probe_nrm: array<vec4<f32>>;
-@group(0) @binding(18) var<storage, read_write> s_rad_trace_rad: array<vec4<f32>>;
+@group(0) @binding(15) var<storage, read_write> s_rad_probe_meta: array<u32>;
+@group(0) @binding(16) var<storage, read_write> s_rad_trace_rad: array<u32>;
 @group(0) @binding(19) var t_rt_textures: binding_array<texture_2d<f32>, 4096>;
 @group(0) @binding(20) var s_rt_rep: sampler;
 @group(0) @binding(21) var far_field_tlas: acceleration_structure;
@@ -347,6 +347,29 @@ fn rad_trace_far_field(
   return rayQueryGetCommittedIntersection(&rq);
 }
 
+fn rad_pack_rgb9e5(rgb_in: vec3<f32>) -> u32 {
+  let finite_ok = (rgb_in >= vec3<f32>(-1e20)) & (rgb_in <= vec3<f32>(1e20));
+  let rgb = clamp(select(vec3<f32>(0.0), rgb_in, finite_ok), vec3<f32>(0.0), vec3<f32>(65408.0));
+  let max_c = max(rgb.r, max(rgb.g, rgb.b));
+  if (max_c <= 0.0) {
+    return 0u;
+  }
+  var exp_s = clamp(i32(floor(log2(max_c))) + 16, 0, 31);
+  var denom = exp2(f32(exp_s - 24));
+  if (floor(max_c / denom + 0.5) >= 512.0 && exp_s < 31) {
+    exp_s += 1;
+    denom *= 2.0;
+  }
+  let rm = min(u32(floor(rgb.r / denom + 0.5)), 511u);
+  let gm = min(u32(floor(rgb.g / denom + 0.5)), 511u);
+  let bm = min(u32(floor(rgb.b / denom + 0.5)), 511u);
+  return rm | (gm << 9u) | (bm << 18u) | (u32(exp_s) << 27u);
+}
+
+fn rad_pack_probe_meta(chosen_dx: u32, chosen_dy: u32, frame_idx: u32) -> u32 {
+  return 1u | ((chosen_dx & 3u) << 1u) | ((chosen_dy & 3u) << 3u) | ((frame_idx & 0x7ffffffu) << 5u);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
@@ -360,14 +383,7 @@ fn cs_main(
   let ptx = tile.phys_tile_xy & 0xffffu;
   let pty = tile.phys_tile_xy >> 16u;
   let frame_idx = max(u_sc_dir.params0.x, 1u);
-
-  if (lidx == 0u) {
-    let atlas_tiles = max(u_sc_dir.params1.z, 1u);
-    let map_idx = pty * atlas_tiles + ptx;
-    if (map_idx < arrayLength(&s_rad_tile_map)) {
-      s_rad_tile_map[map_idx] = ((frame_idx & 0x3fffu) << 18u) | (tid & 0x3ffffu);
-    }
-  }
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
 
   let probe_idx = lidx >> 4u; // 0..3 (2x2 probes in this 8x8 tile)
   let ray_idx = lidx & 15u;   // 0..15 (4x4 hemisphere rays per probe)
@@ -375,6 +391,8 @@ fn cs_main(
   let py = probe_idx >> 1u;
   let rx = ray_idx & 3u;
   let ry = ray_idx >> 2u;
+  let probe_atlas_idx = ((pty << 1u) + py) * probe_atlas_w + ((ptx << 1u) + px);
+  let ray_atlas_idx = (probe_atlas_idx << 4u) | ray_idx;
 
   let page = s_card_pages[tile.page_idx];
   let card = s_cards[page.card_meta.x];
@@ -410,15 +428,12 @@ fn cs_main(
     }
   }
 
-  let probe_slot = tid * 4u + probe_idx;
-  let trace_slot = tid * 64u + lidx;
   if (!found) {
-    if (ray_idx == 0u && probe_slot < arrayLength(&s_rad_probe_pos)) {
-      s_rad_probe_pos[probe_slot] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-      s_rad_probe_nrm[probe_slot] = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+    if (ray_idx == 0u && probe_atlas_idx < arrayLength(&s_rad_probe_meta)) {
+      s_rad_probe_meta[probe_atlas_idx] = 0u;
     }
-    if (trace_slot < arrayLength(&s_rad_trace_rad)) {
-      s_rad_trace_rad[trace_slot] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (ray_atlas_idx < arrayLength(&s_rad_trace_rad)) {
+      s_rad_trace_rad[ray_atlas_idx] = 0u;
     }
     return;
   }
@@ -430,9 +445,8 @@ fn cs_main(
   let wn = rad_decode_card_normal_world(card, raw_n);
   let wp = rad_reconstruct_world_pos(card, page, texel_in_page, depth_val);
 
-  if (ray_idx == 0u && probe_slot < arrayLength(&s_rad_probe_pos)) {
-    s_rad_probe_pos[probe_slot] = vec4<f32>(wp, 1.0);
-    s_rad_probe_nrm[probe_slot] = vec4<f32>(wn, f32(lx | (ly << 4u)));
+  if (ray_idx == 0u && probe_atlas_idx < arrayLength(&s_rad_probe_meta)) {
+    s_rad_probe_meta[probe_atlas_idx] = rad_pack_probe_meta(chosen_dx, chosen_dy, frame_idx);
   }
 
   let ray_dir = rad_hemisphere_dir(wn, rx, ry, frame_idx);
@@ -506,7 +520,7 @@ fn cs_main(
   // UE 5.9.0 LumenRadiosityHardwareRayTracing.usf:135: MaxRayIntensity scaled by View.OneOverPreExposure.
   let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
   let clamped_rad = lumen_clamp_ray_intensity(max(rad, vec3<f32>(0.0)), 40.0 * one_over_pre_exp);
-  if (trace_slot < arrayLength(&s_rad_trace_rad)) {
-    s_rad_trace_rad[trace_slot] = vec4<f32>(clamped_rad, hit_t);
+  if (ray_atlas_idx < arrayLength(&s_rad_trace_rad)) {
+    s_rad_trace_rad[ray_atlas_idx] = rad_pack_rgb9e5(clamped_rad);
   }
 }

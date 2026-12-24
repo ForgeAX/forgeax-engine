@@ -72,6 +72,12 @@ export interface TranslucencyVolumeResources {
   readonly ubo: BufferId;
   readonly dummy3d: TextureId;
   readonly dummy2d: TextureId;
+  /** False when this view's TV instance borrows compiled shaders from a shared registry/primary view. */
+  readonly ownsShaders?: boolean | undefined;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.GridPixelSize` (`32` high/ultra, `64` low/med, `128` fallback). */
+  gridPixelSize: number;
+  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.SpatialFilter` (`false` low, `true` med/high/ultra). */
+  spatialFilterEnabled: boolean;
   gridW: number;
   gridH: number;
   traceA: TextureId | 0;
@@ -131,16 +137,15 @@ export function haltonRadicalInverse(index: number, base: number): number {
 export function deriveTranslucencyVolumeExtent(
   renderWidth: number,
   renderHeight: number,
+  gridPixelSize = LUMEN_TV_GRID_PIXEL_SIZE,
 ): TranslucencyVolumeExtent {
+  const safePixelSize =
+    Number.isFinite(gridPixelSize) && gridPixelSize > 0
+      ? Math.max(16, Math.min(256, Math.floor(gridPixelSize)))
+      : LUMEN_TV_GRID_PIXEL_SIZE;
   return {
-    gridW: Math.min(
-      128,
-      Math.max(1, Math.ceil(Math.max(1, renderWidth) / LUMEN_TV_GRID_PIXEL_SIZE)),
-    ),
-    gridH: Math.min(
-      128,
-      Math.max(1, Math.ceil(Math.max(1, renderHeight) / LUMEN_TV_GRID_PIXEL_SIZE)),
-    ),
+    gridW: Math.min(128, Math.max(1, Math.ceil(Math.max(1, renderWidth) / safePixelSize))),
+    gridH: Math.min(128, Math.max(1, Math.ceil(Math.max(1, renderHeight) / safePixelSize))),
     gridZ: LUMEN_TV_GRID_Z,
   };
 }
@@ -185,11 +190,23 @@ function registerTvShaders(
 export function createTranslucencyVolumeResources(
   assets: KernelAssetApi,
   name: string,
+  options?: {
+    readonly gridPixelSize?: 32 | 64 | 128 | undefined;
+    readonly spatialFilter?: boolean | undefined;
+    readonly sharedShaders?: TranslucencyVolumeShaders | undefined;
+  },
 ): Result<TranslucencyVolumeResources, KernelError> {
-  const shadersRes = registerTvShaders(assets, name);
-  if (!shadersRes.ok) return shadersRes;
-  const shaders = shadersRes.value;
+  const ownsShaders = options?.sharedShaders === undefined;
+  let shaders: TranslucencyVolumeShaders;
+  if (options?.sharedShaders !== undefined) {
+    shaders = options.sharedShaders;
+  } else {
+    const shadersRes = registerTvShaders(assets, name);
+    if (!shadersRes.ok) return shadersRes;
+    shaders = shadersRes.value;
+  }
   const destroyShaders = () => {
+    if (!ownsShaders) return;
     for (const id of Object.values(shaders)) assets.destroyShaderProgram(id);
   };
 
@@ -245,6 +262,9 @@ export function createTranslucencyVolumeResources(
     ubo: uboRes.value,
     dummy3d: dummy3dRes.value,
     dummy2d: dummy2dRes.value,
+    ownsShaders,
+    gridPixelSize: options?.gridPixelSize ?? LUMEN_TV_GRID_PIXEL_SIZE,
+    spatialFilterEnabled: options?.spatialFilter ?? true,
     gridW: 0,
     gridH: 0,
     traceA: 0,
@@ -289,10 +309,12 @@ export function invalidateTranslucencyVolumeHistory(
   historyPool: TemporalHistoryPool,
   name: string,
   tv: TranslucencyVolumeResources,
+  historyKeyPrefix?: string,
 ): void {
+  const prefix = historyKeyPrefix ?? name;
   tv.historyValid = false;
-  historyPool.invalidate(`${name}.tv-hist0`);
-  historyPool.invalidate(`${name}.tv-hist1`);
+  historyPool.invalidate(`${prefix}.tv-hist0`);
+  historyPool.invalidate(`${prefix}.tv-hist1`);
 }
 
 export function destroyTranslucencyVolumeResources(
@@ -300,16 +322,20 @@ export function destroyTranslucencyVolumeResources(
   historyPool: TemporalHistoryPool,
   name: string,
   tv: TranslucencyVolumeResources,
+  historyKeyPrefix?: string,
 ): void {
+  const prefix = historyKeyPrefix ?? name;
   destroySizedTvTextures(assets, tv);
   tv.hist0Slot = undefined;
   tv.hist1Slot = undefined;
-  historyPool.release(`${name}.tv-hist0`);
-  historyPool.release(`${name}.tv-hist1`);
+  historyPool.release(`${prefix}.tv-hist0`);
+  historyPool.release(`${prefix}.tv-hist1`);
   assets.destroyTexture(tv.dummy2d);
   assets.destroyTexture(tv.dummy3d);
   assets.destroyBuffer(tv.ubo);
-  for (const id of Object.values(tv.shaders)) assets.destroyShaderProgram(id);
+  if (tv.ownsShaders !== false) {
+    for (const id of Object.values(tv.shaders)) assets.destroyShaderProgram(id);
+  }
 }
 
 function createRgba16Tex3d(
@@ -340,28 +366,44 @@ export function ensureTranslucencyVolumeResources(
   renderHeight: number,
   active: boolean,
   canUseHistory: boolean,
+  options?: {
+    readonly gridPixelSize?: number | undefined;
+    readonly spatialFilter?: boolean | undefined;
+    readonly historyKeyPrefix?: string | undefined;
+  },
 ): void {
+  if (options?.gridPixelSize !== undefined) {
+    tv.gridPixelSize = options.gridPixelSize;
+  }
+  if (options?.spatialFilter !== undefined) {
+    tv.spatialFilterEnabled = options.spatialFilter;
+  }
   if (!active) {
     tv.historyValid = false;
     return;
   }
-  const { gridW, gridH, gridZ } = deriveTranslucencyVolumeExtent(renderWidth, renderHeight);
+  const { gridW, gridH, gridZ } = deriveTranslucencyVolumeExtent(
+    renderWidth,
+    renderHeight,
+    tv.gridPixelSize,
+  );
+  const histPrefix = options?.historyKeyPrefix ?? name;
   if (tv.gridW !== gridW || tv.gridH !== gridH || tv.gi0 === 0) {
     destroySizedTvTextures(assets, tv);
     tv.gridW = gridW;
     tv.gridH = gridH;
     const octW = gridW * LUMEN_TV_OCT_RES;
     const octH = gridH * LUMEN_TV_OCT_RES;
-    tv.traceA = createRgba16Tex3d(assets, `${name}.tv-trace-a`, octW, octH, gridZ);
-    tv.traceB = createRgba16Tex3d(assets, `${name}.tv-trace-b`, octW, octH, gridZ);
-    tv.gi0 = createRgba16Tex3d(assets, `${name}.tv-gi0`, gridW, gridH, gridZ);
-    tv.gi1 = createRgba16Tex3d(assets, `${name}.tv-gi1`, gridW, gridH, gridZ);
+    tv.traceA = createRgba16Tex3d(assets, `${histPrefix}.tv-trace-a`, octW, octH, gridZ);
+    tv.traceB = createRgba16Tex3d(assets, `${histPrefix}.tv-trace-b`, octW, octH, gridZ);
+    tv.gi0 = createRgba16Tex3d(assets, `${histPrefix}.tv-gi0`, gridW, gridH, gridZ);
+    tv.gi1 = createRgba16Tex3d(assets, `${histPrefix}.tv-gi1`, gridW, gridH, gridZ);
     const atlasRes = assets.createTexture({
       width: gridW * 16,
       height: gridH * 4,
       format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
       usage: TEX_2D_ATLAS_USAGE,
-      label: `${name}.translucency-gi`,
+      label: `${histPrefix}.translucency-gi`,
     });
     tv.atlas2d = atlasRes.ok ? atlasRes.value : 0;
   }
@@ -373,14 +415,14 @@ export function ensureTranslucencyVolumeResources(
       height: rcH,
       format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
       usage: TEX_2D_ATLAS_USAGE,
-      label: `${name}.translucency-rc-atlas`,
+      label: `${histPrefix}.translucency-rc-atlas`,
     });
     tv.rcAtlas2d = rcRes.ok ? rcRes.value : 0;
     tv.rcAtlasW = rcRes.ok ? rcW : 0;
     tv.rcAtlasH = rcRes.ok ? rcH : 0;
   }
 
-  const h0 = historyPool.acquire(`${name}.tv-hist0`, {
+  const h0 = historyPool.acquire(`${histPrefix}.tv-hist0`, {
     width: gridW,
     height: gridH,
     depth: gridZ,
@@ -388,7 +430,7 @@ export function ensureTranslucencyVolumeResources(
     format: TEXTURE_FORMAT_RGBA16_FLOAT,
     usage: TEX_3D_USAGE,
   });
-  const h1 = historyPool.acquire(`${name}.tv-hist1`, {
+  const h1 = historyPool.acquire(`${histPrefix}.tv-hist1`, {
     width: gridW,
     height: gridH,
     depth: gridZ,
@@ -467,35 +509,38 @@ export function importTranslucencyVolumeHandles(
   name: string,
   tv: TranslucencyVolumeResources,
   ensureFrameResources: (frame: KernelStandardPipelineFrame) => void,
+  getActiveTv?: () => TranslucencyVolumeResources,
 ): Result<TranslucencyVolumeGraphHandles, KernelError> {
-  const uboRes = builder.importBuffer(`${name}.tv-ubo`, () => tv.ubo);
+  const resolveTv = getActiveTv ?? (() => tv);
+  const uboRes = builder.importBuffer(`${name}.tv-ubo`, () => resolveTv().ubo);
   if (!uboRes.ok) return uboRes;
 
-  const imp3d = (tag: string, pick: () => TextureId | 0) =>
+  const imp3d = (tag: string, pick: (active: TranslucencyVolumeResources) => TextureId | 0) =>
     builder.importTexture(
       `${name}.${tag}`,
       { format: 'rgba16float', dimension: '3d', arrayLayerCount: LUMEN_TV_GRID_Z },
       (f) => {
         ensureFrameResources(f);
-        return (pick() || tv.dummy3d) as never;
+        const active = resolveTv();
+        return (pick(active) || active.dummy3d) as never;
       },
     );
 
-  const traceA = imp3d('tv-trace-a', () => tv.traceA);
+  const traceA = imp3d('tv-trace-a', (a) => a.traceA);
   if (!traceA.ok) return traceA;
-  const traceB = imp3d('tv-trace-b', () => tv.traceB);
+  const traceB = imp3d('tv-trace-b', (a) => a.traceB);
   if (!traceB.ok) return traceB;
-  const gi0 = imp3d('tv-gi0', () => tv.gi0);
+  const gi0 = imp3d('tv-gi0', (a) => a.gi0);
   if (!gi0.ok) return gi0;
-  const gi1 = imp3d('tv-gi1', () => tv.gi1);
+  const gi1 = imp3d('tv-gi1', (a) => a.gi1);
   if (!gi1.ok) return gi1;
-  const hist0Read = imp3d('tv-hist0-read', () => tv.hist0Slot?.read ?? 0);
+  const hist0Read = imp3d('tv-hist0-read', (a) => a.hist0Slot?.read ?? 0);
   if (!hist0Read.ok) return hist0Read;
-  const hist0Write = imp3d('tv-hist0-write', () => tv.hist0Slot?.write ?? 0);
+  const hist0Write = imp3d('tv-hist0-write', (a) => a.hist0Slot?.write ?? 0);
   if (!hist0Write.ok) return hist0Write;
-  const hist1Read = imp3d('tv-hist1-read', () => tv.hist1Slot?.read ?? 0);
+  const hist1Read = imp3d('tv-hist1-read', (a) => a.hist1Slot?.read ?? 0);
   if (!hist1Read.ok) return hist1Read;
-  const hist1Write = imp3d('tv-hist1-write', () => tv.hist1Slot?.write ?? 0);
+  const hist1Write = imp3d('tv-hist1-write', (a) => a.hist1Slot?.write ?? 0);
   if (!hist1Write.ok) return hist1Write;
 
   const atlas2d = builder.importTexture(
@@ -503,7 +548,8 @@ export function importTranslucencyVolumeHandles(
     { format: 'rgba16float' },
     (f) => {
       ensureFrameResources(f);
-      return (tv.atlas2d || tv.dummy2d) as never;
+      const active = resolveTv();
+      return (active.atlas2d || active.dummy2d) as never;
     },
   );
   if (!atlas2d.ok) return atlas2d;
@@ -525,9 +571,15 @@ export function importTranslucencyVolumeHandles(
 export interface TranslucencyVolumePassContext {
   readonly name: string;
   readonly tv: TranslucencyVolumeResources;
+  /** Optional per-frame resolver returning the active view's `TranslucencyVolumeResources` (P0-9). */
+  readonly getActiveTv?: (() => TranslucencyVolumeResources) | undefined;
   readonly h: TranslucencyVolumeGraphHandles;
   readonly rc: SparseRcResources;
+  /** Optional per-frame resolver returning the active view's `SparseRcResources` (P0-9). */
+  readonly getActiveRc?: (() => SparseRcResources) | undefined;
   readonly rcHandles: SparseRcGraphHandles;
+  /** Optional scalability gate for UE `r.Lumen.TranslucencyVolume.SpatialFilter` (defaults to `tv.spatialFilterEnabled`). */
+  readonly isSpatialFilterEnabled?: (() => boolean) | undefined;
   readonly depthView: KernelGraphTextureViewHandle;
   readonly hzb: KernelGraphTextureHandle;
   readonly linearSampler: SamplerId;
@@ -552,6 +604,8 @@ export function addTranslucencyVolumeMarkRcPass(
   indirCurr: KernelGraphBufferHandle,
 ): Result<void, KernelError> {
   const { name, tv, h, rc, rcHandles, hzb, getLumenUbo, isActive } = ctx;
+  const resolveTv = ctx.getActiveTv ?? (() => tv);
+  const resolveRc = ctx.getActiveRc ?? (() => rc);
   let bgId: BindingSetId | 0 = 0;
   return builder.addComputePass(`${name}.rc-mark-used-translucency`, {
     when: isActive,
@@ -559,24 +613,27 @@ export function addTranslucencyVolumeMarkRcPass(
     bufferReads: [rcHandles.ubo, h.ubo],
     bufferWrites: [indirCurr],
     prepare(_frame, res) {
+      const aTv = resolveTv();
+      const aRc = resolveRc();
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
-      bg.bindBuffer(1, rc.buffers.ubo, 0);
-      bg.bindBuffer(2, tv.ubo, 0);
+      bg.bindBuffer(1, aRc.buffers.ubo, 0);
+      bg.bindBuffer(2, aTv.ubo, 0);
       res.bindTexture(bg, 3, hzb);
-      bg.bindBuffer(4, getSparseRcCurrIndirId(rc), 0);
+      bg.bindBuffer(4, getSparseRcCurrIndirId(aRc), 0);
       bgId = bg.finish();
     },
     encode(pass) {
-      if (bgId === 0 || tv.gridW <= 0 || tv.gridH <= 0) return;
+      const aTv = resolveTv();
+      if (bgId === 0 || aTv.gridW <= 0 || aTv.gridH <= 0) return;
       pass.dispatch(
         tv.shaders.markRc,
         bgId,
         0,
         0,
-        Math.ceil(tv.gridW / 4),
-        Math.ceil(tv.gridH / 4),
+        Math.ceil(aTv.gridW / 4),
+        Math.ceil(aTv.gridH / 4),
         Math.ceil(LUMEN_TV_GRID_Z / 4),
       );
     },
@@ -600,6 +657,8 @@ function addTvTraceHwrtPass(
     getLumenUbo,
     isActive,
   } = ctx;
+  const resolveTv = ctx.getActiveTv ?? (() => tv);
+  const resolveRc = ctx.getActiveRc ?? (() => rc);
   const texReads: readonly KernelGraphTextureHandle[] = [
     rcHandles.finalIrr,
     rcHandles.finalRad,
@@ -623,16 +682,18 @@ function addTvTraceHwrtPass(
     textureWrites: [h.traceA],
     bufferReads: bufReads,
     prepare(frame, res) {
+      const aTv = resolveTv();
+      const aRc = resolveRc();
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
-      bg.bindBuffer(1, rc.buffers.ubo, 0);
-      bg.bindBuffer(2, tv.ubo, 0);
+      bg.bindBuffer(1, aRc.buffers.ubo, 0);
+      bg.bindBuffer(2, aTv.ubo, 0);
       res.bindSceneTlas(bg, 3);
       res.bindSceneRtInstances(bg, 4);
       res.bindSceneRtTriangles(bg, 5);
-      bg.bindBuffer(6, getSparseRcCurrIndirId(rc), 0);
-      bg.bindBuffer(7, rc.buffers.meta, 0);
+      bg.bindBuffer(6, getSparseRcCurrIndirId(aRc), 0);
+      bg.bindBuffer(7, aRc.buffers.meta, 0);
       res.bindTexture(bg, 8, rcHandles.finalIrr);
       res.bindTexture(bg, 9, rcHandles.finalRad);
       res.bindTexture(bg, 10, rcHandles.occ);
@@ -661,9 +722,10 @@ function addTvTraceHwrtPass(
       bgId = bg.finish();
     },
     encode(pass) {
-      if (bgId === 0 || tv.gridW <= 0 || tv.gridH <= 0) return;
-      const octW = tv.gridW * LUMEN_TV_OCT_RES;
-      const octH = tv.gridH * LUMEN_TV_OCT_RES;
+      const aTv = resolveTv();
+      if (bgId === 0 || aTv.gridW <= 0 || aTv.gridH <= 0) return;
+      const octW = aTv.gridW * LUMEN_TV_OCT_RES;
+      const octH = aTv.gridH * LUMEN_TV_OCT_RES;
       pass.dispatch(
         tv.shaders.traceHwrt,
         bgId,
@@ -682,6 +744,8 @@ function addTvSpatialFilterPasses(
   ctx: TranslucencyVolumePassContext,
 ): Result<void, KernelError> {
   const { name, tv, h, isActive } = ctx;
+  const resolveTv = ctx.getActiveTv ?? (() => tv);
+  const isSpatialOn = ctx.isSpatialFilterEnabled ?? (() => resolveTv().spatialFilterEnabled);
   const stdDev = LUMEN_TV_SPATIAL_STD_DEV;
   const inv2Sigma2 = 1.0 / (2.0 * stdDev * stdDev);
   const invSqrt2PiSigma = 1.0 / (stdDev * Math.sqrt(2.0 * Math.PI));
@@ -702,31 +766,33 @@ function addTvSpatialFilterPasses(
   for (const [tag, dx, dy, dz, srcTex, dstTex, passIdx] of axes) {
     let bgId: BindingSetId | 0 = 0;
     const r = builder.addComputePass(`${name}.${tag}`, {
-      when: isActive,
+      when: (frame) => isActive(frame) && isSpatialOn(),
       textureReads: [srcTex],
       textureWrites: [dstTex],
       bufferReads: [h.ubo],
       prepare(_frame, res) {
-        tv.filtParamsI32[0] = dx;
-        tv.filtParamsI32[1] = dy;
-        tv.filtParamsI32[2] = dz;
-        tv.filtParamsI32[3] = LUMEN_TV_SPATIAL_SAMPLE_COUNT;
-        tv.filtParamsF32[4] = stdDev;
-        tv.filtParamsF32[5] = inv2Sigma2;
-        tv.filtParamsF32[6] = invSqrt2PiSigma;
-        tv.filtParamsF32[7] = passIdx;
-        const filtSlice = res.writeUniform(tv.filtParamsBytes);
+        const aTv = resolveTv();
+        aTv.filtParamsI32[0] = dx;
+        aTv.filtParamsI32[1] = dy;
+        aTv.filtParamsI32[2] = dz;
+        aTv.filtParamsI32[3] = LUMEN_TV_SPATIAL_SAMPLE_COUNT;
+        aTv.filtParamsF32[4] = stdDev;
+        aTv.filtParamsF32[5] = inv2Sigma2;
+        aTv.filtParamsF32[6] = invSqrt2PiSigma;
+        aTv.filtParamsF32[7] = passIdx;
+        const filtSlice = res.writeUniform(aTv.filtParamsBytes);
         const bg = res.beginBindingSet();
-        bg.bindBuffer(0, tv.ubo, 0);
+        bg.bindBuffer(0, aTv.ubo, 0);
         bg.bindUniformSlice(1, filtSlice.offset, filtSlice.length);
         res.bindTexture(bg, 2, srcTex);
         res.bindTexture(bg, 3, dstTex);
         bgId = bg.finish();
       },
       encode(pass) {
-        if (bgId === 0 || tv.gridW <= 0 || tv.gridH <= 0) return;
-        const octW = tv.gridW * LUMEN_TV_OCT_RES;
-        const octH = tv.gridH * LUMEN_TV_OCT_RES;
+        const aTv = resolveTv();
+        if (bgId === 0 || aTv.gridW <= 0 || aTv.gridH <= 0) return;
+        const octW = aTv.gridW * LUMEN_TV_OCT_RES;
+        const octH = aTv.gridH * LUMEN_TV_OCT_RES;
         pass.dispatch(
           tv.shaders.spatialFilter,
           bgId,
@@ -748,18 +814,21 @@ function addTvIntegratePass(
   ctx: TranslucencyVolumePassContext,
 ): Result<void, KernelError> {
   const { name, tv, h, hzb, linearSampler, getLumenUbo, isActive } = ctx;
+  const resolveTv = ctx.getActiveTv ?? (() => tv);
+  const isSpatialOn = ctx.isSpatialFilterEnabled ?? (() => resolveTv().spatialFilterEnabled);
   let bgId: BindingSetId | 0 = 0;
   return builder.addComputePass(`${name}.tv-integrate`, {
     when: isActive,
-    textureReads: [h.traceB, hzb, h.hist0Read, h.hist1Read],
+    textureReads: [h.traceA, h.traceB, hzb, h.hist0Read, h.hist1Read],
     textureWrites: [h.gi0, h.gi1, h.hist0Write, h.hist1Write, h.atlas2d],
     bufferReads: [h.ubo],
     prepare(_frame, res) {
+      const aTv = resolveTv();
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
-      bg.bindBuffer(1, tv.ubo, 0);
-      res.bindTexture(bg, 2, h.traceB);
+      bg.bindBuffer(1, aTv.ubo, 0);
+      res.bindTexture(bg, 2, isSpatialOn() ? h.traceB : h.traceA);
       res.bindTexture(bg, 3, hzb);
       res.bindTexture(bg, 4, h.hist0Read);
       res.bindTexture(bg, 5, h.hist1Read);
@@ -772,14 +841,15 @@ function addTvIntegratePass(
       bgId = bg.finish();
     },
     encode(pass) {
-      if (bgId === 0 || tv.gridW <= 0 || tv.gridH <= 0) return;
+      const aTv = resolveTv();
+      if (bgId === 0 || aTv.gridW <= 0 || aTv.gridH <= 0) return;
       pass.dispatch(
         tv.shaders.integrate,
         bgId,
         0,
         0,
-        Math.ceil(tv.gridW / 4),
-        Math.ceil(tv.gridH / 4),
+        Math.ceil(aTv.gridW / 4),
+        Math.ceil(aTv.gridH / 4),
         Math.ceil(LUMEN_TV_GRID_Z / 4),
       );
     },

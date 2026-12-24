@@ -670,6 +670,21 @@ impl WgpuKernelExecutor {
         self.frame_bg_index.clear();
     }
 
+    /// Invalidates `frame_bg_cache` only if any cached frame bind group actually references
+    /// `mat_id` via `BINDING_KIND_MATERIAL_SLOT`, avoiding full compute/Lumen bind-group cache
+    /// flushes when unrelated materials are created, replaced, or destroyed.
+    #[inline]
+    pub(super) fn invalidate_frame_bg_cache_for_material(&mut self, mat_id: u32) {
+        let references_material = self.frame_bg_index.keys().any(|k| {
+            k.entries
+                .iter()
+                .any(|e| e.kind == BINDING_KIND_MATERIAL_SLOT && e.handle == mat_id)
+        });
+        if references_material {
+            self.invalidate_frame_bg_cache();
+        }
+    }
+
     pub fn register_pipeline(&mut self, slot_id: u32, pso: wgpu::RenderPipeline) {
         let frame = self.executed_frame_count;
         self.set_pso_slot(

@@ -17,6 +17,7 @@ ForgeAX CLI (`forgeax`) and developer backend powering project scaffolding, Pack
 
 - `forgeax dev start` keeps one headless browser instance alive so repeated `dev look`, `dev camera`, and `dev eval` calls reuse compiled shaders and cooked assets.
 - Every live command binds to an explicit `revision` and world identity, rejecting stale revisions explicitly rather than capturing mismatched frames.
+- `dev look --regions` returns values from rectangles in each final PNG. The independent `--samples` option reads pre-tonemap HDR pixels and scene hits. See [coordinates and units](features/devkit-cli-workflow.md#parameters--defaults).
 
 ## Startup diagnostics
 

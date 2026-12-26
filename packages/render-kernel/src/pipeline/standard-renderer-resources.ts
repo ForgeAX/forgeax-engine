@@ -29,6 +29,7 @@ export {
   resolveEffectiveShadowTileDim,
   resolveFloat16Filterable,
   resolveMaterialShaderProgram,
+  resolveMaxColorAttachmentBytesPerSample,
   resolveNewMaterialSetup,
   resolveR16FloatRenderable,
   resolveRg16FloatRenderable,
@@ -46,7 +47,6 @@ export {
   STAGE_VERTEX,
   type StandardResourceCapabilities,
   type StandardResources,
-  tonemapModeToCode,
   topologyToMeshCode,
   updateCachedMaterialRecord,
 } from '@forgeax/engine-shader/kernel-srp';

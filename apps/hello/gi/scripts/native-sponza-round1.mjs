@@ -3,7 +3,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import { Materials } from '@forgeax/engine-render';
-import { LIGHT_FUNCTION_ATLAS_FORMATS, lightFunctionBakePassName } from '@forgeax/engine-types';
+import {
+  LIGHT_FUNCTION_ATLAS_FORMATS,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
+  lightFunctionBakePassName,
+} from '@forgeax/engine-types';
 import { publishMaterials, shaderSourceDir } from './gi-dawn.mjs';
 import {
   cookMaterialCached,
@@ -37,6 +41,7 @@ export async function cookGoboLightFunctionPayload() {
   );
   const lfV1 = readFileSync(resolve(shaderSourceDir, 'light-function_v1.wgsl'), 'utf8');
   const lfBake = readFileSync(resolve(shaderSourceDir, 'light-function-atlas-bake.wgsl'), 'utf8');
+  const lfScreen = readFileSync(resolve(shaderSourceDir, 'light-function-screen.wgsl'), 'utf8');
   const moduleName = 'sponza::gothic_gobo_lf';
   const source = `#define_import_path ${moduleName}
 #import forgeax_material::light_function_v1::{LightFunctionInput}
@@ -55,6 +60,7 @@ fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
   const catalog = buildMaterialSourceCatalog({
     engine: [
       { path: 'engine/light-function-atlas-bake.wgsl', source: lfBake },
+      { path: 'engine/light-function-screen.wgsl', source: lfScreen },
       { path: 'engine/light-function_v1.wgsl', source: lfV1 },
     ],
     project: [{ path: 'sponza/gothic_gobo_lf.wgsl', source }],
@@ -88,6 +94,29 @@ fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
       runtimeMaterialShaderId(`${moduleName}@${format}`, passName) ?? `${moduleName}@${format}`;
     return { shaderKey, wgsl: cooked.value.variants[format].compile.wgsl };
   });
+  if (cooked.value.screenVariant !== undefined) {
+    const screenModule = `${moduleName}@screen`;
+    lfPasses.push({
+      name: LIGHT_FUNCTION_SCREEN_PASS_NAME,
+      program: {
+        module: screenModule,
+        vertexEntry: 'vs_main',
+        fragmentEntry: 'fs_main',
+      },
+      outputs: [{ name: 'color', format: 'rgba16float' }],
+      renderState: {
+        cullMode: 'none',
+        depthWriteEnabled: false,
+        tags: { LightMode: 'LightFunctionScreen' },
+      },
+    });
+    const screenKey =
+      runtimeMaterialShaderId(screenModule, LIGHT_FUNCTION_SCREEN_PASS_NAME) ?? screenModule;
+    shaderArtifacts.push({
+      shaderKey: screenKey,
+      wgsl: cooked.value.screenVariant.compile.wgsl,
+    });
+  }
   return {
     asset: { ...cooked.value.resolved.asset, passes: lfPasses },
     shaderArtifacts,

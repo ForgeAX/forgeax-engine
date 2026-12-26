@@ -13,19 +13,6 @@ __FX_TPL_0__
 @group(0) @binding(4) var<storage, read> s_page_state: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read_write> ctx: ScUpdateContext;
 
-fn sc_card_in_frustum(card: GpuCardData) -> bool {
-  let center = sc_card_world_origin(card);
-  let ext = sc_card_local_extent(card);
-  let radius = length(ext);
-  for (var p = 0u; p < 6u; p = p + 1u) {
-    let pl = u_sc_dir.frustum_planes[p];
-    if (dot(pl.xyz, center) + pl.w < -radius) {
-      return false;
-    }
-  }
-  return true;
-}
-
 fn sc_card_front_facing(card: GpuCardData) -> bool {
   let card_n = vec3<f32>(card.rot0_origin_x.z, card.rot1_origin_y.z, card.rot2_origin_z.z);
   let to_cam = u_sc_dir.cam_pos_pre_exp.xyz - sc_card_world_origin(card);
@@ -60,14 +47,15 @@ fn sc_compute_page_bucket(
     2048u,
     is_new,
   );
-  // UE 5.9.0 LumenSceneLighting.usf:153-173: FirstClipmapWorldExtentRcp (1 / 25m = 0.04) distance
-  // weight + 2x boost for camera-facing in-frustum pages; recently reflection-sampled hi-res pages
-  // (`CardPageHighResLastUsed + 2 >= frame`) receive UE's `UpdateSpeed = max(speed, 4.0)` boost.
+  // UE 5.9.0 LumenSceneLighting.usf:122-173: FirstClipmapWorldExtentRcp (1 / 25m = 0.04) distance
+  // weight + 2x boost for pages within 5.0m (500cm) of any active view frustum (up to 4 views);
+  // recently reflection-sampled hi-res pages (`CardPageHighResLastUsed + 2 >= frame`) receive UE's
+  // `UpdateSpeed = max(speed, 4.0)` boost.
   let dist_m = f32(page.temporal.w) * 0.01;
   let dist_w = 1.0 / (1.0 + dist_m * 0.04);
   let front_facing = sc_card_front_facing(card);
-  let in_frustum = sc_card_in_frustum(card);
-  let vis_weight = select(0.5, select(1.0, 2.0, in_frustum), front_facing);
+  let in_frustum = sc_card_page_in_any_frustum(u_sc_dir, card, page);
+  let vis_weight = select(select(0.5, 1.0, front_facing), 2.0, in_frustum);
   var speed = vis_weight * dist_w;
   if (high_res_last_used_u16 != 0u) {
     let cur_u16 = max(frame_idx & 0xffffu, 1u);

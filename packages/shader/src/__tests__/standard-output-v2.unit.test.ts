@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../shader-compiler/src/compile';
+import { createFilmicLut, FILMIC_LUT_SIZE } from '../kernel-srp/filmic-lut';
+import { kernelErr, ok, type TextureId } from '../kernel-srp/kernel-primitives';
+import { isBoundedFilmic, selectSrgbGrade } from '../kernel-srp/standard-output-v2-passes';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 import {
   buildStandardOutputKernelWgsl,
@@ -16,7 +19,7 @@ import {
   STANDARD_OUTPUT_V2_WGSL,
   selectStandardOutputV2EntryPoint,
 } from '../standard-output-source';
-import { TONEMAP_PARAMS_LAYOUT } from '../tonemap';
+import { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from '../tonemap';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 const imports = {
@@ -33,6 +36,9 @@ it('publishes finite native Grade/Final entries with only their selected resourc
   if (entries === undefined) throw Error('Native output compilation omitted selected entry reads');
   for (const name of [
     'fs_grade',
+    'fs_grade_srgb',
+    'fs_grade_filmic_lut',
+    'fs_grade_srgb_filmic',
     'fs_grade_lut',
     'fs_grade_bloom',
     'fs_grade_lut_bloom',
@@ -142,7 +148,7 @@ it('compiles self-contained STANDARD_OUTPUT_V2_WGSL through Naga for all output 
   if (entries === undefined) throw Error('Self-contained V2 compilation omitted entryPoints');
 
   const allFragmentEntries = Object.values(STANDARD_OUTPUT_V2_ENTRY_POINTS);
-  expect(allFragmentEntries).toHaveLength(10);
+  expect(allFragmentEntries).toHaveLength(13);
   for (const fragment of allFragmentEntries) {
     const pairResult = await compileShader(STANDARD_OUTPUT_V2_WGSL, {
       renderEntries: { vertex: 'vs_main', fragment, colorFormats: ['rgba8unorm'] },
@@ -173,4 +179,94 @@ it('compiles self-contained STANDARD_OUTPUT_V2_WGSL through Naga for all output 
   expect(candidate?.addressSpace).toBe('uniform');
   expect(candidate?.resourceKind).toBe('buffer');
   expect(STANDARD_OUTPUT_CANDIDATE_BYTE_SIZE).toBe(16);
+});
+
+it('only selects compact sRGB grading for a neutral opaque encoding pass', () => {
+  const f = new Float32Array(STANDARD_OUTPUT_V2_PARAMS_FLOATS);
+  const u = new Uint32Array(f.buffer);
+  f[4] = f[9] = f[14] = 1;
+  u[36] = STANDARD_OUTPUT_V2_GAMUT.srgb;
+  u[38] = STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding;
+  const choose = () => selectSrgbGrade(f, u);
+  expect(choose()).toBe(STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeSrgb);
+  for (const index of [4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 23, 24, 36, 37]) {
+    const previous = u[index] ?? 0;
+    f[index] = 0.25;
+    expect(choose(), String(index)).toBeUndefined();
+    u[index] = previous;
+  }
+  u[38] = STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish;
+  u[39] = 1;
+  expect(choose()).toBeUndefined();
+  f[22] = 1 / 255;
+  expect(choose()).toBe(STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeSrgbFilmic);
+  f[32] = 0.1;
+  expect(choose()).toBeUndefined();
+  f[32] = 0;
+  u[38] = STANDARD_OUTPUT_V2_DITHER_POLICY.off;
+  expect(choose()).toBeUndefined();
+});
+
+it('keeps other curves and unbounded exposure on analytic grading when a view changes', () => {
+  const f = new Float32Array(STANDARD_OUTPUT_V2_PARAMS_FLOATS);
+  f.set([1, 1, 4, TONEMAP_SHADER_MODE.filmic]);
+  expect(isBoundedFilmic(f)).toBe(true);
+  f[3] = TONEMAP_SHADER_MODE.acesFilmic;
+  expect(isBoundedFilmic(f)).toBe(false);
+  f[3] = TONEMAP_SHADER_MODE.filmic;
+  for (const scale of [0, -1, 1.0001, Infinity, Number.NaN]) {
+    f[0] = scale;
+    expect(isBoundedFilmic(f)).toBe(false);
+  }
+  f[0] = 2;
+  f[1] = 0.5;
+  expect(isBoundedFilmic(f)).toBe(true);
+  f[1] = 0.51;
+  expect(isBoundedFilmic(f)).toBe(false);
+});
+
+it('uploads the Filmic volume only on demand and retires it once', () => {
+  const n = FILMIC_LUT_SIZE;
+  const id = 72 as TextureId;
+  let uploads = 0;
+  const retired: TextureId[] = [];
+  const lut = createFilmicLut({
+    createTexture(desc, bytes) {
+      uploads++;
+      expect(desc).toMatchObject({ width: n, height: n, arrayLayerCount: n, dimension: '3d' });
+      expect(bytes).toHaveLength(n ** 3 * 4);
+      expect(bytes?.slice(0, 4)).toEqual(new Uint8Array([0, 0, 0, 255]));
+      expect(bytes?.at(-1)).toBe(255);
+      return ok(id);
+    },
+    destroyTexture(handle) {
+      retired.push(handle);
+      return ok(undefined);
+    },
+  });
+  expect(uploads).toBe(0);
+  expect(lut.get()).toBe(id);
+  expect(lut.get()).toBe(id);
+  expect(uploads).toBe(1);
+  lut.dispose();
+  lut.dispose();
+  expect(retired).toEqual([id]);
+  expect(lut.get()).toBeUndefined();
+});
+
+it('does not retry a rejected Filmic volume on every frame', () => {
+  let attempts = 0;
+  const lut = createFilmicLut({
+    createTexture() {
+      attempts++;
+      return kernelErr('kernel-budget-exceeded', 'test', '3D texture', 'analytic fallback');
+    },
+    destroyTexture() {
+      throw Error('No texture has been admitted');
+    },
+  });
+  expect(lut.get()).toBeUndefined();
+  expect(lut.get()).toBeUndefined();
+  lut.dispose();
+  expect(attempts).toBe(1);
 });

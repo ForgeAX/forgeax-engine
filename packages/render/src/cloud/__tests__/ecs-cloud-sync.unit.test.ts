@@ -34,6 +34,7 @@ const SUN = { towardSun: [0.3, 0.8, 0.5], color: [1, 1, 1], intensity: 3 } as co
 function harness(
   surfaceCloudShadow = true,
   resolveCloudTexture: CloudSyncHostAdapter['resolveCloudTexture'] = () => undefined,
+  requiresShadowPass?: () => boolean,
 ) {
   const assets = new AssetRegistry();
   assets.installDecoder(cloudMaterialKind, {
@@ -56,6 +57,7 @@ function harness(
           return ok(undefined);
         },
         resetHistory() {},
+        ...(requiresShadowPass === undefined ? {} : { requiresShadowPass }),
         inspect: () => ({
           active: layers.at(-1) !== undefined,
           medium: layers.at(-1)?.medium,
@@ -84,10 +86,66 @@ function harness(
     enabled,
     sync,
     created: () => created,
-    run: (sky?: readonly [number, number, number], atmosphere?: AtmosphereOptics) =>
-      sync.sync(world, host, SUN, sky, atmosphere),
+    run: (
+      sky?: readonly [number, number, number],
+      atmosphere?: AtmosphereOptics,
+      quality?: CloudSyncHostAdapter['quality'],
+    ) => sync.sync(world, { ...host, quality }, SUN, sky, atmosphere),
   };
 }
+
+const quality = (cloudTier: 0 | 1 | 2 | 3 | 4) => ({
+  cloudTier,
+  cloudShadowSamples: 0,
+  cloudSampleScale: 1,
+});
+
+it('disables cloud, shadow and texture work on low and restores the authored layer on a live switch', () => {
+  const h = harness();
+  const owner = h.world
+    .spawn({
+      component: VolumetricCloudLayer,
+      data: { viewSampleCountScale: 2, shadowSamples: 12, shadowMode: 1 },
+    })
+    .unwrap();
+  const apply = (tier: 0 | 1 | 2 | 3 | 4) => h.run(undefined, undefined, quality(tier));
+  apply(0);
+  expect(h.created()).toBe(0);
+  apply(1);
+  expect(h.layers.at(-1)).toMatchObject({
+    viewDistanceToMaxSamplesMeters: 25000,
+    viewSampleCountScale: 2,
+    shadowSamples: 12,
+    viewMinSamples: 2,
+    viewTraceDownsample: 4,
+  });
+  apply(0);
+  expect(h.layers.at(-1)).toBeUndefined();
+  for (const id of [CLOUD_KERNEL_FEATURE, CLOUD_KERNEL_SHADOW_FEATURE])
+    expect(h.enabled.get(id)).toBe(false);
+  for (const tier of [2, 3, 4] as const) {
+    apply(tier);
+    expect(h.layers.at(-1)?.viewDistanceToMaxSamplesMeters).toBe(15000);
+  }
+  expect(h.created()).toBe(1);
+  for (const id of [CLOUD_KERNEL_FEATURE, CLOUD_KERNEL_SHADOW_FEATURE])
+    expect(h.enabled.get(id)).toBe(true);
+  h.world.set(owner, VolumetricCloudLayer, { viewDistanceToMaxSamplesMeters: 15000 }).unwrap();
+  h.run(undefined, undefined, { cloudTier: 1, cloudSampleScale: 0.5, cloudShadowSamples: 5 });
+  expect(h.layers.at(-1)).toMatchObject({
+    viewDistanceToMaxSamplesMeters: 15000,
+    viewSampleCountScale: 1,
+    shadowSamples: 5,
+  });
+  apply(1);
+  expect(h.layers.at(-1)).toMatchObject({ viewSampleCountScale: 2, shadowSamples: 12 });
+  h.world.set(owner, VolumetricCloudLayer, { viewDistanceToMaxSamplesMeters: 0 }).unwrap();
+  apply(1);
+  expect(h.layers.at(-1)?.viewDistanceToMaxSamplesMeters).toBe(25000);
+  h.world.set(owner, VolumetricCloudLayer, { enabled: false }).unwrap();
+  apply(3);
+  expect(h.sync.status().active).toBe(false);
+});
 
 it('creates nothing while the World has no cloud layer', () => {
   const h = harness();
@@ -107,6 +165,9 @@ it('publishes every authored field of a layer without a material', () => {
         entryLimitMeters: 90000,
         traceLimitMeters: 60000,
         viewSampleCountScale: 0.5,
+        viewMinSamples: 16,
+        viewDistanceToMaxSamplesMeters: 1200,
+        viewTraceDownsample: 2,
         viewBlueNoise: false,
         skipEmpty: false,
         useDetail: 1,
@@ -134,6 +195,9 @@ it('publishes every authored field of a layer without a material', () => {
     entryLimitMeters: 90000,
     traceLimitMeters: 60000,
     viewSampleCountScale: 0.5,
+    viewMinSamples: 16,
+    viewDistanceToMaxSamplesMeters: 1200,
+    viewTraceDownsample: 2,
     viewBlueNoise: false,
     skipEmpty: false,
     useDetail: true,
@@ -227,12 +291,26 @@ it('renders a cooked uniform material as the analytic medium with its sample', (
     })
     .unwrap();
   h.world
-    .spawn({ component: VolumetricCloudLayer, data: { material, bottomMeters: 2000 } })
+    .spawn({
+      component: VolumetricCloudLayer,
+      data: {
+        material,
+        bottomMeters: 2000,
+        viewMinSamples: 8,
+        viewDistanceToMaxSamplesMeters: 2400,
+        viewTraceDownsample: 2,
+      },
+    })
     .unwrap();
   h.run();
   expect(h.sync.status().issue).toBeUndefined();
   const layer = h.layers.at(-1);
   expect(layer?.medium).toBe('analytic');
+  expect(layer).toMatchObject({
+    viewMinSamples: 8,
+    viewDistanceToMaxSamplesMeters: 2400,
+    viewTraceDownsample: 2,
+  });
   expect(layer?.bottomMeters).toBe(2000);
   expect(layer?.extinctionPerMeter).toBeCloseTo(0.003, 9);
   expect(layer?.albedo).toEqual([0.9, 0.8, 0.7, 0.6]);
@@ -319,17 +397,33 @@ it('publishes a cooked program material as the program medium with its module an
   const layer = h.layers.at(-1);
   expect(layer?.medium).toBe('program');
   expect(layer?.bottomMeters).toBe(1500);
+  expect(layer).toMatchObject({
+    viewMinSamples: 2,
+    viewDistanceToMaxSamplesMeters: 15000,
+    viewTraceDownsample: 4,
+  });
+  h.run(undefined, undefined, quality(1));
+  expect(h.layers.at(-1)?.viewDistanceToMaxSamplesMeters).toBe(25000);
+  expect(h.layers.at(-1)?.program?.parameters).toBe(layer?.program?.parameters);
+  h.run(undefined, undefined, quality(0));
+  expect(h.sync.status().active).toBe(false);
+  h.run(undefined, undefined, quality(3));
+  const restored = h.layers.at(-1);
+  expect(restored?.viewDistanceToMaxSamplesMeters).toBe(15000);
+  // Low quality retires the extraction cache; re-enabling restores identical program data.
+  expect(restored?.program?.parameters).not.toBe(layer?.program?.parameters);
+  expect(restored?.program?.parameters).toEqual(layer?.program?.parameters);
   // The instance's switch selects the variant; its values are packed by the cook's slot table.
-  expect(layer?.program?.identity).toBe('flip-true');
-  expect(layer?.program?.wgsl).toContain('const flip = true;');
-  expect([...(layer?.program?.parameters ?? [])].map((value) => Math.fround(value))).toEqual(
+  expect(restored?.program?.identity).toBe('flip-true');
+  expect(restored?.program?.wgsl).toContain('const flip = true;');
+  expect([...(restored?.program?.parameters ?? [])].map((value) => Math.fround(value))).toEqual(
     [0.002, 0, 0, 0, 0.9, 0.8, 0.7, 0].map((value) => Math.fround(value)),
   );
   // No override: the authored extinction stands, and nothing inside the layer is skipped.
-  expect(layer?.extinctionPerMeter).toBe(-1);
-  expect(layer?.skipEmpty).toBe(false);
-  expect(layer?.diagnosticMode).toBe(2);
-  expect(layer?.diagnosticPixel).toEqual([7, 9]);
+  expect(restored?.extinctionPerMeter).toBe(-1);
+  expect(restored?.skipEmpty).toBe(false);
+  expect(restored?.diagnosticMode).toBe(2);
+  expect(restored?.diagnosticPixel).toEqual([7, 9]);
 
   // Advancing wind keeps the cooked parameter buffer, but must publish new coordinates.
   h.world
@@ -337,7 +431,18 @@ it('publishes a cooked program material as the program medium with its module an
     .unwrap();
   h.run();
   expect(h.layers.at(-1)?.windOffsetMeters).toEqual([32, 0, -16]);
-  expect(h.layers.at(-1)?.program?.parameters).toBe(layer?.program?.parameters);
+  expect(h.layers.at(-1)?.program?.parameters).toBe(restored?.program?.parameters);
+
+  const changed = {
+    viewMinSamples: 12,
+    viewDistanceToMaxSamplesMeters: 950,
+    viewTraceDownsample: 2,
+  };
+  h.world.set(cloud, VolumetricCloudLayer, changed).unwrap();
+  h.run();
+  h.run(undefined, undefined, quality(1));
+  expect(h.layers.at(-1)).toMatchObject(changed);
+  expect(h.layers.at(-1)?.program?.parameters).toBe(restored?.program?.parameters);
 
   // The handle stays the same when its loaded instance is replaced.
   h.assets
@@ -486,4 +591,32 @@ fn evaluateCloudMedium(context: CloudMediumContext, params: CloudParameters) -> 
   h.run();
   expect(h.sync.status().issue).toBeUndefined();
   expect(h.layers.at(-1)?.program?.textures?.[0]?.textureId).toBe(Number(texB));
+});
+
+it('enables the cloud shadow feature when the backend requires a shadow pass for WebGL2 self-shadowing', () => {
+  let requireShadow = true;
+  const h = harness(
+    false,
+    () => undefined,
+    () => requireShadow,
+  );
+  h.world
+    .spawn({
+      component: VolumetricCloudLayer,
+      data: {
+        selfShadow: true,
+        shadowMode: 0,
+        castCloudShadows: false,
+      },
+    })
+    .unwrap();
+
+  h.run();
+  expect(h.layers.at(-1)?.shadowMap?.lighting).toBe(false);
+  expect(h.layers.at(-1)?.shadowMap?.cast).toBe(false);
+  expect(h.enabled.get(CLOUD_KERNEL_SHADOW_FEATURE)).toBe(true);
+
+  requireShadow = false;
+  h.run();
+  expect(h.enabled.get(CLOUD_KERNEL_SHADOW_FEATURE)).toBe(false);
 });

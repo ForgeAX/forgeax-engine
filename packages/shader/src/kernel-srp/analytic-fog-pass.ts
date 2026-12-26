@@ -307,6 +307,7 @@ export interface OpaqueFogShaderCache {
     format: GPUTextureFormat,
     sampleCount: 1 | 4,
     hasLightShaftOcclusion?: boolean,
+    depthSampleCount?: 1 | 4,
   ): ShaderProgramId | undefined;
   getAtmosphereComposeShader(
     kind: 'extinction' | 'inscatter' | FastComposition,
@@ -314,6 +315,7 @@ export interface OpaqueFogShaderCache {
     supportsCompute: boolean,
     sampleCount: 1 | 4,
     hasLightShaftOcclusion?: boolean,
+    depthSampleCount?: 1 | 4,
   ): ShaderProgramId | undefined;
   dispose(): void;
 }
@@ -351,22 +353,26 @@ function registerCachedShader(
 export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogShaderCache {
   const cache = new Map<string, ShaderProgramId>();
   return {
-    getAnalyticFogShader(format, sampleCount, occ = false) {
-      const msaa = sampleCount === 4;
-      const key = `af:${format}:${sampleCount}:${occ}`;
+    getAnalyticFogShader(format, sampleCount, occ = false, depthSampleCount = sampleCount) {
+      const msaaDepth = depthSampleCount === 4;
+      const key = `af:${format}:${sampleCount}:${depthSampleCount}:${occ}`;
       return registerCachedShader(assets, cache, key, {
         code: occ
-          ? msaa
+          ? msaaDepth
             ? ANALYTIC_FOG_MSAA_OCCLUSION_WGSL
             : ANALYTIC_FOG_1X_OCCLUSION_WGSL
-          : msaa
+          : msaaDepth
             ? ANALYTIC_FOG_MSAA_WGSL
             : ANALYTIC_FOG_1X_WGSL,
         vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: msaa ? 'fs_msaa' : 'fs_main',
+        fragmentEntryPoint: msaaDepth ? 'fs_msaa' : 'fs_main',
         colorTargets: [{ format, blendState: ANALYTIC_FOG_BLEND_STATE }],
         sampleCount,
-        label: msaa ? 'forgeax::analytic-fog-msaa' : 'forgeax::analytic-fog',
+        label: msaaDepth
+          ? 'forgeax::analytic-fog-msaa'
+          : sampleCount === 4
+            ? 'forgeax::analytic-fog-1xdepth-msaa4'
+            : 'forgeax::analytic-fog',
       });
     },
     getAtmosphereComposeShader(
@@ -375,10 +381,11 @@ export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogSha
       supportsCompute,
       sampleCount,
       hasLightShaftOcclusion = false,
+      depthSampleCount = sampleCount,
     ) {
       const occ = hasLightShaftOcclusion && kind !== 'extinction';
-      const msaa = sampleCount === 4;
-      const key = `ac:${occ}:${kind}:${format}:${supportsCompute ? 1 : 0}:${sampleCount}`;
+      const msaaDepth = depthSampleCount === 4;
+      const key = `ac:${occ}:${kind}:${format}:${supportsCompute ? 1 : 0}:${sampleCount}:${depthSampleCount}`;
       const fast = kind === 'fast' || kind === 'fast-height';
       const entry = fast
         ? fastCompositionEntry(kind, supportsCompute)
@@ -396,17 +403,17 @@ export function createOpaqueFogShaderCache(assets: KernelAssetApi): OpaqueFogSha
           : ATMOSPHERE_INSCATTER_BLEND_STATE;
       return registerCachedShader(assets, cache, key, {
         code: occ
-          ? msaa
+          ? msaaDepth
             ? ATMOSPHERE_COMPOSE_MSAA_OCCLUSION_WGSL
             : ATMOSPHERE_COMPOSE_OCCLUSION_WGSL
-          : msaa
+          : msaaDepth
             ? ATMOSPHERE_COMPOSE_MSAA_WGSL
             : ATMOSPHERE_COMPOSE_WGSL,
         vertexEntryPoint: 'atmosphere_compose_vs',
         fragmentEntryPoint: entry,
         colorTargets: [{ format, blendState }],
         sampleCount,
-        label: `forgeax::atmosphere-opaque-composition-${kind}${msaa ? '-msaa' : ''}`,
+        label: `forgeax::atmosphere-opaque-composition-${kind}${msaaDepth ? '-msaa' : sampleCount === 4 ? '-1xdepth-msaa4' : ''}`,
       });
     },
     dispose() {
@@ -426,6 +433,7 @@ export interface AddAnalyticFogPassInput {
   readonly resolveTarget?: KernelGraphTextureHandle | undefined;
   readonly depth: KernelGraphTextureHandle;
   readonly sampleCount?: 1 | 4 | undefined;
+  readonly depthSampleCount?: 1 | 4 | undefined;
   readonly when?: ((frame: KernelStandardPipelineFrame) => boolean) | undefined;
   readonly passName?: string | undefined;
 }
@@ -442,9 +450,10 @@ export function addAnalyticFogPass(
   input: AddAnalyticFogPassInput,
 ): Result<void, KernelError> {
   const sampleCount: 1 | 4 = input.sampleCount === 4 ? 4 : 1;
+  const depthSampleCount: 1 | 4 = input.depthSampleCount ?? sampleCount;
   const resolveTarget = sampleCount === 4 ? input.resolveTarget : undefined;
   const occ = input.targets?.extras?.[LIGHT_SHAFT_OCCLUSION_EXTRA_KEY];
-  const depthBinding = sampleCount === 4 ? 2 : 1;
+  const depthBinding = depthSampleCount === 4 ? 2 : 1;
   const depthView = builder.view(input.depth, { aspect: 'depth-only' });
   const uboF32 = new Float32Array(VIEW_UNIFORM_FLOATS);
   const uboBytes = new Uint8Array(uboF32.buffer);
@@ -482,7 +491,12 @@ export function addAnalyticFogPass(
     encode(pass, frame) {
       if (!active(frame)) return;
       if (bg === 0) return;
-      const sh = input.shaders.getAnalyticFogShader(input.color.format, sampleCount, !!occ);
+      const sh = input.shaders.getAnalyticFogShader(
+        input.color.format,
+        sampleCount,
+        !!occ,
+        depthSampleCount,
+      );
       if (sh !== undefined) pass.drawFullscreen(sh, bg as BindingSetId);
     },
   });
@@ -494,6 +508,7 @@ export interface AddOpaqueFogPassesInput {
   readonly resolveTarget?: KernelGraphTextureHandle | undefined;
   readonly depth: KernelGraphTextureHandle;
   readonly sampleCount?: 1 | 4 | undefined;
+  readonly depthSampleCount?: 1 | 4 | undefined;
   /** Pre-opaque atmosphere bundle (or read automatically from `targets.extras['atmosphere']`). */
   readonly atmosphere?: KernelGraphAtmosphereBundle | undefined;
   /** True when standalone analytic fog should run when full atmosphere is absent. */
@@ -524,6 +539,7 @@ export function addOpaqueFogPasses(
 
   if (fullAtmosphere) {
     const sampleCount: 1 | 4 = input.sampleCount === 4 ? 4 : 1;
+    const depthSampleCount: 1 | 4 = input.depthSampleCount ?? sampleCount;
     const resolveTarget = sampleCount === 4 ? input.resolveTarget : undefined;
     const depthView = builder.view(input.depth, { aspect: 'depth-only' });
     const occ = input.targets?.extras?.[LIGHT_SHAFT_OCCLUSION_EXTRA_KEY];
@@ -567,6 +583,7 @@ export function addOpaqueFogPasses(
             sc,
             sampleCount,
             !!occ,
+            depthSampleCount,
           );
           if (fastSh !== undefined) pass.drawFullscreen(fastSh, bindings.scatterBg);
           return;
@@ -577,6 +594,7 @@ export function addOpaqueFogPasses(
           sc,
           sampleCount,
           false,
+          depthSampleCount,
         );
         const inscSh = input.shaders.getAtmosphereComposeShader(
           'inscatter',
@@ -584,6 +602,7 @@ export function addOpaqueFogPasses(
           sc,
           sampleCount,
           !!occ,
+          depthSampleCount,
         );
         if (extSh !== undefined) pass.drawFullscreen(extSh, bindings.extBg);
         if (inscSh !== undefined) pass.drawFullscreen(inscSh, bindings.scatterBg);
@@ -605,6 +624,7 @@ export function addOpaqueFogPasses(
     resolveTarget: input.resolveTarget,
     depth: input.depth,
     sampleCount: input.sampleCount,
+    depthSampleCount: input.depthSampleCount,
     when: input.when,
   });
 }
@@ -647,11 +667,17 @@ export function createOpaqueFogKernelFeature(
     install(builder, targets) {
       if (targets.sceneDepth === undefined) return ok(undefined);
       const color = targets.currentColor ?? targets.sceneColor;
+      const resolved1x = targets.resolvedDepth;
+      const useResolved1x =
+        options.sampleCount === 4 &&
+        targets.usesMsaaCenterDepthOnly === true &&
+        resolved1x !== undefined;
       return addOpaqueFogPasses(builder, {
         shaders,
         color,
-        depth: targets.sceneDepth,
+        depth: useResolved1x ? resolved1x : targets.sceneDepth,
         sampleCount: options.sampleCount,
+        ...(useResolved1x ? { depthSampleCount: 1 as const } : {}),
         analyticFog: true,
         targets,
       });

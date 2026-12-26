@@ -4,7 +4,7 @@ import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { CASE_FOV, CHECKER_SLOT, checkerMesh, checkerTexture, createCaseRenderer, layoutView, type Rgb, uvLayoutMesh } from '../../case/render';
 import { buildTurretAsset, unwrapLow } from '../asset';
-import { fitView, meshPositions, TURRET_AMBIENT } from '../frame';
+import { fitView, meshPositions, TURRET_SKY } from '../frame';
 
 /**
  * C-600 turret asset, stage 1: the low game mesh with its UV atlas on the real Renderer (Dawn).
@@ -39,7 +39,7 @@ describe('C-600 turret asset: low mesh and UV (Dawn)', () => {
     if (!shaded.ok) throw shaded.error;
     const ASPECT = WIDTH / HEIGHT;
     const main = fitView(meshPositions(shaded.value.mesh), DIRECTION, ASPECT, CASE_FOV, 0.84);
-    const r = await createCaseRenderer({ width: WIDTH, height: HEIGHT, slots: { ...SHADE, [CHECKER_SLOT]: [1, 1, 1] }, metallic: ['steel', 'barrel', 'frame'], view: main, clearColor: CLEAR, far: 400, ambientIrradiance: TURRET_AMBIENT, checker: checkerTexture(2048, 256) });
+    const r = await createCaseRenderer({ width: WIDTH, height: HEIGHT, slots: { ...SHADE, [CHECKER_SLOT]: [1, 1, 1] }, metallic: ['steel', 'barrel', 'frame'], view: main, clearColor: CLEAR, far: 400, skyColor: TURRET_SKY, checker: checkerTexture(2048, 256) });
     try {
       r.aim(main);
       const views: Record<string, PNG> = {};

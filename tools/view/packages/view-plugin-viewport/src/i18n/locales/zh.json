@@ -19,8 +19,6 @@
     "lightingDirection": "方向",
     "lightingElevation": "仰角",
     "lightingRoll": "横滚",
-    "lightingGround": "地面色（线性 RGB）",
-    "lightingDiffuse": "漫反射补光（线性 RGB）",
     "lightingReset": "恢复默认",
     "lightingR": "R",
     "lightingG": "G",

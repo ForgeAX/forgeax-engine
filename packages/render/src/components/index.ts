@@ -383,12 +383,14 @@ export const ShadowParticipation = defineComponent('ShadowParticipation', {
   cast: cbool(true),
   receive: cbool(true),
 });
+/**
+ * Linear RGB and scalar intensity. A solid sky emits color × intensity in all
+ * directions. An environment image or captured atmosphere replaces the solid sky.
+ */
 export const Skylight = defineComponent('Skylight', {
-  ambientIrradiance: { type: 'array<f32, 3>' },
   equirect: { type: 'asset<equirect>', simulationTransient: true },
   generatedEquirect: { type: 'asset<gpu-texture>', simulationTransient: true },
   color: cvec3(1, 1, 1),
-  groundColor: { type: 'array<f32, 3>' },
   intensity: cf32(1.0),
   rotation: cvec4(0, 0, 0, 1),
 });

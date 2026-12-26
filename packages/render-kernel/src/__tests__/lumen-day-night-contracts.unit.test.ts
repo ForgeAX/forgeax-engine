@@ -12,7 +12,7 @@ import {
   VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
-import { decodeKernelSkylightInput, KernelEnvSync, KernelSrpFeatureSuite } from '../index.js';
+import { KernelEnvSync, KernelSrpFeatureSuite } from '../index.js';
 import type {
   KernelStandardAtmosphereAerialInput,
   KernelStandardFrameInput,
@@ -419,33 +419,6 @@ describe('Lumen 04 day-night contracts (T15 solar transmittance & UE 5.9 global 
     expect(u[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 3]).toBe(expectedFlags);
   });
 
-  it('enforces strict physical-sky vs ambientIrradiance exclusion across all states while preserving legacy non-atmosphere paths', () => {
-    const amb = [Math.PI * 0.4, Math.PI * 0.2, Math.PI * 0.1] as const;
-    // Physical atmosphere present: ambientIrradiance is unconditionally zeroed even at intensity 0.
-    expect(
-      decodeKernelSkylightInput({ color: [1, 1, 1], ambientIrradiance: amb, intensity: 1 }, true),
-    ).toEqual({ skyColor: [0, 0, 0], groundColor: [0, 0, 0], intensity: 0 });
-    expect(
-      decodeKernelSkylightInput({ color: [1, 1, 1], ambientIrradiance: amb, intensity: 0 }, true),
-    ).toEqual({ skyColor: [0, 0, 0], groundColor: [0, 0, 0], intensity: 0 });
-    expect(
-      decodeKernelSkylightInput(
-        { equirect: 42, color: [1, 1, 1], ambientIrradiance: amb, intensity: 1 },
-        true,
-      ),
-    ).toEqual({ skyColor: [0, 0, 0], groundColor: [0, 0, 0], intensity: 0 });
-
-    // Legacy non-atmosphere path (and Three.js compatibility): ambientIrradiance preserved.
-    const legacy = decodeKernelSkylightInput(
-      { color: [0, 0, 0], ambientIrradiance: amb, intensity: 0 },
-      false,
-    );
-    expect(legacy.intensity).toBe(1);
-    expect(legacy.skyColor[0]).toBeCloseTo(0.4, 5);
-    expect(legacy.skyColor[1]).toBeCloseTo(0.2, 5);
-    expect(legacy.skyColor[2]).toBeCloseTo(0.1, 5);
-  });
-
   it('separates specified-equirect source selection from asset readiness and prevents fallback to physical capture or duplicate-entity mixing', () => {
     const Skylight = { name: 'Skylight' };
     const SkyboxBackground = { name: 'SkyboxBackground' };
@@ -552,19 +525,26 @@ describe('Lumen 04 day-night contracts (T15 solar transmittance & UE 5.9 global 
       envCubeTint: [0.2, 0.5, 1],
     });
     expect(fakeSuite.syncPhysicalSkyIbl(physical, false, 'sky').envCubeTextureId).toBeUndefined();
-    // Switching a physical scene to a specified image must not make an invalid
-    // constant fill visible during loading. A standalone compatibility scene can use it.
-    const mixed = { equirect: 7, intensity: 1, ambientIrradiance: [0.1, 0, 0] };
-    const withSky = envSync.selectSkylight(makeWorld([mixed]));
-    expect(withSky.diagnostics.source).toBe('specified-equirect');
-    expect(withSky.diagnostics.conflict).toBe('physical-sky-ambient-irradiance-forbidden');
-    expect(withSky.skylight.intensity).toBe(0);
-    expect(envSync.sync(makeWorld([mixed]), assets, hostAdapter).skylightDiagnostics?.status).toBe(
-      'failed',
-    );
-    const legacy = envSync.selectSkylight(makeWorld([mixed], false));
-    expect(legacy.diagnostics.conflict).toBeNull();
-    expect(legacy.skylight.skyColor[0]).toBeCloseTo(0.1 / Math.PI);
+    const solid = (data: Record<string, unknown>) =>
+      envSync.selectSkylight(makeWorld([data], false));
+    const color = [0.005, 0.01, 0.022];
+    expect(solid({}).skylight).toMatchObject({ skyColor: [1, 1, 1], intensity: 1 });
+    // Unrecognized values from a pre-migration row cannot add light or re-enable intensity zero.
+    const old = { color, ambientIrradiance: [1, 1, 1] };
+    expect(solid({ ...old, intensity: 0 }).skylight.intensity).toBe(0);
+    expect(solid({ ...old, intensity: 1 }).skylight.skyColor).toEqual(color);
+    expect(solid({ color, intensity: 0.25 }).skylight).toEqual({
+      skyColor: color,
+      groundColor: color,
+      intensity: 0.25,
+    });
+    expect(envSync.selectSkylight(makeWorld([], false)).skylight.intensity).toBe(0);
+    for (const withAtmosphere of [false, true]) {
+      const image = envSync.selectSkylight(makeWorld([{ equirect: 7, ...old }], withAtmosphere));
+      expect(image.diagnostics.source).toBe('specified-equirect');
+      expect(image.skylight.intensity).toBe(0);
+    }
+    expect(envSync.selectSkylight(makeWorld([old])).skylight.intensity).toBe(0);
 
     // 1) Cold load failure: source remains specified-equirect, status=pending, NEVER requests physical capture!
     const coldRaw = envSync.sync(makeWorld([{ equirect: 7, intensity: 1 }]), assets, hostAdapter);
@@ -619,17 +599,6 @@ describe('Lumen 04 day-night contracts (T15 solar transmittance & UE 5.9 global 
     expect(dupRaw.envCubeTextureId).toBeUndefined();
     expect(dupRaw.skylightDiagnostics?.entityKey).toBe(1);
     expect(dupRaw.skylightDiagnostics?.duplicateEntityCount).toBe(1);
-
-    // 6) Physical sky + positive ambientIrradiance flags structured conflict diagnostic.
-    const conflictRaw = envSync.sync(
-      makeWorld([{ intensity: 1, ambientIrradiance: [1, 0.5, 0.25] }]),
-      assets,
-      hostAdapter,
-    );
-    expect(conflictRaw.skylightDiagnostics?.source).toBe('physical-atmosphere');
-    expect(conflictRaw.skylightDiagnostics?.conflict).toBe(
-      'physical-sky-ambient-irradiance-forbidden',
-    );
   });
 
   it('keeps fixed specified-equirect history independent of background sun rotation', () => {

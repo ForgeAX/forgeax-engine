@@ -22,6 +22,13 @@ async function sourceFiles(directory) {
   return paths;
 }
 
+export function normalizeTextLineEndings(bytes) {
+  if (bytes.includes(0)) return bytes;
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(bytes)) return bytes;
+  return Buffer.from(text.replace(/\r\n/g, '\n'), 'utf8');
+}
+
 /** Content identity is identical in a Git checkout and expanded SDK source. */
 export async function sourceInputs(root = PKG_ROOT) {
   const engine = resolve(root, '../..');
@@ -37,14 +44,12 @@ export async function sourceInputs(root = PKG_ROOT) {
     ...(await sourceFiles(join(fork, 'packages'))),
     ...(await sourceFiles(join(fork, 'vendor'))),
   ];
+  const entries = paths
+    .map((path) => ({ path, rel: relative(engine, path).split('\\').join('/') }))
+    .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   return Object.fromEntries(
     await Promise.all(
-      paths
-        .sort()
-        .map(async (path) => [
-          relative(engine, path).split('\\').join('/'),
-          sha256(await readFile(path)),
-        ]),
+      entries.map(async ({ path, rel }) => [rel, sha256(normalizeTextLineEndings(await readFile(path)))]),
     ),
   );
 }

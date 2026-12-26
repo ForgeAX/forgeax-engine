@@ -348,7 +348,7 @@ import { collectSubtree, Name, Transform, propagateTransforms, readPresentationW
 import { ANTIALIAS_SMAA, Atmosphere, Camera, DirectionalLight, MeshFilter, MeshRenderer, PointLight, RectAreaLight, resolveVisibility, Skylight, SkyboxBackground, SpotLight } from '@forgeax/engine/render';
 `;
 const scenePreviewLightingSource = `
-const scenePreviewLightingDefaults = { environment: 'builtin', intensity: 1, color: [1, 1, 1], rotation: [0, 0, 0], groundColor: [0, 0, 0], ambientIrradiance: [0, 0, 0], keyIntensity: ${previewKeyLight.intensity}, keyColor: ${JSON.stringify(previewKeyLight.color)}, keyAzimuth: ${Math.atan2(-keyX, -keyZ) * toDegrees}, keyElevation: ${Math.atan2(-keyY, Math.hypot(keyX, keyZ)) * toDegrees} };
+const scenePreviewLightingDefaults = { environment: 'builtin', intensity: 1, color: [1, 1, 1], rotation: [0, 0, 0], keyIntensity: ${previewKeyLight.intensity}, keyColor: ${JSON.stringify(previewKeyLight.color)}, keyAzimuth: ${Math.atan2(-keyX, -keyZ) * toDegrees}, keyElevation: ${Math.atan2(-keyY, Math.hypot(keyX, keyZ)) * toDegrees} };
 const authoredLightingComponents = [DirectionalLight, PointLight, SpotLight, RectAreaLight, Skylight, SkyboxBackground, Atmosphere];
 function sceneDeclaresLighting(world, root) {
   const instance = worldGetSceneInstanceState(world, root).unwrap();
@@ -408,7 +408,7 @@ function openScenePreviewLighting({ app, assets, asset, sceneRoot, fallbackCamer
       const handle = keepEnvironment ? environmentHandle : loaded, [rx, ry, rz] = next.rotation.map((a) => (a % 360) * Math.PI / 180);
       quat.fromEuler(rotation, rx, ry, rz, 'YXZ');
       const az = (next.keyAzimuth % 360) * Math.PI / 180, el = next.keyElevation * Math.PI / 180, h = Math.cos(el);
-      skylight = upsertLight(skylight, 'Preview Skylight', Skylight, { equirect: handle ?? 0, color: next.color, groundColor: next.groundColor, ambientIrradiance: next.ambientIrradiance, intensity: next.intensity, rotation });
+      skylight = upsertLight(skylight, 'Preview Skylight', Skylight, { equirect: handle ?? 0, color: next.color, intensity: next.intensity, rotation });
       keyLight = upsertLight(keyLight, 'Preview Key Light', DirectionalLight, { direction: [-Math.sin(az) * h, -Math.sin(el), -Math.cos(az) * h], intensity: next.keyIntensity, color: next.keyColor });
       if (!keepEnvironment) { if (environmentHandle !== undefined) assets.release(environmentHandle); environmentHandle = loaded; loaded = undefined; }
       enabled = nextEnabled; settings = next;

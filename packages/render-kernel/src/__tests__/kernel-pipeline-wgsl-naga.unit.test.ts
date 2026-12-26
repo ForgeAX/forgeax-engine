@@ -38,6 +38,7 @@ describe('Cutover #2A: Rust naga validation of Wave E StandardMaterial passes & 
   it('preserves #6008 directOutput toneMapped bypass and non-premul transparent alpha guard across unlit, lit, and uniform fallback WGSL', () => {
     const customUnlit = buildKernel4BglCustomSurfaceWgsl({
       skinned: false,
+      extraVec4Count: 0,
       unlit: true,
       fsSurfaceWgsl: 'base = vec3<f32>(1.0);',
     });
@@ -81,6 +82,18 @@ describe('Cutover #2A: Rust naga validation of Wave E StandardMaterial passes & 
 
     for (const pass of passes) {
       validateWgsl(`tier0/${pass}`, buildStandardMaterial4BglWgsl({ pass }).wgsl);
+      const anchored = buildStandardMaterial4BglWgsl({
+        pass,
+        alphaMode: 'mask',
+        surfaceModuleWgsl: `fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+          var s = default_surface_data(input);
+          s.opacity = fract(surfaceAbsolutePositionWS(input).x / 128.0);
+          s.alphaClipThreshold = 0.5;
+          return s;
+        }`,
+      });
+      expect(anchored.wgsl).toContain('surfaceAbsolutePositionWS(input)');
+      validateWgsl(`anchored/${pass}`, anchored.wgsl);
       validateWgsl(
         `tier1-skinned/${pass}`,
         buildStandardMaterial4BglWgsl({
@@ -121,6 +134,36 @@ describe('Cutover #2A: Rust naga validation of Wave E StandardMaterial passes & 
 
     const fwdWaveE = buildStandardMaterial4BglWgsl({ pass: 'forward' }).wgsl;
     validateWgsl('wave-e/strip-forward-extras', stripUnsupportedForwardExtrasWgsl(fwdWaveE));
+    for (const alphaMode of ['opaque', 'mask', 'hash', 'blend'] as const) {
+      const forward = buildStandardMaterial4BglWgsl({
+        pass: 'forward',
+        alphaMode: alphaMode === 'hash' ? 'opaque' : alphaMode,
+        alphaHash: alphaMode === 'hash',
+      }).wgsl;
+      expect(forward).toContain('textureDimensions(t_ssao_mask');
+      const stripped = stripUnsupportedForwardExtrasWgsl(forward);
+      expect(stripped).not.toContain('t_ssao_mask');
+      expect(stripUnsupportedForwardExtrasWgsl(stripped)).toBe(stripped);
+      validateWgsl(`wave-e/strip-forward-extras/${alphaMode}`, stripped);
+    }
+    const ownMask = `struct View { ssr_proj_meta: vec4<f32> }
+@group(0) @binding(0) var<uniform> u_view: View;
+@group(0) @binding(1) var t_ssao_mask: texture_2d<f32>;
+@fragment fn fs_main() -> @location(0) f32 {
+  var ao = 1.0;
+  if (u_view.ssr_proj_meta.w > 0.5) {
+    ao = ao * textureLoad(t_ssao_mask, vec2<i32>(0), 0).r;
+  }
+  return ao;
+}`;
+    expect(stripUnsupportedForwardExtrasWgsl(ownMask)).toBe(ownMask);
+    validateWgsl('wave-e/preserve-independent-mask', ownMask);
+    const declaration = '@group(2) @binding(19) var t_ssao_mask: texture_2d<f32>;';
+    for (const note of [`// ${declaration}`, `/* /* example */ ${declaration} */`]) {
+      const annotated = `${note}\n${ownMask}`;
+      expect(stripUnsupportedForwardExtrasWgsl(annotated)).toBe(annotated);
+      validateWgsl('wave-e/preserve-documented-mask', annotated);
+    }
     validateWgsl('wave-e/strip-point-shadow', stripUnsupportedPointShadowCubeArrayWgsl(fwdWaveE));
     validateWgsl('p0-4/front-layer-prepass', WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS);
     validateWgsl('p0-4/front-layer-prepass-skinned', WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS_SKINNED);

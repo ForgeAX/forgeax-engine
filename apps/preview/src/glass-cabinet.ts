@@ -112,7 +112,7 @@ export async function prepareGlassCabinet(
   world
     .spawn({
       component: Skylight,
-      data: { intensity: 0.36, ambientIrradiance: [0.29, 0.29, 0.29], color: [1, 1, 1] },
+      data: { intensity: 0.45231, color: [1, 1, 1] },
     })
     .unwrap();
   if (light !== 'off')

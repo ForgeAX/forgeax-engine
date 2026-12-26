@@ -7,7 +7,7 @@ import { testAssets } from './helpers/runtime-assets';
 
 import { World } from '@forgeax/engine-ecs';
 import type { Renderer } from '@forgeax/engine-render';
-import { Camera, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { Camera, Materials, MeshFilter, MeshRenderer, TONEMAP_NONE } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -169,6 +169,7 @@ async function renderQuadrants(edits: readonly QuadrantEdit[] = [VALUE_EDIT]): P
           aspect: 1,
           near: 0.1,
           far: 100,
+          tonemap: TONEMAP_NONE,
           clearColor: [0, 0, 0, 1],
         },
       },

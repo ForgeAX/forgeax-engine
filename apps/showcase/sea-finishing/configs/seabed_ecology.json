@@ -1,0 +1,473 @@
+{
+  "default": {
+    "id": "default",
+    "seed": 20261222,
+    "zones": [
+      {
+        "bounds": [
+          -23,
+          23,
+          -55,
+          -23.5
+        ],
+        "rockSpacingM": 1.55,
+        "rockProbabilityTenThousand": 5700
+      }
+    ],
+    "rock_depth_range_m": [
+      0.6,
+      4.5
+    ],
+    "coral_depth_range_m": [
+      1.15,
+      4.5
+    ],
+    "minimum_cover_m": 0.6,
+    "surface_embed_m": 0.045,
+    "max_slope": 0.85,
+    "structure_clearance_m": 0.25,
+    "boat_reef_clearance_m": 3.5,
+    "patch_scale_per_m": 0.135,
+    "patch_density_floor": 0.38,
+    "rock_radius_bands_m": [
+      [
+        0.07,
+        0.18
+      ],
+      [
+        0.2,
+        0.48
+      ],
+      [
+        0.52,
+        0.95
+      ]
+    ],
+    "rockSizeProbabilityTenThousand": [
+      5200,
+      4000,
+      800
+    ],
+    "rock_height_ratio_range": [
+      0.52,
+      1.06
+    ],
+    "rock_aspect_range": [
+      0.7,
+      1.42
+    ],
+    "rock_irregularity": 0.22,
+    "rock_sides": 8,
+    "rock_palette": [
+      "#766f61",
+      "#8c8a7c",
+      "#665f53",
+      "#777e70",
+      "#b1a68c",
+      "#4f5855"
+    ],
+    "rock_color_variation": 0.2,
+    "rock_roughness": 0.89,
+    "rock_normal_strength": 0.68,
+    "reef_cluster_radius_m": 3.3,
+    "reef_colonies_range": [
+      7,
+      10
+    ],
+    "reef_base_radius_range_m": [
+      0.65,
+      1.05
+    ],
+    "reefBaseProbabilityTenThousand": 10000,
+    "coral_radius_range_m": [
+      0.45,
+      1.05
+    ],
+    "coral_height_range_m": [
+      0.65,
+      1.35
+    ],
+    "coralTypeProbabilityTenThousand": [
+      4600,
+      3400,
+      2000
+    ],
+    "branch_palette": [
+      "#cd644c",
+      "#bf8850",
+      "#aa609a",
+      "#bf7158",
+      "#d69a81"
+    ],
+    "mound_palette": [
+      "#9d9d52",
+      "#92944c",
+      "#bc8748",
+      "#b77c50",
+      "#ad9558"
+    ],
+    "plate_palette": [
+      "#b46746",
+      "#cfa050",
+      "#a85a83",
+      "#c2895c",
+      "#8ca461"
+    ],
+    "coral_color_variation": 0.22,
+    "coral_tip_brightness": 1.18,
+    "coral_roughness": 0.86,
+    "branch_count_range": [
+      8,
+      11
+    ],
+    "branch_radius_fraction_range": [
+      0.085,
+      0.13
+    ],
+    "branch_sides": 8,
+    "mound_segments": 24,
+    "mound_rings": 14,
+    "mound_ridge_count": 17,
+    "mound_ridge_strength": 0.14,
+    "plate_layers_range": [
+      3,
+      5
+    ],
+    "plate_segments": 23,
+    "plate_radial_segments": 5,
+    "plate_rim_strength": 0.21,
+    "cast_shadow": true,
+    "receive_shadow": true,
+    "featured_reefs": [
+      {
+        "id": "west_front",
+        "center": [
+          -5.7,
+          -28.8
+        ],
+        "kind": "branch",
+        "radiusM": 1.6,
+        "heightM": 2.35,
+        "spreadM": 3.0,
+        "fishCount": 14
+      },
+      {
+        "id": "west_wall",
+        "center": [
+          -11.2,
+          -27.8
+        ],
+        "kind": "mound",
+        "radiusM": 1.83,
+        "heightM": 2.16,
+        "spreadM": 3.25,
+        "fishCount": 12
+      },
+      {
+        "id": "west_pier",
+        "center": [
+          -5.9,
+          -34.7
+        ],
+        "kind": "plate",
+        "radiusM": 1.7,
+        "heightM": 2.1,
+        "spreadM": 3.05,
+        "fishCount": 12
+      },
+      {
+        "id": "west_cove",
+        "center": [
+          -12.3,
+          -35.6
+        ],
+        "kind": "branch",
+        "radiusM": 1.85,
+        "heightM": 2.35,
+        "spreadM": 3.05,
+        "fishCount": 10
+      },
+      {
+        "id": "east_front",
+        "center": [
+          16.1,
+          -28.8
+        ],
+        "kind": "mound",
+        "radiusM": 1.65,
+        "heightM": 2.05,
+        "spreadM": 2.85,
+        "fishCount": 10
+      },
+      {
+        "id": "east_pier",
+        "center": [
+          15.8,
+          -36.8
+        ],
+        "kind": "branch",
+        "radiusM": 1.77,
+        "heightM": 2.3,
+        "spreadM": 3.0,
+        "fishCount": 12
+      },
+      {
+        "id": "pier_tip",
+        "center": [
+          13.3,
+          -43.4
+        ],
+        "kind": "plate",
+        "radiusM": 1.5,
+        "heightM": 2.18,
+        "spreadM": 2.55,
+        "fishCount": 10
+      },
+      {
+        "id": "pier_outer_west",
+        "center": [
+          -5.8,
+          -49.2
+        ],
+        "kind": "mound",
+        "radiusM": 1.8,
+        "heightM": 2.18,
+        "spreadM": 2.8,
+        "fishCount": 10
+      },
+      {
+        "id": "pier_outer_east",
+        "center": [
+          4.2,
+          -47.5
+        ],
+        "kind": "branch",
+        "radiusM": 1.65,
+        "heightM": 2.3,
+        "spreadM": 2.8,
+        "fishCount": 10
+      }
+    ],
+    "feature_foundation_height_ratio": 0.27,
+    "feature_coral_extent_factor": 1.18,
+    "featured_branch_count_range": [
+      16,
+      20
+    ],
+    "branch_forks_range": [
+      2,
+      3
+    ],
+    "mound_lobes_range": [
+      3,
+      5
+    ],
+    "coral_texture_size": 256,
+    "coral_polyp_cells": 22,
+    "coral_polyp_relief": 0.75,
+    "coral_polyp_color_variation": 0.32,
+    "coral_normal_strength": 0.78,
+    "coral_texture_repeats_per_m": 3.2,
+    "reef_fish_variants": [
+      {
+        "id": "azure_gold",
+        "family": "silvery",
+        "palette": {
+          "back": [
+            18,
+            67,
+            110
+          ],
+          "upper": [
+            35,
+            129,
+            183
+          ],
+          "flank": [
+            88,
+            191,
+            208
+          ],
+          "belly": [
+            234,
+            226,
+            133
+          ],
+          "fin": [
+            240,
+            187,
+            54
+          ],
+          "finTip": [
+            223,
+            142,
+            34
+          ],
+          "mark": [
+            244,
+            214,
+            58
+          ],
+          "iris": [
+            240,
+            204,
+            109
+          ]
+        }
+      },
+      {
+        "id": "amber",
+        "family": "bream",
+        "palette": {
+          "back": [
+            151,
+            64,
+            24
+          ],
+          "upper": [
+            217,
+            109,
+            32
+          ],
+          "flank": [
+            245,
+            177,
+            62
+          ],
+          "belly": [
+            253,
+            230,
+            150
+          ],
+          "fin": [
+            224,
+            106,
+            40
+          ],
+          "finTip": [
+            174,
+            52,
+            25
+          ],
+          "mark": [
+            104,
+            61,
+            31
+          ],
+          "iris": [
+            245,
+            204,
+            96
+          ]
+        }
+      },
+      {
+        "id": "barred",
+        "family": "perch",
+        "palette": {
+          "back": [
+            35,
+            52,
+            45
+          ],
+          "upper": [
+            91,
+            129,
+            111
+          ],
+          "flank": [
+            186,
+            207,
+            170
+          ],
+          "belly": [
+            237,
+            239,
+            207
+          ],
+          "fin": [
+            109,
+            145,
+            116
+          ],
+          "finTip": [
+            43,
+            71,
+            68
+          ],
+          "mark": [
+            21,
+            46,
+            53
+          ],
+          "iris": [
+            224,
+            193,
+            105
+          ]
+        }
+      }
+    ],
+    "reef_fish_texture_size": 256,
+    "reef_fish_body_rings": 16,
+    "reef_fish_body_segments": 12,
+    "reef_fish_length_range_m": [
+      0.28,
+      0.42
+    ],
+    "reef_fish_route_waypoint_count_range": [
+      6,
+      10
+    ],
+    "reef_fish_habitat_margin_m": [
+      0.25,
+      0.95
+    ],
+    "reef_fish_swim_speed_range_mps": [
+      0.42,
+      1.06
+    ],
+    "reef_fish_route_radius_fraction_range": [
+      0.42,
+      0.97
+    ],
+    "reef_fish_route_center_offset_fraction_range": [
+      0.04,
+      0.62
+    ],
+    "reef_fish_route_radial_jitter_fraction": 0.3,
+    "reef_fish_depth_variation_m": 0.5,
+    "reef_fish_bob_m": 0.13,
+    "reef_fish_bob_hz": 1.7,
+    "reef_fish_tail_sway_rad": 0.16,
+    "reef_fish_tail_wag_hz": 5.3,
+    "reef_fish_bottom_clearance_m": 0.25,
+    "reef_fish_surface_clearance_m": 0.35,
+    "reef_fish_view_range_m": 42.0,
+    "reef_fish_avoidance_feather_m": 0.75,
+    "reef_fish_roughness": 0.32,
+    "reef_fish_metallic": 0.16,
+    "reef_fish_specular": 0.5,
+    "reef_fish_normal_strength": 0.65,
+    "reef_fish_path_samples": 72,
+    "reef_fish_wave_margin_m": 0.18,
+    "reef_fish_depth_fraction_range": [
+      0.46,
+      0.76
+    ],
+    "reef_fish_route_angular_jitter_fraction": 0.38,
+    "reef_fish_speed_variation_fraction_range": [
+      0.14,
+      0.42
+    ],
+    "reef_fish_speed_variation_rate_range_rad_s": [
+      0.38,
+      0.92
+    ],
+    "reef_fish_motion_rate_multiplier_range": [
+      0.7,
+      1.35
+    ],
+    "reef_fish_route_attempt_count": 8
+  }
+}

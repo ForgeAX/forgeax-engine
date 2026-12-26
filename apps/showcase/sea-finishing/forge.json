@@ -1,0 +1,11 @@
+{
+  "id": "sea-finishing",
+  "name": "海天纪行",
+  "schemaVersion": "3.0.0",
+  "assetRoots": ["assets"],
+  "roots": {
+    "engine": "d4d70fa0-f79d-557c-93f3-1cf60d979b69",
+    "build": "e157e2f1-1e4f-5802-9f9e-d9b402059de0",
+    "frontend": "62ad9863-c890-5fe2-9151-8034ccb210b9"
+  }
+}

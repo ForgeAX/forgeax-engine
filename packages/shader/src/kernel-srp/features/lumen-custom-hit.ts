@@ -389,9 +389,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let stoch = rec.throughput_hitd.xyz;
     let rad = lumen_eval_hit_lighting(hit_pos, -rec.rd_cone.xyz, surf, hit_t, max_dist, stoch, ray_seed, false, true);
+    let use_cached_pre_exp = (u_rc.params4.w & 1u) != 0u;
+    let raw_cached_pre_exp = bitcast<f32>(u_rc.params5.w);
+    let cached_pre_exp = select(1.0, raw_cached_pre_exp, use_cached_pre_exp && raw_cached_pre_exp > 0.0);
     let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
-    let max_rc_ray = 20.0 * one_over_pre_exp;
-    out_val = vec4<f32>(lumen_clamp_ray_intensity(rad, max_rc_ray), hit_t);
+    let max_rc_ray = select(20.0 * one_over_pre_exp, 20.0, use_cached_pre_exp);
+    out_val = vec4<f32>(lumen_clamp_ray_intensity(rad * cached_pre_exp, max_rc_ray), hit_t);
   }
   if (downsample) {
     textureStore(out_rc_raw_rad, vec2<i32>(px, py), out_val);

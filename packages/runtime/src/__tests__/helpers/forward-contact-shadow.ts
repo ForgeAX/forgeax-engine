@@ -125,7 +125,7 @@ export async function verifyForwardContactShadow(
     expect(renderer.inspect().standardLighting?.ambientOcclusion?.status).toBe('active');
     // Keep both ECS requests live while the quality groups change. The other
     // groups stay high so every capture has the same pixel grid and material.
-    const withMasks = (level: 'low' | 'medium') =>
+    const withMasks = (level: 'low' | 'medium' | 'high') =>
       renderProfileForQuality(
         {
           ...profile,
@@ -148,7 +148,7 @@ export async function verifyForwardContactShadow(
         true,
       );
     const low = withMasks('low');
-    const medium = withMasks('medium');
+    const high = withMasks('high');
     applyProfile(low);
     const lowPixels = await sample('low-masks');
     const lowInspection = renderer.inspect();
@@ -160,11 +160,12 @@ export async function verifyForwardContactShadow(
     expect(lowError).toBeLessThan(0.005);
     expect(world.get(scene.camera, AmbientOcclusion).unwrap().enabled).toBe(true);
     expect(world.get(scene.sun, DirectionalLight).unwrap().contactShadowLength).toBe(0.5);
-    applyProfile(medium);
-    const mediumPixels = await sample('medium-masks');
-    const mediumInspection = renderer.inspect();
-    expect(mediumInspection.standardLighting?.ambientOcclusion?.status).toBe('active');
-    const contactDelta = delta(mediumPixels, await sample('medium-no-contact', 0));
+    // On the 5-tier mobile scalability delta, SSAO turns on at `high` (tier 2).
+    applyProfile(high);
+    const highPixels = await sample('high-masks');
+    const highInspection = renderer.inspect();
+    expect(highInspection.standardLighting?.ambientOcclusion?.status).toBe('active');
+    const contactDelta = delta(highPixels, await sample('high-no-contact', 0));
     expect(contactDelta).toBeGreaterThan(0.05);
     applyProfile(profile);
     world.removeComponent(scene.camera, AmbientOcclusion).unwrap();
@@ -185,7 +186,7 @@ export async function verifyForwardContactShadow(
       ...facts,
       qualitySwitch: {
         lowPasses: lowInspection.output.graphPassNames,
-        mediumPasses: mediumInspection.output.graphPassNames,
+        mediumPasses: highInspection.output.graphPassNames,
         lowError,
         contactDelta,
       },

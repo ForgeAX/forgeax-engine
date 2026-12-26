@@ -57,6 +57,9 @@ export interface CourtyardAtlasTelemetry {
   readonly uniqueSlots: number;
   readonly deduplicatedCount: number;
   readonly evictedCount: number;
+  readonly screenSpaceCount: number;
+  readonly supersample: boolean;
+  readonly deferredUsesAtlas: boolean;
   readonly degraded: boolean;
   readonly debugPreview: boolean;
   readonly slotLabels: readonly AtlasSlotLabelState[];
@@ -282,6 +285,9 @@ export type CourtyardCommand =
       readonly kind: 'setAtlasSettings';
       readonly enabled?: boolean;
       readonly format?: LightFunctionAtlasFormat;
+      readonly slotResolution?: number;
+      readonly supersample?: boolean;
+      readonly deferredUsesAtlas?: boolean;
       readonly debugPreview?: boolean;
     }
   | {

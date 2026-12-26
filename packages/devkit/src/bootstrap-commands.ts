@@ -1,4 +1,14 @@
-import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { UI_AUTHORING_PROFILE, type UiAuthoringProfile } from '@forgeax/engine-ui/authoring';
 import { execFileCommand } from './child-process.js';
@@ -25,7 +35,7 @@ import {
 import { applyInitPlan, createInitPlan } from './init.js';
 import { registerKnownProject } from './known-projects.js';
 import { withLocalEngineSource } from './local-engine-source.js';
-import { commandError, readProjectFacts } from './project.js';
+import { commandError, readProjectFacts, resolveProjectDirectory } from './project.js';
 import {
   classifyLocalEngineDependencyOverride,
   inspectRunDependencyClosure,
@@ -33,7 +43,9 @@ import {
   localDependencyProtocol,
 } from './run-snapshot.js';
 import {
+  type AgentEnvironmentStatus,
   copyEngineSkills,
+  inspectAgentEnvironment,
   installProjectSkills,
   PROJECT_SKILL_MOUNT_ROOTS,
 } from './skill-install.js';
@@ -72,6 +84,8 @@ export interface DoctorReport {
   readonly uiAuthoringProfile: UiAuthoringProfile;
   /** Offline dry cook of authored material and particle-effect rows. */
   readonly assets: { readonly checked: number; readonly skipped: readonly string[] };
+  /** Read-only status of CLI working directory, rule files, and project skill mounts. */
+  readonly agentEnvironment: AgentEnvironmentStatus;
 }
 
 function nodeSupported(): boolean {
@@ -84,7 +98,10 @@ async function finishDoctor(
   pnpm: string,
   workspaceDependencies: DoctorReport['workspaceDependencies'],
 ): Promise<CommandResult<DoctorReport>> {
-  const sources = await (await import('./assets.js')).checkProjectSources(facts);
+  const [sources, agentEnvironment] = await Promise.all([
+    (await import('./assets.js')).checkProjectSources(facts),
+    inspectAgentEnvironment(facts.root),
+  ]);
   if (!sources.ok) return sources;
   return completeCommand({
     root: facts.root,
@@ -94,6 +111,7 @@ async function finishDoctor(
     workspaceDependencies,
     ...sources.value,
     uiAuthoringProfile: UI_AUTHORING_PROFILE,
+    agentEnvironment,
   });
 }
 
@@ -273,9 +291,25 @@ async function prepareInitializedProject(
       if (!isMissingPathError(templateCause)) throw templateCause;
     }
   }
+  await ensureClaudeRuleShim(root);
   await copyEngineSkills(engine, root);
   await configureEngineBuildCache(engine.root, root);
   await installProjectSkills(root, engine.manifest);
+}
+
+/** Add a 1-line `CLAUDE.md` -> `@AGENTS.md` shim when `AGENTS.md` exists and `CLAUDE.md` is absent. */
+async function ensureClaudeRuleShim(root: string): Promise<void> {
+  try {
+    await readFile(resolve(root, 'AGENTS.md'), 'utf8');
+  } catch {
+    return;
+  }
+  try {
+    await readFile(resolve(root, 'CLAUDE.md'), 'utf8');
+  } catch (cause) {
+    if (!isMissingPathError(cause)) throw cause;
+    await writeFile(resolve(root, 'CLAUDE.md'), '@AGENTS.md\n');
+  }
 }
 
 export async function initCommand(options: InitOptions = {}): Promise<CommandResult<unknown>> {
@@ -394,12 +428,17 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
     await mkdir(parent, { recursive: true });
     const staging = await mkdtemp(resolve(parent, `.${basename(root)}.forgeax-staging-`));
     try {
-      for (const name of await readdir(template))
-        await cp(resolve(template, name), resolve(staging, name), {
+      const templateEntries = await readdir(template);
+      const hasGitignore = templateEntries.includes('.gitignore');
+      for (const name of templateEntries) {
+        // npm renames packaged `.gitignore` to `.npmignore` on install when no `.npmignore` is present.
+        const targetName = !hasGitignore && name === '.npmignore' ? '.gitignore' : name;
+        await cp(resolve(template, name), resolve(staging, targetName), {
           recursive: true,
           errorOnExist: true,
           force: false,
         });
+      }
       await writeProjectIdentity(staging, identity.value);
       await copyEngineSkills(engine, staging);
       await configureEngineBuildCache(engine.root, staging);
@@ -411,6 +450,15 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
           // Create junctions and install packages only at the final project path.
           await installProjectSkills(root, engine.manifest);
           await installProjectPackages(engine, root);
+          const [canonicalCwd, canonicalRoot] = await Promise.all([
+            resolveProjectDirectory(process.cwd()),
+            resolveProjectDirectory(root),
+          ]);
+          const onboarding = agentOnboarding(
+            engine,
+            root,
+            canonicalCwd === canonicalRoot ? root : canonicalCwd,
+          );
           return registerInitializedProject(
             root,
             completeCommand({
@@ -418,7 +466,7 @@ export async function newCommand(options: NewOptions = {}): Promise<CommandResul
               template: templateId,
               identity: identity.value,
               engineVersion: engine.manifest.engineVersion,
-              onboarding: agentOnboarding(engine, root),
+              onboarding,
             }),
           );
         },

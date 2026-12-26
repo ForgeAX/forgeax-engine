@@ -127,6 +127,28 @@ async function createDawnKernel(options?: {
   return { kernel };
 }
 
+// Each read through wgpu's WebGPU backend walks the entire feature set across WASM.
+function expectNoFeatureReads(device: GPUDevice | undefined, render: () => void): void {
+  if (!device) throw new Error('Expected the kernel WebGPU device');
+  const descriptor = Object.getOwnPropertyDescriptor(device, 'features');
+  const features = device.features;
+  let reads = 0;
+  Object.defineProperty(device, 'features', {
+    configurable: true,
+    get() {
+      reads++;
+      return features;
+    },
+  });
+  try {
+    render();
+    expect(reads).toBe(0);
+  } finally {
+    if (descriptor) Object.defineProperty(device, 'features', descriptor);
+    else Reflect.deleteProperty(device, 'features');
+  }
+}
+
 function countRedPixels(pixels: Uint8Array, width: number, height: number): number {
   let count = 0;
   for (let i = 0; i < width * height; i++) {
@@ -367,11 +389,13 @@ describe('P1 HZB Occlusion Pyramid & GPU-Driven Compute Culling (Dawn GPU)', () 
         expect(countRedPixels(px1, W, H)).toBe(0);
 
         // Frame 2 (Stationary): hidden red box behind wall MUST be culled in BOTH early and late!
-        renderer
-          .renderFrame(
-            makeFrame(frontEye, frontLook, { occlusionCulling: true, readbackTicketId: 2 }),
-          )
-          .unwrap();
+        expectNoFeatureReads(kernel.assets.nativeGpuDevice?.(), () => {
+          renderer
+            .renderFrame(
+              makeFrame(frontEye, frontLook, { occlusionCulling: true, readbackTicketId: 2 }),
+            )
+            .unwrap();
+        });
         const c2 = await hzb?.readCullCounters();
         const px2 = (await renderer.readbackTicket(2)).unwrap().pixels;
         expect(c2?.earlyCulled).toBeGreaterThanOrEqual(1);
@@ -492,7 +516,10 @@ describe('P1 HZB Occlusion Pyramid & GPU-Driven Compute Culling (Dawn GPU)', () 
 
       // Multi-draw scene with firstInstanceIndirect = false must render both objects cleanly without WebGPU errors!
       renderer.renderFrame(buildInput(1)).unwrap();
-      renderer.renderFrame(buildInput(2)).unwrap();
+      expectNoFeatureReads(kernel.assets.nativeGpuDevice?.(), () => {
+        expect(kernel.supportsIndirectFirstInstance()).toBe(false);
+        renderer.renderFrame(buildInput(2)).unwrap();
+      });
       const pxGated = (await renderer.readbackTicket(2)).unwrap().pixels;
       expect(countBluePixels(pxGated, W, H)).toBeGreaterThan(80);
       expect(countRedPixels(pxGated, W, H)).toBeGreaterThan(80);

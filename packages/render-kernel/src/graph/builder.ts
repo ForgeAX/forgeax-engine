@@ -1323,18 +1323,12 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
         const decl = this.textures[targetHandle.id];
         const tr = tracking[targetHandle.id];
         const targetKey = staticColorSubresourceKey(a.target, a.mipLevel, a.arrayLayer);
-        // Exact pre-deletion 7-condition MSAA auto-discard placement:
-        // 1. !omit (this pass actually resolves the MSAA target)
-        // 2. resolveTarget !== undefined
-        // 3. pass.when === undefined (unconditional)
-        // 4. target is a valid static private-samples transient MSAA texture/view
-        // 5. tr.lastPass === passIndex (last pass using this MSAA resource)
-        // 6. lastSubgraph < passIndex (no opaque subgraph barrier after this pass)
-        // 7. tr.firstClear === targetKey (first use of this MSAA resource cleared this view)
+        // The first clear must be unconditional. The last writer need not be:
+        // skipping it publishes nothing and the preceding pass still stores its samples.
+        // A merged tail must also respect the preceding writer's store contract.
         if (
           !omit &&
           a.resolveTarget !== undefined &&
-          desc.when === undefined &&
           targetKey !== undefined &&
           privateSamples(decl, tr) &&
           tr?.lastPass === passIndex &&

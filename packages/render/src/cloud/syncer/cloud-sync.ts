@@ -1,5 +1,11 @@
 import type { World } from '@forgeax/engine-ecs';
-import type { KernelError, Result, TextureId } from '@forgeax/engine-render-kernel';
+import {
+  CLOUD_SCALABILITY_TIERS,
+  type KernelError,
+  type RenderQualityBudgets,
+  type Result,
+  type TextureId,
+} from '@forgeax/engine-render-kernel';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { VolumetricCloudLayer } from '../component';
 import type { CloudLayerError } from '../errors';
@@ -20,6 +26,7 @@ import {
 } from '../kernel-feature';
 import { CloudAtmosphereLighting } from '../lighting/distant-sky';
 import type { AtmosphereOptics } from '../lighting/ground-solar';
+import { invalidCloudView } from '../tracing/view';
 export interface CloudSyncHostAdapter {
   enableCloudLayer(): Result<CloudKernelFeatureHandle, KernelError>;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
@@ -27,6 +34,9 @@ export interface CloudSyncHostAdapter {
     world: World,
     handle: AssetHandle<'texture' | 'gpu-texture'>,
   ): TextureId | undefined;
+  readonly quality?:
+    | Pick<RenderQualityBudgets, 'cloudTier' | 'cloudSampleScale' | 'cloudShadowSamples'>
+    | undefined;
   readonly surfaceCloudShadow: boolean;
 }
 export interface CloudSyncSun {
@@ -51,6 +61,10 @@ type LayerFields = Pick<
   | 'thicknessMeters'
   | 'entryLimitMeters'
   | 'traceLimitMeters'
+  | 'viewSampleCountScale'
+  | 'viewMinSamples'
+  | 'viewDistanceToMaxSamplesMeters'
+  | 'viewTraceDownsample'
   | 'phase'
   | 'multipleScattering'
   | 'selfShadow'
@@ -66,6 +80,7 @@ type SceneLighting = Pick<CloudKernelLayer, 'directionToLight' | 'sunIlluminance
 function programLayer(
   value: Extract<ExtractedCloudLayer, { status: 'program' }>,
   lit: SceneLighting,
+  fields: LayerFields,
   textures?: readonly CloudKernelProgramTexture[],
 ): CloudKernelLayer {
   return {
@@ -77,7 +92,7 @@ function programLayer(
       ...(textures !== undefined && textures.length > 0 ? { textures } : {}),
       ...(value.programSamplerName === undefined ? {} : { samplerName: value.programSamplerName }),
     },
-    ...cookedFields(value),
+    ...fields,
     layoutScaleMeters: 1,
     coverageBias: 0,
     extinctionPerMeter: value.extinctionOverridePerMeter ?? -1,
@@ -87,7 +102,6 @@ function programLayer(
     windOffsetMeters: value.windOffsetMeters,
     useDetail: false,
     skipEmpty: false,
-    viewSampleCountScale: value.viewSampleCountScale,
     viewBlueNoise: value.viewBlueNoise ?? true,
     stopTransmittance: value.stopTransmittance,
     ...lit,
@@ -97,7 +111,16 @@ function programLayer(
     historyEpoch: value.initializationRevision ?? 0,
   };
 }
-function cookedFields(extracted: ExtractedCloudLayer): LayerFields {
+function cappedShadowSamples(samples: number, quality: CloudSyncHostAdapter['quality']): number {
+  const cap = quality?.cloudShadowSamples;
+  return cap ? Math.min(samples, cap) : samples;
+}
+
+function cookedFields(
+  extracted: ExtractedCloudLayer,
+  host: CloudSyncHostAdapter,
+  distance: number,
+): LayerFields {
   const lighting = extracted.lighting;
   const settings = extracted.shadowSettings;
   const shadowMap: CloudKernelShadowMap | undefined =
@@ -122,10 +145,16 @@ function cookedFields(extracted: ExtractedCloudLayer): LayerFields {
     thicknessMeters: extracted.thicknessMeters,
     entryLimitMeters: extracted.entryLimitMeters,
     traceLimitMeters: extracted.traceLimitMeters,
+    viewMinSamples: extracted.viewMinSamples,
+    viewDistanceToMaxSamplesMeters: extracted.viewDistanceToMaxSamplesMeters || distance,
+    viewSampleCountScale:
+      (extracted.status === 'analytic' ? 1 : extracted.viewSampleCountScale) *
+      (host.quality?.cloudSampleScale ?? 1),
+    viewTraceDownsample: extracted.viewTraceDownsample,
     phase: lighting?.phase ?? [0.15, -0.2, 0],
     multipleScattering: lighting?.multipleScattering ?? [0.5, 0.5, 0.5, 2],
     selfShadow: (lighting?.shadow[0] ?? 1) !== 0,
-    shadowSamples: lighting?.shadow[1] ?? 10,
+    shadowSamples: cappedShadowSamples(lighting?.shadow[1] ?? 10, host.quality),
     shadowDistanceMeters: lighting?.shadow[2] ?? 15000,
     shadowMap,
   };
@@ -160,11 +189,29 @@ export class EcsCloudSync {
     atmosphere?: AtmosphereOptics,
     atmosphereSources?: CloudSyncAtmosphereSources | undefined,
   ): void {
-    const resolved = this.resolveLayer(world, host, sun, skyRadiance, atmosphere);
+    const tier = CLOUD_SCALABILITY_TIERS[host.quality?.cloudTier ?? 3];
+    this.issue = undefined;
+    if (!tier.enabled) {
+      this.extraction.entry = undefined;
+      if (!this.enabled) return;
+    }
+    const resolved = tier.enabled
+      ? this.resolveLayer(
+          world,
+          host,
+          sun,
+          skyRadiance,
+          tier.distanceToMaxSamplesMeters,
+          atmosphere,
+        )
+      : undefined;
     const layer =
       resolved !== undefined && atmosphereSources !== undefined
         ? { ...resolved, atmosphereSources }
         : resolved;
+    this.publishLayer(host, layer);
+  }
+  private publishLayer(host: CloudSyncHostAdapter, layer: CloudKernelLayer | undefined): void {
     if (layer !== undefined && this.handle === undefined) {
       const created = host.enableCloudLayer();
       if (created.ok) this.handle = created.value;
@@ -185,13 +232,18 @@ export class EcsCloudSync {
     const map = active ? layer.shadowMap : undefined;
     if (map?.cast === true && map.surfaceStrength > 0 && !host.surfaceCloudShadow)
       this.issue ??= { kind: 'surface-shadow-unsupported' };
-    const shadow = map !== undefined && (map.lighting || map.cast);
+    const shadow =
+      active &&
+      (handle.requiresShadowPass !== undefined
+        ? handle.requiresShadowPass()
+        : map !== undefined && (map.lighting || map.cast));
     if (this.shadowEnabled !== shadow) {
       host.setFeatureEnabled(CLOUD_KERNEL_SHADOW_FEATURE, shadow);
       this.shadowEnabled = shadow;
     }
   }
   dispose(): void {
+    this.extraction.entry = undefined;
     this.handle = undefined;
     this.enabled = false;
     this.shadowEnabled = false;
@@ -222,9 +274,9 @@ export class EcsCloudSync {
     host: CloudSyncHostAdapter,
     sun: CloudSyncSun,
     skyRadiance: readonly [number, number, number] | undefined,
+    distance: number,
     atmosphere?: AtmosphereOptics,
   ): CloudKernelLayer | undefined {
-    this.issue = undefined;
     const query = world.query({ read: [VolumetricCloudLayer] });
     if (!query.ok) return undefined;
     let layers = 0;
@@ -252,6 +304,11 @@ export class EcsCloudSync {
         return;
       }
       if (!c.enabled || procedural !== undefined) return;
+      const error = invalidCloudView(c);
+      if (error !== undefined) {
+        this.recordInvalidLayer(error);
+        return;
+      }
       procedural = {
         medium: 'procedural',
         bottomMeters: c.bottomMeters,
@@ -270,7 +327,10 @@ export class EcsCloudSync {
         ],
         useDetail: c.useDetail !== 0,
         skipEmpty: c.skipEmpty,
-        viewSampleCountScale: c.viewSampleCountScale,
+        viewSampleCountScale: c.viewSampleCountScale * (host.quality?.cloudSampleScale ?? 1),
+        viewMinSamples: c.viewMinSamples,
+        viewDistanceToMaxSamplesMeters: c.viewDistanceToMaxSamplesMeters || distance,
+        viewTraceDownsample: c.viewTraceDownsample,
         viewBlueNoise: c.viewBlueNoise,
         stopTransmittance: c.stopTransmittance,
         phase: [c.phaseG, c.phaseG2, c.phaseBlend],
@@ -281,7 +341,7 @@ export class EcsCloudSync {
           c.multiScatteringOctaves,
         ],
         selfShadow: c.selfShadow,
-        shadowSamples: c.shadowSamples,
+        shadowSamples: cappedShadowSamples(c.shadowSamples, host.quality),
         shadowDistanceMeters: c.shadowDistanceMeters,
         ...lit,
         skyLight: c.enableDistantSkyLightSampling,
@@ -320,7 +380,7 @@ export class EcsCloudSync {
     this.lastWarnedIssueKey = undefined;
     const value = extracted.value;
     if (value === undefined) return undefined;
-    const fields = cookedFields(value);
+    const fields = cookedFields(value, host, distance);
     if (value.status === 'program') {
       let programTextures: CloudKernelProgramTexture[] | undefined;
       if (value.programTextures !== undefined && value.programTextures.length > 0) {
@@ -338,7 +398,7 @@ export class EcsCloudSync {
           });
         }
       }
-      return programLayer(value, lit, programTextures);
+      return programLayer(value, lit, fields, programTextures);
     }
     if (value.status === 'analytic') {
       return {
@@ -353,7 +413,6 @@ export class EcsCloudSync {
         windOffsetMeters: [0, 0, 0],
         useDetail: false,
         skipEmpty: true,
-        viewSampleCountScale: 1,
         viewBlueNoise: false,
         stopTransmittance: 0.005,
         ...lit,
@@ -389,7 +448,6 @@ export class EcsCloudSync {
       windOffsetMeters: value.windOffsetMeters,
       useDetail: value.useDetail,
       skipEmpty: value.skipEmpty,
-      viewSampleCountScale: value.viewSampleCountScale,
       viewBlueNoise: value.viewBlueNoise ?? true,
       stopTransmittance: value.stopTransmittance,
       ...lit,

@@ -41,8 +41,8 @@ export const DEPTH_PYRAMID_EMPTY_DEPTH = 3.402823e38;
 export const KERNEL_INFINITE_REVERSE_Z_FAR = 1e16;
 /** Authoritative `binding(3)` slot for `texture_depth_multisampled_2d` in MSAA HZB compute seed. */
 export { DEPTH_PYRAMID_SEED_MSAA_BINDING };
-/** Forward AO-only HZB budget: mip 0 only (shared by `ssao-calc` and Route A `inlineAo`). */
-export const FORWARD_AO_ONLY_HZB_MIPS = 1;
+/** Multi-mip HZB budget for screen-space SSAO (`mip 0..3`, driven by `ambientOcclusionMipLevelFactor`). */
+export const FORWARD_AO_ONLY_HZB_MIPS = 4;
 /** Forward Inline SSR HZB budget: 6 mips (`traceSsrRay` reads up to mip 5). */
 export const FORWARD_INLINE_SSR_HZB_MIPS = 6;
 /** Targets extra key for the shared per-view furthest HZB texture. */
@@ -353,16 +353,17 @@ export function buildKernelDepthPyramidPlan(
 }
 
 /**
- * Authoritative AO HZB mip level count matching `9f09ae2490~1:standard-view-hzb.ts:standardAoHzbLevels`.
- * Deferred GTAO needs `3 + max(0, 2 - qualityPerm)` levels; Forward AO and SSAO need mip 0 only (`1`).
+ * Authoritative AO HZB mip level count.
+ * GTAO needs `3 + max(0, 2 - qualityPerm)` levels on both Forward and Deferred;
+ * Multi-mip SSAO uses `FORWARD_AO_ONLY_HZB_MIPS` (`4` levels) driven by `ambientOcclusionMipLevelFactor`.
  */
 export function standardAoHzbLevels(input: {
   readonly renderPath?: 'forward' | 'deferred' | undefined;
   readonly aoMethod?: 'ssao' | 'gtao' | undefined;
   readonly aoQualityPermutation?: number | undefined;
 }): number {
-  if (input.aoMethod === 'gtao' && input.renderPath !== 'forward') {
-    const perm = Math.max(0, Math.min(4, input.aoQualityPermutation ?? 3));
+  if (input.aoMethod === 'gtao') {
+    const perm = Math.max(0, Math.min(4, input.aoQualityPermutation ?? 2));
     return 3 + Math.max(0, 2 - perm);
   }
   return FORWARD_AO_ONLY_HZB_MIPS;

@@ -2,6 +2,7 @@ import { ShaderRegistry } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
 import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
 import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
+import { bakeFilmicLut, FILMIC_LUT_SIZE } from '../kernel-srp/filmic-lut';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 import { standardOutputProgramWgsl } from '../standard-output-source';
 import { TONEMAP_SHADER_MODE } from '../tonemap';
@@ -91,8 +92,8 @@ async function fixture() {
   const owned: (GPUTexture | GPUBuffer)[] = [];
   const texture = (bytes: Uint8Array | Uint16Array, depth = 1) => {
     const size = {
-      width: depth === 1 ? width : 2,
-      height: depth === 1 ? height : 2,
+      width: depth === 1 ? width : depth,
+      height: depth === 1 ? height : depth,
       depthOrArrayLayers: depth,
     };
     const value = device.createTexture({
@@ -123,6 +124,7 @@ async function fixture() {
       exposure?: number;
       bloom?: Uint8Array;
       lut?: readonly number[];
+      filmicLut?: Uint8Array;
     } = {},
   ) => {
     const hasBloom = entry.includes('bloom'),
@@ -219,15 +221,18 @@ async function fixture() {
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({ layout: inputLayout, entries: bindings }));
     if (lutLayout !== undefined) {
-      const lutBytes = new Uint8Array(32);
-      for (let texel = 0; texel < 8; texel++)
-        lutBytes.set(options.lut ?? [0, 0, 0, 255], texel * 4);
+      const lutBytes = options.filmicLut ?? new Uint8Array(32);
+      if (!options.filmicLut) {
+        for (let texel = 0; texel < 8; texel++)
+          lutBytes.set(options.lut ?? [0, 0, 0, 255], texel * 4);
+      }
+      const edge = options.filmicLut ? FILMIC_LUT_SIZE : 2;
       pass.setBindGroup(
         1,
         device.createBindGroup({
           layout: lutLayout,
           entries: [
-            { binding: 0, resource: texture(lutBytes, 2).createView({ dimension: '3d' }) },
+            { binding: 0, resource: texture(lutBytes, edge).createView({ dimension: '3d' }) },
             { binding: 1, resource: sampler },
           ],
         }),
@@ -294,6 +299,36 @@ it('matches all fixed Grade curves to the published dynamic recipe, including mo
           ? TONEMAP_SHADER_MODE.acesFilmic
           : TONEMAP_SHADER_MODE.none;
       close(await gpu.render('fs_grade', values, input, { gradeMode }), dynamic);
+    }
+  } finally {
+    await gpu.dispose();
+  }
+});
+
+it('matches compact and direct sRGB stores to Grade with varying exposure and alpha', async () => {
+  const gpu = await fixture();
+  try {
+    const input = image((x, y) => [x * 16, y * 32, (x + 2 * y) * 8, x * y * 2]);
+    for (const gradeMode of Object.values(TONEMAP_SHADER_MODE)) {
+      const values = params();
+      const policy = new Uint32Array(values.buffer);
+      values.set([0.375, 1.375, 3.25, gradeMode]);
+      policy[38] = 2;
+      const options = { gradeMode, exposure: 2.75 };
+      close(
+        await gpu.render('fs_grade_srgb', values, input, options),
+        await gpu.render('fs_grade', values, input, options),
+        0,
+      );
+      if (gradeMode === TONEMAP_SHADER_MODE.filmic) {
+        values[22] = 1 / 255;
+        policy.set([1, 1], 38);
+        close(
+          await gpu.render('fs_grade_srgb_filmic', values, input, options),
+          await gpu.render('fs_grade', values, input, options),
+          0,
+        );
+      }
     }
   } finally {
     await gpu.dispose();
@@ -582,11 +617,11 @@ it('preserves dark ramps, low-contrast FXAA and alpha through the dithered UNORM
   }
 });
 
-it('dithers UE Filmic fractional gray codes before the fused UNORM8 store without chroma noise', async () => {
+it('dithers Filmic fractional gray codes before the fused UNORM8 store without chroma noise', async () => {
   const gpu = await fixture();
   try {
     const values = params();
-    values[3] = TONEMAP_SHADER_MODE.ueFilmic;
+    values[3] = TONEMAP_SHADER_MODE.filmic;
     values[22] = 1 / 255;
     const policy = new Uint32Array(values.buffer);
     policy[39] = 1;
@@ -619,6 +654,46 @@ it('dithers UE Filmic fractional gray codes before the fused UNORM8 store withou
         expect(at(pixels, i)).toBe(at(pixels, i + 1));
         expect(at(pixels, i)).toBe(at(pixels, i + 2));
         expect(at(pixels, i + 3)).toBe(128);
+      }
+    }
+  } finally {
+    await gpu.dispose();
+  }
+});
+
+it('filters the Filmic lattice against analytic grading across exposure, dither and alpha', async () => {
+  const gpu = await fixture();
+  try {
+    const options = { filmicLut: bakeFilmicLut() };
+    const values = params();
+    values[3] = TONEMAP_SHADER_MODE.filmic;
+    const policy = new Uint32Array(values.buffer);
+    const samples = [
+      image((x, y) => {
+        const gray = (y * width + x) * 2;
+        return [gray, gray, gray, 255 - gray];
+      }),
+      image((x, y) => [x * 17, y * 36, (x * 83 + y * 43) % 256, (x * 37 + y * 13) % 256]),
+    ];
+    policy.set([2, 0], 38);
+    for (const exposure of [1, 0.25]) {
+      values[1] = exposure;
+      for (const input of samples) {
+        const actual = await gpu.render('fs_grade_filmic_lut', values, input, options);
+        const expected = await gpu.render('fs_grade', values, input);
+        let sum = 0,
+          high = 0;
+        for (let i = 0; i < actual.length; i++) {
+          const delta = Math.abs(at(actual, i) - at(expected, i));
+          if (i % 4 === 3) expect(delta).toBe(0);
+          else {
+            sum += delta;
+            high = Math.max(high, delta);
+          }
+        }
+        // Saturated colors can straddle the gamut boundary between grid points.
+        expect(high).toBeLessThanOrEqual(input === samples[0] ? 2 : 12);
+        expect(sum / (width * height * 3)).toBeLessThan(0.5);
       }
     }
   } finally {

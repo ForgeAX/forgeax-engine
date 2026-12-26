@@ -88,6 +88,9 @@ export const STANDARD_MATERIAL_PARAM_SCHEMA: readonly ParamSchemaEntry[] = [
   { name: 'normalMapSpace', type: 'f32', default: 0 },
   // Optional shading mode: use primitive geometry instead of interpolated normals.
   { name: 'flatShading', type: 'u32', default: 0 },
+  // Optional two-sided shading mode: 1 flips backface normals (default); 0 preserves
+  // authored/transferred vertex normals on backfaces (e.g. bent canopy foliage cards).
+  { name: 'twoSidedNormalFlip', type: 'u32', default: 1 },
   // Optional resource capability: 0 uses the fit, nonzero samples the shared LUT.
   // Declaration is explicit; no baseline or canonical material acquires this field.
   { name: 'directMultiscatteringLut', type: 'u32', default: 1 },
@@ -110,6 +113,7 @@ export const STANDARD_SURFACE_PARAM_SCHEMA: readonly ParamSchemaEntry[] = /* @__
       entry.name !== 'directMultiscatteringLut' &&
       entry.name !== 'planarReflection' &&
       entry.name !== 'flatShading' &&
+      entry.name !== 'twoSidedNormalFlip' &&
       !STANDARD_PHYSICAL_PARAMETER_NAMES.has(entry.name) &&
       (!STANDARD_TRANSMISSION_PARAMETER_NAMES.has(entry.name) || entry.name === 'ior'),
   ))();

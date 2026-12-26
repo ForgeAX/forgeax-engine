@@ -111,7 +111,11 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
 #endif
   let alpha = sampleStandardAlpha(input, materialValue, triplanar, projection, baseSample,
     true, metallicRoughnessSample, metallicSample);
+#ifdef TWO_SIDED_NORMAL_FLIP_AVAILABLE
+  let faceDirection = select(1.0, select(-1.0, 1.0, input.frontFacing), materialValue.twoSidedNormalFlip != 0u);
+#else
   let faceDirection = select(-1.0, 1.0, input.frontFacing);
+#endif
   var normal = safeNormalizeNormal(input.vertexNormalWS) * faceDirection;
   var usesNormal = false;
 #ifdef NORMAL_TEXTURE_AVAILABLE

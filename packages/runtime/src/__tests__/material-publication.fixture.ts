@@ -2,7 +2,7 @@ import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { AssetGuid, decodeCatalogWire, decodeMaterialProgramWire } from '@forgeax/engine-pack';
-import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { Camera, MeshFilter, MeshRenderer, TONEMAP_NONE } from '@forgeax/engine-render';
 import { buildFrameModel, decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import type {
@@ -281,7 +281,10 @@ export async function verifyMaterialPublication(options: {
     world
       .spawn(
         { component: Transform, data: { pos: [0, 0, 3], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
-        { component: Camera, data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100 } },
+        {
+          component: Camera,
+          data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100, tonemap: TONEMAP_NONE },
+        },
       )
       .unwrap();
     const entity = world

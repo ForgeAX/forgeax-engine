@@ -75,7 +75,7 @@ fn evaluateLightFunctionInfo(
   let fadeDist = info.params.x;
   let packedMeta = bitcast<u32>(info.params.y);
   let lightType = packedMeta & 0xffu;
-  let uvMode = (packedMeta >> 8u) & 0xffu;
+  let uvMode = (packedMeta >> 8u) & 0x7fu;
   let disabledBrightness = unpack2x16float(packedMeta).y;
   let minUv = decodeLightFunctionMinUv(info);
   let tanOuter = info.params.w;

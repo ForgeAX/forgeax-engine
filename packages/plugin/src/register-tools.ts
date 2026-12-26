@@ -6,6 +6,7 @@ import {
   type ToolApiProviderInput,
   type ToolContribution,
 } from '@forgeax/engine-tool-runtime';
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import { pluginAssetOrigin } from './asset.js';
 
 export type ToolRegistrationOptions = Partial<
@@ -25,7 +26,7 @@ export function registerTools(
     options.providerId ??
     (origin
       ? `${origin.contextId}:${origin.target}:${origin.guid}:${ctx.fiber.uid}`
-      : `${crypto.randomUUID()}:${ctx.fiber.uid}`);
+      : `${createRandomUuid()}:${ctx.fiber.uid}`);
   const module = options.module ?? origin?.program;
   const handle = api.registerProvider({
     providerId,

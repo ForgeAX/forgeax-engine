@@ -196,7 +196,7 @@ export async function verifyUnlitAo(
         expect(renderer.inspect().standardLighting?.ambientOcclusion).toMatchObject({
           status: 'active',
           requestedMethod: algorithm,
-          effectiveMethod: 'ssao',
+          effectiveMethod: algorithm,
           input: { normalSchema: 'depth-reconstruction' },
         });
       }

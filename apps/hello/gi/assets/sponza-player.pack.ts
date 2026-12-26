@@ -13,7 +13,7 @@ import {
   DynamicResolution,
   type GiDiagnostics,
   perspective,
-  TONEMAP_UE_FILMIC,
+  TONEMAP_FILMIC,
 } from '@forgeax/engine/render';
 import { Transform, worldDespawnScene } from '@forgeax/engine/scene';
 import { ok } from '@forgeax/engine/types';
@@ -106,7 +106,6 @@ function exposureForControls(automatic: boolean, ev: number): CameraExposure {
   if (!automatic) return { kind: 'manual', multiplier: 2 ** compensationEv };
   return {
     kind: 'auto',
-    adaptation: 'ue-eye-adaptation',
     fallback: 1,
     compensationEv,
     rangeEv: [-20, 11],
@@ -232,7 +231,7 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
             compensationEv: proj.compensationEv,
             rangeEv: proj.rangeEv,
             rates: proj.rates,
-            tonemap: TONEMAP_UE_FILMIC,
+            tonemap: TONEMAP_FILMIC,
             antialias: ANTIALIAS_TSR,
           })
           .unwrap();

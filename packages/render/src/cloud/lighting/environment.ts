@@ -32,8 +32,6 @@ export interface SkylightLuminanceInput {
   /** Optional packed L2 `SkyShPolynomial` (28 floats) matching UE 5.9 `SkyIrradianceEnvironmentMap`. */
   readonly envSkySh?: ArrayLike<number> | undefined;
   readonly color: ArrayLike<number>;
-  readonly groundColor?: readonly number[] | undefined;
-  readonly ambientIrradiance?: readonly number[] | undefined;
   readonly intensity: number;
 }
 
@@ -216,27 +214,14 @@ export function selectCloudLightingEnvironment(
       };
     }
     const base = validateCloudSkyLuminance(equirectBase);
-    const luminance = [0, 1, 2].map((index) => {
-      const color = sky.color[index] ?? 1;
-      return (
-        (base[index] ?? 0) * color * sky.intensity + (sky.ambientIrradiance?.[index] ?? 0) / Math.PI
-      );
-    });
+    const luminance = base.map((value, i) => value * (sky.color[i] ?? 1) * sky.intensity);
     return {
       atmosphereAvailable: false,
       skyLuminance: validateCloudSkyLuminance(luminance),
       skySource: 'skylight',
     };
   }
-  const hemisphere = sky.groundColor?.some((value: number) => value !== 0) ?? false;
-  const luminance = [0, 1, 2].map((index) => {
-    const color = sky.color[index] ?? 0;
-    const ground = sky.groundColor?.[index] ?? 0;
-    return (
-      (hemisphere ? (color + ground) * 0.5 : color) * sky.intensity +
-      (sky.ambientIrradiance?.[index] ?? 0) / Math.PI
-    );
-  });
+  const luminance = [0, 1, 2].map((i) => (sky.color[i] ?? 0) * sky.intensity);
   return {
     atmosphereAvailable: false,
     skyLuminance: validateCloudSkyLuminance(luminance),

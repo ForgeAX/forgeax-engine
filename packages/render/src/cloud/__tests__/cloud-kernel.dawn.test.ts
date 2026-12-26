@@ -117,6 +117,31 @@ const PROCEDURAL = {
 };
 
 describe('cloud layer on the kernel render host [dawn]', () => {
+  it('resizes depth and cloud history on live trace changes and resets on a new sampling policy', async () => {
+    const scene = await createScene();
+    try {
+      const entity = scene.world
+        .spawn({ component: VolumetricCloudLayer, data: PROCEDURAL })
+        .unwrap();
+      for (const divisor of [4, 2, 4]) {
+        setLayer(scene.world, entity, { viewTraceDownsample: divisor });
+        const first = await scene.frame();
+        expect(scene.cloud().feature?.traceSize).toEqual([SIZE / divisor, SIZE / divisor]);
+        expect(scene.cloud().feature?.historyUsed).toBe(false);
+        expect(luminance(first).max - luminance(first).min).toBeGreaterThan(15);
+        await scene.frame();
+        expect(scene.cloud().feature?.historyUsed).toBe(true);
+      }
+      setLayer(scene.world, entity, { viewDistanceToMaxSamplesMeters: 3100, viewMinSamples: 12 });
+      await scene.frame();
+      expect(scene.cloud().feature?.historyUsed).toBe(false);
+      await scene.frame();
+      expect(scene.cloud().feature?.historyUsed).toBe(true);
+    } finally {
+      scene.dispose();
+    }
+  });
+
   it('traces at quarter resolution, reuses history and stays stable on a still view', async () => {
     const scene = await createScene();
     try {

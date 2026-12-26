@@ -48,6 +48,22 @@ describe('public engine facades', () => {
     expect(declaration).toContain("export * from '@forgeax/engine-pack/guid';");
   });
 
+  it('resolves pack/source and pack/guid through CommonJS require(esm) without ERR_PACKAGE_PATH_NOT_EXPORTED', async () => {
+    const source = `
+      const assert = require('node:assert/strict');
+      const packSource = require('@forgeax/engine/pack/source');
+      const packGuid = require('@forgeax/engine/pack/guid');
+      const pkgId = packSource.definePackageId('019bd2b6-9d9a-74ec-9432-f7c554beff1d');
+      const guidA = packSource.AssetGuid.format(packSource.AssetGuid.derive(pkgId, 'plugin/engine'));
+      const guidB = packGuid.AssetGuid.format(packGuid.AssetGuid.derive(pkgId, 'plugin/engine'));
+      assert.equal(guidA, guidB);
+      assert.match(guidA, /^[0-9a-f-]{36}$/);
+    `;
+    await promisify(execFile)(process.execPath, ['--input-type=commonjs', '-e', source], {
+      cwd: resolve(repositoryRoot, 'packages/engine'),
+    });
+  });
+
   it('resolves the built Rapier3D default through the user-facing umbrella', async () => {
     const result = await promisify(execFile)(process.execPath, [
       fileURLToPath(new URL('./fixtures/rapier-facade.mjs', import.meta.url)), 'descriptor',

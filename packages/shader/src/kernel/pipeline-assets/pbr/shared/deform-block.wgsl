@@ -7,6 +7,7 @@ struct ShadowViewUniform {
   clip_plane: vec4<f32>,
   clip_plane1: vec4<f32>,
   clip_meta: vec4<f32>,
+  translated_world_origin: vec4<f32>,
 };
 __FX_TPL_0__
 __FX_TPL_1__
@@ -30,7 +31,7 @@ struct ShadowCustomVsOut {
   @location(1) @interpolate(flat) alpha_mul: f32,
   @location(2) world_pos: vec3<f32>,
   @location(3) local_pos: vec3<f32>,
-  @location(4) v_alpha: f32,
+  @location(4) v_alpha: f32,__FX_DEPTH_VARYINGS__
 };
 
 @vertex
@@ -53,26 +54,15 @@ __FX_TPL_12__  let world_pos = model_mat * vec4<f32>(local_pos, 1.0);
   out.alpha_mul = select(1.0, obj.params0.a, obj.params0.w > 0.0);
   out.world_pos = world_pos.xyz;
   out.local_pos = local_pos;
-  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
+  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);__FX_DEPTH_OUTPUTS__
   return out;
 }
 
 @fragment
-fn fs_shadow(in: ShadowCustomVsOut) {
+fn fs_shadow(in: ShadowCustomVsOut__FX_DEPTH_FACING__) {
   let mat_uv = transform_mat_uv(in.uv);
   let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
-  let tex_a = textureSample(t_albedo, s_albedo, sample_uv).a;
-  let alpha_tex_raw = textureSample(t_occlusion, s_albedo, sample_uv);
-  let alpha_ch = (mat_flags >> 16u) & 3u;
-  let ind_alpha = select(
-    select(alpha_tex_raw.r, alpha_tex_raw.g, alpha_ch == 1u),
-    select(alpha_tex_raw.b, alpha_tex_raw.a, alpha_ch == 3u),
-    alpha_ch >= 2u,
-  );
-  let eff_tex_a = select(tex_a, tex_a * ind_alpha, (mat_flags & 32768u) != 0u);
-  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.alpha_mul * v_a);
+__FX_DEPTH_ALPHA__
   let ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
   let ah_t = alphaHashThreshold(in.local_pos, ah_deriv);
   if (u_view.clip_meta.x > 0.5) {
@@ -94,7 +84,7 @@ fn fs_shadow(in: ShadowCustomVsOut) {
   if (clippedByMaterialPlanes(in.world_pos, true)) {
     discard;
   }
-  if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
+  if ((mat_flags & 2u) != 0u && alpha <= alpha_cutoff) {
     discard;
   }
   if ((mat_flags & 256u) != 0u && alpha < ah_t) {

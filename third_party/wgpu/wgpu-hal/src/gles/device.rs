@@ -1371,6 +1371,12 @@ impl crate::Device for super::Device {
         let mut writer_flags = glsl::WriterFlags::ADJUST_COORDINATE_SPACE;
         #[cfg(target_os = "android")]
         writer_flags.insert(glsl::WriterFlags::DIRECT_UNIFORM_ARRAY_LOADS);
+        if matches!(
+            self.shared.shading_language_version,
+            glsl::Version::Embedded { .. }
+        ) {
+            writer_flags.insert(glsl::WriterFlags::ELEMENTWISE_FLOAT_ARRAY_COMPOSE);
+        }
         #[cfg(webgl)]
         writer_flags.set(
             glsl::WriterFlags::ZERO_TO_ONE_DEPTH,

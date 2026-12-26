@@ -1,0 +1,4454 @@
+{
+  "language.name": {
+    "key": "language.name",
+    "zh-CN": "语言",
+    "en-US": "Language",
+    "ja-JP": "言語",
+    "ko-KR": "언어"
+  },
+  "language.zh-CN": {
+    "key": "language.zh-CN",
+    "zh-CN": "中文",
+    "en-US": "Chinese",
+    "ja-JP": "中国語",
+    "ko-KR": "중국어"
+  },
+  "language.en-US": {
+    "key": "language.en-US",
+    "zh-CN": "英文",
+    "en-US": "English",
+    "ja-JP": "英語",
+    "ko-KR": "영어"
+  },
+  "language.ja-JP": {
+    "key": "language.ja-JP",
+    "zh-CN": "日文",
+    "en-US": "Japanese",
+    "ja-JP": "日本語",
+    "ko-KR": "일본어"
+  },
+  "language.ko-KR": {
+    "key": "language.ko-KR",
+    "zh-CN": "韩文",
+    "en-US": "Korean",
+    "ja-JP": "韓国語",
+    "ko-KR": "한국어"
+  },
+  "settings.display": {
+    "key": "settings.display",
+    "zh-CN": "显示",
+    "en-US": "Display",
+    "ja-JP": "表示",
+    "ko-KR": "디스플레이"
+  },
+  "settings.audio": {
+    "key": "settings.audio",
+    "zh-CN": "声音",
+    "en-US": "Audio",
+    "ja-JP": "サウンド",
+    "ko-KR": "오디오"
+  },
+  "settings.language": {
+    "key": "settings.language",
+    "zh-CN": "语言",
+    "en-US": "Language",
+    "ja-JP": "言語",
+    "ko-KR": "언어"
+  },
+  "settings.fullscreen": {
+    "key": "settings.fullscreen",
+    "zh-CN": "全屏显示",
+    "en-US": "Fullscreen",
+    "ja-JP": "全画面表示",
+    "ko-KR": "전체 화면"
+  },
+  "settings.fov": {
+    "key": "settings.fov",
+    "zh-CN": "视野范围 (FOV)",
+    "en-US": "Field of View (FOV)",
+    "ja-JP": "視野角 (FOV)",
+    "ko-KR": "시야각 (FOV)"
+  },
+  "settings.brightness": {
+    "key": "settings.brightness",
+    "zh-CN": "亮度",
+    "en-US": "Brightness",
+    "ja-JP": "明るさ",
+    "ko-KR": "밝기"
+  },
+  "settings.quality": {
+    "key": "settings.quality",
+    "zh-CN": "画质",
+    "en-US": "Quality",
+    "ja-JP": "画質",
+    "ko-KR": "화질"
+  },
+  "settings.antialias": {
+    "key": "settings.antialias",
+    "zh-CN": "抗锯齿",
+    "en-US": "Anti-aliasing",
+    "ja-JP": "アンチエイリアス",
+    "ko-KR": "안티앨리어싱"
+  },
+  "settings.bloom": {
+    "key": "settings.bloom",
+    "zh-CN": "泛光",
+    "en-US": "Bloom",
+    "ja-JP": "ブルーム",
+    "ko-KR": "블룸"
+  },
+  "settings.viewDistance": {
+    "key": "settings.viewDistance",
+    "zh-CN": "视野距离",
+    "en-US": "View Distance",
+    "ja-JP": "視界距離",
+    "ko-KR": "시야 거리"
+  },
+  "settings.volume": {
+    "key": "settings.volume",
+    "zh-CN": "音量",
+    "en-US": "Volume",
+    "ja-JP": "音量",
+    "ko-KR": "볼륨"
+  },
+  "settings.master": {
+    "key": "settings.master",
+    "zh-CN": "主音量",
+    "en-US": "Master Volume",
+    "ja-JP": "マスター音量",
+    "ko-KR": "마스터 볼륨"
+  },
+  "settings.music": {
+    "key": "settings.music",
+    "zh-CN": "音乐",
+    "en-US": "Music",
+    "ja-JP": "音楽",
+    "ko-KR": "음악"
+  },
+  "settings.sfx": {
+    "key": "settings.sfx",
+    "zh-CN": "音效",
+    "en-US": "Sound Effects",
+    "ja-JP": "効果音",
+    "ko-KR": "효과음"
+  },
+  "settings.reset": {
+    "key": "settings.reset",
+    "zh-CN": "恢复默认设置",
+    "en-US": "Restore Defaults",
+    "ja-JP": "デフォルトに戻す",
+    "ko-KR": "기본값 복원"
+  },
+  "common.back": {
+    "key": "common.back",
+    "zh-CN": "返回",
+    "en-US": "Back",
+    "ja-JP": "戻る",
+    "ko-KR": "뒤로"
+  },
+  "common.yes": {
+    "key": "common.yes",
+    "zh-CN": "是",
+    "en-US": "On",
+    "ja-JP": "オン",
+    "ko-KR": "켜기"
+  },
+  "common.no": {
+    "key": "common.no",
+    "zh-CN": "否",
+    "en-US": "Off",
+    "ja-JP": "オ프",
+    "ko-KR": "끄기"
+  },
+  "common.low": {
+    "key": "common.low",
+    "zh-CN": "低",
+    "en-US": "Low",
+    "ja-JP": "低",
+    "ko-KR": "낮음"
+  },
+  "common.medium": {
+    "key": "common.medium",
+    "zh-CN": "中",
+    "en-US": "Medium",
+    "ja-JP": "中",
+    "ko-KR": "중간"
+  },
+  "common.high": {
+    "key": "common.high",
+    "zh-CN": "高",
+    "en-US": "High",
+    "ja-JP": "高",
+    "ko-KR": "높음"
+  },
+  "settings.browserManaged": {
+    "key": "settings.browserManaged",
+    "zh-CN": "分辨率、刷新率、垂直同步与超分辨率由浏览器和引擎接管，暂不开放调整。",
+    "en-US": "Resolution, refresh rate, V-sync, and upscaling are controlled by the browser and engine.",
+    "ja-JP": "解像度、リフレッシュレート、垂直同期、アップスケーリングはブラウザとエンジンが管理します。",
+    "ko-KR": "해상도, 주사율, 수직 동기화 및 업스케일링은 브라우저와 엔진이 관리합니다."
+  },
+  "settings.audioUnavailable": {
+    "key": "settings.audioUnavailable",
+    "zh-CN": "当前版本还没有接入音频，音量会被保存，接入后立即生效。",
+    "en-US": "Audio is not connected in this version. Volume is saved and will apply when audio is available.",
+    "ja-JP": "このバージョンでは音声は未接続です。音量は保存され、対応後に適用されます。",
+    "ko-KR": "현재 버전에는 오디오가 연결되지 않았습니다. 볼륨은 저장되며 오디오 연결 후 적용됩니다."
+  },
+  "hint.foot": {
+    "key": "hint.foot",
+    "zh-CN": "鼠标转视角 · WASD 移动 · 左键射击 · Tab 武器 · R 换弹 · M 地图 · Alt 角色 · Esc 设置 · 车旁按 E 上车",
+    "en-US": "Mouse look · WASD move · LMB fire · Tab weapons · R reload · M map · Alt character · Esc settings · E by a car to enter",
+    "ja-JP": "マウスで視点 · WASD 移動 · 左クリック射撃 · Tab 武器 · R リロード · M マップ · Alt キャラクター · Esc 設定 · 車のそばで E で乗車",
+    "ko-KR": "마우스 시점 · WASD 이동 · 좌클릭 사격 · Tab 무기 · R 재장전 · M 지도 · Alt 캐릭터 · Esc 설정 · 차 옆에서 E 승차"
+  },
+  "hint.foot_lock": {
+    "key": "hint.foot_lock",
+    "zh-CN": "点击画面锁定视角 · WASD · 左键射击 · Tab 武器 · M 地图 · Alt 角色 · Esc 设置 · 车旁按 E 上车",
+    "en-US": "Click to lock view · WASD · LMB fire · Tab weapons · M map · Alt character · Esc settings · E by a car to enter",
+    "ja-JP": "画面クリックで視点ロック · WASD · 左クリック射撃 · Tab 武器 · M マップ · Alt キャラクター · Esc 設定 · 車のそばで E で乗車",
+    "ko-KR": "화면 클릭 시점 고정 · WASD · 좌클릭 사격 · Tab 무기 · M 지도 · Alt 캐릭터 · Esc 설정 · 차 옆에서 E 승차"
+  },
+  "hint.drive": {
+    "key": "hint.drive",
+    "zh-CN": "W 油门 · S 刹车/倒车 · A/D 转向 · 鼠标转视角 · M 地图 · Esc 设置 · E 下车",
+    "en-US": "W throttle · S brake/reverse · A/D steer · Mouse look · M map · Esc settings · E to exit",
+    "ja-JP": "W アクセル · S ブレーキ/バック · A/D ハンドル · マウスで視点 · M マップ · Esc 設定 · E で下車",
+    "ko-KR": "W 가속 · S 브레이크/후진 · A/D 조향 · 마우스 시점 · M 지도 · Esc 설정 · E 하차"
+  },
+  "hint.near": {
+    "key": "hint.near",
+    "zh-CN": "按 E 上车 🚗",
+    "en-US": "Press E to enter 🚗",
+    "ja-JP": "E で乗車 🚗",
+    "ko-KR": "E 승차 🚗"
+  },
+  "weapon.ammo_empty": {
+    "key": "weapon.ammo_empty",
+    "zh-CN": "弹药耗尽 · 按 R 换弹",
+    "en-US": "Magazine empty · press R to reload",
+    "ja-JP": "弾切れ · R でリロード",
+    "ko-KR": "탄약 소진 · R 재장전"
+  },
+  "weapon.no_reserve": {
+    "key": "weapon.no_reserve",
+    "zh-CN": "没有备用弹药",
+    "en-US": "No reserve ammo",
+    "ja-JP": "予備弾なし",
+    "ko-KR": "예비 탄약 없음"
+  },
+  "status.walk": {
+    "key": "status.walk",
+    "zh-CN": "🚶 步行中",
+    "en-US": "🚶 Walking",
+    "ja-JP": "🚶 歩行中",
+    "ko-KR": "🚶 걷는 중"
+  },
+  "status.driving": {
+    "key": "status.driving",
+    "zh-CN": "🚗 驾驶中",
+    "en-US": "🚗 Driving",
+    "ja-JP": "🚗 運転中",
+    "ko-KR": "🚗 운전 중"
+  },
+  "interact.enter_car": {
+    "key": "interact.enter_car",
+    "zh-CN": "上车",
+    "en-US": "Enter",
+    "ja-JP": "乗車",
+    "ko-KR": "승차"
+  },
+  "weapon.wheel_empty": {
+    "key": "weapon.wheel_empty",
+    "zh-CN": "空",
+    "en-US": "Empty",
+    "ja-JP": "空",
+    "ko-KR": "비었음"
+  },
+  "weapon.wheel_equipped": {
+    "key": "weapon.wheel_equipped",
+    "zh-CN": "已装备",
+    "en-US": "Equipped",
+    "ja-JP": "装備中",
+    "ko-KR": "장착됨"
+  },
+  "weapon.wheel_unequipped": {
+    "key": "weapon.wheel_unequipped",
+    "zh-CN": "未装备",
+    "en-US": "Holstered",
+    "ja-JP": "未装備",
+    "ko-KR": "미장착"
+  },
+  "weapon.fire_mode_single": {
+    "key": "weapon.fire_mode_single",
+    "zh-CN": "单发 · B切换",
+    "en-US": "Semi · B to toggle",
+    "ja-JP": "単発 · B 切替",
+    "ko-KR": "단발 · B 전환"
+  },
+  "weapon.fire_mode_auto": {
+    "key": "weapon.fire_mode_auto",
+    "zh-CN": "连发 · B切换",
+    "en-US": "Auto · B to toggle",
+    "ja-JP": "連発 · B 切替",
+    "ko-KR": "연발 · B 전환"
+  },
+  "weapon.name.fist": {
+    "key": "weapon.name.fist",
+    "zh-CN": "拳头",
+    "en-US": "Fists",
+    "ja-JP": "素手",
+    "ko-KR": "맨주먹"
+  },
+  "weapon.name.wpn_pistol_v0": {
+    "key": "weapon.name.wpn_pistol_v0",
+    "zh-CN": "制式手枪",
+    "en-US": "Service Pistol",
+    "ja-JP": "制式拳銃",
+    "ko-KR": "제식 권총"
+  },
+  "weapon.name.wpn_shotgun_pump": {
+    "key": "weapon.name.wpn_shotgun_pump",
+    "zh-CN": "泵动霰弹枪",
+    "en-US": "Pump Shotgun",
+    "ja-JP": "ポンプ式散弾銃",
+    "ko-KR": "펌프 산탄총"
+  },
+  "weapon.name.wpn_rifle_assault": {
+    "key": "weapon.name.wpn_rifle_assault",
+    "zh-CN": "突击步枪",
+    "en-US": "Assault Rifle",
+    "ja-JP": "アサルトライフル",
+    "ko-KR": "돌격소총"
+  },
+  "weapon.name.wpn_sniper_bolt": {
+    "key": "weapon.name.wpn_sniper_bolt",
+    "zh-CN": "栓动狙击枪",
+    "en-US": "Bolt Sniper",
+    "ja-JP": "ボルトアクション狙撃銃",
+    "ko-KR": "볼트 스나이퍼"
+  },
+  "weapon.name.throwable": {
+    "key": "weapon.name.throwable",
+    "zh-CN": "投掷物",
+    "en-US": "Throwables",
+    "ja-JP": "投擲物",
+    "ko-KR": "투척물"
+  },
+  "title.foot": {
+    "key": "title.foot",
+    "zh-CN": "在洛圣都，每个人都在书写自己的故事。",
+    "en-US": "In Los Santos, everyone is writing their own story.",
+    "ja-JP": "ロスサントスでは、誰もが自分の物語を綴っている。",
+    "ko-KR": "로스산토스에서는 모두가 자신만의 이야기를 쓰고 있다."
+  },
+  "title.start": {
+    "key": "title.start",
+    "zh-CN": "开始游戏",
+    "en-US": "START GAME",
+    "ja-JP": "ゲーム開始",
+    "ko-KR": "게임 시작"
+  },
+  "title.online": {
+    "key": "title.online",
+    "zh-CN": "线上模式",
+    "en-US": "ONLINE",
+    "ja-JP": "オンライン",
+    "ko-KR": "온라인"
+  },
+  "title.online_soon": {
+    "key": "title.online_soon",
+    "zh-CN": "联机功能尚未接入 · 敬请期待",
+    "en-US": "Online is not wired up yet — coming soon",
+    "ja-JP": "オンライン機能は未実装 · 今しばらくお待ちください",
+    "ko-KR": "온라인 기능 미지원 · 추후 공개"
+  },
+  "title.settings": {
+    "key": "title.settings",
+    "zh-CN": "设置选项",
+    "en-US": "SETTINGS",
+    "ja-JP": "設定",
+    "ko-KR": "설정"
+  },
+  "title.quit": {
+    "key": "title.quit",
+    "zh-CN": "退出游戏",
+    "en-US": "QUIT",
+    "ja-JP": "終了",
+    "ko-KR": "종료"
+  },
+  "title.quit_hint": {
+    "key": "title.quit_hint",
+    "zh-CN": "请从编辑器的 ■ 停止 结束运行",
+    "en-US": "Stop the run from the editor ■ button",
+    "ja-JP": "エディタの ■ 停止 で終了してください",
+    "ko-KR": "에디터의 ■ 중지 로 실행을 종료하세요"
+  },
+  "hud.compass.n": {
+    "key": "hud.compass.n",
+    "zh-CN": "北",
+    "en-US": "N",
+    "ja-JP": "北",
+    "ko-KR": "N"
+  },
+  "hud.compass.e": {
+    "key": "hud.compass.e",
+    "zh-CN": "东",
+    "en-US": "E",
+    "ja-JP": "東",
+    "ko-KR": "E"
+  },
+  "hud.compass.s": {
+    "key": "hud.compass.s",
+    "zh-CN": "南",
+    "en-US": "S",
+    "ja-JP": "南",
+    "ko-KR": "S"
+  },
+  "hud.compass.w": {
+    "key": "hud.compass.w",
+    "zh-CN": "西",
+    "en-US": "W",
+    "ja-JP": "西",
+    "ko-KR": "W"
+  },
+  "hud.minimap_title": {
+    "key": "hud.minimap_title",
+    "zh-CN": "点击展开地图 (M)",
+    "en-US": "Click to open map (M)",
+    "ja-JP": "クリックでマップ (M)",
+    "ko-KR": "클릭하여 지도 열기 (M)"
+  },
+  "hud.objective_explore": {
+    "key": "hud.objective_explore",
+    "zh-CN": "探索城市",
+    "en-US": "Explore the city",
+    "ja-JP": "街を探索",
+    "ko-KR": "도시 탐험"
+  },
+  "hud.settings": {
+    "key": "hud.settings",
+    "zh-CN": "设置",
+    "en-US": "Settings",
+    "ja-JP": "設定",
+    "ko-KR": "설정"
+  },
+  "hud.reload_needed": {
+    "key": "hud.reload_needed",
+    "zh-CN": "需要换弹",
+    "en-US": "Reload needed",
+    "ja-JP": "リロード要",
+    "ko-KR": "재장전 필요"
+  },
+  "hud.net_delay": {
+    "key": "hud.net_delay",
+    "zh-CN": "网络延迟",
+    "en-US": "Latency",
+    "ja-JP": "レイテンシ",
+    "ko-KR": "지연 시간"
+  },
+  "hud.unarmed": {
+    "key": "hud.unarmed",
+    "zh-CN": "徒手",
+    "en-US": "Unarmed",
+    "ja-JP": "素手",
+    "ko-KR": "맨손"
+  },
+  "hud.weapon_default": {
+    "key": "hud.weapon_default",
+    "zh-CN": "手枪",
+    "en-US": "Pistol",
+    "ja-JP": "拳銃",
+    "ko-KR": "권총"
+  },
+  "hud.tip.fire": {
+    "key": "hud.tip.fire",
+    "zh-CN": "射击",
+    "en-US": "Fire",
+    "ja-JP": "射撃",
+    "ko-KR": "사격"
+  },
+  "hud.tip.aim": {
+    "key": "hud.tip.aim",
+    "zh-CN": "瞄准",
+    "en-US": "Aim",
+    "ja-JP": "エイム",
+    "ko-KR": "조준"
+  },
+  "hud.tip.reload": {
+    "key": "hud.tip.reload",
+    "zh-CN": "换弹",
+    "en-US": "Reload",
+    "ja-JP": "リロード",
+    "ko-KR": "재장전"
+  },
+  "hud.tip.move": {
+    "key": "hud.tip.move",
+    "zh-CN": "移动",
+    "en-US": "Move",
+    "ja-JP": "移動",
+    "ko-KR": "이동"
+  },
+  "hud.tip.jump": {
+    "key": "hud.tip.jump",
+    "zh-CN": "跳跃",
+    "en-US": "Jump",
+    "ja-JP": "ジャンプ",
+    "ko-KR": "점프"
+  },
+  "hud.tip.run": {
+    "key": "hud.tip.run",
+    "zh-CN": "奔跑",
+    "en-US": "Sprint",
+    "ja-JP": "ダッシュ",
+    "ko-KR": "달리기"
+  },
+  "hud.tip.interact": {
+    "key": "hud.tip.interact",
+    "zh-CN": "交互",
+    "en-US": "Interact",
+    "ja-JP": "インタラクト",
+    "ko-KR": "상호작용"
+  },
+  "hud.tip.talk": {
+    "key": "hud.tip.talk",
+    "zh-CN": "对话",
+    "en-US": "Talk",
+    "ja-JP": "会話",
+    "ko-KR": "대화"
+  },
+  "hud.tip.wheel": {
+    "key": "hud.tip.wheel",
+    "zh-CN": "按住·轮盘",
+    "en-US": "Hold·Wheel",
+    "ja-JP": "長押し·ホイール",
+    "ko-KR": "길게·휠"
+  },
+  "hud.tip.crouch": {
+    "key": "hud.tip.crouch",
+    "zh-CN": "下蹲",
+    "en-US": "Crouch",
+    "ja-JP": "しゃがみ",
+    "ko-KR": "웅크리기"
+  },
+  "hud.death_title": {
+    "key": "hud.death_title",
+    "zh-CN": "战斗失败",
+    "en-US": "MISSION FAILED",
+    "ja-JP": "戦闘失敗",
+    "ko-KR": "전투 실패"
+  },
+  "hud.death_sub": {
+    "key": "hud.death_sub",
+    "zh-CN": "你已被击败",
+    "en-US": "You have been defeated",
+    "ja-JP": "倒された",
+    "ko-KR": "패배했습니다"
+  },
+  "hud.revive_countdown": {
+    "key": "hud.revive_countdown",
+    "zh-CN": "复活倒计时",
+    "en-US": "Respawning in",
+    "ja-JP": "復活カウントダウン",
+    "ko-KR": "부활 카운트다운"
+  },
+  "hud.returning_city": {
+    "key": "hud.returning_city",
+    "zh-CN": "| 正在返回城市...",
+    "en-US": "| Returning to the city...",
+    "ja-JP": "| 市街へ戻っています...",
+    "ko-KR": "| 도시로 복귀 중..."
+  },
+  "hud.wheel_cancel": {
+    "key": "hud.wheel_cancel",
+    "zh-CN": "取消<br>死区",
+    "en-US": "Cancel<br>Deadzone",
+    "ja-JP": "キャンセル<br>デッドゾーン",
+    "ko-KR": "취소<br>데드존"
+  },
+  "hud.wheel_release": {
+    "key": "hud.wheel_release",
+    "zh-CN": "松开<br>确认",
+    "en-US": "Release<br>Confirm",
+    "ja-JP": "離して<br>決定",
+    "ko-KR": "놓아서<br>확인"
+  },
+  "hud.wheel_hint": {
+    "key": "hud.wheel_hint",
+    "zh-CN": "按住 Tab · 鼠标指向扇区 · 松开确认 · 中心取消",
+    "en-US": "Hold Tab · point at a wedge · release to confirm · centre cancels",
+    "ja-JP": "Tab 長押し · 扇区にカーソル · 離して決定 · 中央でキャンセル",
+    "ko-KR": "Tab 길게 누르기 · 섹터 가리키기 · 놓아서 확인 · 중앙 취소"
+  },
+  "hud.wheel_empty_slot": {
+    "key": "hud.wheel_empty_slot",
+    "zh-CN": "空<br>槽位",
+    "en-US": "Empty<br>Slot",
+    "ja-JP": "空き<br>スロット",
+    "ko-KR": "빈<br>슬롯"
+  },
+  "hud.free_cam": {
+    "key": "hud.free_cam",
+    "zh-CN": "自由视角",
+    "en-US": "Free Cam",
+    "ja-JP": "フリーカメラ",
+    "ko-KR": "자유 시점"
+  },
+  "hud.free_cam_return": {
+    "key": "hud.free_cam_return",
+    "zh-CN": "回归主角视角",
+    "en-US": "Back to Player",
+    "ja-JP": "プレイヤー視点へ",
+    "ko-KR": "플레이어 시점으로"
+  },
+  "hud.free_cam_hint_leave": {
+    "key": "hud.free_cam_hint_leave",
+    "zh-CN": "回到第三人称跟随主角",
+    "en-US": "Back to third-person follow",
+    "ja-JP": "三人称視点に戻る",
+    "ko-KR": "3인칭 시점으로 복귀"
+  },
+  "hud.free_cam_hint_fly": {
+    "key": "hud.free_cam_hint_fly",
+    "zh-CN": "WASD 平移相机，鼠标看向，滚轮升降",
+    "en-US": "WASD pans, mouse looks, wheel elevates",
+    "ja-JP": "WASD 移動 · マウス視点 · ホイール高低",
+    "ko-KR": "WASD 이동 · 마우스 시점 · 휠 상승/하강"
+  },
+  "hud.ammo_empty_toast": {
+    "key": "hud.ammo_empty_toast",
+    "zh-CN": "弹药耗尽",
+    "en-US": "Out of ammo",
+    "ja-JP": "弾切れ",
+    "ko-KR": "탄약 소진"
+  },
+  "hud.status_default": {
+    "key": "hud.status_default",
+    "zh-CN": "🚶 步行中",
+    "en-US": "🚶 Walking",
+    "ja-JP": "🚶 歩行中",
+    "ko-KR": "🚶 걷는 중"
+  },
+  "pause.resume": {
+    "key": "pause.resume",
+    "zh-CN": "继续",
+    "en-US": "Resume",
+    "ja-JP": "再開",
+    "ko-KR": "계속"
+  },
+  "pause.settings": {
+    "key": "pause.settings",
+    "zh-CN": "设置",
+    "en-US": "Settings",
+    "ja-JP": "設定",
+    "ko-KR": "설정"
+  },
+  "pause.back_to_title": {
+    "key": "pause.back_to_title",
+    "zh-CN": "返回主界面",
+    "en-US": "Back to Title",
+    "ja-JP": "タイトルへ戻る",
+    "ko-KR": "타이틀로 돌아가기"
+  },
+  "pause.quit": {
+    "key": "pause.quit",
+    "zh-CN": "退出游戏",
+    "en-US": "Quit",
+    "ja-JP": "終了",
+    "ko-KR": "종료"
+  },
+  "pause.back": {
+    "key": "pause.back",
+    "zh-CN": "返回",
+    "en-US": "Back",
+    "ja-JP": "戻る",
+    "ko-KR": "뒤로"
+  },
+  "npc.type.civilian_coward.name": {
+    "key": "npc.type.civilian_coward.name",
+    "zh-CN": "胆小市民",
+    "en-US": "Timid Civilian",
+    "ja-JP": "臆病な市民",
+    "ko-KR": "겁 많은 시민"
+  },
+  "npc.type.civilian_normal.name": {
+    "key": "npc.type.civilian_normal.name",
+    "zh-CN": "普通市民",
+    "en-US": "Civilian",
+    "ja-JP": "一般市民",
+    "ko-KR": "일반 시민"
+  },
+  "npc.type.street_thug.name": {
+    "key": "npc.type.street_thug.name",
+    "zh-CN": "街头混混",
+    "en-US": "Street Thug",
+    "ja-JP": "チンピラ",
+    "ko-KR": "거리 양아치"
+  },
+  "npc.type.quest_guide.name": {
+    "key": "npc.type.quest_guide.name",
+    "zh-CN": "向导",
+    "en-US": "Guide",
+    "ja-JP": "案内人",
+    "ko-KR": "안내인"
+  },
+  "npc.type.quest_clerk.name": {
+    "key": "npc.type.quest_clerk.name",
+    "zh-CN": "便利店店员",
+    "en-US": "Clerk",
+    "ja-JP": "店員",
+    "ko-KR": "편의점 점원"
+  },
+  "quest.photo.title": {
+    "key": "quest.photo.title",
+    "zh-CN": "城市观景",
+    "en-US": "City Vista",
+    "ja-JP": "街の景色",
+    "ko-KR": "도시 전망"
+  },
+  "quest.photo.objective": {
+    "key": "quest.photo.objective",
+    "zh-CN": "去「市中心广场」帮小葵拍一张全景",
+    "en-US": "Take a panorama at Central Plaza for Aoi",
+    "ja-JP": "中央広場で葵のパノラマを撮る",
+    "ko-KR": "중앙 광장에서 아오이의 파노라마를 찍어 주세요"
+  },
+  "quest.photo.reward": {
+    "key": "quest.photo.reward",
+    "zh-CN": "小葵把黄昏全景拍给你留了一张",
+    "en-US": "Aoi kept a dusk panorama for you",
+    "ja-JP": "葵が黄昏のパノラマを残してくれた",
+    "ko-KR": "아오이가 황혼 파노라마를 남겨 주었다"
+  },
+  "quest.photo.target": {
+    "key": "quest.photo.target",
+    "zh-CN": "市中心广场",
+    "en-US": "Central Plaza",
+    "ja-JP": "中央広場",
+    "ko-KR": "중앙 광장"
+  },
+  "quest.photo.item.name": {
+    "key": "quest.photo.item.name",
+    "zh-CN": "黄昏全景照",
+    "en-US": "Dusk Panorama",
+    "ja-JP": "黄昏のパノラマ",
+    "ko-KR": "황혼 파노라마"
+  },
+  "quest.photo.item.desc": {
+    "key": "quest.photo.item.desc",
+    "zh-CN": "小葵帮你拍的城市黄昏留影。",
+    "en-US": "A dusk city shot Aoi took for you.",
+    "ja-JP": "葵が撮ってくれた街の黄昏。",
+    "ko-KR": "아오이가 찍어 준 도시의 황혼."
+  },
+  "quest.lamp.title": {
+    "key": "quest.lamp.title",
+    "zh-CN": "修好门口的灯",
+    "en-US": "Fix the Door Light",
+    "ja-JP": "玄関の灯を直す",
+    "ko-KR": "문앞 조명 수리"
+  },
+  "quest.lamp.objective": {
+    "key": "quest.lamp.objective",
+    "zh-CN": "去「汽车维修行」取一只霓虹灯管",
+    "en-US": "Pick up a neon tube at the garage",
+    "ja-JP": "ガレージでネオン管を受け取る",
+    "ko-KR": "정비소에서 네온관을 받아 오세요"
+  },
+  "quest.lamp.reward": {
+    "key": "quest.lamp.reward",
+    "zh-CN": "阿May 请你吃了一份热关东煮",
+    "en-US": "May treated you to hot oden",
+    "ja-JP": "メイが熱いおでんをご馳走してくれた",
+    "ko-KR": "메이가 따끈한 오뎅을 사 주었다"
+  },
+  "quest.lamp.target": {
+    "key": "quest.lamp.target",
+    "zh-CN": "汽车维修行",
+    "en-US": "Auto Garage",
+    "ja-JP": "自動車修理工場",
+    "ko-KR": "자동차 정비소"
+  },
+  "quest.lamp.item.name": {
+    "key": "quest.lamp.item.name",
+    "zh-CN": "热关东煮",
+    "en-US": "Hot Oden",
+    "ja-JP": "熱いおでん",
+    "ko-KR": "따끈한 오뎅"
+  },
+  "quest.lamp.item.desc": {
+    "key": "quest.lamp.item.desc",
+    "zh-CN": "阿May 请客，暖胃又暖心。",
+    "en-US": "May's treat — warm and comforting.",
+    "ja-JP": "メイのおごり。心もお腹も温まる。",
+    "ko-KR": "메이가 쏜 따뜻한 오뎅."
+  },
+  "quest.panel.header": {
+    "key": "quest.panel.header",
+    "zh-CN": "当前任务",
+    "en-US": "Current Quest",
+    "ja-JP": "現在のクエスト",
+    "ko-KR": "현재 임무"
+  },
+  "quest.panel.go_to": {
+    "key": "quest.panel.go_to",
+    "zh-CN": "前往",
+    "en-US": "Go to",
+    "ja-JP": "向かう",
+    "ko-KR": "이동"
+  },
+  "quest.panel.done": {
+    "key": "quest.panel.done",
+    "zh-CN": "完成！",
+    "en-US": "Complete!",
+    "ja-JP": "完了！",
+    "ko-KR": "완료!"
+  },
+  "hud.mode.fishing": {
+    "key": "hud.mode.fishing",
+    "zh-CN": "海上 · 第一人称",
+    "en-US": "At Sea · First Person",
+    "ja-JP": "海上 · 一人称",
+    "ko-KR": "바다 · 1인칭"
+  },
+  "hud.mode.harbor": {
+    "key": "hud.mode.harbor",
+    "zh-CN": "归港 · 现代微港",
+    "en-US": "Harbor · Modern Bay",
+    "ja-JP": "帰港 · モダンベイ",
+    "ko-KR": "귀항 · 모던 베이"
+  },
+  "harbor.title": {
+    "key": "harbor.title",
+    "zh-CN": "现代便民服务湾",
+    "en-US": "Modern Service Bay",
+    "ja-JP": "現代サービス湾",
+    "ko-KR": "현대 편의 서비스 베이"
+  },
+  "harbor.panel.hint": {
+    "key": "harbor.panel.hint",
+    "zh-CN": "点击热点查看功能说明。",
+    "en-US": "Tap a hotspot to see what it does.",
+    "ja-JP": "ホットスポットを押すと説明が出ます。",
+    "ko-KR": "핫스팟을 눌러 설명을 확인하세요."
+  },
+  "harbor.action.return": {
+    "key": "harbor.action.return",
+    "zh-CN": "归港",
+    "en-US": "To Harbor",
+    "ja-JP": "帰港",
+    "ko-KR": "귀항"
+  },
+  "harbor.action.depart": {
+    "key": "harbor.action.depart",
+    "zh-CN": "出海",
+    "en-US": "Set Sail",
+    "ja-JP": "出航",
+    "ko-KR": "출항"
+  },
+  "harbor.h1.name": {
+    "key": "harbor.h1.name",
+    "zh-CN": "收购点",
+    "en-US": "Buy Point",
+    "ja-JP": "買取所",
+    "ko-KR": "매입소"
+  },
+  "harbor.h1.blurb": {
+    "key": "harbor.h1.blurb",
+    "zh-CN": "老韩过秤收鱼，尺寸越大溢价越高；传奇鱼可交货锁定。",
+    "en-US": "Han weighs your catch — the bigger the fish, the better the price. Legendary fish can be locked in.",
+    "ja-JP": "ハンが魚を量り買い取る。大きいほど高値。伝説の魚は買取予約できる。",
+    "ko-KR": "한이 생선을 달아 산다. 클수록 값이 좋고, 전설어는 매입 예약이 가능하다."
+  },
+  "harbor.h2.name": {
+    "key": "harbor.h2.name",
+    "zh-CN": "任务终端",
+    "en-US": "Contract Terminal",
+    "ja-JP": "依頼端末",
+    "ko-KR": "의뢰 단말"
+  },
+  "harbor.h2.blurb": {
+    "key": "harbor.h2.blurb",
+    "zh-CN": "阿汐在屏上发单，也负责说明书翻页盖章。",
+    "en-US": "Axi posts contracts on the screen and stamps your manual.",
+    "ja-JP": "アシが画面で依頼を出し、説明書のページ承認も担当する。",
+    "ko-KR": "아시가 화면에 의뢰를 올리고 설명서 승인도 맡는다."
+  },
+  "harbor.h3.name": {
+    "key": "harbor.h3.name",
+    "zh-CN": "钓具店",
+    "en-US": "Tackle Shop",
+    "ja-JP": "釣具店",
+    "ko-KR": "낚시용품점"
+  },
+  "harbor.h3.blurb": {
+    "key": "harbor.h3.blurb",
+    "zh-CN": "小刘的竿、线、饵三子栏，还有成套升级。",
+    "en-US": "Liu's rods, lines and baits — three tabs, plus bundles.",
+    "ja-JP": "リュウの竿・糸・エサの三タブ。セット升級もある。",
+    "ko-KR": "류의 로드·라인·미끼 세 탭, 세트 업그레이드도 있다."
+  },
+  "harbor.h4.name": {
+    "key": "harbor.h4.name",
+    "zh-CN": "泊船处",
+    "en-US": "Berth",
+    "ja-JP": "係留桟橋",
+    "ko-KR": "정박 계류장"
+  },
+  "harbor.h4.blurb": {
+    "key": "harbor.h4.blurb",
+    "zh-CN": "在这里选钓点，然后出海。",
+    "en-US": "Pick a fishing spot here, then set sail.",
+    "ja-JP": "ここで釣り場を選んで出航する。",
+    "ko-KR": "여기서 낚시 포인트를 고르고 출항한다."
+  },
+  "harbor.h5.name": {
+    "key": "harbor.h5.name",
+    "zh-CN": "海况站",
+    "en-US": "Sea Conditions",
+    "ja-JP": "海況ステーション",
+    "ko-KR": "해황 스테이션"
+  },
+  "harbor.h5.blurb": {
+    "key": "harbor.h5.blurb",
+    "zh-CN": "天气与洋流电台播报，出海前先听一段。",
+    "en-US": "Weather and current reports — worth a listen before you leave.",
+    "ja-JP": "天気と海流の無線放送。出航前に聴いておきたい。",
+    "ko-KR": "날씨와 해류 무선 방송. 출항 전에 들어 두자."
+  },
+  "harbor.panel.sell_fish": {
+    "key": "harbor.panel.sell_fish",
+    "zh-CN": "称重 → 按鱼种与尺寸结价 → 传奇鱼可「交货锁定」。",
+    "en-US": "Weigh → price by species and size → legendary fish can be locked in.",
+    "ja-JP": "計量 → 魚種とサイズで値付け → 伝説魚は買取予約できる。",
+    "ko-KR": "계량 → 어종과 크기로 가격 책정 → 전설어는 매입 예약 가능."
+  },
+  "harbor.panel.contract_manual": {
+    "key": "harbor.panel.contract_manual",
+    "zh-CN": "接单、交货与手册翻页都在这里。",
+    "en-US": "Take contracts, deliver, and turn the manual's pages here.",
+    "ja-JP": "依頼の受注・納品・説明書のページ送りはここで。",
+    "ko-KR": "의뢰 수주·납품·설명서 페이지 넘기기는 여기서."
+  },
+  "harbor.panel.shop_tackle": {
+    "key": "harbor.panel.shop_tackle",
+    "zh-CN": "竿 / 线 / 饵三个子栏，可单买也可整套。",
+    "en-US": "Rods / lines / baits in three tabs — single items or full sets.",
+    "ja-JP": "竿・糸・エサの三タブ。単品でもセットでも買える。",
+    "ko-KR": "로드·라인·미끼 세 탭. 단품도 세트도 구매 가능."
+  },
+  "harbor.panel.boat_depart": {
+    "key": "harbor.panel.boat_depart",
+    "zh-CN": "选好钓点后切回第一人称海上。",
+    "en-US": "Once a spot is chosen, you return to first person at sea.",
+    "ja-JP": "釣り場を選ぶと一人称の海上に戻る。",
+    "ko-KR": "포인트를 고르면 1인칭 바다로 돌아간다."
+  },
+  "harbor.panel.weather_radio": {
+    "key": "harbor.panel.weather_radio",
+    "zh-CN": "电台播报天气与洋流变化。",
+    "en-US": "The radio reports weather and current changes.",
+    "ja-JP": "無線が天気と海流の変化を伝える。",
+    "ko-KR": "무선이 날씨와 해류 변화를 알린다."
+  },
+  "harbor.npc.han": {
+    "key": "harbor.npc.han",
+    "zh-CN": "「秤杆准，价不唬人。」",
+    "en-US": "\"The scale is honest. So is the price.\"",
+    "ja-JP": "「秤は正確、値は嘘をつかない。」",
+    "ko-KR": "\"저울은 정확하고, 값은 속이지 않는다.\""
+  },
+  "harbor.npc.axi": {
+    "key": "harbor.npc.axi",
+    "zh-CN": "「单子在屏上，海域在手册里。」",
+    "en-US": "\"Contracts on the screen. Waters in the manual.\"",
+    "ja-JP": "「依頼は画面に、海域は説明書に。」",
+    "ko-KR": "\"의뢰는 화면에, 해역은 설명서에.\""
+  },
+  "harbor.npc.liu": {
+    "key": "harbor.npc.liu",
+    "zh-CN": "「线可比命重要。」",
+    "en-US": "\"Line matters more than life.\"",
+    "ja-JP": "「糸は命より大事だ。」",
+    "ko-KR": "\"라인이 목숨보다 중요하다.\""
+  },
+  "shop.title": {
+    "key": "shop.title",
+    "zh-CN": "钓具店",
+    "en-US": "Tackle Shop",
+    "ja-JP": "釣具店",
+    "ko-KR": "낚시용품점"
+  },
+  "shop.tab.tackle": {
+    "key": "shop.tab.tackle",
+    "zh-CN": "钓具",
+    "en-US": "Tackle",
+    "ja-JP": "釣具",
+    "ko-KR": "낚시용품"
+  },
+  "shop.sub.rod": {
+    "key": "shop.sub.rod",
+    "zh-CN": "鱼竿",
+    "en-US": "Rod",
+    "ja-JP": "ロッド",
+    "ko-KR": "로드"
+  },
+  "shop.sub.line": {
+    "key": "shop.sub.line",
+    "zh-CN": "鱼线",
+    "en-US": "Line",
+    "ja-JP": "ライン",
+    "ko-KR": "라인"
+  },
+  "shop.sub.bait": {
+    "key": "shop.sub.bait",
+    "zh-CN": "鱼饵",
+    "en-US": "Bait",
+    "ja-JP": "エサ",
+    "ko-KR": "미끼"
+  },
+  "shop.sub.bundle": {
+    "key": "shop.sub.bundle",
+    "zh-CN": "套装",
+    "en-US": "Bundle",
+    "ja-JP": "セット",
+    "ko-KR": "세트"
+  },
+  "shop.col.name": {
+    "key": "shop.col.name",
+    "zh-CN": "名称",
+    "en-US": "Name",
+    "ja-JP": "名称",
+    "ko-KR": "이름"
+  },
+  "shop.col.price": {
+    "key": "shop.col.price",
+    "zh-CN": "价格",
+    "en-US": "Price",
+    "ja-JP": "価格",
+    "ko-KR": "가격"
+  },
+  "shop.col.tier": {
+    "key": "shop.col.tier",
+    "zh-CN": "档位",
+    "en-US": "Tier",
+    "ja-JP": "段階",
+    "ko-KR": "등급"
+  },
+  "shop.col.effect": {
+    "key": "shop.col.effect",
+    "zh-CN": "用途",
+    "en-US": "Use",
+    "ja-JP": "用途",
+    "ko-KR": "용도"
+  },
+  "shop.price.unit": {
+    "key": "shop.price.unit",
+    "zh-CN": "硬币",
+    "en-US": "coins",
+    "ja-JP": "コイン",
+    "ko-KR": "코인"
+  },
+  "shop.tier.0": {
+    "key": "shop.tier.0",
+    "zh-CN": "入门",
+    "en-US": "Entry",
+    "ja-JP": "入門",
+    "ko-KR": "입문"
+  },
+  "shop.tier.1": {
+    "key": "shop.tier.1",
+    "zh-CN": "进阶",
+    "en-US": "Advanced",
+    "ja-JP": "中級",
+    "ko-KR": "중급"
+  },
+  "shop.item.rod_lv0": {
+    "key": "shop.item.rod_lv0",
+    "zh-CN": "入门玻纤竿",
+    "en-US": "Entry Fiberglass Rod",
+    "ja-JP": "入門グラスロッド",
+    "ko-KR": "입문 유리섬유 로드"
+  },
+  "shop.item.rod_lv1": {
+    "key": "shop.item.rod_lv1",
+    "zh-CN": "碳素泛用竿",
+    "en-US": "All-Round Carbon Rod",
+    "ja-JP": "汎用カーボンロッド",
+    "ko-KR": "범용 카본 로드"
+  },
+  "shop.item.line_lv1": {
+    "key": "shop.item.line_lv1",
+    "zh-CN": "尼龙 1.2 号线",
+    "en-US": "Nylon 1.2 Line",
+    "ja-JP": "ナイロン 1.2 号",
+    "ko-KR": "나일론 1.2호 라인"
+  },
+  "shop.item.bait_sandworm": {
+    "key": "shop.item.bait_sandworm",
+    "zh-CN": "沙蚕",
+    "en-US": "Sandworm",
+    "ja-JP": "ゴカイ",
+    "ko-KR": "갯지렁이"
+  },
+  "shop.item.bait_shrimp": {
+    "key": "shop.item.bait_shrimp",
+    "zh-CN": "活虾",
+    "en-US": "Live Shrimp",
+    "ja-JP": "活エビ",
+    "ko-KR": "산 새우"
+  },
+  "shop.item.bundle_day1": {
+    "key": "shop.item.bundle_day1",
+    "zh-CN": "首日套装",
+    "en-US": "Day-One Bundle",
+    "ja-JP": "初日セット",
+    "ko-KR": "첫날 세트"
+  },
+  "shop.desc.R_L0": {
+    "key": "shop.desc.R_L0",
+    "zh-CN": "配尼龙 0.8，先用它练抛投。",
+    "en-US": "Nylon 0.8 included — learn casting with it.",
+    "ja-JP": "ナイロン 0.8 付き。まずはこれで投げ方を覚える。",
+    "ko-KR": "나일론 0.8 포함. 우선 이것으로 캐스팅을 익힌다."
+  },
+  "shop.desc.R_L1": {
+    "key": "shop.desc.R_L1",
+    "zh-CN": "张力上限更高，远投点更好打。",
+    "en-US": "Higher tension cap, easier to reach distant spots.",
+    "ja-JP": "テンション上限が上がり、遠投が決めやすい。",
+    "ko-KR": "텐션 상한이 높아 원거리 포인트가 쉽다."
+  },
+  "shop.desc.L_L1": {
+    "key": "shop.desc.L_L1",
+    "zh-CN": "红区断线概率下降。",
+    "en-US": "Less chance of snapping in the red zone.",
+    "ja-JP": "レッドゾーンでの糸切れが減る。",
+    "ko-KR": "레드존에서의 라인 절단 확률이 줄어든다."
+  },
+  "shop.desc.B01": {
+    "key": "shop.desc.B01",
+    "zh-CN": "晴、小浪，近岸通用，价廉。",
+    "en-US": "Clear sky, small waves — cheap all-rounder near shore.",
+    "ja-JP": "晴れ・小波。沿岸で万能、安価。",
+    "ko-KR": "맑음·잔물결. 연안 만능, 저렴."
+  },
+  "shop.desc.B02": {
+    "key": "shop.desc.B02",
+    "zh-CN": "黄昏与日落窗，提升鲷科咬钩权重。",
+    "en-US": "Dusk and sunset windows — raises bream bite weight.",
+    "ja-JP": "夕方と日没帯でタイ科の食いつきが上がる。",
+    "ko-KR": "황혼·일몰 시간대에 도미과 입질 확률 상승."
+  },
+  "shop.desc.set_day1": {
+    "key": "shop.desc.set_day1",
+    "zh-CN": "竿 + 线 + 两种饵，首日够用。",
+    "en-US": "Rod, line and two baits — enough for day one.",
+    "ja-JP": "竿・糸・エサ二種。初日はこれで足りる。",
+    "ko-KR": "로드·라인·미끼 2종. 첫날은 충분하다."
+  },
+  "common.close": {
+    "key": "common.close",
+    "zh-CN": "关闭",
+    "en-US": "Close",
+    "ja-JP": "閉じる",
+    "ko-KR": "닫기"
+  },
+  "common.coins": {
+    "key": "common.coins",
+    "zh-CN": "硬币",
+    "en-US": "Coins",
+    "ja-JP": "コイン",
+    "ko-KR": "코인"
+  },
+  "fish.idle": {
+    "key": "fish.idle",
+    "zh-CN": "面向外海，按住空格蓄力，松开抛竿",
+    "en-US": "Face open water. Hold Space to charge; release to cast.",
+    "ja-JP": "Face open water. Hold Space to charge; release to cast.",
+    "ko-KR": "Face open water. Hold Space to charge; release to cast."
+  },
+  "fish.charging": {
+    "key": "fish.charging",
+    "zh-CN": "蓄力抛竿 · 松开空格",
+    "en-US": "Charging · release Space",
+    "ja-JP": "Charging · release Space",
+    "ko-KR": "Charging · release Space"
+  },
+  "fish.casting": {
+    "key": "fish.casting",
+    "zh-CN": "抛出 · 鱼线放出",
+    "en-US": "Casting · line running",
+    "ja-JP": "Casting · line running",
+    "ko-KR": "Casting · line running"
+  },
+  "fish.waiting": {
+    "key": "fish.waiting",
+    "zh-CN": "等待咬钩 · 观察浮漂",
+    "en-US": "Waiting · watch the float",
+    "ja-JP": "Waiting · watch the float",
+    "ko-KR": "Waiting · watch the float"
+  },
+  "fish.bite": {
+    "key": "fish.bite",
+    "zh-CN": "咬钩了！按空格刺鱼",
+    "en-US": "Bite! Press Space to set the hook",
+    "ja-JP": "Bite! Press Space to set the hook",
+    "ko-KR": "Bite! Press Space to set the hook"
+  },
+  "fish.hooking": {
+    "key": "fish.hooking",
+    "zh-CN": "刺鱼成功 · 回到垂钓视角",
+    "en-US": "Hook set · Returning to fishing view",
+    "ja-JP": "合わせ成功・釣り視点へ戻る",
+    "ko-KR": "챔질 성공 · 낚시 시점으로 복귀"
+  },
+  "fish.reeling": {
+    "key": "fish.reeling",
+    "zh-CN": "按住空格或 R 收线。张力变红就松开。Q / E 只是往反方向压竿，不按也能钓上来。",
+    "en-US": "R reel · Q/E pull opposite the fish · release at high tension",
+    "ja-JP": "R reel · Q/E pull opposite the fish · release at high tension",
+    "ko-KR": "R reel · Q/E pull opposite the fish · release at high tension"
+  },
+  "fish.landing": {
+    "key": "fish.landing",
+    "zh-CN": "起鱼 · 抬竿回收",
+    "en-US": "Landing · lifting the rod",
+    "ja-JP": "Landing · lifting the rod",
+    "ko-KR": "Landing · lifting the rod"
+  },
+  "fish.recovering": {
+    "key": "fish.recovering",
+    "zh-CN": "收竿 · 准备再次抛投",
+    "en-US": "Recovering · ready for another cast",
+    "ja-JP": "Recovering · ready for another cast",
+    "ko-KR": "Recovering · ready for another cast"
+  },
+  "fish.escaped": {
+    "key": "fish.escaped",
+    "zh-CN": "鱼已脱钩 · 稍候重新抛竿",
+    "en-US": "Fish escaped · prepare to cast again",
+    "ja-JP": "Fish escaped · prepare to cast again",
+    "ko-KR": "Fish escaped · prepare to cast again"
+  },
+  "fish.blocked": {
+    "key": "fish.blocked",
+    "zh-CN": "前方是码头或陆地，请转向外海",
+    "en-US": "Dock or land ahead. Face open water.",
+    "ja-JP": "Dock or land ahead. Face open water.",
+    "ko-KR": "Dock or land ahead. Face open water."
+  },
+  "fish.cancel": {
+    "key": "fish.cancel",
+    "zh-CN": "X 收竿",
+    "en-US": "X retrieve",
+    "ja-JP": "X retrieve",
+    "ko-KR": "X retrieve"
+  },
+  "fish.tension": {
+    "key": "fish.tension",
+    "zh-CN": "张力",
+    "en-US": "Tension",
+    "ja-JP": "Tension",
+    "ko-KR": "Tension"
+  },
+  "fish.distance": {
+    "key": "fish.distance",
+    "zh-CN": "剩余线长",
+    "en-US": "Line out",
+    "ja-JP": "Line out",
+    "ko-KR": "Line out"
+  },
+  "fish.controls": {
+    "key": "fish.controls",
+    "zh-CN": "左键/空格 蓄力抛竿与刺鱼 · 左键/R 收线 · 右键卸力 · Q 左溜鱼 / E 右溜鱼 · X 收竿",
+    "en-US": "LMB/Space cast & hook · LMB/R reel · RMB drag · Q left / E right · X cancel",
+    "ja-JP": "左クリック/スペース キャスト・合わせ · 左クリック/R 巻く · 右クリック ドラグ · Q 左 / E 右 · X 収納",
+    "ko-KR": "왼쪽 클릭/스페이스 캐스팅·챔질 · 왼쪽 클릭/R 감기 · 오른쪽 클릭 드래그 · Q 왼쪽 / E 오른쪽 · X 취소"
+  },
+  "harbor.workshop": {
+    "key": "harbor.workshop",
+    "zh-CN": "海湾工坊",
+    "en-US": "Bay Workshop",
+    "ja-JP": "Bay Workshop",
+    "ko-KR": "Bay Workshop"
+  },
+  "harbor.fishmarket": {
+    "key": "harbor.fishmarket",
+    "zh-CN": "鲜鱼市场",
+    "en-US": "Fish Market",
+    "ja-JP": "Fish Market",
+    "ko-KR": "Fish Market"
+  },
+  "fish.retrieving": {
+    "key": "fish.retrieving",
+    "zh-CN": "收回浮漂 · 转动摇柄",
+    "en-US": "Retrieving · winding the reel",
+    "ja-JP": "Retrieving · winding the reel",
+    "ko-KR": "Retrieving · winding the reel"
+  },
+  "shop.item.rod_lv2": {
+    "key": "shop.item.rod_lv2",
+    "zh-CN": "远投伸缩竿",
+    "en-US": "Long-Cast Telescopic Rod",
+    "ja-JP": "Long-Cast Telescopic Rod",
+    "ko-KR": "Long-Cast Telescopic Rod"
+  },
+  "shop.item.rod_lv3": {
+    "key": "shop.item.rod_lv3",
+    "zh-CN": "重型船钓竿",
+    "en-US": "Heavy Boat Rod",
+    "ja-JP": "Heavy Boat Rod",
+    "ko-KR": "Heavy Boat Rod"
+  },
+  "shop.item.line_lv0": {
+    "key": "shop.item.line_lv0",
+    "zh-CN": "升级尼龙线 PE 1.0",
+    "en-US": "Upgraded Nylon PE 1.0",
+    "ja-JP": "Upgraded Nylon PE 1.0",
+    "ko-KR": "Upgraded Nylon PE 1.0"
+  },
+  "shop.item.line_lv2": {
+    "key": "shop.item.line_lv2",
+    "zh-CN": "远海编织线 PE 2.5",
+    "en-US": "Offshore Braid PE 2.5",
+    "ja-JP": "Offshore Braid PE 2.5",
+    "ko-KR": "Offshore Braid PE 2.5"
+  },
+  "shop.item.line_lv3": {
+    "key": "shop.item.line_lv3",
+    "zh-CN": "船钓重线 PE 5.0",
+    "en-US": "Boat Heavy PE 5.0",
+    "ja-JP": "Boat Heavy PE 5.0",
+    "ko-KR": "Boat Heavy PE 5.0"
+  },
+  "shop.item.line_lv4": {
+    "key": "shop.item.line_lv4",
+    "zh-CN": "蓝鳍专线 PE 10.0",
+    "en-US": "Bluefin Special PE 10.0",
+    "ja-JP": "Bluefin Special PE 10.0",
+    "ko-KR": "Bluefin Special PE 10.0"
+  },
+  "shop.item.bait_jig": {
+    "key": "shop.item.bait_jig",
+    "zh-CN": "深铅软饵 ×5",
+    "en-US": "Deep Lead Jig ×5",
+    "ja-JP": "Deep Lead Jig ×5",
+    "ko-KR": "Deep Lead Jig ×5"
+  },
+  "shop.item.bait_spoon": {
+    "key": "shop.item.bait_spoon",
+    "zh-CN": "高速亮片 ×5",
+    "en-US": "High-Speed Spoon ×5",
+    "ja-JP": "High-Speed Spoon ×5",
+    "ko-KR": "High-Speed Spoon ×5"
+  },
+  "shop.item.bundle_day2": {
+    "key": "shop.item.bundle_day2",
+    "zh-CN": "离岸日落推荐套",
+    "en-US": "Offshore Sunset Bundle",
+    "ja-JP": "Offshore Sunset Bundle",
+    "ko-KR": "Offshore Sunset Bundle"
+  },
+  "shop.item.bundle_day3": {
+    "key": "shop.item.bundle_day3",
+    "zh-CN": "蓝水巨物远航套",
+    "en-US": "Bluewater Big-Game Bundle",
+    "ja-JP": "Bluewater Big-Game Bundle",
+    "ko-KR": "Bluewater Big-Game Bundle"
+  },
+  "shop.desc.R_L2": {
+    "key": "shop.desc.R_L2",
+    "zh-CN": "Class 5 · 抛距+18m，卸力强，胜任大陆架大鱼",
+    "en-US": "Class 5 · +18m cast, strong drag for shelf species",
+    "ja-JP": "Class 5 · +18m cast, strong drag for shelf species",
+    "ko-KR": "Class 5 · +18m cast, strong drag for shelf species"
+  },
+  "shop.desc.R_L3": {
+    "key": "shop.desc.R_L3",
+    "zh-CN": "Class 7 · 抛距+26m，顶配卸力，专攻金枪与旗鱼",
+    "en-US": "Class 7 · +26m cast, max drag for tuna & billfish",
+    "ja-JP": "Class 7 · +26m cast, max drag for tuna & billfish",
+    "ko-KR": "Class 7 · +26m cast, max drag for tuna & billfish"
+  },
+  "shop.desc.L_L0": {
+    "key": "shop.desc.L_L0",
+    "zh-CN": "PE 1.0 · 有效拉力约 7.1 kgf，近岸入门标配",
+    "en-US": "PE 1.0 · ~7.1 kgf effective strength, coastal starter",
+    "ja-JP": "PE 1.0 · ~7.1 kgf effective strength, coastal starter",
+    "ko-KR": "PE 1.0 · ~7.1 kgf effective strength, coastal starter"
+  },
+  "shop.desc.L_L2": {
+    "key": "shop.desc.L_L2",
+    "zh-CN": "PE 2.5 · 有效拉力约 17.7 kgf，稳抗离岸中大型鱼",
+    "en-US": "PE 2.5 · ~17.7 kgf effective, offshore medium-large fish",
+    "ja-JP": "PE 2.5 · ~17.7 kgf effective, offshore medium-large fish",
+    "ko-KR": "PE 2.5 · ~17.7 kgf effective, offshore medium-large fish"
+  },
+  "shop.desc.L_L3": {
+    "key": "shop.desc.L_L3",
+    "zh-CN": "PE 5.0 · 有效拉力约 35.4 kgf，船钓强拉必备",
+    "en-US": "PE 5.0 · ~35.4 kgf effective, heavy boat tackle",
+    "ja-JP": "PE 5.0 · ~35.4 kgf effective, heavy boat tackle",
+    "ko-KR": "PE 5.0 · ~35.4 kgf effective, heavy boat tackle"
+  },
+  "shop.desc.L_L4": {
+    "key": "shop.desc.L_L4",
+    "zh-CN": "PE 10.0 · 有效拉力约 70.6 kgf，蓝鳍金枪专线",
+    "en-US": "PE 10.0 · ~70.6 kgf effective, bluefin tuna rated",
+    "ja-JP": "PE 10.0 · ~70.6 kgf effective, bluefin tuna rated",
+    "ko-KR": "PE 10.0 · ~70.6 kgf effective, bluefin tuna rated"
+  },
+  "shop.desc.B03": {
+    "key": "shop.desc.B03",
+    "zh-CN": "阴天与深水亲和，大幅提升鳕鱼/鬼头刀咬钩率",
+    "en-US": "Overcast & deep affinity; boosts cod & mahi bites",
+    "ja-JP": "Overcast & deep affinity; boosts cod & mahi bites",
+    "ko-KR": "Overcast & deep affinity; boosts cod & mahi bites"
+  },
+  "shop.desc.B04": {
+    "key": "shop.desc.B04",
+    "zh-CN": "风暴与外海亲和，专引金枪鱼与旗鱼掠食",
+    "en-US": "Storm & offshore affinity; lures tuna & billfish",
+    "ja-JP": "Storm & offshore affinity; lures tuna & billfish",
+    "ko-KR": "Storm & offshore affinity; lures tuna & billfish"
+  },
+  "shop.desc.set_day2": {
+    "key": "shop.desc.set_day2",
+    "zh-CN": "远投竿 + PE 2.5 + 活虾/深铅软饵组合优惠",
+    "en-US": "Long-cast rod + PE 2.5 + shrimp & deep jig bundle",
+    "ja-JP": "Long-cast rod + PE 2.5 + shrimp & deep jig bundle",
+    "ko-KR": "Long-cast rod + PE 2.5 + shrimp & deep jig bundle"
+  },
+  "shop.desc.set_day3": {
+    "key": "shop.desc.set_day3",
+    "zh-CN": "重型船钓竿 + PE 5.0 + 高速亮片远航优惠",
+    "en-US": "Heavy boat rod + PE 5.0 + high-speed spoon bundle",
+    "ja-JP": "Heavy boat rod + PE 5.0 + high-speed spoon bundle",
+    "ko-KR": "Heavy boat rod + PE 5.0 + high-speed spoon bundle"
+  },
+  "shop.tier.4": {
+    "key": "shop.tier.4",
+    "zh-CN": "远洋",
+    "en-US": "Offshore Pro",
+    "ja-JP": "Offshore Pro",
+    "ko-KR": "Offshore Pro"
+  },
+  "shop.col.action": {
+    "key": "shop.col.action",
+    "zh-CN": "操作",
+    "en-US": "Action",
+    "ja-JP": "Action",
+    "ko-KR": "Action"
+  },
+  "shop.action.buy": {
+    "key": "shop.action.buy",
+    "zh-CN": "购买",
+    "en-US": "Buy",
+    "ja-JP": "Buy",
+    "ko-KR": "Buy"
+  },
+  "shop.action.equip": {
+    "key": "shop.action.equip",
+    "zh-CN": "装备",
+    "en-US": "Equip",
+    "ja-JP": "Equip",
+    "ko-KR": "Equip"
+  },
+  "shop.action.equipped": {
+    "key": "shop.action.equipped",
+    "zh-CN": "已装备",
+    "en-US": "Equipped",
+    "ja-JP": "Equipped",
+    "ko-KR": "Equipped"
+  },
+  "shop.action.owned": {
+    "key": "shop.action.owned",
+    "zh-CN": "已拥有",
+    "en-US": "Owned",
+    "ja-JP": "Owned",
+    "ko-KR": "Owned"
+  },
+  "shop.action.need_coins": {
+    "key": "shop.action.need_coins",
+    "zh-CN": "硬币不足",
+    "en-US": "Low Coins",
+    "ja-JP": "Low Coins",
+    "ko-KR": "Low Coins"
+  },
+  "shop.action.buy_pack": {
+    "key": "shop.action.buy_pack",
+    "zh-CN": "购买一包",
+    "en-US": "Buy Pack",
+    "ja-JP": "Buy Pack",
+    "ko-KR": "Buy Pack"
+  },
+  "fish.species.F01": {
+    "key": "fish.species.F01",
+    "zh-CN": "银鲳（斑头鲳）",
+    "en-US": "Silver Pomfret",
+    "ja-JP": "Silver Pomfret",
+    "ko-KR": "Silver Pomfret"
+  },
+  "fish.species.F02": {
+    "key": "fish.species.F02",
+    "zh-CN": "青甘鱼（红甘）",
+    "en-US": "Amberjack",
+    "ja-JP": "Amberjack",
+    "ko-KR": "Amberjack"
+  },
+  "fish.species.F11": {
+    "key": "fish.species.F11",
+    "zh-CN": "真鲷",
+    "en-US": "Red Sea Bream",
+    "ja-JP": "Red Sea Bream",
+    "ko-KR": "Red Sea Bream"
+  },
+  "fish.species.F13": {
+    "key": "fish.species.F13",
+    "zh-CN": "海鲈（花鲈）",
+    "en-US": "Sea Bass",
+    "ja-JP": "Sea Bass",
+    "ko-KR": "Sea Bass"
+  },
+  "fish.species.F03": {
+    "key": "fish.species.F03",
+    "zh-CN": "黄昏鯵",
+    "en-US": "Dusk Trevally",
+    "ja-JP": "Dusk Trevally",
+    "ko-KR": "Dusk Trevally"
+  },
+  "fish.species.F04": {
+    "key": "fish.species.F04",
+    "zh-CN": "月下尖牙鲈",
+    "en-US": "Moonlight Snapper",
+    "ja-JP": "Moonlight Snapper",
+    "ko-KR": "Moonlight Snapper"
+  },
+  "fish.species.F16": {
+    "key": "fish.species.F16",
+    "zh-CN": "蓝点马鲛",
+    "en-US": "Spanish Mackerel",
+    "ja-JP": "Spanish Mackerel",
+    "ko-KR": "Spanish Mackerel"
+  },
+  "fish.species.F05": {
+    "key": "fish.species.F05",
+    "zh-CN": "风暴鳕鱼",
+    "en-US": "Storm Cod",
+    "ja-JP": "Storm Cod",
+    "ko-KR": "Storm Cod"
+  },
+  "fish.species.F09": {
+    "key": "fish.species.F09",
+    "zh-CN": "鬼头刀",
+    "en-US": "Mahi-Mahi",
+    "ja-JP": "Mahi-Mahi",
+    "ko-KR": "Mahi-Mahi"
+  },
+  "fish.species.F07": {
+    "key": "fish.species.F07",
+    "zh-CN": "黄鳍金枪鱼",
+    "en-US": "Yellowfin Tuna",
+    "ja-JP": "Yellowfin Tuna",
+    "ko-KR": "Yellowfin Tuna"
+  },
+  "fish.species.F06": {
+    "key": "fish.species.F06",
+    "zh-CN": "太平洋旗鱼",
+    "en-US": "Pacific Sailfish",
+    "ja-JP": "Pacific Sailfish",
+    "ko-KR": "Pacific Sailfish"
+  },
+  "fish.species.F08": {
+    "key": "fish.species.F08",
+    "zh-CN": "蓝鳍金枪鱼",
+    "en-US": "Bluefin Tuna",
+    "ja-JP": "Bluefin Tuna",
+    "ko-KR": "Bluefin Tuna"
+  },
+  "spot.pier.name": {
+    "key": "spot.pier.name",
+    "zh-CN": "港湾码头 · 岸钓位",
+    "en-US": "Harbor Pier · Shore",
+    "ja-JP": "Harbor Pier · Shore",
+    "ko-KR": "Harbor Pier · Shore"
+  },
+  "spot.pier.clue": {
+    "key": "spot.pier.clue",
+    "zh-CN": "现代浮桥尽头，浅水清澈可见鱼群，适合试竿练手。",
+    "en-US": "End of the concrete pier. Clear shallow water with schooling fish.",
+    "ja-JP": "End of the concrete pier. Clear shallow water with schooling fish.",
+    "ko-KR": "End of the concrete pier. Clear shallow water with schooling fish."
+  },
+  "spot.l0_reef.name": {
+    "key": "spot.l0_reef.name",
+    "zh-CN": "L0 近海礁区 01 号标",
+    "en-US": "L0 Offshore Reef Buoy #01",
+    "ja-JP": "L0 近海岩礁 01 号ブイ",
+    "ko-KR": "L0 근해 암초 01번 부표"
+  },
+  "spot.l0_reef.clue": {
+    "key": "spot.l0_reef.clue",
+    "zh-CN": "离岸 165m 的较深水域，晴朗微风时银鲳与青甘成群巡游。",
+    "en-US": "Deeper water 165m offshore. Pomfret and amberjack cruise in calm swells.",
+    "ja-JP": "岸から165m離れた深めの海域。晴天で波が穏やかな時にマナガツオやカンパチが群れで回遊する。",
+    "ko-KR": "해안에서 165m 떨어진 깊은 해역. 맑고 잔잔할 때 병어와 잿방어가 무리를 지어 회유합니다."
+  },
+  "spot.l1_slope.name": {
+    "key": "spot.l1_slope.name",
+    "zh-CN": "L1 离岸斜坡 04 号标",
+    "en-US": "L1 Offshore Slope Buoy #04",
+    "ja-JP": "L1 Offshore Slope Buoy #04",
+    "ko-KR": "L1 Offshore Slope Buoy #04"
+  },
+  "spot.l1_slope.clue": {
+    "key": "spot.l1_slope.clue",
+    "zh-CN": "水深骤降至 42m，黄昏日落窗口常有黄昏鯵与尖牙鲈翻涌。",
+    "en-US": "Drops to 42m depth. Sunset windows trigger trevally & snapper.",
+    "ja-JP": "Drops to 42m depth. Sunset windows trigger trevally & snapper.",
+    "ko-KR": "Drops to 42m depth. Sunset windows trigger trevally & snapper."
+  },
+  "spot.l2_shelf.name": {
+    "key": "spot.l2_shelf.name",
+    "zh-CN": "L2 大陆架外缘 07 号标",
+    "en-US": "L2 Shelf Edge Buoy #07",
+    "ja-JP": "L2 Shelf Edge Buoy #07",
+    "ko-KR": "L2 Shelf Edge Buoy #07"
+  },
+  "spot.l2_shelf.clue": {
+    "key": "spot.l2_shelf.clue",
+    "zh-CN": "黑潮分支涌浪带，阴天深水藏风暴鳕，偶见黄鳍金枪破浪。",
+    "en-US": "Kuroshio edge swells. Storm cod deep down, yellowfin surface runs.",
+    "ja-JP": "Kuroshio edge swells. Storm cod deep down, yellowfin surface runs.",
+    "ko-KR": "Kuroshio edge swells. Storm cod deep down, yellowfin surface runs."
+  },
+  "spot.l3_kuroshio.name": {
+    "key": "spot.l3_kuroshio.name",
+    "zh-CN": "L3 寒流蓝水交汇标",
+    "en-US": "L3 Bluewater Front Buoy",
+    "ja-JP": "L3 Bluewater Front Buoy",
+    "ko-KR": "L3 Bluewater Front Buoy"
+  },
+  "spot.l3_kuroshio.clue": {
+    "key": "spot.l3_kuroshio.clue",
+    "zh-CN": "220m 深蓝远海，旗鱼与传奇蓝鳍金枪在此猎食，需重装船钓。",
+    "en-US": "220m deep bluewater. Sailfish and legendary bluefin patrol here.",
+    "ja-JP": "220m deep bluewater. Sailfish and legendary bluefin patrol here.",
+    "ko-KR": "220m deep bluewater. Sailfish and legendary bluefin patrol here."
+  },
+  "boat.t1.name": {
+    "key": "boat.t1.name",
+    "zh-CN": "1阶 · 6m 近海玻璃钢小艇",
+    "en-US": "Tier 1 · 6m Open Skiff",
+    "ja-JP": "Tier 1 · 6m Open Skiff",
+    "ko-KR": "Tier 1 · 6m Open Skiff"
+  },
+  "boat.t1.desc": {
+    "key": "boat.t1.desc",
+    "zh-CN": "轻巧单机，可出航 L0 近海浅礁钓点",
+    "en-US": "Light outboard skiff. Unlocks L0 coastal reef spots.",
+    "ja-JP": "Light outboard skiff. Unlocks L0 coastal reef spots.",
+    "ko-KR": "Light outboard skiff. Unlocks L0 coastal reef spots."
+  },
+  "boat.t2.name": {
+    "key": "boat.t2.name",
+    "zh-CN": "2阶 · 9m 敞舱工作船",
+    "en-US": "Tier 2 · 9m Center Console",
+    "ja-JP": "Tier 2 · 9m Center Console",
+    "ko-KR": "Tier 2 · 9m Center Console"
+  },
+  "boat.t2.desc": {
+    "key": "boat.t2.desc",
+    "zh-CN": "双机稳定航行，解锁 L1 离岸斜坡，抗浪提升",
+    "en-US": "Twin-engine stability. Unlocks L1 slope with reduced roll.",
+    "ja-JP": "Twin-engine stability. Unlocks L1 slope with reduced roll.",
+    "ko-KR": "Twin-engine stability. Unlocks L1 slope with reduced roll."
+  },
+  "boat.t3.name": {
+    "key": "boat.t3.name",
+    "zh-CN": "3阶 · 12m 加固海钓艇",
+    "en-US": "Tier 3 · 12m Offshore Cruiser",
+    "ja-JP": "Tier 3 · 12m Offshore Cruiser",
+    "ko-KR": "Tier 3 · 12m Offshore Cruiser"
+  },
+  "boat.t3.desc": {
+    "key": "boat.t3.desc",
+    "zh-CN": "加高舷墙与稳定翼，解锁 L2 大陆架，可搏黄鳍金枪",
+    "en-US": "Reinforced hull. Unlocks L2 shelf for storm cod & yellowfin.",
+    "ja-JP": "Reinforced hull. Unlocks L2 shelf for storm cod & yellowfin.",
+    "ko-KR": "Reinforced hull. Unlocks L2 shelf for storm cod & yellowfin."
+  },
+  "boat.t4.name": {
+    "key": "boat.t4.name",
+    "zh-CN": "4阶 · 16m 蓝水远航艇",
+    "en-US": "Tier 4 · 16m Bluewater Sportfish",
+    "ja-JP": "Tier 4 · 16m Bluewater Sportfish",
+    "ko-KR": "Tier 4 · 16m Bluewater Sportfish"
+  },
+  "boat.t4.desc": {
+    "key": "boat.t4.desc",
+    "zh-CN": "旗舰级稳定平台，解锁 L3 蓝水，直面旗鱼与蓝鳍金枪",
+    "en-US": "Flagship stability. Unlocks L3 bluewater for legendary game fish.",
+    "ja-JP": "Flagship stability. Unlocks L3 bluewater for legendary game fish.",
+    "ko-KR": "Flagship stability. Unlocks L3 bluewater for legendary game fish."
+  },
+  "contract.C01.title": {
+    "key": "contract.C01.title",
+    "zh-CN": "近海鲜鲳补给（2条银鲳）",
+    "en-US": "Fresh Pomfret Supply (2x Silver Pomfret)",
+    "ja-JP": "Fresh Pomfret Supply (2x Silver Pomfret)",
+    "ko-KR": "Fresh Pomfret Supply (2x Silver Pomfret)"
+  },
+  "contract.C02.title": {
+    "key": "contract.C02.title",
+    "zh-CN": "礁盘青甘试钓（1条 M+ 青甘）",
+    "en-US": "Reef Amberjack Order (1x M+ Amberjack)",
+    "ja-JP": "Reef Amberjack Order (1x M+ Amberjack)",
+    "ko-KR": "Reef Amberjack Order (1x M+ Amberjack)"
+  },
+  "contract.C03.title": {
+    "key": "contract.C03.title",
+    "zh-CN": "日落黄昏鯵特供（1条 M+ 黄昏鯵）",
+    "en-US": "Sunset Trevally Special (1x M+ Trevally)",
+    "ja-JP": "Sunset Trevally Special (1x M+ Trevally)",
+    "ko-KR": "Sunset Trevally Special (1x M+ Trevally)"
+  },
+  "contract.C04.title": {
+    "key": "contract.C04.title",
+    "zh-CN": "风暴深水订单（1条 L+ 风暴鳕）",
+    "en-US": "Storm Deep Order (1x L+ Storm Cod)",
+    "ja-JP": "Storm Deep Order (1x L+ Storm Cod)",
+    "ko-KR": "Storm Deep Order (1x L+ Storm Cod)"
+  },
+  "contract.C05.title": {
+    "key": "contract.C05.title",
+    "zh-CN": "黄鳍金枪试钓单（1条 L+ 黄鳍）",
+    "en-US": "Yellowfin Trial Contract (1x L+ Yellowfin)",
+    "ja-JP": "Yellowfin Trial Contract (1x L+ Yellowfin)",
+    "ko-KR": "Yellowfin Trial Contract (1x L+ Yellowfin)"
+  },
+  "contract.C06.title": {
+    "key": "contract.C06.title",
+    "zh-CN": "传奇合约：蓝鳍巨物（1条 XL 蓝鳍）",
+    "en-US": "Legendary Contract: Bluefin Giant (1x XL Bluefin)",
+    "ja-JP": "Legendary Contract: Bluefin Giant (1x XL Bluefin)",
+    "ko-KR": "Legendary Contract: Bluefin Giant (1x XL Bluefin)"
+  },
+  "fish.behavior.sprint": {
+    "key": "fish.behavior.sprint",
+    "zh-CN": "鱼在狂暴冲刺！松手卸力防断线",
+    "en-US": "Fish sprinting! Release reel to avoid snap",
+    "ja-JP": "Fish sprinting! Release reel to avoid snap",
+    "ko-KR": "Fish sprinting! Release reel to avoid snap"
+  },
+  "fish.behavior.cruise": {
+    "key": "fish.behavior.cruise",
+    "zh-CN": "鱼在侧向拉扯 · Q/E 反向压竿收线",
+    "en-US": "Fish pulling sideways · Steer Q/E & reel",
+    "ja-JP": "Fish pulling sideways · Steer Q/E & reel",
+    "ko-KR": "Fish pulling sideways · Steer Q/E & reel"
+  },
+  "fish.behavior.tired": {
+    "key": "fish.behavior.tired",
+    "zh-CN": "鱼力竭喘息！全速收线拉近！",
+    "en-US": "Fish tired! Reel in fast!",
+    "ja-JP": "Fish tired! Reel in fast!",
+    "ko-KR": "Fish tired! Reel in fast!"
+  },
+  "fish.redzone": {
+    "key": "fish.redzone",
+    "zh-CN": "警告：张力红区！即将断线，立刻松手卸力！",
+    "en-US": "WARNING: RED ZONE! Release now or line snaps!",
+    "ja-JP": "WARNING: RED ZONE! Release now or line snaps!",
+    "ko-KR": "WARNING: RED ZONE! Release now or line snaps!"
+  },
+  "fish.snapped": {
+    "key": "fish.snapped",
+    "zh-CN": "鱼线崩断！建议升级更粗的 PE 线或及时卸力",
+    "en-US": "Line snapped! Upgrade PE line or ease drag",
+    "ja-JP": "Line snapped! Upgrade PE line or ease drag",
+    "ko-KR": "Line snapped! Upgrade PE line or ease drag"
+  },
+  "fish.caught.title": {
+    "key": "fish.caught.title",
+    "zh-CN": "起鱼入护！",
+    "en-US": "Catch Landed!",
+    "ja-JP": "Catch Landed!",
+    "ko-KR": "Catch Landed!"
+  },
+  "fish.caught.first": {
+    "key": "fish.caught.first",
+    "zh-CN": "新图鉴首杀奖励",
+    "en-US": "First Catch Bonus",
+    "ja-JP": "First Catch Bonus",
+    "ko-KR": "First Catch Bonus"
+  },
+  "fish.caught.premium": {
+    "key": "fish.caught.premium",
+    "zh-CN": "时段/天气溢价",
+    "en-US": "Time/Weather Bonus",
+    "ja-JP": "Time/Weather Bonus",
+    "ko-KR": "Time/Weather Bonus"
+  },
+  "fish.caught.weight": {
+    "key": "fish.caught.weight",
+    "zh-CN": "体重",
+    "en-US": "Weight",
+    "ja-JP": "Weight",
+    "ko-KR": "Weight"
+  },
+  "fish.caught.grade": {
+    "key": "fish.caught.grade",
+    "zh-CN": "尺寸档",
+    "en-US": "Grade",
+    "ja-JP": "Grade",
+    "ko-KR": "Grade"
+  },
+  "fish.caught.value": {
+    "key": "fish.caught.value",
+    "zh-CN": "估值",
+    "en-US": "Value",
+    "ja-JP": "Value",
+    "ko-KR": "Value"
+  },
+  "fish.hud.coins": {
+    "key": "fish.hud.coins",
+    "zh-CN": "硬币",
+    "en-US": "Coins",
+    "ja-JP": "Coins",
+    "ko-KR": "Coins"
+  },
+  "fish.hud.hold": {
+    "key": "fish.hud.hold",
+    "zh-CN": "鱼舱",
+    "en-US": "Hold",
+    "ja-JP": "Hold",
+    "ko-KR": "Hold"
+  },
+  "fish.hud.bait": {
+    "key": "fish.hud.bait",
+    "zh-CN": "鱼饵",
+    "en-US": "Bait",
+    "ja-JP": "Bait",
+    "ko-KR": "Bait"
+  },
+  "fish.hud.no_bait": {
+    "key": "fish.hud.no_bait",
+    "zh-CN": "无饵（咬口慢）",
+    "en-US": "No bait (slow)",
+    "ja-JP": "No bait (slow)",
+    "ko-KR": "No bait (slow)"
+  },
+  "fish.hud.scenic": {
+    "key": "fish.hud.scenic",
+    "zh-CN": "观景 5s",
+    "en-US": "Scenic 5s",
+    "ja-JP": "Scenic 5s",
+    "ko-KR": "Scenic 5s"
+  },
+  "fish.hud.manual": {
+    "key": "fish.hud.manual",
+    "zh-CN": "图鉴/手册",
+    "en-US": "Manual",
+    "ja-JP": "Manual",
+    "ko-KR": "Manual"
+  },
+  "fish.hud.keys_walk": {
+    "key": "fish.hud.keys_walk",
+    "zh-CN": "WASD 行走 · Shift 跑 · 鼠标视角 · 点击锁定",
+    "en-US": "WASD walk · Shift run · Mouse look · Click lock",
+    "ja-JP": "WASD walk · Shift run · Mouse look · Click lock",
+    "ko-KR": "WASD walk · Shift run · Mouse look · Click lock"
+  },
+  "fish.hud.keys_boat": {
+    "key": "fish.hud.keys_boat",
+    "zh-CN": "海上船位 · 环顾海况 · 左键/空格 任意向海抛竿",
+    "en-US": "Offshore Boat · Look around · LMB/Space cast",
+    "ja-JP": "Offshore Boat · Look around · LMB/Space cast",
+    "ko-KR": "Offshore Boat · Look around · LMB/Space cast"
+  },
+  "fish.hud.sail_banner": {
+    "key": "fish.hud.sail_banner",
+    "zh-CN": "已抵达钓点",
+    "en-US": "Arrived at Spot",
+    "ja-JP": "Arrived at Spot",
+    "ko-KR": "Arrived at Spot"
+  },
+  "fish.hud.depth": {
+    "key": "fish.hud.depth",
+    "zh-CN": "水深",
+    "en-US": "Depth",
+    "ja-JP": "Depth",
+    "ko-KR": "Depth"
+  },
+  "fish.hud.target": {
+    "key": "fish.hud.target",
+    "zh-CN": "目标鱼",
+    "en-US": "Targets",
+    "ja-JP": "Targets",
+    "ko-KR": "Targets"
+  },
+  "fish.hud.rod_picker": {
+    "key": "fish.hud.rod_picker",
+    "zh-CN": "快捷出海 · 钓点与装备",
+    "en-US": "Quick Sail · Spots & Gear",
+    "ja-JP": "Quick Sail · Spots & Gear",
+    "ko-KR": "Quick Sail · Spots & Gear"
+  },
+  "fish.hud.rod_label": {
+    "key": "fish.hud.rod_label",
+    "zh-CN": "鱼竿",
+    "en-US": "Rod",
+    "ja-JP": "Rod",
+    "ko-KR": "Rod"
+  },
+  "fish.hud.spot_label": {
+    "key": "fish.hud.spot_label",
+    "zh-CN": "钓点",
+    "en-US": "Spot",
+    "ja-JP": "Spot",
+    "ko-KR": "Spot"
+  },
+  "fish.hud.bait_label": {
+    "key": "fish.hud.bait_label",
+    "zh-CN": "挂饵",
+    "en-US": "Bait",
+    "ja-JP": "Bait",
+    "ko-KR": "Bait"
+  },
+  "harbor.h1.empty": {
+    "key": "harbor.h1.empty",
+    "zh-CN": "鱼舱空空如也，先去码头或出海钓几条鱼吧！",
+    "en-US": "Your fish hold is empty. Go cast a line first!",
+    "ja-JP": "Your fish hold is empty. Go cast a line first!",
+    "ko-KR": "Your fish hold is empty. Go cast a line first!"
+  },
+  "harbor.h1.sell_all": {
+    "key": "harbor.h1.sell_all",
+    "zh-CN": "一键出售全部渔获",
+    "en-US": "Sell All Catch",
+    "ja-JP": "Sell All Catch",
+    "ko-KR": "Sell All Catch"
+  },
+  "harbor.h1.sell_one": {
+    "key": "harbor.h1.sell_one",
+    "zh-CN": "出售",
+    "en-US": "Sell",
+    "ja-JP": "Sell",
+    "ko-KR": "Sell"
+  },
+  "harbor.h1.total": {
+    "key": "harbor.h1.total",
+    "zh-CN": "舱内总估值",
+    "en-US": "Hold Value",
+    "ja-JP": "Hold Value",
+    "ko-KR": "Hold Value"
+  },
+  "harbor.h2.tab_contracts": {
+    "key": "harbor.h2.tab_contracts",
+    "zh-CN": "交付订单",
+    "en-US": "Contracts",
+    "ja-JP": "Contracts",
+    "ko-KR": "Contracts"
+  },
+  "harbor.h2.tab_manual": {
+    "key": "harbor.h2.tab_manual",
+    "zh-CN": "钓点说明书",
+    "en-US": "Spot Manual",
+    "ja-JP": "Spot Manual",
+    "ko-KR": "Spot Manual"
+  },
+  "harbor.h2.tab_album": {
+    "key": "harbor.h2.tab_album",
+    "zh-CN": "鱼类图鉴",
+    "en-US": "Fish Album",
+    "ja-JP": "Fish Album",
+    "ko-KR": "Fish Album"
+  },
+  "harbor.h2.deliver": {
+    "key": "harbor.h2.deliver",
+    "zh-CN": "交付验收",
+    "en-US": "Deliver",
+    "ja-JP": "Deliver",
+    "ko-KR": "Deliver"
+  },
+  "harbor.h2.completed": {
+    "key": "harbor.h2.completed",
+    "zh-CN": "已交付",
+    "en-US": "Completed",
+    "ja-JP": "Completed",
+    "ko-KR": "Completed"
+  },
+  "harbor.h2.progress": {
+    "key": "harbor.h2.progress",
+    "zh-CN": "鱼舱符合",
+    "en-US": "In Hold",
+    "ja-JP": "In Hold",
+    "ko-KR": "In Hold"
+  },
+  "harbor.h2.discovered": {
+    "key": "harbor.h2.discovered",
+    "zh-CN": "已探索",
+    "en-US": "Discovered",
+    "ja-JP": "Discovered",
+    "ko-KR": "Discovered"
+  },
+  "harbor.h2.undiscovered": {
+    "key": "harbor.h2.undiscovered",
+    "zh-CN": "未航行",
+    "en-US": "Unvisited",
+    "ja-JP": "Unvisited",
+    "ko-KR": "Unvisited"
+  },
+  "harbor.h2.need_boat": {
+    "key": "harbor.h2.need_boat",
+    "zh-CN": "需船阶",
+    "en-US": "Needs Boat Tier",
+    "ja-JP": "Needs Boat Tier",
+    "ko-KR": "Needs Boat Tier"
+  },
+  "harbor.h4.boat_section": {
+    "key": "harbor.h4.boat_section",
+    "zh-CN": "当前船只与升级",
+    "en-US": "Boat Tier & Upgrade",
+    "ja-JP": "Boat Tier & Upgrade",
+    "ko-KR": "Boat Tier & Upgrade"
+  },
+  "harbor.h4.spot_section": {
+    "key": "harbor.h4.spot_section",
+    "zh-CN": "选择钓点出海",
+    "en-US": "Select Fishing Spot & Depart",
+    "ja-JP": "Select Fishing Spot & Depart",
+    "ko-KR": "Select Fishing Spot & Depart"
+  },
+  "harbor.h4.upgrade": {
+    "key": "harbor.h4.upgrade",
+    "zh-CN": "升级船阶",
+    "en-US": "Upgrade Boat",
+    "ja-JP": "Upgrade Boat",
+    "ko-KR": "Upgrade Boat"
+  },
+  "harbor.h4.current_boat": {
+    "key": "harbor.h4.current_boat",
+    "zh-CN": "当前船只",
+    "en-US": "Current Boat",
+    "ja-JP": "Current Boat",
+    "ko-KR": "Current Boat"
+  },
+  "harbor.h4.sail_now": {
+    "key": "harbor.h4.sail_now",
+    "zh-CN": "立即出海",
+    "en-US": "Depart Now",
+    "ja-JP": "Depart Now",
+    "ko-KR": "Depart Now"
+  },
+  "harbor.h4.fish_pier": {
+    "key": "harbor.h4.fish_pier",
+    "zh-CN": "前往码头岸钓",
+    "en-US": "Fish at Pier",
+    "ja-JP": "Fish at Pier",
+    "ko-KR": "Fish at Pier"
+  },
+  "harbor.h4.locked_boat": {
+    "key": "harbor.h4.locked_boat",
+    "zh-CN": "船阶不足",
+    "en-US": "Boat Tier Locked",
+    "ja-JP": "Boat Tier Locked",
+    "ko-KR": "Boat Tier Locked"
+  },
+  "harbor.h4.need_album": {
+    "key": "harbor.h4.need_album",
+    "zh-CN": "需图鉴种数",
+    "en-US": "Needs Album Species",
+    "ja-JP": "Needs Album Species",
+    "ko-KR": "Needs Album Species"
+  },
+  "harbor.h5.broadcast": {
+    "key": "harbor.h5.broadcast",
+    "zh-CN": "海事电台实时播报",
+    "en-US": "Marine Radio Broadcast",
+    "ja-JP": "Marine Radio Broadcast",
+    "ko-KR": "Marine Radio Broadcast"
+  },
+  "harbor.h5.wave_factor": {
+    "key": "harbor.h5.wave_factor",
+    "zh-CN": "当前浪高系数",
+    "en-US": "Wave Scale",
+    "ja-JP": "Wave Scale",
+    "ko-KR": "Wave Scale"
+  },
+  "harbor.h5.fish_pull": {
+    "key": "harbor.h5.fish_pull",
+    "zh-CN": "恶劣天气鱼拉力加成",
+    "en-US": "Rough Sea Pull Bonus",
+    "ja-JP": "Rough Sea Pull Bonus",
+    "ko-KR": "Rough Sea Pull Bonus"
+  },
+  "harbor.h5.radio.Clear_Calm": {
+    "key": "harbor.h5.radio.Clear_Calm",
+    "zh-CN": "「近岸风平浪静，浅滩清澈见底，银鲳与真鲷活跃，最适合练手。」",
+    "en-US": "Calm seas and clear shallows. Silver pomfret and bream are active.",
+    "ja-JP": "Calm seas and clear shallows. Silver pomfret and bream are active.",
+    "ko-KR": "Calm seas and clear shallows. Silver pomfret and bream are active."
+  },
+  "harbor.h5.radio.Clear_Breeze": {
+    "key": "harbor.h5.radio.Clear_Breeze",
+    "zh-CN": "「东南轻风吹起碎浪，青甘与马鲛开始巡游追饵，外海能见度极佳。」",
+    "en-US": "Light breeze with crisp chop. Amberjack and mackerel are chasing bait.",
+    "ja-JP": "Light breeze with crisp chop. Amberjack and mackerel are chasing bait.",
+    "ko-KR": "Light breeze with crisp chop. Amberjack and mackerel are chasing bait."
+  },
+  "harbor.h5.radio.Cloudy_Mild": {
+    "key": "harbor.h5.radio.Cloudy_Mild",
+    "zh-CN": "「云层压低，光线柔和，深水区的海鲈与风暴鳕开始上浮觅食。」",
+    "en-US": "Low cloud deck softens glare. Sea bass and storm cod move up to feed.",
+    "ja-JP": "Low cloud deck softens glare. Sea bass and storm cod move up to feed.",
+    "ko-KR": "Low cloud deck softens glare. Sea bass and storm cod move up to feed."
+  },
+  "harbor.h5.radio.Dusk_Golden": {
+    "key": "harbor.h5.radio.Dusk_Golden",
+    "zh-CN": "「晚霞映海，黄金日落窗口开启！L1 离岸斜坡黄昏鯵大咬且卖价溢价！」",
+    "en-US": "Golden hour window open! Dusk trevally are biting with market bonus!",
+    "ja-JP": "Golden hour window open! Dusk trevally are biting with market bonus!",
+    "ko-KR": "Golden hour window open! Dusk trevally are biting with market bonus!"
+  },
+  "harbor.h5.radio.Storm_Edge": {
+    "key": "harbor.h5.radio.Storm_Edge",
+    "zh-CN": "「低压槽擦过外海，涌浪大增，拉力提高 10%——旗鱼与金枪巨物出没，检查 PE 线再出港！」",
+    "en-US": "Storm front brings heavy swells (+10% pull). Sailfish and tuna spotted—check your PE line!",
+    "ja-JP": "Storm front brings heavy swells (+10% pull). Sailfish and tuna spotted—check your PE line!",
+    "ko-KR": "Storm front brings heavy swells (+10% pull). Sailfish and tuna spotted—check your PE line!"
+  },
+  "album.caught_count": {
+    "key": "album.caught_count",
+    "zh-CN": "已捕获",
+    "en-US": "Caught",
+    "ja-JP": "Caught",
+    "ko-KR": "Caught"
+  },
+  "album.best_weight": {
+    "key": "album.best_weight",
+    "zh-CN": "最大纪录",
+    "en-US": "Best Weight",
+    "ja-JP": "Best Weight",
+    "ko-KR": "Best Weight"
+  },
+  "album.undiscovered": {
+    "key": "album.undiscovered",
+    "zh-CN": "尚未捕获",
+    "en-US": "Undiscovered",
+    "ja-JP": "Undiscovered",
+    "ko-KR": "Undiscovered"
+  },
+  "album.close": {
+    "key": "album.close",
+    "zh-CN": "关闭",
+    "en-US": "Close",
+    "ja-JP": "Close",
+    "ko-KR": "Close"
+  },
+  "shop.tier.2": {
+    "key": "shop.tier.2",
+    "zh-CN": "中阶",
+    "en-US": "Mid Tier",
+    "ja-JP": "Mid Tier",
+    "ko-KR": "Mid Tier"
+  },
+  "shop.tier.3": {
+    "key": "shop.tier.3",
+    "zh-CN": "重装",
+    "en-US": "Heavy",
+    "ja-JP": "Heavy",
+    "ko-KR": "Heavy"
+  },
+  "harbor.action.close": {
+    "key": "harbor.action.close",
+    "zh-CN": "返回海上 (Esc)",
+    "en-US": "Back to Sea (Esc)",
+    "ja-JP": "Back to Sea (Esc)",
+    "ko-KR": "Back to Sea (Esc)"
+  },
+  "harbor.action.close_short": {
+    "key": "harbor.action.close_short",
+    "zh-CN": "× 关闭",
+    "en-US": "× Close",
+    "ja-JP": "× Close",
+    "ko-KR": "× Close"
+  },
+  "harbor.link.go_spot": {
+    "key": "harbor.link.go_spot",
+    "zh-CN": "前往钓点作钓 →",
+    "en-US": "Sail to Spot →",
+    "ja-JP": "Sail to Spot →",
+    "ko-KR": "Sail to Spot →"
+  },
+  "harbor.link.go_h1": {
+    "key": "harbor.link.go_h1",
+    "zh-CN": "去 H1 收购点卖鱼 →",
+    "en-US": "Go to H1 Sell Fish →",
+    "ja-JP": "Go to H1 Sell Fish →",
+    "ko-KR": "Go to H1 Sell Fish →"
+  },
+  "harbor.link.go_h2_contracts": {
+    "key": "harbor.link.go_h2_contracts",
+    "zh-CN": "去 H2 交付订单 →",
+    "en-US": "Go to H2 Contracts →",
+    "ja-JP": "Go to H2 Contracts →",
+    "ko-KR": "Go to H2 Contracts →"
+  },
+  "harbor.link.go_h2_album": {
+    "key": "harbor.link.go_h2_album",
+    "zh-CN": "去 H2 查看鱼类图鉴 →",
+    "en-US": "Go to H2 Fish Album →",
+    "ja-JP": "Go to H2 Fish Album →",
+    "ko-KR": "Go to H2 Fish Album →"
+  },
+  "harbor.link.go_h3_shop": {
+    "key": "harbor.link.go_h3_shop",
+    "zh-CN": "去 H3 钓具店买装备 →",
+    "en-US": "Go to H3 Tackle Shop →",
+    "ja-JP": "Go to H3 Tackle Shop →",
+    "ko-KR": "Go to H3 Tackle Shop →"
+  },
+  "harbor.link.go_h4_boat": {
+    "key": "harbor.link.go_h4_boat",
+    "zh-CN": "去 H4 升级船阶 →",
+    "en-US": "Upgrade Boat at H4 →",
+    "ja-JP": "Upgrade Boat at H4 →",
+    "ko-KR": "Upgrade Boat at H4 →"
+  },
+  "harbor.link.go_h4_spots": {
+    "key": "harbor.link.go_h4_spots",
+    "zh-CN": "去 H4 选择钓点 →",
+    "en-US": "Pick Spot at H4 →",
+    "ja-JP": "Pick Spot at H4 →",
+    "ko-KR": "Pick Spot at H4 →"
+  },
+  "harbor.link.fish_now": {
+    "key": "harbor.link.fish_now",
+    "zh-CN": "立即返回作钓 →",
+    "en-US": "Return to Fishing →",
+    "ja-JP": "Return to Fishing →",
+    "ko-KR": "Return to Fishing →"
+  },
+  "harbor.h5.switch_weather": {
+    "key": "harbor.h5.switch_weather",
+    "zh-CN": "切换海况（SEA）",
+    "en-US": "Switch Sea Weather",
+    "ja-JP": "Switch Sea Weather",
+    "ko-KR": "Switch Sea Weather"
+  },
+  "harbor.h5.switch_tod": {
+    "key": "harbor.h5.switch_tod",
+    "zh-CN": "切换时段（TOD）",
+    "en-US": "Switch Time of Day",
+    "ja-JP": "Switch Time of Day",
+    "ko-KR": "Switch Time of Day"
+  },
+  "shop.action.select_bait": {
+    "key": "shop.action.select_bait",
+    "zh-CN": "挂上此饵",
+    "en-US": "Use Bait",
+    "ja-JP": "Use Bait",
+    "ko-KR": "Use Bait"
+  },
+  "shop.action.active_bait": {
+    "key": "shop.action.active_bait",
+    "zh-CN": "当前挂饵",
+    "en-US": "Active Bait",
+    "ja-JP": "Active Bait",
+    "ko-KR": "Active Bait"
+  },
+  "fish.hud.open_shop": {
+    "key": "fish.hud.open_shop",
+    "zh-CN": "+ 商店",
+    "en-US": "+ Shop",
+    "ja-JP": "+ Shop",
+    "ko-KR": "+ Shop"
+  },
+  "fish.hud.collapse": {
+    "key": "fish.hud.collapse",
+    "zh-CN": "收起",
+    "en-US": "Hide",
+    "ja-JP": "Hide",
+    "ko-KR": "Hide"
+  },
+  "fish.hud.expand": {
+    "key": "fish.hud.expand",
+    "zh-CN": "展开",
+    "en-US": "Show",
+    "ja-JP": "Show",
+    "ko-KR": "Show"
+  },
+  "fish.hud.contracts": {
+    "key": "fish.hud.contracts",
+    "zh-CN": "任务订单",
+    "en-US": "Contracts",
+    "ja-JP": "Contracts",
+    "ko-KR": "Contracts"
+  },
+  "album.typical_weight": {
+    "key": "album.typical_weight",
+    "zh-CN": "典型体重",
+    "en-US": "Typical Weight",
+    "ja-JP": "Typical Weight",
+    "ko-KR": "Typical Weight"
+  },
+  "album.habitats": {
+    "key": "album.habitats",
+    "zh-CN": "出没钓点",
+    "en-US": "Habitats",
+    "ja-JP": "Habitats",
+    "ko-KR": "Habitats"
+  },
+  "fish.force_label": {
+    "key": "fish.force_label",
+    "zh-CN": "拉力",
+    "en-US": "Pull",
+    "ja-JP": "Pull",
+    "ko-KR": "Pull"
+  },
+  "fish.capacity_label": {
+    "key": "fish.capacity_label",
+    "zh-CN": "承重",
+    "en-US": "Max",
+    "ja-JP": "Max",
+    "ko-KR": "Max"
+  },
+  "fish.overload_warn": {
+    "key": "fish.overload_warn",
+    "zh-CN": "鱼力超线！立刻右键卸力或松手",
+    "en-US": "Over line capacity! Hold RMB to ease drag",
+    "ja-JP": "Over line capacity! Hold RMB to ease drag",
+    "ko-KR": "Over line capacity! Hold RMB to ease drag"
+  },
+  "fish.snap_detail": {
+    "key": "fish.snap_detail",
+    "zh-CN": "瞬时拉力 {force} kgf 超出 PE {pe} 线承重 {cap} kgf（推荐 PE {req}+）",
+    "en-US": "Peak {force} kgf exceeded PE {pe} max {cap} kgf (min PE {req}+)",
+    "ja-JP": "Peak {force} kgf exceeded PE {pe} max {cap} kgf (min PE {req}+)",
+    "ko-KR": "Peak {force} kgf exceeded PE {pe} max {cap} kgf (min PE {req}+)"
+  },
+  "fish.size_hint": {
+    "key": "fish.size_hint",
+    "zh-CN": "{grade} · 约 {weight} kg",
+    "en-US": "{grade} · ~{weight} kg",
+    "ja-JP": "{grade} · ~{weight} kg",
+    "ko-KR": "{grade} · ~{weight} kg"
+  },
+  "tutorial.badge": {
+    "key": "tutorial.badge",
+    "zh-CN": "新手引导",
+    "en-US": "Guide",
+    "ja-JP": "Guide",
+    "ko-KR": "Guide"
+  },
+  "tutorial.speaker.narrator": {
+    "key": "tutorial.speaker.narrator",
+    "zh-CN": "海天纪行 · 序章",
+    "en-US": "Sea Journal · Prologue",
+    "ja-JP": "Sea Journal · Prologue",
+    "ko-KR": "Sea Journal · Prologue"
+  },
+  "tutorial.speaker.han": {
+    "key": "tutorial.speaker.han",
+    "zh-CN": "收购点 · 老韩",
+    "en-US": "Fish Buyer · Old Han",
+    "ja-JP": "Fish Buyer · Old Han",
+    "ko-KR": "Fish Buyer · Old Han"
+  },
+  "tutorial.speaker.axi": {
+    "key": "tutorial.speaker.axi",
+    "zh-CN": "泊船与海图 · 阿汐",
+    "en-US": "Harbor Guide · Axi",
+    "ja-JP": "Harbor Guide · Axi",
+    "ko-KR": "Harbor Guide · Axi"
+  },
+  "tutorial.next": {
+    "key": "tutorial.next",
+    "zh-CN": "继续 →",
+    "en-US": "Next →",
+    "ja-JP": "Next →",
+    "ko-KR": "Next →"
+  },
+  "tutorial.start": {
+    "key": "tutorial.start",
+    "zh-CN": "接过鱼竿，出发！",
+    "en-US": "Take the Rod & Begin!",
+    "ja-JP": "Take the Rod & Begin!",
+    "ko-KR": "Take the Rod & Begin!"
+  },
+  "tutorial.skip": {
+    "key": "tutorial.skip",
+    "zh-CN": "跳过引导",
+    "en-US": "Skip Guide",
+    "ja-JP": "Skip Guide",
+    "ko-KR": "Skip Guide"
+  },
+  "tutorial.replay": {
+    "key": "tutorial.replay",
+    "zh-CN": "重播新手引导",
+    "en-US": "Replay Tutorial",
+    "ja-JP": "Replay Tutorial",
+    "ko-KR": "Replay Tutorial"
+  },
+  "tutorial.complete_title": {
+    "key": "tutorial.complete_title",
+    "zh-CN": "新手起航完成！",
+    "en-US": "Starter Voyage Complete!",
+    "ja-JP": "Starter Voyage Complete!",
+    "ko-KR": "Starter Voyage Complete!"
+  },
+  "tutorial.complete_desc": {
+    "key": "tutorial.complete_desc",
+    "zh-CN": "你已开辟新的离岸航线！继续在航海计划中追踪更远的海域、珍贵鱼种和订单奖励，向深海大鱼纪录发起挑战。",
+    "en-US": "You’ve opened a new offshore route! Follow your voyage plan to farther grounds, prized species and contract rewards, and challenge deep-sea size records.",
+    "ja-JP": "新たな沖合航路を開拓した！航海計画でさらに遠い海域や希少魚種、高額依頼を追い、大物記録に挑もう。",
+    "ko-KR": "새로운 먼바다 항로를 열었습니다! 항해 계획에서 더 먼 해역, 값진 어종과 의뢰 보상을 확인하고 대어 기록에 도전하세요."
+  },
+  "tutorial.dir.aligned": {
+    "key": "tutorial.dir.aligned",
+    "zh-CN": "✓ 方向已对准目标",
+    "en-US": "✓ Facing Target",
+    "ja-JP": "✓ Facing Target",
+    "ko-KR": "✓ Facing Target"
+  },
+  "tutorial.dir.left": {
+    "key": "tutorial.dir.left",
+    "zh-CN": "← 请向左转动视角",
+    "en-US": "← Turn Left",
+    "ja-JP": "← Turn Left",
+    "ko-KR": "← Turn Left"
+  },
+  "tutorial.dir.right": {
+    "key": "tutorial.dir.right",
+    "zh-CN": "→ 请向右转动视角",
+    "en-US": "→ Turn Right",
+    "ja-JP": "→ Turn Right",
+    "ko-KR": "→ Turn Right"
+  },
+  "tutorial.dir.behind": {
+    "key": "tutorial.dir.behind",
+    "zh-CN": "↻ 目标在身后，请转身",
+    "en-US": "↻ Target Behind You",
+    "ja-JP": "↻ Target Behind You",
+    "ko-KR": "↻ Target Behind You"
+  },
+  "tutorial.step_done": {
+    "key": "tutorial.step_done",
+    "zh-CN": "引导完成",
+    "en-US": "Step Complete",
+    "ja-JP": "Step Complete",
+    "ko-KR": "Step Complete"
+  },
+  "tutorial.action.open_h1": {
+    "key": "tutorial.action.open_h1",
+    "zh-CN": "前往 H1 收购点 →",
+    "en-US": "Open H1 Fish Buyer →",
+    "ja-JP": "Open H1 Fish Buyer →",
+    "ko-KR": "Open H1 Fish Buyer →"
+  },
+  "tutorial.action.sail_l0": {
+    "key": "tutorial.action.sail_l0",
+    "zh-CN": "立即出海 L0 浅礁 →",
+    "en-US": "Sail to L0 Reef →",
+    "ja-JP": "Sail to L0 Reef →",
+    "ko-KR": "Sail to L0 Reef →"
+  },
+  "tutorial.T01.title": {
+    "key": "tutorial.T01.title",
+    "zh-CN": "海湾里的新面孔",
+    "en-US": "A new face at the harbor",
+    "ja-JP": "港の新しい顔",
+    "ko-KR": "항구의 새로운 얼굴"
+  },
+  "tutorial.T01.desc": {
+    "key": "tutorial.T01.desc",
+    "zh-CN": "你就是带着那张旧海图回来的新人吧？我是阿汐，负责泊船和海图。岛外的潮流很复杂，我们先从港湾开始。你以前钓过海鱼吗？",
+    "en-US": "You’re the new angler who returned with that old chart, right? I’m Axi. I look after the boats and charts. The currents beyond the island are tricky, so we’ll start here in the bay. Have you fished at sea before?",
+    "ja-JP": "あの古い海図を持って戻ってきた新人さんだね？私はアシ。船と海図を担当しているよ。島の外の潮流は難しいから、まずは港から始めよう。海釣りはしたことがある？",
+    "ko-KR": "그 오래된 해도를 가지고 돌아온 신입이군요? 저는 아시예요. 배와 해도를 관리해요. 섬 밖의 조류는 복잡하니 항구부터 시작해요. 바다낚시를 해 본 적 있나요?"
+  },
+  "tutorial.T01.hint": {
+    "key": "tutorial.T01.hint",
+    "zh-CN": "按 Enter 选择回应",
+    "en-US": "Enter to respond",
+    "ja-JP": "Enter で返答",
+    "ko-KR": "Enter로 응답"
+  },
+  "tutorial.T02.title": {
+    "key": "tutorial.T02.title",
+    "zh-CN": "第一份钓具",
+    "en-US": "Your first tackle",
+    "ja-JP": "最初の釣具",
+    "ko-KR": "첫 낚시 장비"
+  },
+  "tutorial.T02.desc": {
+    "key": "tutorial.T02.desc",
+    "zh-CN": "那就太好了。老韩已经给你准备了一根入门竿和鱼饵。先在港湾练习，钓到鱼后去他的收购店换点硬币。等熟悉钓具、备好补给，再考虑开船。",
+    "en-US": "Perfect. Han has prepared a starter rod and bait for you. Practice in the harbor, then sell your catch at his fish shop for coins. Once you know your tackle and have supplies, we can set sail.",
+    "ja-JP": "よかった。ハンさんが入門竿と餌を用意してくれたよ。港で練習して、釣れた魚は彼の買取店で硬貨に替えよう。釣具に慣れて準備ができたら出航しよう。",
+    "ko-KR": "잘됐네요. 한 아저씨가 입문용 낚싯대와 미끼를 준비했어요. 항구에서 연습한 다음 잡은 물고기를 매입점에 팔아 동전을 받으세요. 장비와 준비물을 갖추면 출항할 수 있어요."
+  },
+  "tutorial.T02.hint": {
+    "key": "tutorial.T02.hint",
+    "zh-CN": "按 Enter 选择回应",
+    "en-US": "Enter to respond",
+    "ja-JP": "Enter で返答",
+    "ko-KR": "Enter로 응답"
+  },
+  "tutorial.T03.title": {
+    "key": "tutorial.T03.title",
+    "zh-CN": "码头上的约定",
+    "en-US": "A promise on the pier",
+    "ja-JP": "桟橋での約束",
+    "ko-KR": "부두에서의 약속"
+  },
+  "tutorial.T03.desc": {
+    "key": "tutorial.T03.desc",
+    "zh-CN": "看，前面就是试钓的码头。走到尽头，把浮漂落进我标记的海域。我会通过对讲机提醒你。把第一条鱼钓上来，我们就在这里汇合，开始你的第一次出海。",
+    "en-US": "See the pier ahead? Walk to its end and cast into the water I marked. I’ll guide you over the radio. Land your first fish, and we’ll meet here to prepare your first voyage.",
+    "ja-JP": "前に見える桟橋の先端から、私が印をつけた海域へ投げてみて。無線で案内するね。最初の魚を釣ったらここで合流して、初めての出航を準備しよう。",
+    "ko-KR": "앞에 보이는 부두 끝으로 가서 제가 표시한 바다에 찌를 던져요. 무전기로 안내할게요. 첫 물고기를 낚고 이곳에서 다시 만나 출항을 준비하죠."
+  },
+  "tutorial.T03.hint": {
+    "key": "tutorial.T03.hint",
+    "zh-CN": "按 Enter 选择回应",
+    "en-US": "Enter to respond",
+    "ja-JP": "Enter で返答",
+    "ko-KR": "Enter로 응답"
+  },
+  "tutorial.T04.title": {
+    "key": "tutorial.T04.title",
+    "zh-CN": "前往码头尽头",
+    "en-US": "Head to the pier",
+    "ja-JP": "桟橋の先端へ",
+    "ko-KR": "부두 끝으로 이동"
+  },
+  "tutorial.T04.desc": {
+    "key": "tutorial.T04.desc",
+    "zh-CN": "按 W/A/S/D 沿码头走到尽头的目标标记。",
+    "en-US": "Use WASD to walk to the marker at the end of the pier.",
+    "ja-JP": "W/A/S/D で桟橋の先端の目印まで歩きましょう。",
+    "ko-KR": "W/A/S/D로 부두 끝의 표식까지 걸어가세요."
+  },
+  "tutorial.T04.hint": {
+    "key": "tutorial.T04.hint",
+    "zh-CN": "留在码头上，无需下水。",
+    "en-US": "Stay on the pier. There is no need to enter the water.",
+    "ja-JP": "水に入らず、桟橋の上を進みましょう。",
+    "ko-KR": "물에 들어가지 말고 부두 위로 이동하세요."
+  },
+  "tutorial.T05.title": {
+    "key": "tutorial.T05.title",
+    "zh-CN": "钓起第一条鱼",
+    "en-US": "Land your first fish",
+    "ja-JP": "最初の魚を釣る",
+    "ko-KR": "첫 물고기 낚기"
+  },
+  "tutorial.T05.desc": {
+    "key": "tutorial.T05.desc",
+    "zh-CN": "站在码头尽头，面向海面的目标圈。按住左键或空格蓄力，松开时将鱼钩抛向圈内。",
+    "en-US": "Stand at the pier end and face the target ring. Hold LMB or Space to charge, then release to cast into the ring.",
+    "ja-JP": "桟橋の先端から海面の目標リングを向き、左クリックかスペースを長押しして離し、リング内に投げましょう。",
+    "ko-KR": "부두 끝에서 바다의 목표 원을 향하세요. 왼쪽 버튼이나 스페이스를 눌러 힘을 모은 뒤 원 안으로 던지세요."
+  },
+  "tutorial.T05.hint": {
+    "key": "tutorial.T05.hint",
+    "zh-CN": "调整蓄力时间控制距离；浮漂下沉时按空格刺鱼。",
+    "en-US": "Adjust charge time for distance. Press Space to hook when the float sinks.",
+    "ja-JP": "長押しの時間で距離を調整し、浮きが沈んだらスペースで合わせます。",
+    "ko-KR": "누르는 시간으로 거리를 조절하고 찌가 잠기면 스페이스로 낚아채세요."
+  },
+  "tutorial.T06.title": {
+    "key": "tutorial.T06.title",
+    "zh-CN": "出售第一份鱼获",
+    "en-US": "Sell your first catch",
+    "ja-JP": "最初の釣果を売る",
+    "ko-KR": "첫 어획물 판매"
+  },
+  "tutorial.T06.desc": {
+    "key": "tutorial.T06.desc",
+    "zh-CN": "沿地面光圈走到鲜鱼回收店老板面前，按 E 交互后出售鱼获。",
+    "en-US": "Follow the ground marker to the fish buyer. Press E to talk and sell your catch.",
+    "ja-JP": "地面のマーカーに沿って鮮魚買取店の店主の前へ行き、E キーで話して釣果を売ろう。",
+    "ko-KR": "지면 표시를 따라 생선 매입점 주인에게 가서 E 키로 대화하고 물고기를 판매하세요."
+  },
+  "tutorial.T06.hint": {
+    "key": "tutorial.T06.hint",
+    "zh-CN": "出售鱼获赚取硬币，用于升级鱼竿和鱼线。",
+    "en-US": "Sell fish to earn coins for rod and line upgrades.",
+    "ja-JP": "魚を売ってコインを稼ぎ、竿やラインを強化しよう。",
+    "ko-KR": "물고기를 팔아 낚싯대와 낚싯줄 강화에 필요한 코인을 얻으세요."
+  },
+  "tutorial.T07.title": {
+    "key": "tutorial.T07.title",
+    "zh-CN": "登船，第一次出海",
+    "en-US": "Set sail for the first time",
+    "ja-JP": "初めての出航",
+    "ko-KR": "첫 출항"
+  },
+  "tutorial.T07.desc": {
+    "key": "tutorial.T07.desc",
+    "zh-CN": "走向码头右舷的小艇，按 F 登船。海图上的更远海域随着船阶提升逐一开放，那里有新的鱼种和价值更高的渔获。",
+    "en-US": "Board the skiff on the right of the pier with F. Upgrading your boat opens more distant grounds, with new species and more valuable catches.",
+    "ja-JP": "桟橋右側の小艇に近づき、Fで乗船。船を強化すれば新しい魚種と高価な獲物が待つ沖合へ進める。",
+    "ko-KR": "부두 오른쪽의 소형 보트에 다가가 F로 탑승하세요. 선박을 업그레이드하면 새로운 어종과 더 값진 어획물이 있는 먼 바다가 열립니다."
+  },
+  "tutorial.T07.hint": {
+    "key": "tutorial.T07.hint",
+    "zh-CN": "靠近小艇后按 F 上船出海",
+    "en-US": "Complete this step for a +50 coin starter bonus",
+    "ja-JP": "Complete this step for a +50 coin starter bonus",
+    "ko-KR": "Complete this step for a +50 coin starter bonus"
+  },
+  "tutorial.dir.distance": {
+    "key": "tutorial.dir.distance",
+    "zh-CN": "距离目标",
+    "en-US": "Distance",
+    "ja-JP": "Distance",
+    "ko-KR": "Distance"
+  },
+  "tutorial.dir.cast_aligned": {
+    "key": "tutorial.dir.cast_aligned",
+    "zh-CN": "✓ 已瞄准海面抛竿靶圈",
+    "en-US": "✓ Aimed at Cast Target",
+    "ja-JP": "✓ Aimed at Cast Target",
+    "ko-KR": "✓ Aimed at Cast Target"
+  },
+  "tutorial.dir.cast_distance": {
+    "key": "tutorial.dir.cast_distance",
+    "zh-CN": "目标抛距",
+    "en-US": "Cast Range",
+    "ja-JP": "Cast Range",
+    "ko-KR": "Cast Range"
+  },
+  "tutorial.mode.walk": {
+    "key": "tutorial.mode.walk",
+    "zh-CN": "步行前往 · 走到金色落点",
+    "en-US": "Walk · Go to Gold Marker",
+    "ja-JP": "Walk · Go to Gold Marker",
+    "ko-KR": "Walk · Go to Gold Marker"
+  },
+  "tutorial.mode.cast": {
+    "key": "tutorial.mode.cast",
+    "zh-CN": "原地抛竿 · 无需下水，朝翠青靶圈抛竿",
+    "en-US": "Stand & Cast · Aim at Sea Ring",
+    "ja-JP": "Stand & Cast · Aim at Sea Ring",
+    "ko-KR": "Stand & Cast · Aim at Sea Ring"
+  },
+  "tutorial.mode.interact": {
+    "key": "tutorial.mode.interact",
+    "zh-CN": "港湾交互 · 走近或点按钮直达",
+    "en-US": "Harbor · Walk or Use Button",
+    "ja-JP": "Harbor · Walk or Use Button",
+    "ko-KR": "Harbor · Walk or Use Button"
+  },
+  "fish.charge_preview": {
+    "key": "fish.charge_preview",
+    "zh-CN": "蓄力 {pct}% · 预计落点 {dist} m（松开抛竿）",
+    "en-US": "Power {pct}% · Cast {dist} m (Release)",
+    "ja-JP": "Power {pct}% · Cast {dist} m (Release)",
+    "ko-KR": "Power {pct}% · Cast {dist} m (Release)"
+  },
+  "fish.cast_too_short": {
+    "key": "fish.cast_too_short",
+    "zh-CN": "落点仍在码头上，请走近码头边缘或长按蓄力！",
+    "en-US": "Landing still on pier — step closer or hold longer!",
+    "ja-JP": "Landing still on pier — step closer or hold longer!",
+    "ko-KR": "Landing still on pier — step closer or hold longer!"
+  },
+  "fish.inspect": {
+    "key": "fish.inspect",
+    "zh-CN": "拖动鼠标旋转 · 按空格关闭",
+    "en-US": "Drag to rotate · Space to close",
+    "ja-JP": "Drag to rotate · Space to close",
+    "ko-KR": "Drag to rotate · Space to close"
+  },
+  "fish.land_progress": {
+    "key": "fish.land_progress",
+    "zh-CN": "拉近进度 {pct}% · 这条拉满才会起鱼",
+    "en-US": "Bring-in {pct}% · full bar lands the fish",
+    "ja-JP": "Bring-in {pct}% · full bar lands the fish",
+    "ko-KR": "Bring-in {pct}% · full bar lands the fish"
+  },
+  "fish.tension_bar": {
+    "key": "fish.tension_bar",
+    "zh-CN": "张力 {pct}% · 这条满了会断线，不是成功",
+    "en-US": "Tension {pct}% · full bar snaps the line",
+    "ja-JP": "Tension {pct}% · full bar snaps the line",
+    "ko-KR": "Tension {pct}% · full bar snaps the line"
+  },
+  "fish.reward_title": {
+    "key": "fish.reward_title",
+    "zh-CN": "恭喜获得",
+    "en-US": "You caught",
+    "ja-JP": "You caught",
+    "ko-KR": "You caught"
+  },
+  "fish.reward.close_wait": {
+    "key": "fish.reward.close_wait",
+    "zh-CN": "{sec} 秒后可按空格关闭",
+    "en-US": "Space to close in {sec}s",
+    "ja-JP": "Space to close in {sec}s",
+    "ko-KR": "Space to close in {sec}s"
+  },
+  "fish.reward.length": {
+    "key": "fish.reward.length",
+    "zh-CN": "体长",
+    "en-US": "Length",
+    "ja-JP": "Length",
+    "ko-KR": "Length"
+  },
+  "fish.reward.length_unit": {
+    "key": "fish.reward.length_unit",
+    "zh-CN": "厘米",
+    "en-US": "cm",
+    "ja-JP": "cm",
+    "ko-KR": "cm"
+  },
+  "fish.reward.price": {
+    "key": "fish.reward.price",
+    "zh-CN": "预估价格",
+    "en-US": "Estimated price",
+    "ja-JP": "Estimated price",
+    "ko-KR": "Estimated price"
+  },
+  "fish.reward.first": {
+    "key": "fish.reward.first",
+    "zh-CN": "首次钓获这种鱼 +{bonus}",
+    "en-US": "First catch of this fish +{bonus}",
+    "ja-JP": "First catch of this fish +{bonus}",
+    "ko-KR": "First catch of this fish +{bonus}"
+  },
+  "fish.reward.species_best": {
+    "key": "fish.reward.species_best",
+    "zh-CN": "这种鱼的长度新纪录",
+    "en-US": "New length record for this fish",
+    "ja-JP": "New length record for this fish",
+    "ko-KR": "New length record for this fish"
+  },
+  "fish.reward.overall_best": {
+    "key": "fish.reward.overall_best",
+    "zh-CN": "全部鱼的长度新纪录",
+    "en-US": "New length record overall",
+    "ja-JP": "New length record overall",
+    "ko-KR": "New length record overall"
+  },
+  "fish.reward.rank_all": {
+    "key": "fish.reward.rank_all",
+    "zh-CN": "全部鱼长度 第 {rank} / {total}",
+    "en-US": "All fish length #{rank} / {total}",
+    "ja-JP": "All fish length #{rank} / {total}",
+    "ko-KR": "All fish length #{rank} / {total}"
+  },
+  "fish.reward.rank_species": {
+    "key": "fish.reward.rank_species",
+    "zh-CN": "这种鱼长度 第 {rank} / {total}",
+    "en-US": "This fish length #{rank} / {total}",
+    "ja-JP": "This fish length #{rank} / {total}",
+    "ko-KR": "This fish length #{rank} / {total}"
+  },
+  "album.best_length": {
+    "key": "album.best_length",
+    "zh-CN": "最长纪录",
+    "en-US": "Best Length",
+    "ja-JP": "Best Length",
+    "ko-KR": "Best Length"
+  },
+  "fish.reward.rotate": {
+    "key": "fish.reward.rotate",
+    "zh-CN": "拖动鼠标旋转查看",
+    "en-US": "Drag to rotate",
+    "ja-JP": "Drag to rotate",
+    "ko-KR": "Drag to rotate"
+  },
+  "fish.board.prompt": {
+    "key": "fish.board.prompt",
+    "zh-CN": "按 F 上船出海",
+    "en-US": "Press F to board",
+    "ja-JP": "Press F to board",
+    "ko-KR": "Press F to board"
+  },
+  "fish.board.pick": {
+    "key": "fish.board.pick",
+    "zh-CN": "选择出海地点",
+    "en-US": "Choose a destination",
+    "ja-JP": "Choose a destination",
+    "ko-KR": "Choose a destination"
+  },
+  "fish.board.cancel": {
+    "key": "fish.board.cancel",
+    "zh-CN": "取消",
+    "en-US": "Cancel",
+    "ja-JP": "Cancel",
+    "ko-KR": "Cancel"
+  },
+  "fish.depart.arrived": {
+    "key": "fish.depart.arrived",
+    "zh-CN": "已到达{name}",
+    "en-US": "Arrived at {name}",
+    "ja-JP": "Arrived at {name}",
+    "ko-KR": "Arrived at {name}"
+  },
+  "tutorial.task_done": {
+    "key": "tutorial.task_done",
+    "zh-CN": "{name} 完成",
+    "en-US": "{name} complete",
+    "ja-JP": "{name} complete",
+    "ko-KR": "{name} complete"
+  },
+  "album.museum": {
+    "key": "album.museum",
+    "zh-CN": "收藏馆",
+    "en-US": "Collection",
+    "ja-JP": "Collection",
+    "ko-KR": "Collection"
+  },
+  "album.collected": {
+    "key": "album.collected",
+    "zh-CN": "已收集",
+    "en-US": "Collected",
+    "ja-JP": "Collected",
+    "ko-KR": "Collected"
+  },
+  "album.missing": {
+    "key": "album.missing",
+    "zh-CN": "未收集",
+    "en-US": "Not collected",
+    "ja-JP": "Not collected",
+    "ko-KR": "Not collected"
+  },
+  "album.my_length": {
+    "key": "album.my_length",
+    "zh-CN": "我的尺寸 {cm} 厘米",
+    "en-US": "My fish {cm} cm",
+    "ja-JP": "My fish {cm} cm",
+    "ko-KR": "My fish {cm} cm"
+  },
+  "album.museum_back": {
+    "key": "album.museum_back",
+    "zh-CN": "拖动鼠标旋转 · 按空格返回",
+    "en-US": "Drag to rotate · Space to go back",
+    "ja-JP": "Drag to rotate · Space to go back",
+    "ko-KR": "Drag to rotate · Space to go back"
+  },
+  "fish.boat_pos.label": {
+    "key": "fish.boat_pos.label",
+    "zh-CN": "船位",
+    "en-US": "Deck",
+    "ja-JP": "船上位置",
+    "ko-KR": "선상 위치"
+  },
+  "fish.boat_pos.hint": {
+    "key": "fish.boat_pos.hint",
+    "zh-CN": "切换船上站位 [1-4]",
+    "en-US": "Switch Deck Position [1-4]",
+    "ja-JP": "船上位置切替 [1-4]",
+    "ko-KR": "선상 위치 전환 [1-4]"
+  },
+  "fish.boat_pos.bow": {
+    "key": "fish.boat_pos.bow",
+    "zh-CN": "船头",
+    "en-US": "Bow",
+    "ja-JP": "船首",
+    "ko-KR": "선수"
+  },
+  "fish.boat_pos.stern": {
+    "key": "fish.boat_pos.stern",
+    "zh-CN": "船尾",
+    "en-US": "Stern",
+    "ja-JP": "船尾",
+    "ko-KR": "선미"
+  },
+  "fish.boat_pos.port": {
+    "key": "fish.boat_pos.port",
+    "zh-CN": "船左",
+    "en-US": "Port",
+    "ja-JP": "左舷",
+    "ko-KR": "좌현"
+  },
+  "fish.boat_pos.starboard": {
+    "key": "fish.boat_pos.starboard",
+    "zh-CN": "船右",
+    "en-US": "Starboard",
+    "ja-JP": "右舷",
+    "ko-KR": "우현"
+  },
+  "harbor.tackle.brand": {
+    "key": "harbor.tackle.brand",
+    "zh-CN": "BIG CATCH",
+    "en-US": "BIG CATCH",
+    "ja-JP": "BIG CATCH",
+    "ko-KR": "BIG CATCH"
+  },
+  "harbor.tackle.brand_sub": {
+    "key": "harbor.tackle.brand_sub",
+    "zh-CN": "TACKLE SHOP",
+    "en-US": "TACKLE SHOP",
+    "ja-JP": "TACKLE SHOP",
+    "ko-KR": "TACKLE SHOP"
+  },
+  "harbor.tackle.side_sign": {
+    "key": "harbor.tackle.side_sign",
+    "zh-CN": "BAIT & TACKLE",
+    "en-US": "BAIT & TACKLE",
+    "ja-JP": "BAIT & TACKLE",
+    "ko-KR": "BAIT & TACKLE"
+  },
+  "harbor.bc.sign.main1": {
+    "key": "harbor.bc.sign.main1",
+    "zh-CN": "BIG CATCH",
+    "en-US": "BIG CATCH",
+    "ja-JP": "BIG CATCH",
+    "ko-KR": "BIG CATCH"
+  },
+  "harbor.bc.sign.main2": {
+    "key": "harbor.bc.sign.main2",
+    "zh-CN": "TACKLE SHOP",
+    "en-US": "TACKLE SHOP",
+    "ja-JP": "TACKLE SHOP",
+    "ko-KR": "TACKLE SHOP"
+  },
+  "harbor.bc.sign.bait1": {
+    "key": "harbor.bc.sign.bait1",
+    "zh-CN": "LIVE",
+    "en-US": "LIVE",
+    "ja-JP": "LIVE",
+    "ko-KR": "LIVE"
+  },
+  "harbor.bc.sign.bait2": {
+    "key": "harbor.bc.sign.bait2",
+    "zh-CN": "BAIT",
+    "en-US": "BAIT",
+    "ja-JP": "BAIT",
+    "ko-KR": "BAIT"
+  },
+  "harbor.bc.sign.side1": {
+    "key": "harbor.bc.sign.side1",
+    "zh-CN": "BAIT &",
+    "en-US": "BAIT &",
+    "ja-JP": "BAIT &",
+    "ko-KR": "BAIT &"
+  },
+  "harbor.bc.sign.side2": {
+    "key": "harbor.bc.sign.side2",
+    "zh-CN": "TACKLE",
+    "en-US": "TACKLE",
+    "ja-JP": "TACKLE",
+    "ko-KR": "TACKLE"
+  },
+  "harbor.bc.sign.open": {
+    "key": "harbor.bc.sign.open",
+    "zh-CN": "OPEN",
+    "en-US": "OPEN",
+    "ja-JP": "OPEN",
+    "ko-KR": "OPEN"
+  },
+  "harbor.bc.sign.af.title": {
+    "key": "harbor.bc.sign.af.title",
+    "zh-CN": "TODAY'S BAIT",
+    "en-US": "TODAY'S BAIT",
+    "ja-JP": "TODAY'S BAIT",
+    "ko-KR": "TODAY'S BAIT"
+  },
+  "harbor.bc.sign.af.l1": {
+    "key": "harbor.bc.sign.af.l1",
+    "zh-CN": "WORMS 15",
+    "en-US": "WORMS 15",
+    "ja-JP": "WORMS 15",
+    "ko-KR": "WORMS 15"
+  },
+  "harbor.bc.sign.af.l2": {
+    "key": "harbor.bc.sign.af.l2",
+    "zh-CN": "MINNOWS 20",
+    "en-US": "MINNOWS 20",
+    "ja-JP": "MINNOWS 20",
+    "ko-KR": "MINNOWS 20"
+  },
+  "harbor.bc.sign.af.l3": {
+    "key": "harbor.bc.sign.af.l3",
+    "zh-CN": "LURE PACK 45",
+    "en-US": "LURE PACK 45",
+    "ja-JP": "LURE PACK 45",
+    "ko-KR": "LURE PACK 45"
+  },
+  "harbor.bc.sign.af.foot": {
+    "key": "harbor.bc.sign.af.foot",
+    "zh-CN": "ROD RENTALS",
+    "en-US": "ROD RENTALS",
+    "ja-JP": "ROD RENTALS",
+    "ko-KR": "ROD RENTALS"
+  },
+  "harbor.bc.sign.chalk.title": {
+    "key": "harbor.bc.sign.chalk.title",
+    "zh-CN": "DAILY PRICES",
+    "en-US": "DAILY PRICES",
+    "ja-JP": "DAILY PRICES",
+    "ko-KR": "DAILY PRICES"
+  },
+  "harbor.bc.sign.chalk.l1": {
+    "key": "harbor.bc.sign.chalk.l1",
+    "zh-CN": "MINNOWS 20",
+    "en-US": "MINNOWS 20",
+    "ja-JP": "MINNOWS 20",
+    "ko-KR": "MINNOWS 20"
+  },
+  "harbor.bc.sign.chalk.l2": {
+    "key": "harbor.bc.sign.chalk.l2",
+    "zh-CN": "CARBON ROD 180",
+    "en-US": "CARBON ROD 180",
+    "ja-JP": "CARBON ROD 180",
+    "ko-KR": "CARBON ROD 180"
+  },
+  "harbor.bc.sign.chalk.l3": {
+    "key": "harbor.bc.sign.chalk.l3",
+    "zh-CN": "LURE PACK 45",
+    "en-US": "LURE PACK 45",
+    "ja-JP": "LURE PACK 45",
+    "ko-KR": "LURE PACK 45"
+  },
+  "harbor.bc.sign.cooler": {
+    "key": "harbor.bc.sign.cooler",
+    "zh-CN": "LIVE BAIT",
+    "en-US": "LIVE BAIT",
+    "ja-JP": "LIVE BAIT",
+    "ko-KR": "LIVE BAIT"
+  },
+  "harbor.bc.sign.fish1": {
+    "key": "harbor.bc.sign.fish1",
+    "zh-CN": "FISH BUYER",
+    "en-US": "FISH BUYER",
+    "ja-JP": "FISH BUYER",
+    "ko-KR": "FISH BUYER"
+  },
+  "harbor.bc.sign.fish2": {
+    "key": "harbor.bc.sign.fish2",
+    "zh-CN": "FRESH CATCH CASH",
+    "en-US": "FRESH CATCH CASH",
+    "ja-JP": "FRESH CATCH CASH",
+    "ko-KR": "FRESH CATCH CASH"
+  },
+  "harbor.tackle.door.open": {
+    "key": "harbor.tackle.door.open",
+    "zh-CN": "按 E 推开渔具店门",
+    "en-US": "Press E to open the tackle shop door",
+    "ja-JP": "E キーで漁具店のドアを開ける",
+    "ko-KR": "E 키로 낚시용품점 문 열기"
+  },
+  "harbor.tackle.door.close": {
+    "key": "harbor.tackle.door.close",
+    "zh-CN": "按 E 关上渔具店门",
+    "en-US": "Press E to close the tackle shop door",
+    "ja-JP": "E キーで漁具店のドアを閉める",
+    "ko-KR": "E 키로 낚시용품점 문 닫기"
+  },
+  "harbor.tackle.talk": {
+    "key": "harbor.tackle.talk",
+    "zh-CN": "按 E 与渔具店老板交互",
+    "en-US": "Press E to talk to the tackle shop keeper",
+    "ja-JP": "E キーで店主と話す",
+    "ko-KR": "E 키로 점주와 대화하기"
+  },
+  "harbor.fish_buyer.sign_main": {
+    "key": "harbor.fish_buyer.sign_main",
+    "zh-CN": "FISH BUYER · 鲜鱼回收店",
+    "en-US": "FISH BUYER · FRESH CATCH",
+    "ja-JP": "FISH BUYER · 鮮魚買取店",
+    "ko-KR": "FISH BUYER · 생선 매입점"
+  },
+  "harbor.fish_buyer.chalk_title": {
+    "key": "harbor.fish_buyer.chalk_title",
+    "zh-CN": "今日收购价",
+    "en-US": "Today's Buying Prices",
+    "ja-JP": "本日の買取価格",
+    "ko-KR": "오늘 매입가"
+  },
+  "harbor.fish_buyer.row1_name": {
+    "key": "harbor.fish_buyer.row1_name",
+    "zh-CN": "鲈鱼",
+    "en-US": "Sea Bass",
+    "ja-JP": "スズキ",
+    "ko-KR": "농어"
+  },
+  "harbor.fish_buyer.row1_price": {
+    "key": "harbor.fish_buyer.row1_price",
+    "zh-CN": "28 金币 / kg",
+    "en-US": "28 coins / kg",
+    "ja-JP": "28 コイン / kg",
+    "ko-KR": "28 코인 / kg"
+  },
+  "harbor.fish_buyer.row2_name": {
+    "key": "harbor.fish_buyer.row2_name",
+    "zh-CN": "石斑",
+    "en-US": "Grouper",
+    "ja-JP": "ハタ",
+    "ko-KR": "바리"
+  },
+  "harbor.fish_buyer.row2_price": {
+    "key": "harbor.fish_buyer.row2_price",
+    "zh-CN": "52 金币 / kg",
+    "en-US": "52 coins / kg",
+    "ja-JP": "52 コイン / kg",
+    "ko-KR": "52 코인 / kg"
+  },
+  "harbor.fish_buyer.row3_name": {
+    "key": "harbor.fish_buyer.row3_name",
+    "zh-CN": "黄花鱼",
+    "en-US": "Yellow Croaker",
+    "ja-JP": "イシモチ",
+    "ko-KR": "조기"
+  },
+  "harbor.fish_buyer.row3_price": {
+    "key": "harbor.fish_buyer.row3_price",
+    "zh-CN": "44 金币 / kg",
+    "en-US": "44 coins / kg",
+    "ja-JP": "44 コイン / kg",
+    "ko-KR": "44 코인 / kg"
+  },
+  "harbor.fish_buyer.row4_name": {
+    "key": "harbor.fish_buyer.row4_name",
+    "zh-CN": "鱿鱼",
+    "en-US": "Squid",
+    "ja-JP": "イカ",
+    "ko-KR": "오징어"
+  },
+  "harbor.fish_buyer.row4_price": {
+    "key": "harbor.fish_buyer.row4_price",
+    "zh-CN": "36 金币 / kg",
+    "en-US": "36 coins / kg",
+    "ja-JP": "36 コイン / kg",
+    "ko-KR": "36 코인 / kg"
+  },
+  "harbor.fish_buyer.unload_label": {
+    "key": "harbor.fish_buyer.unload_label",
+    "zh-CN": "鲜鱼回收 / 卸货区",
+    "en-US": "FRESH CATCH / UNLOADING",
+    "ja-JP": "鮮魚買取 / 荷降ろしエリア",
+    "ko-KR": "생선 매입 / 하역 구역"
+  },
+  "harbor.fish_buyer.talk": {
+    "key": "harbor.fish_buyer.talk",
+    "zh-CN": "按 E 与鲜鱼回收店老板交互",
+    "en-US": "Press E to talk to the fish buyer keeper",
+    "ja-JP": "E キーで鮮魚買取店の店主と話す",
+    "ko-KR": "E 키로 생선 매입점 점주와 대화"
+  },
+  "npc.menu.title.fish_buyer": {
+    "key": "npc.menu.title.fish_buyer",
+    "zh-CN": "鲜鱼回收店 · 老韩",
+    "en-US": "Fish Buyer · Old Han",
+    "ja-JP": "鮮魚買取店 · 老韓",
+    "ko-KR": "생선 매입점 · 한 노인"
+  },
+  "npc.menu.title.tackle": {
+    "key": "npc.menu.title.tackle",
+    "zh-CN": "BIG CATCH 渔具店 · 小刘",
+    "en-US": "BIG CATCH Tackle Shop · Xiao Liu",
+    "ja-JP": "BIG CATCH 漁具店 · 小劉",
+    "ko-KR": "BIG CATCH 낚시용품점 · 샤오리우"
+  },
+  "npc.menu.hint": {
+    "key": "npc.menu.hint",
+    "zh-CN": "选择一项服务",
+    "en-US": "Choose a service",
+    "ja-JP": "サービスを選択",
+    "ko-KR": "서비스 선택"
+  },
+  "npc.menu.back": {
+    "key": "npc.menu.back",
+    "zh-CN": "返回",
+    "en-US": "Back",
+    "ja-JP": "戻る",
+    "ko-KR": "뒤로"
+  },
+  "npc.menu.leave": {
+    "key": "npc.menu.leave",
+    "zh-CN": "离开",
+    "en-US": "Leave",
+    "ja-JP": "離れる",
+    "ko-KR": "나가기"
+  },
+  "npc.menu.fish.sell": {
+    "key": "npc.menu.fish.sell",
+    "zh-CN": "出售渔获",
+    "en-US": "Sell Catch",
+    "ja-JP": "漁獲を売る",
+    "ko-KR": "어획물 판매"
+  },
+  "npc.menu.prices": {
+    "key": "npc.menu.prices",
+    "zh-CN": "查看今日收购价",
+    "en-US": "Today's Buying Prices",
+    "ja-JP": "本日の買取価格を見る",
+    "ko-KR": "오늘 매입가 보기"
+  },
+  "npc.menu.fish.empty": {
+    "key": "npc.menu.fish.empty",
+    "zh-CN": "鱼舱空空如也，先去钓几条鱼再来吧。",
+    "en-US": "Your hold is empty — catch some fish first.",
+    "ja-JP": "魚倉が空です。まず魚を釣ってきてください。",
+    "ko-KR": "어창이 비었습니다. 먼저 물고기를 잡아 오세요."
+  },
+  "npc.menu.tackle.desc": {
+    "key": "npc.menu.tackle.desc",
+    "zh-CN": "竿 / 线 / 饵 / 套装分类选购",
+    "en-US": "Rods / Lines / Bait / Bundles",
+    "ja-JP": "竿 / ライン / エサ / セットから選択",
+    "ko-KR": "대 / 라인 / 미끼 / 세트 선택"
+  },
+  "tutorial.upgrade.title": {
+    "key": "tutorial.upgrade.title",
+    "zh-CN": "升级钓具",
+    "en-US": "Upgrade your tackle",
+    "ja-JP": "釣具を強化する",
+    "ko-KR": "낚시 장비 업그레이드"
+  },
+  "tutorial.upgrade.desc": {
+    "key": "tutorial.upgrade.desc",
+    "zh-CN": "沿光圈前往渔具店，在门口按 E 开门，进入店内和老板交互，升级鱼竿或鱼线。",
+    "en-US": "Follow the marker to the tackle shop. Press E to open the door, enter, and talk to the owner to upgrade your rod or line.",
+    "ja-JP": "マーカーに沿って釣具店へ行き、E キーでドアを開け、店主と話して竿やラインを強化しよう。",
+    "ko-KR": "표시를 따라 낚시용품점에 가서 E 키로 문을 열고, 주인과 대화하여 낚싯대나 낚싯줄을 강화하세요."
+  },
+  "tutorial.upgrade.hint": {
+    "key": "tutorial.upgrade.hint",
+    "zh-CN": "购买后会自动装备，可以继续出海。",
+    "en-US": "Your purchase is equipped automatically. Then head out to sea.",
+    "ja-JP": "購入すると自動で装備されます。その後、沖へ向かいましょう。",
+    "ko-KR": "구매하면 자동으로 장착됩니다. 이후 바다로 나가세요."
+  },
+  "tutorial.contract.title": {
+    "key": "tutorial.contract.title",
+    "zh-CN": "交付第一份订单",
+    "en-US": "Deliver your first contract",
+    "ja-JP": "最初の依頼を納品する",
+    "ko-KR": "첫 의뢰 납품하기"
+  },
+  "tutorial.contract.desc": {
+    "key": "tutorial.contract.desc",
+    "zh-CN": "查看订单，保留符合要求的鱼并交付。订单奖励、卖鱼收入和新鱼种图鉴记录，都会帮助你解锁更远的海域。",
+    "en-US": "Deliver fish that meet a contract’s requirements. Contract rewards, fish sales and new species records help you unlock more distant waters.",
+    "ja-JP": "依頼の条件に合う魚を納品しよう。報酬と売却収入、新しい魚種の図鑑登録が遠い海域への道を開く。",
+    "ko-KR": "조건에 맞는 물고기를 납품하세요. 의뢰 보상, 판매 수입, 새 어종 도감 기록으로 더 먼 해역을 열 수 있습니다."
+  },
+  "tutorial.contract.hint": {
+    "key": "tutorial.contract.hint",
+    "zh-CN": "先查看订单需要的鱼种、数量和品质。",
+    "en-US": "Check the species, quantity, and grade required first.",
+    "ja-JP": "必要な魚種、数量、品質を先に確認しましょう。",
+    "ko-KR": "먼저 필요한 어종, 수량, 등급을 확인하세요."
+  },
+  "harbor.h1.sell_surplus": {
+    "key": "harbor.h1.sell_surplus",
+    "zh-CN": "保留订单鱼，出售其余",
+    "en-US": "Keep contract fish, sell the rest",
+    "ja-JP": "依頼の魚を残して売る",
+    "ko-KR": "의뢰 물고기 보관 후 나머지 판매"
+  },
+  "tutorial.cast_miss": {
+    "key": "tutorial.cast_miss",
+    "zh-CN": "落点偏离目标圈，调整方向和蓄力再试一次。",
+    "en-US": "The cast missed the ring. Adjust your aim and charge, then try again.",
+    "ja-JP": "目標リングから外れました。方向と溜め時間を調整して再挑戦しましょう。",
+    "ko-KR": "목표 원을 벗어났습니다. 방향과 힘을 조절해 다시 시도하세요."
+  },
+  "tutorial.summary.walk": {
+    "key": "tutorial.summary.walk",
+    "zh-CN": "沿码头跟随金色标记。",
+    "en-US": "Follow the marker along the pier.",
+    "ja-JP": "桟橋の目印に沿って進もう。",
+    "ko-KR": "부두의 표식을 따라 이동하자."
+  },
+  "tutorial.summary.cast": {
+    "key": "tutorial.summary.cast",
+    "zh-CN": "面向海面目标圈，按住空格蓄力，松开抛竿",
+    "en-US": "Face the ring. Hold Space to charge, release to cast",
+    "ja-JP": "目標リングを向き、スペースを長押しして離す",
+    "ko-KR": "목표 원을 향해 스페이스를 눌렀다 떼기"
+  },
+  "tutorial.summary.sell": {
+    "key": "tutorial.summary.sell",
+    "zh-CN": "把刚钓到的鱼卖给韩叔。",
+    "en-US": "Take your catch to the fish buyer.",
+    "ja-JP": "釣った魚を魚の買取店へ。",
+    "ko-KR": "잡은 물고기를 매입 상인에게 가져가자."
+  },
+  "tutorial.summary.upgrade": {
+    "key": "tutorial.summary.upgrade",
+    "zh-CN": "去钓具店选购更好的鱼竿或鱼线。",
+    "en-US": "Visit the tackle shop for a better rod or line.",
+    "ja-JP": "釣具店で竿か釣り糸を新調しよう。",
+    "ko-KR": "낚시용품점에서 낚싯대나 낚싯줄을 바꾸자."
+  },
+  "tutorial.summary.sail": {
+    "key": "tutorial.summary.sail",
+    "zh-CN": "走到停泊的小艇旁，准备出海。",
+    "en-US": "Walk to the moored boat.",
+    "ja-JP": "停泊中のボートへ。",
+    "ko-KR": "정박한 보트로 이동하자."
+  },
+  "tutorial.summary.contract": {
+    "key": "tutorial.summary.contract",
+    "zh-CN": "完成首份订单，为下一片海域筹备船资。",
+    "en-US": "Complete your first contract to fund the next voyage.",
+    "ja-JP": "最初の依頼を達成し、次の海域への船資を貯めよう。",
+    "ko-KR": "첫 의뢰를 완료해 다음 항해 자금을 마련하세요."
+  },
+  "tutorial.details": {
+    "key": "tutorial.details",
+    "zh-CN": "查看详细说明",
+    "en-US": "Show details",
+    "ja-JP": "詳しい説明",
+    "ko-KR": "상세 설명 보기"
+  },
+  "fish.hud.gear_spots": {
+    "key": "fish.hud.gear_spots",
+    "zh-CN": "钓点与装备",
+    "en-US": "Fishing spots and gear",
+    "ja-JP": "釣り場と装備",
+    "ko-KR": "낚시터 및 장비"
+  },
+  "fish.rhythm_hint": {
+    "key": "fish.rhythm_hint",
+    "zh-CN": "光圈重合时按 {key} · Q 左 / E 右",
+    "en-US": "Press {key} on overlap · Q left / E right",
+    "ja-JP": "リングが重なったら {key} · Q 左 / E 右",
+    "ko-KR": "원이 겹치면 {key} · Q 왼쪽 / E 오른쪽"
+  },
+  "fish.judge.perfect": {
+    "key": "fish.judge.perfect",
+    "zh-CN": "Perfect · 完美",
+    "en-US": "Perfect",
+    "ja-JP": "パーフェクト",
+    "ko-KR": "퍼펙트"
+  },
+  "fish.judge.good": {
+    "key": "fish.judge.good",
+    "zh-CN": "良好",
+    "en-US": "Good",
+    "ja-JP": "グッド",
+    "ko-KR": "굿"
+  },
+  "fish.judge.miss": {
+    "key": "fish.judge.miss",
+    "zh-CN": "Miss · 失误",
+    "en-US": "Miss",
+    "ja-JP": "ミス",
+    "ko-KR": "미스"
+  },
+  "fish.judge.great": {
+    "key": "fish.judge.great",
+    "zh-CN": "Great · 精准",
+    "en-US": "Great",
+    "ja-JP": "グレート",
+    "ko-KR": "그레이트"
+  },
+  "fish.judge.cool": {
+    "key": "fish.judge.cool",
+    "zh-CN": "Cool · 命中",
+    "en-US": "Cool",
+    "ja-JP": "クール",
+    "ko-KR": "쿨"
+  },
+  "fish.judge.bad": {
+    "key": "fish.judge.bad",
+    "zh-CN": "Bad · 偏离",
+    "en-US": "Bad",
+    "ja-JP": "バッド",
+    "ko-KR": "배드"
+  },
+  "fish.judge.combo": {
+    "key": "fish.judge.combo",
+    "zh-CN": "连击 {count}",
+    "en-US": "Combo {count}",
+    "ja-JP": "コンボ {count}",
+    "ko-KR": "콤보 {count}"
+  },
+  "tutorial.guide.sell_ready": {
+    "key": "tutorial.guide.sell_ready",
+    "zh-CN": "按 E 与鲜鱼回收店老板交互，出售鱼获",
+    "en-US": "Press E to talk to the fish buyer and sell your catch",
+    "ja-JP": "E キーで店主と話し、釣果を売ろう",
+    "ko-KR": "E 키로 생선 매입점 주인과 대화하고 물고기를 판매하세요."
+  },
+  "tutorial.guide.upgrade_ready": {
+    "key": "tutorial.guide.upgrade_ready",
+    "zh-CN": "按 E 与渔具店老板交互，升级钓具",
+    "en-US": "Press E to talk to the owner and upgrade your tackle",
+    "ja-JP": "E キーで店主と話し、釣具を強化しよう",
+    "ko-KR": "E 키로 주인과 대화하고 낚시 장비를 강화하세요."
+  },
+  "tutorial.guide.open_tackle_door": {
+    "key": "tutorial.guide.open_tackle_door",
+    "zh-CN": "按 E 打开店门，进入渔具店",
+    "en-US": "Press E to open the door and enter the tackle shop",
+    "ja-JP": "E キーでドアを開け、釣具店に入ろう",
+    "ko-KR": "E 키로 문을 열고 낚시용품점에 들어가세요."
+  },
+  "tutorial.guide.board_ready": {
+    "key": "tutorial.guide.board_ready",
+    "zh-CN": "按 F 登船，选择 L0 近海礁区出海",
+    "en-US": "Press F to board and select the L0 offshore reef",
+    "ja-JP": "Fキーで乗船し、L0の近海岩礁を選ぼう",
+    "ko-KR": "F 키로 승선한 뒤 L0 근해 암초를 선택하세요."
+  },
+  "tutorial.guide.return_harbor": {
+    "key": "tutorial.guide.return_harbor",
+    "zh-CN": "先归港，再继续当前新手任务",
+    "en-US": "Return to the harbor to continue this tutorial",
+    "ja-JP": "港に戻ってチュートリアルを続けよう",
+    "ko-KR": "항구로 돌아가 튜토리얼을 계속하세요."
+  },
+  "tutorial.guide.arrived": {
+    "key": "tutorial.guide.arrived",
+    "zh-CN": "已到达交互位置",
+    "en-US": "Interaction point reached",
+    "ja-JP": "目的地に到着",
+    "ko-KR": "상호작용 위치에 도착"
+  },
+  "environment.day": {
+    "key": "environment.day",
+    "zh-CN": "第 {day} 天",
+    "en-US": "Day {day}",
+    "ja-JP": "{day} 日目",
+    "ko-KR": "{day}일차"
+  },
+  "environment.auto_weather": {
+    "key": "environment.auto_weather",
+    "zh-CN": "自动天气",
+    "en-US": "Auto weather",
+    "ja-JP": "自動天候",
+    "ko-KR": "자동 날씨"
+  },
+  "environment.manual_weather": {
+    "key": "environment.manual_weather",
+    "zh-CN": "手动天气",
+    "en-US": "Manual weather",
+    "ja-JP": "手動天候",
+    "ko-KR": "수동 날씨"
+  },
+  "environment.clock": {
+    "key": "environment.clock",
+    "zh-CN": "时间",
+    "en-US": "Time",
+    "ja-JP": "時刻",
+    "ko-KR": "시간"
+  },
+  "environment.weather": {
+    "key": "environment.weather",
+    "zh-CN": "天气",
+    "en-US": "Weather",
+    "ja-JP": "天候",
+    "ko-KR": "날씨"
+  },
+  "environment.weather.Clear_Calm": {
+    "key": "environment.weather.Clear_Calm",
+    "zh-CN": "晴朗",
+    "en-US": "Clear",
+    "ja-JP": "快晴",
+    "ko-KR": "맑음"
+  },
+  "environment.weather.Clear_Breeze": {
+    "key": "environment.weather.Clear_Breeze",
+    "zh-CN": "晴 · 微风",
+    "en-US": "Sunny · Breeze",
+    "ja-JP": "晴れ・微風",
+    "ko-KR": "맑음 · 산들바람"
+  },
+  "environment.weather.Cloudy_Mild": {
+    "key": "environment.weather.Cloudy_Mild",
+    "zh-CN": "多云",
+    "en-US": "Cloudy",
+    "ja-JP": "曇り",
+    "ko-KR": "흐림"
+  },
+  "environment.weather.Dusk_Golden": {
+    "key": "environment.weather.Dusk_Golden",
+    "zh-CN": "金色霞光",
+    "en-US": "Golden glow",
+    "ja-JP": "金色の光",
+    "ko-KR": "황금빛"
+  },
+  "environment.weather.Storm_Edge": {
+    "key": "environment.weather.Storm_Edge",
+    "zh-CN": "风暴",
+    "en-US": "Storm",
+    "ja-JP": "嵐",
+    "ko-KR": "폭풍"
+  },
+  "environment.phase.dawn_mist": {
+    "key": "environment.phase.dawn_mist",
+    "zh-CN": "清晨",
+    "en-US": "Dawn",
+    "ja-JP": "夜明け",
+    "ko-KR": "새벽"
+  },
+  "environment.phase.clear_noon": {
+    "key": "environment.phase.clear_noon",
+    "zh-CN": "正午",
+    "en-US": "Noon",
+    "ja-JP": "正午",
+    "ko-KR": "정오"
+  },
+  "environment.phase.dusk_warm": {
+    "key": "environment.phase.dusk_warm",
+    "zh-CN": "午后",
+    "en-US": "Afternoon",
+    "ja-JP": "午後",
+    "ko-KR": "오후"
+  },
+  "environment.phase.sunset": {
+    "key": "environment.phase.sunset",
+    "zh-CN": "日落",
+    "en-US": "Sunset",
+    "ja-JP": "日没",
+    "ko-KR": "일몰"
+  },
+  "environment.phase.blue_hour": {
+    "key": "environment.phase.blue_hour",
+    "zh-CN": "暮光",
+    "en-US": "Twilight",
+    "ja-JP": "薄暮",
+    "ko-KR": "황혼"
+  },
+  "environment.phase.overcast": {
+    "key": "environment.phase.overcast",
+    "zh-CN": "阴天",
+    "en-US": "Overcast",
+    "ja-JP": "曇天",
+    "ko-KR": "흐림"
+  },
+  "environment.phase.night": {
+    "key": "environment.phase.night",
+    "zh-CN": "深夜",
+    "en-US": "Night",
+    "ja-JP": "夜",
+    "ko-KR": "밤"
+  },
+  "environment.debug.title": {
+    "key": "environment.debug.title",
+    "zh-CN": "环境调试",
+    "en-US": "Environment debug",
+    "ja-JP": "環境デバッグ",
+    "ko-KR": "환경 디버그"
+  },
+  "environment.debug.close": {
+    "key": "environment.debug.close",
+    "zh-CN": "关闭（F1）",
+    "en-US": "Close (F1)",
+    "ja-JP": "閉じる（F1）",
+    "ko-KR": "닫기 (F1)"
+  },
+  "environment.debug.pause_clock": {
+    "key": "environment.debug.pause_clock",
+    "zh-CN": "暂停时钟",
+    "en-US": "Pause clock",
+    "ja-JP": "時計を停止",
+    "ko-KR": "시간 정지"
+  },
+  "environment.debug.weather_preset": {
+    "key": "environment.debug.weather_preset",
+    "zh-CN": "天气预设",
+    "en-US": "Weather preset",
+    "ja-JP": "天候プリセット",
+    "ko-KR": "날씨 프리셋"
+  },
+  "environment.debug.clear_overrides": {
+    "key": "environment.debug.clear_overrides",
+    "zh-CN": "清除全部覆盖",
+    "en-US": "Clear all overrides",
+    "ja-JP": "すべての上書きを解除",
+    "ko-KR": "모든 재정의 해제"
+  },
+  "environment.debug.reset": {
+    "key": "environment.debug.reset",
+    "zh-CN": "恢复自动值",
+    "en-US": "Restore automatic value",
+    "ja-JP": "自動値に戻す",
+    "ko-KR": "자동 값으로 복원"
+  },
+  "environment.debug.hint": {
+    "key": "environment.debug.hint",
+    "zh-CN": "拖动滑块或输入数值，场景会即时更新。蓝色数值为手动覆盖。",
+    "en-US": "Drag a slider or enter a value for live changes. Blue values are overridden.",
+    "ja-JP": "スライダーや数値入力で即座に反映。青色の数値は手動設定です。",
+    "ko-KR": "슬라이더나 수치를 입력하면 즉시 반영됩니다. 파란색 값은 수동 설정입니다."
+  },
+  "environment.debug.group.light": {
+    "key": "environment.debug.group.light",
+    "zh-CN": "光照与曝光",
+    "en-US": "Lighting & exposure",
+    "ja-JP": "照明と露出",
+    "ko-KR": "조명 및 노출"
+  },
+  "environment.debug.group.sky": {
+    "key": "environment.debug.group.sky",
+    "zh-CN": "天空与能见度",
+    "en-US": "Sky & visibility",
+    "ja-JP": "空と視程",
+    "ko-KR": "하늘 및 가시거리"
+  },
+  "environment.debug.group.water": {
+    "key": "environment.debug.group.water",
+    "zh-CN": "海面与水下",
+    "en-US": "Sea & underwater",
+    "ja-JP": "海面と水中",
+    "ko-KR": "해면 및 수중"
+  },
+  "environment.debug.sun_intensity": {
+    "key": "environment.debug.sun_intensity",
+    "zh-CN": "太阳直射强度",
+    "en-US": "Sun intensity",
+    "ja-JP": "太陽光の強度",
+    "ko-KR": "태양광 강도"
+  },
+  "environment.debug.ambient_intensity": {
+    "key": "environment.debug.ambient_intensity",
+    "zh-CN": "环境光强度",
+    "en-US": "Ambient intensity",
+    "ja-JP": "環境光の強度",
+    "ko-KR": "환경광 강도"
+  },
+  "environment.debug.night_fill": {
+    "key": "environment.debug.night_fill",
+    "zh-CN": "夜间补光",
+    "en-US": "Night fill",
+    "ja-JP": "夜間の補助光",
+    "ko-KR": "야간 보조광"
+  },
+  "environment.debug.night_lamp_intensity": {
+    "key": "environment.debug.night_lamp_intensity",
+    "zh-CN": "港口夜灯强度",
+    "en-US": "Harbor lamp intensity",
+    "ja-JP": "港の照明強度",
+    "ko-KR": "항구 조명 강도"
+  },
+  "environment.debug.exposure": {
+    "key": "environment.debug.exposure",
+    "zh-CN": "曝光补偿 (EV)",
+    "en-US": "Exposure (EV)",
+    "ja-JP": "露出 (EV)",
+    "ko-KR": "노출 (EV)"
+  },
+  "environment.debug.fog_density": {
+    "key": "environment.debug.fog_density",
+    "zh-CN": "雾密度（能见度）",
+    "en-US": "Fog density (visibility)",
+    "ja-JP": "霧の密度（視程）",
+    "ko-KR": "안개 밀도 (가시거리)"
+  },
+  "environment.debug.cloud_coverage": {
+    "key": "environment.debug.cloud_coverage",
+    "zh-CN": "云层覆盖率",
+    "en-US": "Cloud coverage",
+    "ja-JP": "雲量",
+    "ko-KR": "구름량"
+  },
+  "environment.debug.cloud_opacity": {
+    "key": "environment.debug.cloud_opacity",
+    "zh-CN": "云层不透明度",
+    "en-US": "Cloud opacity",
+    "ja-JP": "雲の不透明度",
+    "ko-KR": "구름 불투명도"
+  },
+  "environment.debug.wave_scale": {
+    "key": "environment.debug.wave_scale",
+    "zh-CN": "海浪强度倍率",
+    "en-US": "Wave intensity multiplier",
+    "ja-JP": "波の強度倍率",
+    "ko-KR": "파도 강도 배율"
+  },
+  "environment.debug.water_extinction": {
+    "key": "environment.debug.water_extinction",
+    "zh-CN": "海水消光倍率",
+    "en-US": "Water extinction multiplier",
+    "ja-JP": "水の減衰倍率",
+    "ko-KR": "물 감쇠 배율"
+  },
+  "environment.debug.water_roughness": {
+    "key": "environment.debug.water_roughness",
+    "zh-CN": "海面粗糙度倍率",
+    "en-US": "Water roughness multiplier",
+    "ja-JP": "水面粗さ倍率",
+    "ko-KR": "수면 거칠기 배율"
+  },
+  "environment.debug.water_reflection": {
+    "key": "environment.debug.water_reflection",
+    "zh-CN": "海面反射倍率",
+    "en-US": "Water reflection multiplier",
+    "ja-JP": "水面反射倍率",
+    "ko-KR": "수면 반사 배율"
+  },
+  "environment.debug.water_ripple": {
+    "key": "environment.debug.water_ripple",
+    "zh-CN": "细波强度倍率",
+    "en-US": "Ripple intensity multiplier",
+    "ja-JP": "さざ波の強度倍率",
+    "ko-KR": "잔물결 강도 배율"
+  },
+  "environment.debug.water_foam": {
+    "key": "environment.debug.water_foam",
+    "zh-CN": "泡沫不透明度",
+    "en-US": "Foam opacity",
+    "ja-JP": "泡の不透明度",
+    "ko-KR": "거품 불투명도"
+  },
+  "environment.debug.water_caustic": {
+    "key": "environment.debug.water_caustic",
+    "zh-CN": "浅水焦散倍率",
+    "en-US": "Water caustics multiplier",
+    "ja-JP": "水中コースティクス倍率",
+    "ko-KR": "수중 집광 효과 배율"
+  },
+  "environment.debug.group.precipitation": {
+    "key": "environment.debug.group.precipitation",
+    "zh-CN": "降雨与雷暴",
+    "en-US": "Rain & thunderstorms",
+    "ja-JP": "雨と雷雨",
+    "ko-KR": "강우 및 뇌우"
+  },
+  "environment.debug.rain_intensity": {
+    "key": "environment.debug.rain_intensity",
+    "zh-CN": "降雨量（0–1）",
+    "en-US": "Rain intensity (0–1)",
+    "ja-JP": "降雨量（0–1）",
+    "ko-KR": "강우 강도 (0–1)"
+  },
+  "environment.debug.thunder_enabled": {
+    "key": "environment.debug.thunder_enabled",
+    "zh-CN": "雷暴（闪电）",
+    "en-US": "Thunderstorm (lightning)",
+    "ja-JP": "雷雨（稲妻）",
+    "ko-KR": "뇌우 (번개)"
+  },
+  "environment.debug.lightning_frequency": {
+    "key": "environment.debug.lightning_frequency",
+    "zh-CN": "雷电频率（次/分钟）",
+    "en-US": "Lightning strikes per minute",
+    "ja-JP": "落雷頻度（回/分）",
+    "ko-KR": "번개 빈도 (회/분)"
+  },
+  "tutorial.journey.title": {
+    "key": "tutorial.journey.title",
+    "zh-CN": "启航之路",
+    "en-US": "First Voyage",
+    "ja-JP": "はじめての航海",
+    "ko-KR": "첫 항해"
+  },
+  "tutorial.coach.aim": {
+    "key": "tutorial.coach.aim",
+    "zh-CN": "面向海面上的目标圈，控制抛投距离。",
+    "en-US": "Aim at the ring on the water.",
+    "ja-JP": "海面の目標リングを狙おう。",
+    "ko-KR": "수면의 목표 원을 조준하자."
+  },
+  "tutorial.coach.catch_goal": {
+    "key": "tutorial.coach.catch_goal",
+    "zh-CN": "掌握刺鱼和收线，将鱼钓上来。",
+    "en-US": "Hook and reel in your catch.",
+    "ja-JP": "魚を掛けて、リールを巻こう。",
+    "ko-KR": "물고기를 걸고 릴을 감자."
+  },
+  "tutorial.coach.space": {
+    "key": "tutorial.coach.space",
+    "zh-CN": "空格",
+    "en-US": "Space",
+    "ja-JP": "Space",
+    "ko-KR": "Space"
+  },
+  "tutorial.coach.cast_hold": {
+    "key": "tutorial.coach.cast_hold",
+    "zh-CN": "按住蓄力，松开抛竿",
+    "en-US": "Hold to charge, release to cast",
+    "ja-JP": "長押しで溜め、離して投げる",
+    "ko-KR": "길게 눌러 힘을 모으고 놓아 던지기"
+  },
+  "tutorial.coach.cast_release": {
+    "key": "tutorial.coach.cast_release",
+    "zh-CN": "继续蓄力，等待落点进入目标圈",
+    "en-US": "Keep charging toward the target ring",
+    "ja-JP": "目標リングに届くまで長押し",
+    "ko-KR": "목표 원에 닿을 때까지 길게 누르기"
+  },
+  "tutorial.coach.cast_flight": {
+    "key": "tutorial.coach.cast_flight",
+    "zh-CN": "观察浮漂落点",
+    "en-US": "Watch where the float lands",
+    "ja-JP": "ウキの着水を確認",
+    "ko-KR": "찌가 떨어지는 곳을 확인"
+  },
+  "tutorial.coach.wait": {
+    "key": "tutorial.coach.wait",
+    "zh-CN": "观察浮漂，等待鱼咬钩",
+    "en-US": "Watch the float for a bite",
+    "ja-JP": "ウキを見てアタリを待つ",
+    "ko-KR": "찌를 보며 입질 기다리기"
+  },
+  "tutorial.coach.hook": {
+    "key": "tutorial.coach.hook",
+    "zh-CN": "鱼咬钩了！立即按下刺鱼",
+    "en-US": "Bite! Press now to set the hook",
+    "ja-JP": "アタリだ！すぐに合わせる",
+    "ko-KR": "입질이다! 지금 눌러 챔질"
+  },
+  "tutorial.coach.hooking": {
+    "key": "tutorial.coach.hooking",
+    "zh-CN": "刺鱼成功，准备溜鱼",
+    "en-US": "Hook set. Get ready to fight the fish.",
+    "ja-JP": "合わせ成功。魚とのやり取りに備えよう。",
+    "ko-KR": "챔질 성공. 물고기와 힘겨루기를 준비하세요."
+  },
+  "tutorial.coach.reel": {
+    "key": "tutorial.coach.reel",
+    "zh-CN": "按住收线，留意张力",
+    "en-US": "Hold to reel, watch line tension",
+    "ja-JP": "長押しで巻き、張力に注意",
+    "ko-KR": "길게 눌러 감으며 장력 확인"
+  },
+  "tutorial.coach.relax": {
+    "key": "tutorial.coach.relax",
+    "zh-CN": "松开收线键，按住右键卸力",
+    "en-US": "Release the reel key and hold RMB to ease tension",
+    "ja-JP": "巻くキーを離し、右クリック長押しで張力を下げる",
+    "ko-KR": "감기 키를 놓고 오른쪽 클릭을 눌러 장력을 낮추세요"
+  },
+  "tutorial.coach.rhythm": {
+    "key": "tutorial.coach.rhythm",
+    "zh-CN": "光环重合时按键 · Q 左 / E 右",
+    "en-US": "Press on overlap · Q left / E right",
+    "ja-JP": "リングが重なったら押す · Q 左 / E 右",
+    "ko-KR": "원이 겹칠 때 누르기 · Q 왼쪽 / E 오른쪽"
+  },
+  "tutorial.coach.retrieve": {
+    "key": "tutorial.coach.retrieve",
+    "zh-CN": "正在收回浮漂",
+    "en-US": "Retrieving the float",
+    "ja-JP": "ウキを回収中",
+    "ko-KR": "찌 회수 중"
+  },
+  "tutorial.coach.landing": {
+    "key": "tutorial.coach.landing",
+    "zh-CN": "收竿，准备迎接你的鱼获",
+    "en-US": "Bringing your catch in",
+    "ja-JP": "竿を上げて取り込む",
+    "ko-KR": "낚싯대를 들어 어획물 회수"
+  },
+  "tutorial.coach.retry": {
+    "key": "tutorial.coach.retry",
+    "zh-CN": "稍等片刻，再试一次",
+    "en-US": "Get ready to try again",
+    "ja-JP": "少し待って再挑戦",
+    "ko-KR": "잠시 후 다시 시도"
+  },
+  "tutorial.dialogue.sell": {
+    "key": "tutorial.dialogue.sell",
+    "zh-CN": "干得不错！把第一条鱼交给我，赚到的硬币可以拿去钓具店。",
+    "en-US": "Nicely done! Let me buy that first catch. You can spend the coins you earn at the tackle shop.",
+    "ja-JP": "よくやった！最初の魚を買い取ろう。稼いだ硬貨は釣具店で使えるよ。",
+    "ko-KR": "잘했어! 첫 물고기를 내게 팔게. 번 동전은 낚시용품점에서 쓸 수 있어."
+  },
+  "tutorial.dialogue.upgrade": {
+    "key": "tutorial.dialogue.upgrade",
+    "zh-CN": "出海前，先挑一根更好的鱼竿或换上更结实的鱼线。遇上大鱼，它们可就派上用场了。",
+    "en-US": "Before heading out, choose a better rod or a stronger line. You will need it when you hook a big fish.",
+    "ja-JP": "出航する前に、もっと良い竿か丈夫な糸を選ぶといい。大物が掛かった時に役立つよ。",
+    "ko-KR": "출항하기 전에 더 좋은 낚싯대나 튼튼한 낚싯줄을 골라 봐. 큰 물고기를 낚을 때 필요할 거야."
+  },
+  "tutorial.coach.cast_now": {
+    "key": "tutorial.coach.cast_now",
+    "zh-CN": "落点在目标圈内，现在松手！",
+    "en-US": "In the target ring — release now!",
+    "ja-JP": "目標リング内！今すぐ離す",
+    "ko-KR": "목표 원 안이다! 지금 키 놓기"
+  },
+  "tutorial.coach.cast_cancel": {
+    "key": "tutorial.coach.cast_cancel",
+    "zh-CN": "抛距已超出目标，取消后重新蓄力",
+    "en-US": "Too far. Cancel and charge again.",
+    "ja-JP": "飛距離が長すぎる。キャンセルしてやり直そう。",
+    "ko-KR": "거리가 너무 멀다. 취소하고 다시 힘 모으기."
+  },
+  "tutorial.coach.cast_preview": {
+    "key": "tutorial.coach.cast_preview",
+    "zh-CN": "预计抛距 {dist} m  ·  目标 {target} m",
+    "en-US": "Cast {dist} m  ·  Target {target} m",
+    "ja-JP": "予想飛距離 {dist} m  ·  目標 {target} m",
+    "ko-KR": "예상 거리 {dist} m  ·  목표 {target} m"
+  },
+  "tutorial.coach.land_progress": {
+    "key": "tutorial.coach.land_progress",
+    "zh-CN": "收线进度 {pct}%",
+    "en-US": "Reel progress {pct}%",
+    "ja-JP": "巻き取り進捗 {pct}%",
+    "ko-KR": "릴 감기 진행률 {pct}%"
+  },
+  "tutorial.coach.tension": {
+    "key": "tutorial.coach.tension",
+    "zh-CN": "鱼线张力 {pct}% · 红区松线",
+    "en-US": "Line tension {pct}% · Ease in red",
+    "ja-JP": "ライン張力 {pct}% · 赤では緩める",
+    "ko-KR": "낚싯줄 장력 {pct}% · 빨간색이면 풀기"
+  },
+  "tutorial.story.meet": {
+    "key": "tutorial.story.meet",
+    "zh-CN": "初次见面",
+    "en-US": "A first meeting",
+    "ja-JP": "初めての出会い",
+    "ko-KR": "첫 만남"
+  },
+  "tutorial.story.meet_objective": {
+    "key": "tutorial.story.meet_objective",
+    "zh-CN": "走近码头入口的阿汐。",
+    "en-US": "Approach Axi at the pier entrance.",
+    "ja-JP": "桟橋の入口にいるアシに近づこう。",
+    "ko-KR": "부두 입구의 아시에게 다가가자."
+  },
+  "tutorial.story.meet_ready": {
+    "key": "tutorial.story.meet_ready",
+    "zh-CN": "与阿汐交谈，了解这里的海况。",
+    "en-US": "Talk to Axi about the waters here.",
+    "ja-JP": "アシと話して、この海のことを聞こう。",
+    "ko-KR": "아시와 대화해 이곳 바다에 대해 알아보자."
+  },
+  "tutorial.story.talk_prompt": {
+    "key": "tutorial.story.talk_prompt",
+    "zh-CN": "E · 与阿汐交谈",
+    "en-US": "E · Talk to Axi",
+    "ja-JP": "E · アシと話す",
+    "ko-KR": "E · 아시와 대화"
+  },
+  "tutorial.story.reply1": {
+    "key": "tutorial.story.reply1",
+    "zh-CN": "我第一次来，还没钓过海鱼。",
+    "en-US": "It’s my first visit. I’ve never fished at sea.",
+    "ja-JP": "初めて来たんだ。海釣りはまだしたことがない。",
+    "ko-KR": "처음 왔어요. 바다낚시는 해 본 적이 없어요."
+  },
+  "tutorial.story.reply2": {
+    "key": "tutorial.story.reply2",
+    "zh-CN": "好，那我先从岸钓开始。",
+    "en-US": "All right, I’ll start with shore fishing.",
+    "ja-JP": "わかった。まずは岸から釣ってみる。",
+    "ko-KR": "좋아요. 연안 낚시부터 시작할게요."
+  },
+  "tutorial.story.reply3": {
+    "key": "tutorial.story.reply3",
+    "zh-CN": "出发，去钓我的第一条鱼！",
+    "en-US": "Let’s go catch my first fish!",
+    "ja-JP": "よし、最初の魚を釣りに行こう！",
+    "ko-KR": "좋아, 첫 물고기를 낚으러 가자!"
+  },
+  "tutorial.story.close": {
+    "key": "tutorial.story.close",
+    "zh-CN": "稍后再聊",
+    "en-US": "Talk later",
+    "ja-JP": "あとで話す",
+    "ko-KR": "나중에 대화"
+  },
+  "tutorial.speaker.axi_radio": {
+    "key": "tutorial.speaker.axi_radio",
+    "zh-CN": "阿汐 · 对讲机",
+    "en-US": "Axi · Radio",
+    "ja-JP": "アシ・無線",
+    "ko-KR": "아시 · 무전기"
+  },
+  "tutorial.dialogue.replay": {
+    "key": "tutorial.dialogue.replay",
+    "zh-CN": "查看对话",
+    "en-US": "Read conversation",
+    "ja-JP": "会話を読む",
+    "ko-KR": "대화 보기"
+  },
+  "tutorial.speech.T04_walk_pier": {
+    "key": "tutorial.speech.T04_walk_pier",
+    "zh-CN": "别着急，前面的码头很稳。走到我标记的位置，我就教你怎么把鱼饵送进水里。",
+    "en-US": "Take your time. The pier is steady. Walk to the marker and I’ll show you how to get your bait into the water.",
+    "ja-JP": "焦らなくていいよ。桟橋の目印まで歩いて、餌を投げる練習をしよう。",
+    "ko-KR": "서두르지 마세요. 부두의 표식까지 걸어오면 미끼를 물에 던지는 법을 알려줄게요."
+  },
+  "tutorial.speech.T05_first_catch": {
+    "key": "tutorial.speech.T05_first_catch",
+    "zh-CN": "收到，你已经到试钓位了。看海上的圆圈，先把浮漂送进去。我在电台这边听着，鱼咬钩时别错过机会。",
+    "en-US": "Got it, you’ve reached the fishing spot. Aim for the circle on the water and cast your float into it. I’m right here on the radio. Be ready for the bite!",
+    "ja-JP": "試釣場所に着いたね。海面の円にウキを投げよう。無線で待っているから、アタリを逃さないでね。",
+    "ko-KR": "낚시 위치에 도착했군요. 수면의 원을 조준해 찌를 던져요. 무전기를 듣고 있을게요. 입질을 놓치지 마세요!"
+  },
+  "tutorial.speech.T06_harbor_sell": {
+    "key": "tutorial.speech.T06_harbor_sell",
+    "zh-CN": "漂亮！这是你的第一条海鱼。老韩的收购店就在港湾左边，把渔获拿去给他看看。",
+    "en-US": "Nice work! That’s your first sea fish. Han’s fish buyer is on the left side of the harbor. Take your catch to him.",
+    "ja-JP": "やったね！初めての海の魚だ。港の左側にあるハンさんの買取店に持っていこう。",
+    "ko-KR": "멋져요! 첫 바다 물고기네요. 항구 왼쪽에 있는 한 아저씨의 매입점으로 가져가 보세요."
+  },
+  "tutorial.speech.T08_upgrade": {
+    "key": "tutorial.speech.T08_upgrade",
+    "zh-CN": "这趟收获不错。拿这些钱去找对面的老刘吧，买套牢靠的钓具，遇上大鱼才有底气。",
+    "en-US": "A fine first catch. Take your earnings to Liu across the harbor. Better tackle will help when the bigger fish bite.",
+    "ja-JP": "いい釣果だった。稼いだ硬貨を持って向かいのリュウさんへ。大物も釣れる丈夫な釣具を揃えよう。",
+    "ko-KR": "좋은 첫 어획이군. 번 돈으로 맞은편 류 아저씨에게 가서 좋은 장비를 갖추게. 큰 물고기가 물 때 도움이 될 거야."
+  },
+  "tutorial.speech.T07_sail_offshore": {
+    "key": "tutorial.speech.T07_sail_offshore",
+    "zh-CN": "钓具准备好了？小艇在码头边。我先带你认识近海，再想办法换一条更好的船。越往外走，鱼越大，值得收录的种类也越多。",
+    "en-US": "Ready? The skiff is at the pier. Let’s learn the reef first, then work toward a better boat. Farther waters hold bigger fish and more species to discover.",
+    "ja-JP": "準備はいい？まずは近海を覚えよう。その先は船を強化すれば、もっと大きな魚や新しい魚種が待っているよ。",
+    "ko-KR": "준비됐나요? 먼저 연안에 익숙해진 뒤 더 좋은 배를 마련해요. 먼 바다에는 더 큰 물고기와 발견할 어종이 많답니다."
+  },
+  "tutorial.speech.T09_first_contract": {
+    "key": "tutorial.speech.T09_first_contract",
+    "zh-CN": "这片礁区只是起点。下一站是离岸斜坡，有近海找不到的鱼。先完成订单赚些船资，多钓几种鱼，再升级船只，我们就能去那里了。",
+    "en-US": "This reef is only the beginning. The offshore slope holds fish you can’t find here. Complete a contract, discover more species and upgrade your boat to reach it.",
+    "ja-JP": "この礁は始まりにすぎない。次の沖合斜面にはここで釣れない魚がいる。依頼を済ませ、魚種を集めて船を強化しよう。",
+    "ko-KR": "이 암초는 시작일 뿐이에요. 다음 해역에는 여기서 볼 수 없는 물고기가 있답니다. 의뢰를 마치고 여러 어종을 발견해 배를 업그레이드해요."
+  },
+  "opening.title": {
+    "key": "opening.title",
+    "zh-CN": "第一章  海图的起点",
+    "en-US": "Chapter One · The Unfinished Chart",
+    "ja-JP": "第一章　海図の始まり",
+    "ko-KR": "제1장 · 해도의 시작"
+  },
+  "opening.speaker.player": {
+    "key": "opening.speaker.player",
+    "zh-CN": "我",
+    "en-US": "Me",
+    "ja-JP": "私",
+    "ko-KR": "나"
+  },
+  "opening.skip": {
+    "key": "opening.skip",
+    "zh-CN": "跳过序章",
+    "en-US": "Skip prologue",
+    "ja-JP": "序章をスキップ",
+    "ko-KR": "서장 건너뛰기"
+  },
+  "opening.caption.chart": {
+    "key": "opening.caption.chart",
+    "zh-CN": "父亲留下了一张海图。最后一条航线没有画完，只有一句话：在那片深蓝里，还有我没钓到的鱼。",
+    "en-US": "Father left me a sea chart. Its last route was unfinished, with one note: In those deep blue waters, a fish still waits for me.",
+    "ja-JP": "父が残した海図には、未完成の最後の航路と一言だけが記されていた。深い青の海に、まだ釣れなかった魚がいる。",
+    "ko-KR": "아버지가 남긴 해도에는 미완성된 마지막 항로와 한마디가 있었다. 저 깊고 푸른 바다에는 아직 낚지 못한 물고기가 있다."
+  },
+  "opening.caption.harbor": {
+    "key": "opening.caption.harbor",
+    "zh-CN": "循着海图的标记，我回到了这座海湾。出海需要船、钓具和补给，我得先钓起自己的第一条海鱼。",
+    "en-US": "Following the marks on the chart, I returned to this bay. A voyage needs a boat, tackle and supplies. I have to land my first sea fish.",
+    "ja-JP": "海図の印をたどり、この湾に戻ってきた。出航には船、釣具、補給が必要だ。まずは最初の一匹を釣らなければ。",
+    "ko-KR": "해도의 표식을 따라 이 만으로 돌아왔다. 출항하려면 배와 낚시 장비, 보급품이 필요하다. 먼저 첫 바다 물고기를 낚아야 한다."
+  },
+  "opening.caption.axi": {
+    "key": "opening.caption.axi",
+    "zh-CN": "你终于到了。老韩让我在码头等你，装备已经准备好了。等你熟悉这片港湾，我就和你一起把那条航线找出来。",
+    "en-US": "You made it. Han asked me to wait at the pier. Your tackle is ready. Once you know the harbor, we can find that route together.",
+    "ja-JP": "やっと来たね。ハンさんに桟橋で待つよう頼まれていたんだ。釣具も用意したよ。この港に慣れたら、一緒にあの航路を探そう。",
+    "ko-KR": "드디어 왔군요. 한 아저씨가 부두에서 기다리라고 했어요. 장비도 준비됐죠. 항구에 익숙해지면 그 항로를 함께 찾아봐요."
+  },
+  "opening.caption.promise": {
+    "key": "opening.caption.promise",
+    "zh-CN": "我收起海图，望向远方。父亲未完成的航程，就从今天的第一竿开始。",
+    "en-US": "I put the chart away and looked to the horizon. Father’s unfinished voyage begins with my first cast today.",
+    "ja-JP": "海図をしまい、水平線を見つめた。父が終えられなかった航海は、今日の最初の一投から始まる。",
+    "ko-KR": "해도를 접고 수평선을 바라보았다. 아버지가 끝내지 못한 항해는 오늘 첫 낚싯대를 던지는 것에서 시작된다."
+  },
+  "ui.chart.title": {
+    "key": "ui.chart.title",
+    "zh-CN": "航海图",
+    "en-US": "Sea chart",
+    "ja-JP": "海図",
+    "ko-KR": "해도"
+  },
+  "ui.chart.distance": {
+    "key": "ui.chart.distance",
+    "zh-CN": "距码头",
+    "en-US": "From pier",
+    "ja-JP": "桟橋から",
+    "ko-KR": "부두에서"
+  },
+  "ui.chart.current": {
+    "key": "ui.chart.current",
+    "zh-CN": "当前位置",
+    "en-US": "Current position",
+    "ja-JP": "現在地",
+    "ko-KR": "현재 위치"
+  },
+  "ui.chart.depth": {
+    "key": "ui.chart.depth",
+    "zh-CN": "水深",
+    "en-US": "Depth",
+    "ja-JP": "水深",
+    "ko-KR": "수심"
+  },
+  "ui.harbor.log": {
+    "key": "ui.harbor.log",
+    "zh-CN": "港湾日志",
+    "en-US": "Harbor log",
+    "ja-JP": "港の航海日誌",
+    "ko-KR": "항구 일지"
+  },
+  "rod.change.upgraded": {
+    "key": "rod.change.upgraded",
+    "zh-CN": "鱼竿升级成功",
+    "en-US": "Rod upgraded",
+    "ja-JP": "ロッド強化成功",
+    "ko-KR": "낚싯대 강화 성공"
+  },
+  "rod.change.purchased": {
+    "key": "rod.change.purchased",
+    "zh-CN": "鱼竿购入成功",
+    "en-US": "Rod purchased",
+    "ja-JP": "ロッド購入完了",
+    "ko-KR": "낚싯대 구매 완료"
+  },
+  "rod.change.equipped": {
+    "key": "rod.change.equipped",
+    "zh-CN": "已更换鱼竿",
+    "en-US": "Rod equipped",
+    "ja-JP": "ロッド交換完了",
+    "ko-KR": "낚싯대 교체 완료"
+  },
+  "rod.change.busy": {
+    "key": "rod.change.busy",
+    "zh-CN": "请先收回鱼线，再更换鱼竿。",
+    "en-US": "Retrieve the line before changing rods.",
+    "ja-JP": "ロッド交換の前に仕掛けを回収してください。",
+    "ko-KR": "낚싯대를 바꾸기 전에 낚싯줄을 감아 주세요."
+  },
+  "rod.change.class": {
+    "key": "rod.change.class",
+    "zh-CN": "鱼竿等级",
+    "en-US": "Rod class",
+    "ja-JP": "ロッドクラス",
+    "ko-KR": "낚싯대 등급"
+  },
+  "rod.change.cast": {
+    "key": "rod.change.cast",
+    "zh-CN": "满蓄抛投距离",
+    "en-US": "Full-power cast range",
+    "ja-JP": "最大キャスト距離",
+    "ko-KR": "최대 캐스팅 거리"
+  },
+  "rod.change.drag": {
+    "key": "rod.change.drag",
+    "zh-CN": "卸力辅助系数",
+    "en-US": "Drag assist coefficient",
+    "ja-JP": "ドラグ補助係数",
+    "ko-KR": "드래그 보조 계수"
+  },
+  "rod.change.drag_hint": {
+    "key": "rod.change.drag_hint",
+    "zh-CN": "卸力辅助越高，卸力越快，收线张力增长越慢。",
+    "en-US": "Higher drag assist speeds line relief and reduces reeling tension buildup.",
+    "ja-JP": "ドラグ補助が高いほど糸を緩めやすく、巻き上げ時の張力上昇が緩やかになります。",
+    "ko-KR": "드래그 보조가 높을수록 줄을 풀기 쉽고 감을 때 장력이 느리게 증가합니다。"
+  },
+  "rod.change.before": {
+    "key": "rod.change.before",
+    "zh-CN": "原装备",
+    "en-US": "Previous",
+    "ja-JP": "交換前",
+    "ko-KR": "기존 장비"
+  },
+  "rod.change.after": {
+    "key": "rod.change.after",
+    "zh-CN": "新装备",
+    "en-US": "New",
+    "ja-JP": "交換後",
+    "ko-KR": "새 장비"
+  },
+  "tutorial.coach.right_mouse": {
+    "key": "tutorial.coach.right_mouse",
+    "zh-CN": "右键",
+    "en-US": "RMB",
+    "ja-JP": "右クリック",
+    "ko-KR": "오른쪽 클릭"
+  },
+  "tutorial.voyage.unlock.title": {
+    "key": "tutorial.voyage.unlock.title",
+    "zh-CN": "驶向更远的海",
+    "en-US": "Beyond the Reef",
+    "ja-JP": "さらに沖へ",
+    "ko-KR": "더 먼 바다로"
+  },
+  "tutorial.voyage.unlock.summary": {
+    "key": "tutorial.voyage.unlock.summary",
+    "zh-CN": "收集船资与图鉴，升级船只以开放下一海域。",
+    "en-US": "Build your funds and album, then upgrade the boat.",
+    "ja-JP": "船資と図鑑を揃えて船を強化しよう。",
+    "ko-KR": "자금과 도감을 채우고 선박을 업그레이드하세요."
+  },
+  "tutorial.voyage.unlock.desc": {
+    "key": "tutorial.voyage.unlock.desc",
+    "zh-CN": "船阶决定能够抵达的海域。先在已开放钓点钓鱼、发现不同鱼种、出售鱼获或交付订单，再到泊船处提升船阶。",
+    "en-US": "Your boat tier determines which grounds you can reach. Fish available waters, discover different species, sell catches or fill contracts, then upgrade at the berth.",
+    "ja-JP": "船の等級で行ける海域が決まる。開放済みの海域で魚種を集め、売却や依頼で稼いで泊船所で強化しよう。",
+    "ko-KR": "선박 등급에 따라 갈 수 있는 해역이 정해집니다. 열린 해역에서 어종을 발견하고 판매나 의뢰로 자금을 마련해 선박을 업그레이드하세요."
+  },
+  "tutorial.voyage.unlock.hint": {
+    "key": "tutorial.voyage.unlock.hint",
+    "zh-CN": "同种鱼重复钓获也能卖钱，图鉴条件需要不同鱼种。",
+    "en-US": "Repeat catches earn coins; the album counts distinct species.",
+    "ja-JP": "同じ魚も売却できるが、図鑑条件は異なる魚種の数。",
+    "ko-KR": "같은 어종도 팔아 돈을 벌 수 있지만 도감은 서로 다른 어종 수를 셉니다."
+  },
+  "tutorial.voyage.unlock.speech": {
+    "key": "tutorial.voyage.unlock.speech",
+    "zh-CN": "还缺多少船资、多少种鱼？我把条件写在航海计划里了。凑齐就去泊船处换船，下一站等着我们。",
+    "en-US": "Need more coins or species? I’ve put the requirements in your voyage plan. Once you’re ready, upgrade at the berth; our next stop is waiting.",
+    "ja-JP": "船資と魚種はあとどれくらい？航海計画に条件を書いたよ。揃ったら泊船所で船を強化しよう。",
+    "ko-KR": "자금과 어종이 얼마나 더 필요한지 항해 계획에 적어 뒀어요. 조건을 채우면 선박을 업그레이드하고 다음 해역으로 가요."
+  },
+  "tutorial.voyage.sail.title": {
+    "key": "tutorial.voyage.sail.title",
+    "zh-CN": "开启新航线",
+    "en-US": "A New Passage",
+    "ja-JP": "新航路を開く",
+    "ko-KR": "새 항로 개척"
+  },
+  "tutorial.voyage.sail.summary": {
+    "key": "tutorial.voyage.sail.summary",
+    "zh-CN": "出发，前往刚刚解锁的钓点。",
+    "en-US": "Sail to the newly unlocked fishing ground.",
+    "ja-JP": "開放された釣り場へ出航しよう。",
+    "ko-KR": "새롭게 열린 낚시터로 출항하세요."
+  },
+  "tutorial.voyage.sail.desc": {
+    "key": "tutorial.voyage.sail.desc",
+    "zh-CN": "从海图选择新海域并出海。更强的船可以承受远海浪涌，同时应准备适合当地鱼种的鱼线、钓竿与鱼饵。",
+    "en-US": "Choose the new ground on the chart and sail. A stronger boat handles offshore swells; bring suitable line, rod and bait as well.",
+    "ja-JP": "海図から新海域へ出航。沖合の波に備え、適した道糸や竿、餌も用意しよう。",
+    "ko-KR": "해도에서 새 해역을 선택해 출항하세요. 먼 바다의 파도에 대비하고 적합한 낚싯대, 줄과 미끼도 준비하세요."
+  },
+  "tutorial.voyage.sail.hint": {
+    "key": "tutorial.voyage.sail.hint",
+    "zh-CN": "查看海图中的推荐鱼线与鱼饵，准备充分再挑战更强的鱼。",
+    "en-US": "Check the recommended line and bait on your chart before challenging stronger fish.",
+    "ja-JP": "海図の推奨道糸と餌を確認し、強い魚に備えよう。",
+    "ko-KR": "해도의 추천 낚싯줄과 미끼를 확인하고 강한 물고기에 대비하세요."
+  },
+  "tutorial.voyage.sail.speech": {
+    "key": "tutorial.voyage.sail.speech",
+    "zh-CN": "船已经准备好了，航线也打开了！这次去更深的水域，记得换上合适的线和饵。",
+    "en-US": "The boat is ready and the route is open! We’re heading into deeper water. Remember to bring suitable line and bait.",
+    "ja-JP": "船も航路も準備できたよ！今度は深い海だ。道糸と餌を忘れずにね。",
+    "ko-KR": "배도 준비됐고 항로도 열렸어요! 더 깊은 바다로 가니 알맞은 줄과 미끼를 준비해요."
+  },
+  "tutorial.voyage.catch.title": {
+    "key": "tutorial.voyage.catch.title",
+    "zh-CN": "新海域的第一钓",
+    "en-US": "First Catch in New Waters",
+    "ja-JP": "新海域で初釣果",
+    "ko-KR": "새 해역의 첫 어획"
+  },
+  "tutorial.voyage.catch.summary": {
+    "key": "tutorial.voyage.catch.summary",
+    "zh-CN": "在新海域钓起第一条鱼，开启更珍贵的图鉴收藏。",
+    "en-US": "Land your first catch in the new waters and grow your collection.",
+    "ja-JP": "新海域で最初の魚を釣り、図鑑を充実させよう。",
+    "ko-KR": "새 해역에서 첫 물고기를 낚아 도감을 채우세요."
+  },
+  "tutorial.voyage.catch.desc": {
+    "key": "tutorial.voyage.catch.desc",
+    "zh-CN": "尝试不同鱼饵与时段，寻找这里独有的鱼种。新鱼种能扩充图鉴，更大的珍贵鱼获可以刷新长度纪录、完成高额订单。",
+    "en-US": "Try different bait and times to find local species. New species expand the album, while prized catches can break size records and fulfill valuable contracts.",
+    "ja-JP": "餌や時間帯を変えて固有の魚種を探そう。図鑑を増やし、大物で体長記録や高額依頼に挑める。",
+    "ko-KR": "미끼와 시간을 바꿔 이 해역의 어종을 찾아보세요. 도감을 늘리고 큰 물고기로 길이 기록과 고액 의뢰에 도전할 수 있습니다."
+  },
+  "tutorial.voyage.catch.hint": {
+    "key": "tutorial.voyage.catch.hint",
+    "zh-CN": "按住空格抛竿。溜鱼时光圈重合按提示 Q/E，右键卸力后松开再压竿。",
+    "en-US": "Hold Space to cast. During the fight, hit Q/E when the rings align. Release the right mouse button before steering.",
+    "ja-JP": "スペースを長押しして投げ、輪が重なったらQ/E。右クリックで緩めた後、ボタンを離してから合わせよう。",
+    "ko-KR": "스페이스를 길게 눌러 캐스팅하세요. 원이 겹칠 때 Q/E를 누르고, 우클릭으로 힘을 뺀 뒤 놓고 조작하세요."
+  },
+  "tutorial.voyage.catch.speech": {
+    "key": "tutorial.voyage.catch.speech",
+    "zh-CN": "看到这片海了吗？试着钓一条上来。每个新海域都有不同的惊喜，收藏稀有鱼种、刷新大鱼纪录，才是真正的远海挑战。",
+    "en-US": "See these waters? Try landing a fish here. Every new ground has surprises: rare species and bigger personal records make offshore fishing a real challenge.",
+    "ja-JP": "この海を見て。まず一匹釣ってみよう。新しい海域ごとに、希少魚種や大物記録への挑戦が待っているよ。",
+    "ko-KR": "이 바다를 보세요. 한 마리 낚아 볼까요? 새 해역마다 희귀 어종과 대어 기록에 도전할 기회가 있어요."
+  },
+  "voyage.next": {
+    "key": "voyage.next",
+    "zh-CN": "下一片海域",
+    "en-US": "Next fishing ground",
+    "ja-JP": "次の海域",
+    "ko-KR": "다음 해역"
+  },
+  "voyage.plan": {
+    "key": "voyage.plan",
+    "zh-CN": "航海计划",
+    "en-US": "Voyage plan",
+    "ja-JP": "航海計画",
+    "ko-KR": "항해 계획"
+  },
+  "voyage.unlock": {
+    "key": "voyage.unlock",
+    "zh-CN": "解锁条件 · T{tier} 船",
+    "en-US": "Requires a T{tier} boat",
+    "ja-JP": "開放条件 · T{tier}船",
+    "ko-KR": "개방 조건 · T{tier} 선박"
+  },
+  "voyage.unlocked": {
+    "key": "voyage.unlocked",
+    "zh-CN": "航线已开放",
+    "en-US": "Route open",
+    "ja-JP": "航路開放済み",
+    "ko-KR": "항로 개방 완료"
+  },
+  "voyage.coins": {
+    "key": "voyage.coins",
+    "zh-CN": "船资",
+    "en-US": "Boat funds",
+    "ja-JP": "船資",
+    "ko-KR": "선박 자금"
+  },
+  "voyage.species": {
+    "key": "voyage.species",
+    "zh-CN": "图鉴鱼种",
+    "en-US": "Species logged",
+    "ja-JP": "図鑑魚種",
+    "ko-KR": "도감 어종"
+  },
+  "voyage.recommended": {
+    "key": "voyage.recommended",
+    "zh-CN": "推荐 {rod} · PE {pe} · {bait}",
+    "en-US": "Recommended: {rod} · PE {pe} · {bait}",
+    "ja-JP": "推奨 {rod} · PE {pe} · {bait}",
+    "ko-KR": "추천 {rod} · PE {pe} · {bait}"
+  },
+  "voyage.new_species": {
+    "key": "voyage.new_species",
+    "zh-CN": "新海域鱼种",
+    "en-US": "New ground species",
+    "ja-JP": "新海域の魚種",
+    "ko-KR": "새 해역 어종"
+  },
+  "voyage.new_species_names": {
+    "key": "voyage.new_species_names",
+    "zh-CN": "{count} 种新鱼 · {names}",
+    "en-US": "{count} new species · {names}",
+    "ja-JP": "新魚種 {count} 種 · {names}",
+    "ko-KR": "새 어종 {count}종 · {names}"
+  },
+  "voyage.fish_value": {
+    "key": "voyage.fish_value",
+    "zh-CN": "新鱼基础价最高 {value} {unit}",
+    "en-US": "New species base value up to {value} {unit}",
+    "ja-JP": "新魚種の基本価格 最大 {value} {unit}",
+    "ko-KR": "새 어종 기본 가치 최대 {value} {unit}"
+  },
+  "voyage.contract_value": {
+    "key": "voyage.contract_value",
+    "zh-CN": "区域订单奖励最高 {value} {unit}",
+    "en-US": "Local contract rewards up to {value} {unit}",
+    "ja-JP": "海域依頼報酬 最大 {value} {unit}",
+    "ko-KR": "해역 의뢰 보상 최대 {value} {unit}"
+  },
+  "voyage.fish_now": {
+    "key": "voyage.fish_now",
+    "zh-CN": "去 {spot} 钓鱼",
+    "en-US": "Fish at {spot}",
+    "ja-JP": "{spot} で釣る",
+    "ko-KR": "{spot}에서 낚시"
+  },
+  "voyage.sell": {
+    "key": "voyage.sell",
+    "zh-CN": "出售鱼获筹备船资",
+    "en-US": "Sell fish for boat funds",
+    "ja-JP": "魚を売って船資を貯める",
+    "ko-KR": "물고기를 팔아 선박 자금 마련"
+  },
+  "voyage.sail": {
+    "key": "voyage.sail",
+    "zh-CN": "前往 {spot}",
+    "en-US": "Sail to {spot}",
+    "ja-JP": "{spot} へ出航",
+    "ko-KR": "{spot}로 출항"
+  },
+  "voyage.upgrade": {
+    "key": "voyage.upgrade",
+    "zh-CN": "升级船只并解锁海域",
+    "en-US": "Upgrade boat and unlock",
+    "ja-JP": "船を強化して海域開放",
+    "ko-KR": "선박 업그레이드 및 해역 개방"
+  },
+  "voyage.ready": {
+    "key": "voyage.ready",
+    "zh-CN": "条件已满足，可以升级船只。",
+    "en-US": "Requirements met. Your boat is ready to upgrade.",
+    "ja-JP": "条件達成。船を強化できる。",
+    "ko-KR": "조건 달성. 선박을 업그레이드할 수 있습니다."
+  },
+  "voyage.gear": {
+    "key": "voyage.gear",
+    "zh-CN": "准备推荐钓具",
+    "en-US": "Prepare suitable tackle",
+    "ja-JP": "推奨釣具を準備",
+    "ko-KR": "추천 낚시 장비 준비"
+  },
+  "voyage.current": {
+    "key": "voyage.current",
+    "zh-CN": "当前目标海域",
+    "en-US": "Current voyage ground",
+    "ja-JP": "現在の目標海域",
+    "ko-KR": "현재 목표 해역"
+  },
+  "fish.reeling_rhythm": {
+    "key": "fish.reeling_rhythm",
+    "zh-CN": "光圈重合时按提示 Q/E 压竿，张力过高时按住右键卸力，松开右键后继续。",
+    "en-US": "Press the indicated Q/E when the rings align. Hold right mouse to ease excessive tension, then release it to continue.",
+    "ja-JP": "輪が重なったら指定のQ/Eを押す。張力が高い時は右クリックで緩め、離してから続けよう。",
+    "ko-KR": "원이 겹치면 표시된 Q/E를 누르세요. 장력이 높으면 우클릭으로 힘을 빼고 놓은 뒤 계속하세요."
+  },
+  "startup.webgpuRequired": {
+    "key": "startup.webgpuRequired",
+    "zh-CN": "浏览器暂时无法连接显卡。请重新检测。",
+    "en-US": "The browser cannot reach a graphics device. Try again.",
+    "ja-JP": "ブラウザがグラフィックデバイスに接続できません。再試行してください。",
+    "ko-KR": "브라우저가 그래픽 장치에 연결할 수 없습니다. 다시 시도하세요."
+  },
+  "harbor.action.return_pier": {
+    "key": "harbor.action.return_pier",
+    "zh-CN": "返回码头",
+    "en-US": "Return to pier",
+    "ja-JP": "桟橋に戻る",
+    "ko-KR": "부두로 돌아가기"
+  },
+  "harbor.action.more": {
+    "key": "harbor.action.more",
+    "zh-CN": "更多",
+    "en-US": "More",
+    "ja-JP": "その他",
+    "ko-KR": "더 보기"
+  },
+  "harbor.action.finish_cast": {
+    "key": "harbor.action.finish_cast",
+    "zh-CN": "先收竿再返航",
+    "en-US": "Reel in before returning",
+    "ja-JP": "竿をしまってから帰港",
+    "ko-KR": "낚싯대를 거둔 후 귀항"
+  },
+  "startup.gpuHelp": {
+    "key": "startup.gpuHelp",
+    "zh-CN": "在 Chrome 地址栏打开 chrome://gpu，查看 WebGPU 是否为 Hardware accelerated。如果未启用，请在 chrome://settings/system 打开「使用图形加速功能（如果可用）」并重新启动 Chrome。若已开启，请查看 chrome://gpu 中的 Problems Detected，或用 Edge 打开同一游戏地址。",
+    "en-US": "Open chrome://gpu and check whether WebGPU says Hardware accelerated. If disabled, enable graphics acceleration at chrome://settings/system and restart Chrome. If already enabled, check Problems Detected on chrome://gpu or try the same game URL in Edge.",
+    "ja-JP": "chrome://gpu で WebGPU が Hardware accelerated になっているか確認してください。無効なら chrome://settings/system でグラフィック アクセラレーションを有効にして Chrome を再起動します。有効な場合は Problems Detected を確認するか、Edge で同じ URL を開いてください。",
+    "ko-KR": "chrome://gpu에서 WebGPU가 Hardware accelerated인지 확인하세요. 꺼져 있으면 chrome://settings/system에서 그래픽 가속을 켜고 Chrome을 다시 시작하세요. 이미 켜져 있다면 Problems Detected를 확인하거나 Edge에서 같은 주소를 여세요."
+  },
+  "startup.retry": {
+    "key": "startup.retry",
+    "zh-CN": "重新检测并启动",
+    "en-US": "Check and retry",
+    "ja-JP": "再確認して起動",
+    "ko-KR": "다시 확인하고 시작"
+  },
+  "startup.details": {
+    "key": "startup.details",
+    "zh-CN": "查看诊断信息",
+    "en-US": "Diagnostics",
+    "ja-JP": "診断情報",
+    "ko-KR": "진단 정보"
+  }
+}

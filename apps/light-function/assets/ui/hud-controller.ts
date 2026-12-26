@@ -59,6 +59,9 @@ export interface CourtyardWindowBridge {
   readonly setAtlasSettings: (patch: {
     readonly enabled?: boolean;
     readonly format?: LightFunctionAtlasFormat;
+    readonly slotResolution?: number;
+    readonly supersample?: boolean;
+    readonly deferredUsesAtlas?: boolean;
     readonly debugPreview?: boolean;
   }) => void;
   readonly setHeroParams: (patch: Partial<CourtyardHeroParamsState>) => void;
@@ -292,6 +295,9 @@ export async function createCourtyardHud(
         uniqueSlots: 0,
         deduplicatedCount: 0,
         evictedCount: 0,
+        screenSpaceCount: 0,
+        supersample: false,
+        deferredUsesAtlas: true,
         degraded: false,
         debugPreview: false,
         slotLabels: [],
@@ -354,6 +360,9 @@ export async function createCourtyardHud(
 
     const camButtons = qAll<HTMLButtonElement>('button.cam-btn[data-cam]');
     const formatButtons = qAll<HTMLButtonElement>('button.seg-btn[data-format]');
+    const slotResButtons = qAll<HTMLButtonElement>('button.seg-btn[data-slot-res]');
+    const supersampleButtons = qAll<HTMLButtonElement>('button.seg-btn[data-supersample]');
+    const deferredLfButtons = qAll<HTMLButtonElement>('button.seg-btn[data-deferred-lf]');
     const laneButtons = qAll<HTMLButtonElement>('button.seg-btn[data-lane]');
     const speedButtons = qAll<HTMLButtonElement>('button.seg-btn[data-speed]');
 
@@ -482,6 +491,22 @@ export async function createCourtyardHud(
       for (const button of formatButtons) {
         button.classList.toggle('active', button.dataset.format === state.atlas.format);
       }
+      for (const button of slotResButtons) {
+        button.classList.toggle(
+          'active',
+          Number(button.dataset.slotRes) === state.atlas.slotResolution,
+        );
+      }
+      for (const button of supersampleButtons) {
+        button.classList.toggle(
+          'active',
+          (button.dataset.supersample === '1') === state.atlas.supersample,
+        );
+      }
+      for (const button of deferredLfButtons) {
+        const wantsAtlas = button.dataset.deferredLf === 'atlas';
+        button.classList.toggle('active', wantsAtlas === state.atlas.deferredUsesAtlas);
+      }
       for (const button of laneButtons) {
         button.classList.toggle('active', button.dataset.lane === state.renderPath);
       }
@@ -514,11 +539,12 @@ export async function createCourtyardHud(
     ) => {
       const dedupText = atlas.deduplicatedCount > 0 ? ` (去重-${atlas.deduplicatedCount})` : '';
       const evictText = atlas.evictedCount > 0 ? ` · 淘汰${atlas.evictedCount}` : '';
+      const screenText = atlas.screenSpaceCount > 0 ? ` · 屏幕${atlas.screenSpaceCount}` : '';
       const degradeText = atlas.degraded ? ' · 低配' : '';
 
       if (miniTelemetry) {
         miniTelemetry.textContent = atlas.enabled
-          ? `${shortFmt} · ${memShort} · ${atlas.activeLights}灯→${atlas.uniqueSlots}槽${dedupText}${evictText}${degradeText}`
+          ? `${shortFmt} · ${memShort} · ${atlas.activeLights}灯→${atlas.uniqueSlots}槽${dedupText}${screenText}${evictText}${degradeText}`
           : '光函数图集已关闭（0 次烘焙）';
       }
 
@@ -779,16 +805,50 @@ export async function createCourtyardHud(
       send({ kind: 'setAtlasSettings', debugPreview });
     });
 
-    for (const button of formatButtons) {
-      bind(button, 'click', () => {
-        releaseButtonFocus(button);
-        const format = parseAtlasFormat(button.dataset.format);
-        if (format === undefined) return;
-        state = { ...state, atlas: { ...state.atlas, format } };
-        render();
-        send({ kind: 'setAtlasSettings', format });
-      });
-    }
+    const bindAtlasSettingsControls = () => {
+      for (const button of formatButtons) {
+        bind(button, 'click', () => {
+          releaseButtonFocus(button);
+          const format = parseAtlasFormat(button.dataset.format);
+          if (format === undefined) return;
+          state = { ...state, atlas: { ...state.atlas, format } };
+          render();
+          send({ kind: 'setAtlasSettings', format });
+        });
+      }
+
+      for (const button of slotResButtons) {
+        bind(button, 'click', () => {
+          releaseButtonFocus(button);
+          const slotResolution = Number(button.dataset.slotRes);
+          if (!Number.isFinite(slotResolution) || slotResolution < 32) return;
+          state = { ...state, atlas: { ...state.atlas, slotResolution } };
+          render();
+          send({ kind: 'setAtlasSettings', slotResolution });
+        });
+      }
+
+      for (const button of supersampleButtons) {
+        bind(button, 'click', () => {
+          releaseButtonFocus(button);
+          const supersample = button.dataset.supersample === '1';
+          state = { ...state, atlas: { ...state.atlas, supersample } };
+          render();
+          send({ kind: 'setAtlasSettings', supersample });
+        });
+      }
+
+      for (const button of deferredLfButtons) {
+        bind(button, 'click', () => {
+          releaseButtonFocus(button);
+          const deferredUsesAtlas = button.dataset.deferredLf === 'atlas';
+          state = { ...state, atlas: { ...state.atlas, deferredUsesAtlas } };
+          render();
+          send({ kind: 'setAtlasSettings', deferredUsesAtlas });
+        });
+      }
+    };
+    bindAtlasSettingsControls();
 
     for (const button of laneButtons) {
       bind(button, 'click', () => {
@@ -1295,6 +1355,13 @@ export async function createCourtyardHud(
               ...state.atlas,
               ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
               ...(patch.format === undefined ? {} : { format: patch.format }),
+              ...(patch.slotResolution === undefined
+                ? {}
+                : { slotResolution: patch.slotResolution }),
+              ...(patch.supersample === undefined ? {} : { supersample: patch.supersample }),
+              ...(patch.deferredUsesAtlas === undefined
+                ? {}
+                : { deferredUsesAtlas: patch.deferredUsesAtlas }),
               ...(patch.debugPreview === undefined ? {} : { debugPreview: patch.debugPreview }),
             },
           };

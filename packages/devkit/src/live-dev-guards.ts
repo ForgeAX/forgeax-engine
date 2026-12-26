@@ -284,7 +284,10 @@ export interface ExplicitReloadDriver {
   readonly markCoalesceIfCurrent: () => void;
   readonly checkInputs: () => Promise<string>;
   readonly hasLatchedFault: () => Promise<boolean>;
-  readonly triggerReload: (options?: { readonly pageOnly?: boolean }) => Promise<void>;
+  readonly triggerReload: (options?: {
+    readonly pageOnly?: boolean;
+    readonly coldRebuild?: boolean;
+  }) => Promise<void>;
 }
 
 /**
@@ -343,7 +346,7 @@ export async function executeExplicitLiveReload(
   rebuild = false,
 ): Promise<{ readonly reused: boolean }> {
   if (rebuild) {
-    await driver.triggerReload({ pageOnly: false });
+    await driver.triggerReload({ pageOnly: false, coldRebuild: true });
     return { reused: false };
   }
   if (driver.snapshot) {

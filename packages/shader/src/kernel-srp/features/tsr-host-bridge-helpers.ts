@@ -331,6 +331,9 @@ export interface VelocityCustomSurfaceResolution {
 }
 
 export interface VelocityEntityExtraContext<TEntry> {
+  readonly outsideView?:
+    | ((eNum: number, entry: TEntry, model: Float32Array) => boolean)
+    | undefined;
   readonly writeAllStaticVelocity?: boolean;
   readonly shouldSkipEntity?: (eNum: number, entry: TEntry) => boolean;
   readonly resolveOpaqueSubmeshRanges?: (
@@ -402,49 +405,23 @@ export function isNonOpaqueVelocityMaterial(mat: unknown): boolean {
   return typeof vals.transmission === 'number' && vals.transmission > 0;
 }
 
-function buildVelocityMaterialDrawSpread(
-  matProps: SceneVelocityMaterialDrawProps | undefined,
-): Partial<SceneVelocityDrawItem> {
-  if (matProps === undefined) return {};
-  return {
-    ...(matProps.hasPixelAnimation ? { hasPixelAnimation: true } : {}),
-    materialClass: matProps.materialClass,
-    forwardOnlyInDeferred: matProps.forwardOnlyInDeferred,
-    ...(matProps.alphaCutoff !== undefined ? { alphaCutoff: matProps.alphaCutoff } : {}),
-    ...(matProps.baseColorAlpha !== undefined ? { baseColorAlpha: matProps.baseColorAlpha } : {}),
-    ...(matProps.alphaMaskTextureId !== undefined
-      ? { alphaMaskTextureId: matProps.alphaMaskTextureId }
-      : {}),
-    ...(matProps.alphaMaskSamplerId !== undefined
-      ? { alphaMaskSamplerId: matProps.alphaMaskSamplerId }
-      : {}),
-    ...(matProps.alphaTextureChannel !== undefined
-      ? { alphaTextureChannel: matProps.alphaTextureChannel }
-      : {}),
-  };
-}
+// Build the item in place. It becomes read-only once recorded for the view.
+type MutableVelocityDraw = {
+  -readonly [K in keyof SceneVelocityDrawItem]: SceneVelocityDrawItem[K];
+};
 
-function buildVelocityOptionalDrawSpread(
-  skinDraw: PreparedSkinVelocityDrawLike | undefined,
-  customVel: VelocityCustomSurfaceResolution | undefined,
-  renderLayers: number | undefined,
-  objectId: number | undefined,
-  cullMode: 'back' | 'front' | 'none' | undefined,
-): Partial<SceneVelocityDrawItem> {
-  return {
-    ...(objectId !== undefined ? { objectId } : {}),
-    ...(renderLayers !== undefined ? { renderLayers } : {}),
-    ...(cullMode !== undefined ? { cullMode } : {}),
-    ...(customVel?.spec !== undefined ? { customSurfaceVelocity: customVel.spec } : {}),
-    ...(skinDraw
-      ? {
-          sceneJointOffset: skinDraw.sceneJointOffset,
-          currJointsBuf: skinDraw.currJointsBuf,
-          prevJointsBuf: skinDraw.prevJointsBuf,
-          jointCount: skinDraw.jointCount,
-        }
-      : {}),
-  };
+function writeVelocityMaterial(
+  draw: MutableVelocityDraw,
+  mat: SceneVelocityMaterialDrawProps,
+): void {
+  if (mat.hasPixelAnimation) draw.hasPixelAnimation = true;
+  draw.materialClass = mat.materialClass;
+  draw.forwardOnlyInDeferred = mat.forwardOnlyInDeferred;
+  if (mat.alphaCutoff !== undefined) draw.alphaCutoff = mat.alphaCutoff;
+  if (mat.baseColorAlpha !== undefined) draw.baseColorAlpha = mat.baseColorAlpha;
+  if (mat.alphaMaskTextureId !== undefined) draw.alphaMaskTextureId = mat.alphaMaskTextureId;
+  if (mat.alphaMaskSamplerId !== undefined) draw.alphaSamplerId = mat.alphaMaskSamplerId;
+  if (mat.alphaTextureChannel !== undefined) draw.alphaTextureChannel = mat.alphaTextureChannel;
 }
 
 export function assembleVelocityDrawItem(
@@ -452,7 +429,7 @@ export function assembleVelocityDrawItem(
   currModel: Float32Array,
   prevModel: Float32Array,
   moved: boolean,
-  affinePoint: boolean,
+  useEntityWorld: boolean,
   skinDraw: PreparedSkinVelocityDrawLike | undefined,
   customVel: VelocityCustomSurfaceResolution | undefined,
   renderLayers: number | undefined,
@@ -461,7 +438,9 @@ export function assembleVelocityDrawItem(
   untrackedDisp = false,
   matProps?: SceneVelocityMaterialDrawProps | undefined,
 ): SceneVelocityDrawItem {
-  const useId = Boolean(skinDraw) && !affinePoint;
+  // Local and affine bindings keep the entity model. World-space joints use
+  // identity or the matching view translation for each velocity frame.
+  const useId = Boolean(skinDraw) && !useEntityWorld;
   const vertexStrideBytes = resolveVelocityVb0Stride(rec);
   const writeVelocity =
     moved ||
@@ -470,9 +449,8 @@ export function assembleVelocityDrawItem(
     skinDraw?.moved === true ||
     customVel?.materialReplaced === true ||
     customVel?.hasAnimatedMotion === true;
-  return {
+  const draw: MutableVelocityDraw = {
     meshId: rec.meshId as MeshId,
-    ...(vertexStrideBytes !== undefined ? { vertexStrideBytes } : {}),
     vertexCount: rec.vertexCount,
     indexBuf: undefined,
     indexCount: rec.indexCount,
@@ -482,9 +460,20 @@ export function assembleVelocityDrawItem(
     writeVelocity,
     motionValid: !untrackedDisp && customVel?.materialReplaced !== true,
     reactive: matProps?.reactive ?? 0,
-    ...buildVelocityMaterialDrawSpread(matProps),
-    ...buildVelocityOptionalDrawSpread(skinDraw, customVel, renderLayers, objectId, cullMode),
   };
+  if (vertexStrideBytes !== undefined) draw.vertexStrideBytes = vertexStrideBytes;
+  if (matProps) writeVelocityMaterial(draw, matProps);
+  if (objectId !== undefined) draw.objectId = objectId;
+  if (renderLayers !== undefined) draw.renderLayers = renderLayers;
+  if (cullMode !== undefined) draw.cullMode = cullMode;
+  if (customVel?.spec !== undefined) draw.customSurfaceVelocity = customVel.spec;
+  if (skinDraw) {
+    draw.sceneJointOffset = skinDraw.sceneJointOffset;
+    draw.currJointsBuf = skinDraw.currJointsBuf;
+    draw.prevJointsBuf = skinDraw.prevJointsBuf;
+    draw.jointCount = skinDraw.jointCount;
+  }
+  return draw;
 }
 
 export function appendLodChainVelocityDraws(
@@ -569,6 +558,7 @@ export function buildBridgeVelocityEntityExtra<
 >(opts: {
   readonly writeAllStaticVelocity: boolean;
   readonly emitMaterialClassification?: boolean | undefined;
+  readonly outsideView?: VelocityEntityExtraContext<TEntry>['outsideView'];
   readonly isNonSurfaceMesh: (meshHandle: number) => boolean;
   readonly readMaterial: (matHandle: number) => MaterialAsset | undefined;
   readonly isSingleLayerMedium: (mat: MaterialAsset) => boolean;
@@ -585,6 +575,7 @@ export function buildBridgeVelocityEntityExtra<
 }): VelocityEntityExtraContext<TEntry> {
   return {
     writeAllStaticVelocity: opts.writeAllStaticVelocity,
+    outsideView: opts.outsideView,
     shouldSkipEntity: (_eNum, entry) => {
       if (opts.isNonSurfaceMesh(entry.meshHandle)) return true;
       if (opts.resolveOpaqueSubmeshRanges !== undefined) return false;

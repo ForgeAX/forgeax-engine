@@ -176,6 +176,14 @@ bitflags::bitflags! {
         const ZERO_TO_ONE_DEPTH = 0x40;
         /// Read array elements from the uniform block without a local array copy.
         const DIRECT_UNIFORM_ARRAY_LOADS = 0x80;
+        /// Emit element-wise assignments instead of `T[N](...)` array constructors
+        /// for function-body floating-point array compositions.
+        ///
+        /// ANGLE translates GLSL ES 3.00 by moving `precision highp float;` onto
+        /// individual declarations, which causes ARM Mali GLSL ES drivers to reject
+        /// non-constant float/vector/matrix/float-struct array constructors with
+        /// `S0032: no default precision defined for variable '<T>[<N>]'`.
+        const ELEMENTWISE_FLOAT_ARRAY_COMPOSE = 0x100;
     }
 }
 

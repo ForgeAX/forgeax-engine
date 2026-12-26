@@ -4,8 +4,8 @@ import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 // the passes, their resources and the frame uniform.
 //
 //   before-shadow: Beer shadow map and its 2x2 reductions, when the layer casts or uses one
-//   after-opaque:  half/quarter scene depth min/max pyramid -> quarter-resolution checkerboard
-//                  trace (consuming pre-opaque atmosphere cloud sources) -> half-resolution
+//   after-opaque:  half or quarter scene depth min/max -> matching checkerboard trace
+//                  (consuming pre-opaque atmosphere cloud sources) -> double-size
 //                  reconstruction with reprojected history -> in-place depth-aware resolve
 
 import {
@@ -48,6 +48,12 @@ import {
   cloudShadowWgsl,
   cloudTraceWgsl,
 } from './kernel-wgsl';
+import {
+  CLOUD_BASE_SAMPLE_COUNTS,
+  CLOUD_SAMPLED_MAX_STEPS,
+  cookedCloudViewSampleBudget,
+} from './tracing/policy';
+import type { CloudViewSettings } from './tracing/view';
 
 export const CLOUD_KERNEL_FEATURE = 'kernel.volumetric-cloud';
 export const CLOUD_KERNEL_SHADOW_FEATURE = 'kernel.volumetric-cloud.shadow';
@@ -136,8 +142,16 @@ function buildCloudTraceEnhancedWgsl(
   programWgsl?: string,
   programTextures?: readonly CloudKernelProgramTexture[],
   programSamplerName?: string,
+  allowSecondaryMarch = true,
 ): string {
-  const base = cloudTraceWgsl(medium, msaaDepth, programWgsl, programTextures, programSamplerName);
+  const base = cloudTraceWgsl(
+    medium,
+    msaaDepth,
+    programWgsl,
+    programTextures,
+    programSamplerName,
+    allowSecondaryMarch,
+  );
   return base
     .replace(
       '@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;',
@@ -162,8 +176,16 @@ function buildCloudProbeEnhancedWgsl(
   programWgsl?: string,
   programTextures?: readonly CloudKernelProgramTexture[],
   programSamplerName?: string,
+  allowSecondaryMarch = true,
 ): string {
-  const base = cloudProbeWgsl(medium, msaaDepth, programWgsl, programTextures, programSamplerName);
+  const base = cloudProbeWgsl(
+    medium,
+    msaaDepth,
+    programWgsl,
+    programTextures,
+    programSamplerName,
+    allowSecondaryMarch,
+  );
   return base
     .replace(
       '@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;',
@@ -241,8 +263,7 @@ function readCloudGraphAtmosphereSources(
 }
 
 /** Reference view budget; `viewSampleCountScale` multiplies it. */
-export const CLOUD_BASE_VIEW_SAMPLES = 96;
-const CLOUD_VIEW_SAMPLE_LIMIT = 768;
+export const CLOUD_BASE_VIEW_SAMPLES = CLOUD_BASE_SAMPLE_COUNTS.view;
 /** Scene surfaces nearer than this take part in history disocclusion tests. */
 const CLOUD_DISOCCLUSION_LIMIT_METERS = 5000;
 export const CLOUD_SHADOW_MAX_SPATIAL_PASSES = 4;
@@ -288,7 +309,7 @@ export interface CloudKernelProgramTexture {
 }
 
 /** Everything one frame of one layer needs; lengths are meters, extinction is inverse meters. */
-export interface CloudKernelLayer {
+export interface CloudKernelLayer extends CloudViewSettings {
   readonly medium: CloudKernelMedium;
   /**
    * The cooked medium module of a program material; required by the `program` medium.
@@ -394,6 +415,8 @@ export interface CloudKernelInspection {
 }
 
 export interface CloudKernelFeatureOptions {
+  /** A trace resolution change replaces the graph's depth and color targets. */
+  readonly onGraphInvalidate?: () => void;
   readonly historyPool: TemporalHistoryPool;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   /** Whether backend supports `texture_depth_multisampled_2d` (false on WebGL2). */
@@ -429,8 +452,265 @@ export interface CloudKernelFeatureHandle {
   readonly atmosphereShadow: KernelStandardCloudShadowSource;
   /** Real-time SkyLight cubemap capture hook compositing volumetric clouds over the physical sky. */
   readonly skyCapture: CloudKernelSkyCaptureSource;
+  /** True when the current layer requires `shadowFeature` (`before-shadow`) to render its Beer shadow map. */
+  requiresShadowPass?(): boolean;
   inspect(): CloudKernelInspection;
   dispose(): void;
+}
+
+const DEFAULT_WEBGL2_SELF_SHADOW_MAP: CloudKernelShadowMap = Object.freeze({
+  lighting: true,
+  cast: false,
+  extentMeters: 40000,
+  lightDistanceMeters: 12000,
+  depthMeters: 16000,
+  resolution: 128,
+  mapSamples: 12,
+  spatialPasses: 1,
+  biasMeters: 120,
+  strength: 1,
+  surfaceStrength: 0,
+});
+
+function resolveEffectiveCloudShadowMap(
+  current: CloudKernelLayer | undefined,
+  supportsCompute: boolean,
+): CloudKernelShadowMap | undefined {
+  if (current === undefined) return undefined;
+  const promoteSelfShadow = !supportsCompute && current.selfShadow;
+  const map = current.shadowMap;
+  if (map !== undefined) {
+    if (promoteSelfShadow && !map.lighting) {
+      return { ...map, lighting: true };
+    }
+    return map.lighting || map.cast ? map : undefined;
+  }
+  // On WebGL2 (`!supportsCompute`), the nested secondary shadow march is omitted to stay within
+  // ANGLE D3D11 / mobile driver limits. Synthesize a mobile-budget Beer Shadow Map when a layer
+  // enables `selfShadow` without an explicit `shadowMap`, preserving volumetric self-shadowing.
+  return promoteSelfShadow ? DEFAULT_WEBGL2_SELF_SHADOW_MAP : undefined;
+}
+
+interface CloudShadowBasis {
+  origin: [number, number, number];
+  right: [number, number, number];
+  up: [number, number, number];
+  direction: [number, number, number];
+}
+
+function projectCloudShadowBasis(
+  out: CloudShadowBasis,
+  map: CloudKernelShadowMap,
+  publishedResolution: number,
+  cameraPosition: readonly [number, number, number],
+  toLight: [number, number, number],
+): void {
+  const reference: [number, number, number] = Math.abs(toLight[1]) > 0.99 ? [1, 0, 0] : [0, 1, 0];
+  const right = normalize3(cross3(reference, toLight));
+  const up = cross3(toLight, right);
+  out.right[0] = right[0];
+  out.right[1] = right[1];
+  out.right[2] = right[2];
+  out.up[0] = up[0];
+  out.up[1] = up[1];
+  out.up[2] = up[2];
+  out.direction[0] = toLight[0];
+  out.direction[1] = toLight[1];
+  out.direction[2] = toLight[2];
+  const texel = map.extentMeters / Math.max(1, publishedResolution);
+  const anchor: [number, number, number] = [cameraPosition[0], 0, cameraPosition[2]];
+  const dot = (axis: readonly [number, number, number]) =>
+    anchor[0] * axis[0] + anchor[1] * axis[1] + anchor[2] * axis[2];
+  const alongRight = Math.round(dot(right) / texel) * texel;
+  const alongUp = Math.round(dot(up) / texel) * texel;
+  const alongLight = dot(toLight) + map.lightDistanceMeters;
+  for (let axis = 0; axis < 3; axis++) {
+    out.origin[axis] =
+      (right[axis] as number) * alongRight +
+      (up[axis] as number) * alongUp +
+      (toLight[axis] as number) * alongLight;
+  }
+}
+
+function writeCloudVec(
+  target: Float32Array,
+  offset: number,
+  x: number,
+  y: number,
+  z: number,
+  w: number,
+): void {
+  target[offset] = x;
+  target[offset + 1] = y;
+  target[offset + 2] = z;
+  target[offset + 3] = w;
+}
+
+function writeShadowBasisUniforms(
+  target: Float32Array,
+  map: CloudKernelShadowMap,
+  basis: CloudShadowBasis,
+  toLight: readonly [number, number, number],
+): void {
+  writeCloudVec(
+    target,
+    CLOUD_FRAME.mapOrigin,
+    basis.origin[0],
+    basis.origin[1],
+    basis.origin[2],
+    map.extentMeters,
+  );
+  writeCloudVec(
+    target,
+    CLOUD_FRAME.mapRight,
+    basis.right[0],
+    basis.right[1],
+    basis.right[2],
+    map.depthMeters,
+  );
+  writeCloudVec(target, CLOUD_FRAME.mapUp, basis.up[0], basis.up[1], basis.up[2], map.biasMeters);
+  writeCloudVec(target, CLOUD_FRAME.mapDirection, toLight[0], toLight[1], toLight[2], map.strength);
+  writeCloudVec(
+    target,
+    CLOUD_FRAME.mapSettings,
+    map.lighting ? 1 : 0,
+    map.cast ? 1 : 0,
+    map.mapSamples,
+    map.surfaceStrength,
+  );
+}
+
+function packCloudIblFrameUniform(
+  out: Float32Array,
+  current: CloudKernelLayer,
+  camPos: readonly [number, number, number],
+  toLight: readonly [number, number, number],
+  atmosphere: { readonly planetRadiusMeters: number; readonly atmosphereHeightMeters: number },
+  envCubeTint: readonly [number, number, number] | undefined,
+): void {
+  out.fill(0);
+  writeCloudVec(out, CLOUD_FRAME.camera, camPos[0], camPos[1], camPos[2], 0);
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.layer,
+    current.bottomMeters,
+    current.thicknessMeters,
+    current.entryLimitMeters,
+    current.traceLimitMeters,
+  );
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.optical,
+    current.layoutScaleMeters,
+    current.coverageBias,
+    current.extinctionPerMeter,
+    current.skipEmpty ? 1 : 0,
+  );
+  out.set(current.albedo, CLOUD_FRAME.albedo);
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.weights,
+    current.weights[0],
+    current.weights[1],
+    current.weights[2],
+    current.weights[3],
+  );
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.windErosion,
+    current.windOffsetMeters[0],
+    current.windOffsetMeters[1],
+    current.windOffsetMeters[2],
+    current.weights[4],
+  );
+  writeCloudVec(out, CLOUD_FRAME.probe, 0, 0, 0, current.useDetail ? 1 : 0);
+  const material = current.medium === 'program' ? current.program?.parameters : undefined;
+  for (let index = 0; index < CLOUD_FRAME_MATERIAL_VEC4S * 4; index++) {
+    out[CLOUD_FRAME.material + index] = material?.[index] ?? 0;
+  }
+  const captureSamples = Math.max(
+    16,
+    Math.min(32, Math.round(CLOUD_BASE_VIEW_SAMPLES * current.viewSampleCountScale * 0.5)),
+  );
+  writeCloudVec(out, CLOUD_FRAME.sampling, captureSamples, 48, current.stopTransmittance, 0);
+  writeCloudVec(out, CLOUD_FRAME.phase, current.phase[0], current.phase[1], current.phase[2], 1.0);
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.multipleScattering,
+    current.multipleScattering[0],
+    current.multipleScattering[1],
+    current.multipleScattering[2],
+    Math.max(0, Math.min(2, Math.round(current.multipleScattering[3]))),
+  );
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.shadow,
+    current.selfShadow ? 1 : 0,
+    Math.max(2, Math.min(4, Math.round(current.shadowSamples))),
+    current.shadowDistanceMeters,
+    0,
+  );
+  const groundSolar = current.groundSolarTransmittance ?? [1, 1, 1];
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.skyAmbient,
+    current.skyRadiance[0],
+    current.skyRadiance[1],
+    current.skyRadiance[2],
+    1,
+  );
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.environment,
+    current.perSampleTransmittance !== false ? 1 : 0,
+    current.skyLight ? 1 : 0,
+    0,
+    CLOUD_DISOCCLUSION_LIMIT_METERS,
+  );
+  writeCloudVec(out, CLOUD_FRAME.sunDirection, toLight[0], toLight[1], toLight[2], 0);
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.sunIlluminance,
+    current.sunIlluminance[0],
+    current.sunIlluminance[1],
+    current.sunIlluminance[2],
+    0,
+  );
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.emissive,
+    current.emissivePerMeter[0],
+    current.emissivePerMeter[1],
+    current.emissivePerMeter[2],
+    0,
+  );
+  writeCloudVec(out, CLOUD_FRAME.groundSolar, groundSolar[0], groundSolar[1], groundSolar[2], 0);
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.atmosphereOriginRadius,
+    0,
+    0,
+    0,
+    atmosphere.planetRadiusMeters * 0.001,
+  );
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.atmosphereGeometry,
+    atmosphere.atmosphereHeightMeters * 0.001,
+    0,
+    0,
+    0,
+  );
+  writeCloudVec(
+    out,
+    CLOUD_FRAME.fogColorDensity,
+    envCubeTint?.[0] ?? 1,
+    envCubeTint?.[1] ?? 1,
+    envCubeTint?.[2] ?? 1,
+    1,
+  );
+  // Enable aerial perspective fade near the horizon, disable height fog in sky IBL capture.
+  writeCloudVec(out, CLOUD_FRAME.fogHeightOpacity, 0, 0, 1, 0);
 }
 
 interface ShadowChain {
@@ -580,6 +860,7 @@ export function createCloudKernelFeature(
   const filterProgram = programs.get('shadow-filter') as ShaderProgramId;
 
   let layer: CloudKernelLayer | undefined;
+  let effectiveShadowMap: CloudKernelShadowMap | undefined;
   let chain: ShadowChain | undefined;
   let pendingReset = true;
   let pendingResetReasons: string[] = ['initialization'];
@@ -604,10 +885,18 @@ export function createCloudKernelFeature(
   ];
   const inverseViewProj = new Float32Array(16);
   const previousViewProj = new Float32Array(16);
-  const shadowOrigin: [number, number, number] = [0, 0, 0];
-  let shadowRight: [number, number, number] = [1, 0, 0];
-  let shadowUp: [number, number, number] = [0, 0, 1];
-  let shadowDirection: [number, number, number] = [0, 1, 0];
+  const mainShadowBasis: CloudShadowBasis = {
+    origin: [0, 0, 0],
+    right: [1, 0, 0],
+    up: [0, 0, 1],
+    direction: [0, 1, 0],
+  };
+  const iblShadowBasis: CloudShadowBasis = {
+    origin: [0, 0, 0],
+    right: [1, 0, 0],
+    up: [0, 0, 1],
+    direction: [0, 1, 0],
+  };
 
   const destroyChain = () => {
     if (chain === undefined) return;
@@ -643,16 +932,11 @@ export function createCloudKernelFeature(
   const shadowPasses = (map: CloudKernelShadowMap): number =>
     Math.max(0, Math.min(CLOUD_SHADOW_MAX_SPATIAL_PASSES, Math.round(map.spatialPasses)));
 
-  const wantsShadowMap = (): CloudKernelShadowMap | undefined => {
-    const map = layer?.shadowMap;
-    return map !== undefined && chain !== undefined && (map.lighting || map.cast) ? map : undefined;
-  };
+  const wantsShadowMap = (): CloudKernelShadowMap | undefined =>
+    chain !== undefined ? effectiveShadowMap : undefined;
 
   const writeVec = (offset: number, x: number, y: number, z: number, w: number) => {
-    frameData[offset] = x;
-    frameData[offset + 1] = y;
-    frameData[offset + 2] = z;
-    frameData[offset + 3] = w;
+    writeCloudVec(frameData, offset, x, y, z, w);
   };
 
   /**
@@ -660,31 +944,16 @@ export function createCloudKernelFeature(
    * an anchor snapped to the published map's texel grid so camera motion cannot slide the pattern.
    */
   const projectShadowMap = (
+    out: CloudShadowBasis,
     map: CloudKernelShadowMap,
     cameraPosition: readonly [number, number, number],
     toLight: [number, number, number],
   ): void => {
-    const reference: [number, number, number] = Math.abs(toLight[1]) > 0.99 ? [1, 0, 0] : [0, 1, 0];
-    shadowRight = normalize3(cross3(reference, toLight));
-    shadowUp = cross3(toLight, shadowRight);
-    shadowDirection = toLight;
     const published = Math.max(
       1,
       Math.ceil((chain as ShadowChain).resolution / 2 ** shadowPasses(map)),
     );
-    const texel = map.extentMeters / published;
-    const anchor: [number, number, number] = [cameraPosition[0], 0, cameraPosition[2]];
-    const dot = (axis: readonly [number, number, number]) =>
-      anchor[0] * axis[0] + anchor[1] * axis[1] + anchor[2] * axis[2];
-    const alongRight = Math.round(dot(shadowRight) / texel) * texel;
-    const alongUp = Math.round(dot(shadowUp) / texel) * texel;
-    const alongLight = dot(toLight) + map.lightDistanceMeters;
-    for (let axis = 0; axis < 3; axis++) {
-      shadowOrigin[axis] =
-        (shadowRight[axis] as number) * alongRight +
-        (shadowUp[axis] as number) * alongUp +
-        (toLight[axis] as number) * alongLight;
-    }
+    projectCloudShadowBasis(out, map, published, cameraPosition, toLight);
   };
 
   const writeShadowMapUniform = (
@@ -696,24 +965,8 @@ export function createCloudKernelFeature(
       frameData.fill(0, CLOUD_FRAME.mapOrigin, CLOUD_FRAME.skyAmbient);
       return;
     }
-    projectShadowMap(map, cameraPos, toLight);
-    writeVec(
-      CLOUD_FRAME.mapOrigin,
-      shadowOrigin[0],
-      shadowOrigin[1],
-      shadowOrigin[2],
-      map.extentMeters,
-    );
-    writeVec(CLOUD_FRAME.mapRight, shadowRight[0], shadowRight[1], shadowRight[2], map.depthMeters);
-    writeVec(CLOUD_FRAME.mapUp, shadowUp[0], shadowUp[1], shadowUp[2], map.biasMeters);
-    writeVec(CLOUD_FRAME.mapDirection, toLight[0], toLight[1], toLight[2], map.strength);
-    writeVec(
-      CLOUD_FRAME.mapSettings,
-      map.lighting ? 1 : 0,
-      map.cast ? 1 : 0,
-      map.mapSamples,
-      map.surfaceStrength,
-    );
+    projectShadowMap(mainShadowBasis, map, cameraPos, toLight);
+    writeShadowBasisUniforms(frameData, map, mainShadowBasis, toLight);
   };
 
   const writeLightingUniform = (
@@ -878,16 +1131,17 @@ export function createCloudKernelFeature(
       frameData[CLOUD_FRAME.material + index] = material?.[index] ?? 0;
     writeVec(
       CLOUD_FRAME.sampling,
-      Math.max(
-        2,
-        Math.min(
-          CLOUD_VIEW_SAMPLE_LIMIT,
-          Math.round(CLOUD_BASE_VIEW_SAMPLES * current.viewSampleCountScale),
-        ),
-      ),
-      CLOUD_VIEW_SAMPLE_LIMIT,
+      Math.max(current.viewMinSamples, cookedCloudViewSampleBudget(current.viewSampleCountScale)),
+      CLOUD_SAMPLED_MAX_STEPS,
       current.stopTransmittance,
       current.viewBlueNoise ? 1 : 0,
+    );
+    writeVec(
+      CLOUD_FRAME.viewSampling,
+      current.viewDistanceToMaxSamplesMeters,
+      current.viewMinSamples,
+      0,
+      0,
     );
     const cloudPreExp =
       frame.preExposure !== undefined && Number.isFinite(frame.preExposure) && frame.preExposure > 0
@@ -956,7 +1210,7 @@ export function createCloudKernelFeature(
     name: CLOUD_KERNEL_SHADOW_FEATURE,
     stage: 'before-shadow',
     enabled: false,
-    install(builder) {
+    install(builder, targets) {
       const levels = [];
       for (let level = 0; level <= CLOUD_SHADOW_MAX_SPATIAL_PASSES; level++) {
         const imported = builder.importTexture(
@@ -975,7 +1229,19 @@ export function createCloudKernelFeature(
         when: () => wantsShadowMap() !== undefined,
         prepare: (frame, resources) => {
           const current = layer as CloudKernelLayer;
-          fillFrame(frame, current);
+          // The atmosphere publishes its geometry after shadow graph installation.
+          const geometry = readCloudGraphAtmosphereSources(targets)?.getAtmosphereGeometry?.();
+          fillFrame(
+            frame,
+            current,
+            geometry === undefined
+              ? undefined
+              : {
+                  ...geometry,
+                  hasDistantSky: false,
+                  hasTransmittance: false,
+                },
+          );
           const slice = resources.writeUniform(frameBytes);
           const set = resources.beginBindingSet();
           set.bindUniformSlice(0, slice.offset, slice.length);
@@ -1031,53 +1297,33 @@ export function createCloudKernelFeature(
     frame.sampleCount === 4 &&
     frame.supportsScene4Bgl;
 
-  const installDepthMinMaxPyramid = (
+  const installTraceDepth = (
     builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
     targets: KernelPipelineTargets,
     depthView: KernelGraphTextureRef,
     sceneScale: number,
     resolved1x: KernelGraphTextureHandle | undefined,
     active: () => boolean,
+    downsample: number,
   ): Result<
     {
-      readonly half: KernelGraphTextureHandle;
-      readonly quarter: KernelGraphTextureHandle;
-      readonly quarterExtent: { readonly width: number; readonly height: number } | undefined;
+      readonly depth: KernelGraphTextureHandle;
+      readonly extent: { readonly width: number; readonly height: number } | undefined;
     },
     KernelError
   > => {
-    const extent = targets.sceneExtent;
-    let halfDesc: {
-      readonly format: 'rg16float';
-      readonly width?: number;
-      readonly height?: number;
-      readonly scale?: number;
-    };
-    let quarterDesc: {
-      readonly format: 'rg16float';
-      readonly width?: number;
-      readonly height?: number;
-      readonly scale?: number;
-    };
-    let quarterExtent: { readonly width: number; readonly height: number } | undefined;
-    if (extent !== undefined) {
-      const internalW = Math.max(1, extent.width | 0);
-      const internalH = Math.max(1, extent.height | 0);
-      const halfW = Math.max(1, Math.ceil(internalW / 2));
-      const halfH = Math.max(1, Math.ceil(internalH / 2));
-      const quarterW = Math.max(1, Math.ceil(halfW / 2));
-      const quarterH = Math.max(1, Math.ceil(halfH / 2));
-      halfDesc = { format: 'rg16float', width: halfW, height: halfH };
-      quarterDesc = { format: 'rg16float', width: quarterW, height: quarterH };
-      quarterExtent = { width: quarterW, height: quarterH };
-    } else {
-      halfDesc = { format: 'rg16float', scale: sceneScale * 0.5 };
-      quarterDesc = { format: 'rg16float', scale: sceneScale * 0.25 };
-    }
+    const scene = targets.sceneExtent;
+    const extentFor = (divisor: number) =>
+      scene === undefined
+        ? undefined
+        : {
+            width: Math.max(1, Math.ceil(scene.width / divisor)),
+            height: Math.max(1, Math.ceil(scene.height / divisor)),
+          };
+    const halfExtent = extentFor(2);
+    const halfDesc = { format: 'rg16float' as const, ...(halfExtent ?? { scale: sceneScale / 2 }) };
     const half = builder.createTexture(CLOUD_DEPTH_MINMAX_HALF_LABEL, halfDesc);
     if (!half.ok) return half;
-    const quarter = builder.createTexture(CLOUD_DEPTH_MINMAX_QUARTER_LABEL, quarterDesc);
-    if (!quarter.ok) return quarter;
 
     let halfBindings = 0;
     const halfPass = builder.addRasterPass(CLOUD_DEPTH_MINMAX_HALF_LABEL, {
@@ -1106,6 +1352,15 @@ export function createCloudKernelFeature(
     });
     if (!halfPass.ok) return halfPass;
 
+    targets.setExtra?.(CLOUD_DEPTH_MINMAX_HALF_LABEL, half.value);
+    if (downsample === 2) return ok({ depth: half.value, extent: halfExtent });
+
+    const quarterExtent = extentFor(4);
+    const quarter = builder.createTexture(CLOUD_DEPTH_MINMAX_QUARTER_LABEL, {
+      format: 'rg16float',
+      ...(quarterExtent ?? { scale: sceneScale / 4 }),
+    });
+    if (!quarter.ok) return quarter;
     let quarterBindings = 0;
     const quarterPass = builder.addRasterPass(CLOUD_DEPTH_MINMAX_QUARTER_LABEL, {
       reads: [half.value],
@@ -1124,9 +1379,8 @@ export function createCloudKernelFeature(
     });
     if (!quarterPass.ok) return quarterPass;
 
-    targets.setExtra?.(CLOUD_DEPTH_MINMAX_HALF_LABEL, half.value);
     targets.setExtra?.(CLOUD_DEPTH_MINMAX_QUARTER_LABEL, quarter.value);
-    return ok({ half: half.value, quarter: quarter.value, quarterExtent });
+    return ok({ depth: quarter.value, extent: quarterExtent });
   };
 
   const bindCloudAtmosphereSources = (
@@ -1256,6 +1510,7 @@ export function createCloudKernelFeature(
     return ok(undefined);
   };
 
+  const traceDownsample = () => layer?.viewTraceDownsample ?? 4;
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: CLOUD_KERNEL_FEATURE,
     stage: 'after-opaque',
@@ -1272,35 +1527,33 @@ export function createCloudKernelFeature(
       const sourceDepth = resolved1x ?? targets.sceneDepth;
       if (sourceDepth === undefined) return ok(undefined);
       const sceneScale = targets.sceneScale ?? 1;
-      const traceScale = sceneScale * 0.25;
+      const downsample = traceDownsample();
       const sourceColor = targets.currentColor ?? targets.sceneColor;
       const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
       const atmoSources = readCloudGraphAtmosphereSources(targets);
       const active = () => layer !== undefined;
 
-      const minmax = installDepthMinMaxPyramid(
+      const minmax = installTraceDepth(
         builder,
         targets,
         depthView,
         sceneScale,
         resolved1x,
         active,
+        downsample,
       );
       if (!minmax.ok) return minmax;
-
-      const quarterExtent = minmax.value.quarterExtent;
-      const transient = (name: string, format: GPUTextureFormat, scale: number) =>
-        builder.createTexture(
-          `${CLOUD_KERNEL_FEATURE}.${name}`,
-          quarterExtent !== undefined
-            ? { format, width: quarterExtent.width, height: quarterExtent.height }
-            : { format, scale },
-        );
-      const traceFar = transient('trace-far', lane, traceScale);
+      const traceExtent = minmax.value.extent;
+      const transient = (name: string) =>
+        builder.createTexture(`${CLOUD_KERNEL_FEATURE}.${name}`, {
+          format: lane,
+          ...(traceExtent ?? { scale: sceneScale / downsample }),
+        });
+      const traceFar = transient('trace-far');
       if (!traceFar.ok) return traceFar;
-      const traceNear = transient('trace-near', lane, traceScale);
+      const traceNear = transient('trace-near');
       if (!traceNear.ok) return traceNear;
-      const traceDepth = transient('trace-depth', lane, traceScale);
+      const traceDepth = transient('trace-depth');
       if (!traceDepth.ok) return traceDepth;
 
       const slots: (TemporalHistorySlot | undefined)[] = [undefined, undefined, undefined];
@@ -1313,14 +1566,14 @@ export function createCloudKernelFeature(
         const skipTemporal = frame.camera.skipTemporal === true;
         let nextTraceW: number;
         let nextTraceH: number;
-        if (quarterExtent !== undefined && !skipTemporal) {
-          nextTraceW = quarterExtent.width;
-          nextTraceH = quarterExtent.height;
+        if (traceExtent !== undefined && !skipTemporal) {
+          nextTraceW = traceExtent.width;
+          nextTraceH = traceExtent.height;
         } else {
           const internalW = Math.max(1, Math.round(frame.width * sceneScale));
           const internalH = Math.max(1, Math.round(frame.height * sceneScale));
-          nextTraceW = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalW / 2)) / 2));
-          nextTraceH = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalH / 2)) / 2));
+          nextTraceW = Math.max(1, Math.ceil(internalW / downsample));
+          nextTraceH = Math.max(1, Math.ceil(internalH / downsample));
         }
         if (
           slotFrame === frames &&
@@ -1385,7 +1638,7 @@ export function createCloudKernelFeature(
       );
       const traceReads: KernelGraphTextureRef[] = [
         depthView,
-        minmax.value.quarter,
+        minmax.value.depth,
         ...atmoExtraReads,
       ];
       const prepareTracePass = (
@@ -1442,12 +1695,12 @@ export function createCloudKernelFeature(
         bindMedium(set, 2, frame, current);
         set.bindTexture(
           7,
-          current.shadowMap?.lighting === true
+          effectiveShadowMap?.lighting === true
             ? (publishedShadowTexture() ?? frame.defaultWhiteTexture)
             : frame.defaultWhiteTexture,
         );
         bindProgramTextures(set, 8, current);
-        resources.bindTexture(set, 20, minmax.value.quarter);
+        resources.bindTexture(set, 20, minmax.value.depth);
         bindCloudAtmosphereSources(set, resources, frame, current, atmoSources);
         traceBindings = set.finish();
       };
@@ -1478,6 +1731,7 @@ export function createCloudKernelFeature(
                 wgsl,
                 programTextures,
                 programSamplerName,
+                supportsCompute,
               ),
             lanes,
           );
@@ -1532,7 +1786,7 @@ export function createCloudKernelFeature(
           bindMedium(set, 2, frame, current);
           set.bindTexture(
             7,
-            current.shadowMap?.lighting === true
+            effectiveShadowMap?.lighting === true
               ? (publishedShadowTexture() ?? frame.defaultWhiteTexture)
               : frame.defaultWhiteTexture,
           );
@@ -1560,6 +1814,7 @@ export function createCloudKernelFeature(
                   wgsl,
                   programTextures,
                   programSamplerName,
+                  supportsCompute,
                 ),
               [probeFormat],
             );
@@ -1618,13 +1873,13 @@ export function createCloudKernelFeature(
   ): KernelStandardCloudShadow | undefined => {
     const map = wantsShadowMap();
     if (layer === undefined || map === undefined || !map.cast || !(strength > 0)) return undefined;
-    projectShadowMap(map, cameraPosition, normalize3(layer.directionToLight));
+    projectShadowMap(mainShadowBasis, map, cameraPosition, normalize3(layer.directionToLight));
     return {
       texture: (chain as ShadowChain).levels[shadowPasses(map)] as TextureId,
-      origin: shadowOrigin,
-      right: shadowRight,
-      up: shadowUp,
-      directionToLight: shadowDirection,
+      origin: mainShadowBasis.origin,
+      right: mainShadowBasis.right,
+      up: mainShadowBasis.up,
+      directionToLight: mainShadowBasis.direction,
       extentMeters: map.extentMeters,
       depthMeters: map.depthMeters,
       strength,
@@ -1685,6 +1940,7 @@ export function createCloudKernelFeature(
         wz,
         cx,
         cz,
+        effectiveShadowMap?.lighting === true && shadowRendered ? 'bsm1' : 'bsm0',
         programParamSig,
       ].join('|');
     },
@@ -1694,141 +1950,55 @@ export function createCloudKernelFeature(
         return undefined;
       }
       const key = mediumKey(current);
-      const wgsl = current.medium === 'program' ? current.program?.wgsl : undefined;
-      const programTextures = current.medium === 'program' ? current.program?.textures : undefined;
-      const programSamplerName =
-        current.medium === 'program' ? current.program?.samplerName : undefined;
+      const isProgram = current.medium === 'program';
       const compiled = program(
         `ibl-cube.${key}`,
-        () => cloudIblCubeWgsl(current.medium, wgsl, programTextures, programSamplerName),
+        () =>
+          cloudIblCubeWgsl(
+            current.medium,
+            isProgram ? current.program?.wgsl : undefined,
+            isProgram ? current.program?.textures : undefined,
+            isProgram ? current.program?.samplerName : undefined,
+            supportsCompute,
+          ),
         [],
         iblCubeTargets,
         'vs_ibl_cube',
       );
       if (!compiled.ok) return undefined;
 
-      const writeIblVec = (offset: number, x: number, y: number, z: number, w: number) => {
-        iblFrameData[offset] = x;
-        iblFrameData[offset + 1] = y;
-        iblFrameData[offset + 2] = z;
-        iblFrameData[offset + 3] = w;
-      };
-      iblFrameData.fill(0);
       const cam = frame.camera.position;
-      const camX = Math.round(cam[0] / 64) * 64;
-      const camY = Math.max(0, Math.min(cam[1], 1000));
-      const camZ = Math.round(cam[2] / 64) * 64;
-      writeIblVec(CLOUD_FRAME.camera, camX, camY, camZ, 0);
-      writeIblVec(
-        CLOUD_FRAME.layer,
-        current.bottomMeters,
-        current.thicknessMeters,
-        current.entryLimitMeters,
-        current.traceLimitMeters,
-      );
-      writeIblVec(
-        CLOUD_FRAME.optical,
-        current.layoutScaleMeters,
-        current.coverageBias,
-        current.extinctionPerMeter,
-        current.skipEmpty ? 1 : 0,
-      );
-      iblFrameData.set(current.albedo, CLOUD_FRAME.albedo);
-      writeIblVec(
-        CLOUD_FRAME.weights,
-        current.weights[0],
-        current.weights[1],
-        current.weights[2],
-        current.weights[3],
-      );
-      writeIblVec(
-        CLOUD_FRAME.windErosion,
-        current.windOffsetMeters[0],
-        current.windOffsetMeters[1],
-        current.windOffsetMeters[2],
-        current.weights[4],
-      );
-      writeIblVec(CLOUD_FRAME.probe, 0, 0, 0, current.useDetail ? 1 : 0);
-      const material = current.medium === 'program' ? current.program?.parameters : undefined;
-      for (let index = 0; index < CLOUD_FRAME_MATERIAL_VEC4S * 4; index++) {
-        iblFrameData[CLOUD_FRAME.material + index] = material?.[index] ?? 0;
-      }
-      const captureSamples = Math.max(
-        16,
-        Math.min(32, Math.round(CLOUD_BASE_VIEW_SAMPLES * current.viewSampleCountScale * 0.5)),
-      );
-      writeIblVec(CLOUD_FRAME.sampling, captureSamples, 48, current.stopTransmittance, 0);
-      writeIblVec(CLOUD_FRAME.phase, current.phase[0], current.phase[1], current.phase[2], 1.0);
-      writeIblVec(
-        CLOUD_FRAME.multipleScattering,
-        current.multipleScattering[0],
-        current.multipleScattering[1],
-        current.multipleScattering[2],
-        Math.max(0, Math.min(2, Math.round(current.multipleScattering[3]))),
-      );
-      writeIblVec(
-        CLOUD_FRAME.shadow,
-        current.selfShadow ? 1 : 0,
-        Math.max(2, Math.min(4, Math.round(current.shadowSamples))),
-        current.shadowDistanceMeters,
-        0,
-      );
+      const quantizedCam: [number, number, number] = [
+        Math.round(cam[0] / 64) * 64,
+        Math.max(0, Math.min(cam[1], 1000)),
+        Math.round(cam[2] / 64) * 64,
+      ];
       const toLight = normalize3(current.directionToLight);
-      const groundSolar = current.groundSolarTransmittance ?? [1, 1, 1];
-      writeIblVec(
-        CLOUD_FRAME.skyAmbient,
-        current.skyRadiance[0],
-        current.skyRadiance[1],
-        current.skyRadiance[2],
-        1,
+      packCloudIblFrameUniform(
+        iblFrameData,
+        current,
+        quantizedCam,
+        toLight,
+        atmosphere,
+        frame.envCubeTint,
       );
-      writeIblVec(
-        CLOUD_FRAME.environment,
-        current.perSampleTransmittance !== false ? 1 : 0,
-        current.skyLight ? 1 : 0,
-        0,
-        CLOUD_DISOCCLUSION_LIMIT_METERS,
-      );
-      writeIblVec(CLOUD_FRAME.sunDirection, toLight[0], toLight[1], toLight[2], 0);
-      writeIblVec(
-        CLOUD_FRAME.sunIlluminance,
-        current.sunIlluminance[0],
-        current.sunIlluminance[1],
-        current.sunIlluminance[2],
-        0,
-      );
-      writeIblVec(
-        CLOUD_FRAME.emissive,
-        current.emissivePerMeter[0],
-        current.emissivePerMeter[1],
-        current.emissivePerMeter[2],
-        0,
-      );
-      writeIblVec(CLOUD_FRAME.groundSolar, groundSolar[0], groundSolar[1], groundSolar[2], 0);
-      writeIblVec(
-        CLOUD_FRAME.atmosphereOriginRadius,
-        0,
-        0,
-        0,
-        atmosphere.planetRadiusMeters * 0.001,
-      );
-      writeIblVec(
-        CLOUD_FRAME.atmosphereGeometry,
-        atmosphere.atmosphereHeightMeters * 0.001,
-        0,
-        0,
-        0,
-      );
-      const tint = frame.envCubeTint;
-      writeIblVec(CLOUD_FRAME.fogColorDensity, tint?.[0] ?? 1, tint?.[1] ?? 1, tint?.[2] ?? 1, 1);
-      // Enable aerial perspective fade near the horizon, disable height fog in sky IBL capture.
-      writeIblVec(CLOUD_FRAME.fogHeightOpacity, 0, 0, 1, 0);
+      let iblShadowTex: TextureId | undefined;
+      const iblShadowMap =
+        effectiveShadowMap?.lighting === true && shadowRendered ? wantsShadowMap() : undefined;
+      if (iblShadowMap !== undefined) {
+        const tex = publishedShadowTexture();
+        if (tex !== undefined) {
+          projectShadowMap(iblShadowBasis, iblShadowMap, quantizedCam, toLight);
+          writeShadowBasisUniforms(iblFrameData, iblShadowMap, iblShadowBasis, toLight);
+          iblShadowTex = tex;
+        }
+      }
 
       const slice = resources.writeUniform(iblFrameBytes);
       const set = resources.beginBindingSet();
       set.bindUniformSlice(0, slice.offset, slice.length);
       bindMedium(set, 2, frame, current);
-      set.bindTexture(7, frame.defaultWhiteTexture);
+      set.bindTexture(7, iblShadowTex ?? frame.defaultWhiteTexture);
       bindProgramTextures(set, 8, current);
       resources.bindTexture(set, 21, atmosphere.transmittance);
       resources.bindTexture(set, 22, atmosphere.distantSkyLight);
@@ -1839,12 +2009,30 @@ export function createCloudKernelFeature(
     },
   };
 
+  const updateViewSampling = (next: CloudKernelLayer, reasons: string[]) => {
+    const resized = traceDownsample() !== next.viewTraceDownsample;
+    if (resized) options.onGraphInvalidate?.();
+    if (
+      layer !== undefined &&
+      (resized ||
+        layer.shadowSamples !== next.shadowSamples ||
+        layer.viewMinSamples !== next.viewMinSamples ||
+        layer.viewDistanceToMaxSamplesMeters !== next.viewDistanceToMaxSamplesMeters ||
+        layer.viewSampleCountScale !== next.viewSampleCountScale ||
+        layer.viewBlueNoise !== next.viewBlueNoise)
+    )
+      reasons.push('sampling');
+  };
+
   return ok({
     feature,
     shadowFeature,
     setLayer(next) {
       if (next === undefined) {
+        destroyChain();
+        destroyProbe();
         layer = undefined;
+        effectiveShadowMap = undefined;
         pendingReset = true;
         pendingResetReasons = ['initialization'];
         return ok(undefined);
@@ -1864,12 +2052,19 @@ export function createCloudKernelFeature(
         program(
           `trace.${key}`,
           () =>
-            buildCloudTraceEnhancedWgsl(medium, false, wgsl, programTextures, programSamplerName),
+            buildCloudTraceEnhancedWgsl(
+              medium,
+              false,
+              wgsl,
+              programTextures,
+              programSamplerName,
+              supportsCompute,
+            ),
           lanes,
         ),
       ];
-      const map = next.shadowMap;
-      if (map !== undefined && (map.lighting || map.cast)) {
+      const map = resolveEffectiveCloudShadowMap(next, supportsCompute);
+      if (map !== undefined) {
         registered.push(
           program(
             `shadow.${key}`,
@@ -1887,7 +2082,14 @@ export function createCloudKernelFeature(
           program(
             `probe.${key}`,
             () =>
-              buildCloudProbeEnhancedWgsl(medium, false, wgsl, programTextures, programSamplerName),
+              buildCloudProbeEnhancedWgsl(
+                medium,
+                false,
+                wgsl,
+                programTextures,
+                programSamplerName,
+                supportsCompute,
+              ),
             [probeFormat],
           ),
         );
@@ -1907,6 +2109,7 @@ export function createCloudKernelFeature(
       }
       for (const result of registered) if (!result.ok) return result;
       const resetReasons: string[] = [];
+      updateViewSampling(next, resetReasons);
       if (layer === undefined || next.historyEpoch !== historyEpoch)
         resetReasons.push('initialization');
       if (layer !== undefined && key !== mediumKey(layer)) resetReasons.push('material');
@@ -1918,6 +2121,7 @@ export function createCloudKernelFeature(
       }
       historyEpoch = next.historyEpoch;
       layer = next;
+      effectiveShadowMap = map;
       return ok(undefined);
     },
     resetHistory() {
@@ -1930,6 +2134,7 @@ export function createCloudKernelFeature(
     atmosphereShadow: (cameraPosition) =>
       castShadow(cameraPosition, wantsShadowMap()?.atmosphereStrength ?? 0),
     skyCapture,
+    requiresShadowPass: () => effectiveShadowMap !== undefined,
     inspect() {
       const map = wantsShadowMap();
       const texture = publishedShadowTexture();
@@ -1955,10 +2160,22 @@ export function createCloudKernelFeature(
                   1,
                   Math.ceil((chain as ShadowChain).resolution / 2 ** shadowPasses(map)),
                 ),
-                origin: [shadowOrigin[0], shadowOrigin[1], shadowOrigin[2]],
-                right: shadowRight,
-                up: shadowUp,
-                directionToLight: shadowDirection,
+                origin: [
+                  mainShadowBasis.origin[0],
+                  mainShadowBasis.origin[1],
+                  mainShadowBasis.origin[2],
+                ],
+                right: [
+                  mainShadowBasis.right[0],
+                  mainShadowBasis.right[1],
+                  mainShadowBasis.right[2],
+                ],
+                up: [mainShadowBasis.up[0], mainShadowBasis.up[1], mainShadowBasis.up[2]],
+                directionToLight: [
+                  mainShadowBasis.direction[0],
+                  mainShadowBasis.direction[1],
+                  mainShadowBasis.direction[2],
+                ],
                 extentMeters: map.extentMeters,
                 depthMeters: map.depthMeters,
                 surfaceStrength: map.surfaceStrength,
@@ -1967,6 +2184,7 @@ export function createCloudKernelFeature(
     },
     dispose() {
       layer = undefined;
+      effectiveShadowMap = undefined;
       destroyChain();
       release();
     },

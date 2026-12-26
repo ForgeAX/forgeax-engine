@@ -1,0 +1,55 @@
+{
+  "name": "@forgeax/app-showcase-sea-finishing",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "First-person fishing in a procedural harbor and open ocean.",
+  "scripts": {
+    "dev": "forgeax dev start",
+    "build": "forgeax project build",
+    "package": "forgeax project package",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "smoke:browser": "node scripts/smoke-browser.mjs",
+    "check": "forgeax project check",
+    "preview": "forgeax project preview",
+    "play:harbor": "forgeax project play scripts/harbor-departure-regression.mjs --release --dist dist --backend hardware --viewports 1280x720 --timeout-ms 600000 --json"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Showcase content is iterated without a fixed bundle budget."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Browser smoke proves frame submission, not a repeatable benchmark."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "No independent numerical benchmark."
+      },
+      "gate": {
+        "enabled": false,
+        "reason": "Optional smoke:browser; not a CI gate until the port is stable."
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Maintained showcase, not a spike."
+      }
+    },
+    "startupTimeoutMs": 300000,
+    "frameTimeoutMs": 120000,
+    "buildMemoryClass": "heavy"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "typescript": "6.0.3",
+    "vite": "8.3.8",
+    "vitest": "4.1.12"
+  }
+}

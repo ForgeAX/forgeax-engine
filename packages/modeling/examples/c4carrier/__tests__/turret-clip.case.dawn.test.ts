@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { CASE_FOV, createCaseRenderer, type Rgb } from '../../case/render';
 import { LOW_NORMALS, UV_ATLAS } from '../asset';
 import { CLIP_FRAMES, FIRE_CYCLE } from '../clip';
-import { fitView, meshPositions, TURRET_AMBIENT } from '../frame';
+import { fitView, meshPositions, TURRET_SKY } from '../frame';
 import { turretRig } from '../rig';
 
 /**
@@ -93,7 +93,7 @@ describe.skipIf(!READY)('C-600 turret rig clip (Dawn)', () => {
         occlusionTexture: { texture: t('clip-orm', texture(raw('orm'), 'ormh', false, 1)) },
       }) as StandardMaterialOptions;
     const slots: Record<string, Rgb> = { Default: [0.5, 0.52, 0.55], baked: [0.5, 0.52, 0.55] };
-    const r = await createCaseRenderer({ width: WIDTH, height: HEIGHT, slots, view, clearColor: CLEAR, far: 400, ambientIrradiance: TURRET_AMBIENT, materials: { baked } });
+    const r = await createCaseRenderer({ width: WIDTH, height: HEIGHT, slots, view, clearColor: CLEAR, far: 400, skyColor: TURRET_SKY, materials: { baked } });
     const frames: Record<string, PNG> = {};
     try {
       r.aim(view);

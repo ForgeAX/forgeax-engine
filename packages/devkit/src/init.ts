@@ -16,6 +16,10 @@ const STANDARD_SCRIPTS = {
   typecheck: 'pnpm exec tsc --noEmit',
 } as const;
 
+const OPTIONAL_STANDARD_SCRIPTS = {
+  postinstall: 'forgeax project skill install',
+} as const;
+
 const ENGINE_DEV_DEPENDENCIES = {
   '@types/node': '20.19.40',
   '@webgpu/types': '0.1.71',
@@ -78,6 +82,32 @@ function appendInstalledEngineDependencies(
   }
 }
 
+function collectScriptChanges(
+  root: string,
+  scriptsValue: unknown,
+): CommandResult<InitPlan['scriptChanges'][number][]> {
+  const scripts =
+    scriptsValue !== null && typeof scriptsValue === 'object'
+      ? (scriptsValue as Record<string, unknown>)
+      : {};
+  const scriptChanges: InitPlan['scriptChanges'][number][] = [];
+  for (const [name, command] of Object.entries(STANDARD_SCRIPTS)) {
+    const existing = scripts[name];
+    if (existing === undefined) scriptChanges.push({ name, to: command });
+    else if (existing !== command)
+      return failCommand(
+        'project-script-conflict',
+        `package.json#scripts.${name} to be absent or ${JSON.stringify(command)}`,
+        `Rename the existing ${name} script, then rerun forgeax project init.`,
+        { root, script: name, existing },
+      );
+  }
+  for (const [name, command] of Object.entries(OPTIONAL_STANDARD_SCRIPTS)) {
+    if (scripts[name] === undefined) scriptChanges.push({ name, to: command });
+  }
+  return completeCommand(scriptChanges);
+}
+
 export function createInitPlan(
   facts: ProjectFacts,
   engine?: Pick<EngineAuthoringManifest, 'engineVersion' | 'packages' | 'requirements'>,
@@ -98,23 +128,8 @@ export function createInitPlan(
   }
   if (engine !== undefined)
     appendInstalledEngineDependencies(manifest, engine.packages, dependencyChanges);
-  const scriptsValue = manifest.scripts;
-  const scripts =
-    scriptsValue !== null && typeof scriptsValue === 'object'
-      ? (scriptsValue as Record<string, unknown>)
-      : {};
-  const scriptChanges: InitPlan['scriptChanges'][number][] = [];
-  for (const [name, command] of Object.entries(STANDARD_SCRIPTS)) {
-    const existing = scripts[name];
-    if (existing === undefined) scriptChanges.push({ name, to: command });
-    else if (existing !== command)
-      return failCommand(
-        'project-script-conflict',
-        `package.json#scripts.${name} to be absent or ${JSON.stringify(command)}`,
-        `Rename the existing ${name} script, then rerun forgeax project init.`,
-        { root: facts.root, script: name, existing },
-      );
-  }
+  const scriptChanges = collectScriptChanges(facts.root, manifest.scripts);
+  if (!scriptChanges.ok) return scriptChanges;
   const devDependencies = manifest.devDependencies;
   const existingDevkit =
     devDependencies !== null && typeof devDependencies === 'object'
@@ -133,7 +148,7 @@ export function createInitPlan(
     ...(engine === undefined ? {} : { pnpmVersion: engine.requirements.pnpm }),
     archiveBacked: engine !== undefined,
     dependencyChanges,
-    scriptChanges,
+    scriptChanges: scriptChanges.value,
   });
 }
 

@@ -54,7 +54,7 @@ export class EngineConfigurationError extends Error {
   }
 }
 
-export const QUALITY_LEVELS = ['low', 'medium', 'high'] as const;
+export const QUALITY_LEVELS = ['low', 'medium', 'high', 'epic', 'cinematic'] as const;
 export type QualityLevel = (typeof QUALITY_LEVELS)[number];
 const OPTIONAL_QUALITY_LEVELS = ['off', ...QUALITY_LEVELS] as const;
 export const GLOBAL_ILLUMINATION_QUALITY_LEVELS = OPTIONAL_QUALITY_LEVELS;
@@ -526,6 +526,16 @@ function ownEngineConfiguration(input: unknown): EngineConfigurationDefinition {
 
 const WECHAT_VIEW_SETTINGS: EngineSettings = { rendering: { view: { maxRenderShortSide: 720 } } };
 
+const DEFAULT_DESKTOP_RENDER_PATH_BY_PRESET: Readonly<
+  Record<QualityLevel, RenderProfile['renderPath']>
+> = freezeConfiguration({
+  low: 'forward',
+  medium: 'forward',
+  high: 'deferred',
+  epic: 'deferred',
+  cinematic: 'deferred',
+});
+
 const DEFAULT_PROFILES: readonly DeviceProfileDefinition[] = freezeConfiguration([
   { id: 'Default', defaults: { preset: 'high' } },
   { id: 'IOS', extends: 'Default', match: { platform: 'ios' }, defaults: { preset: 'medium' } },
@@ -738,6 +748,35 @@ function selectStartupQuality(
   return { selection, useSaved };
 }
 
+function applyPresetRenderPath(
+  settings: EngineSettings,
+  definition: EngineConfigurationDefinition,
+  basePreset: QualityLevel,
+  facts: HostDeviceFacts,
+  mobile: boolean,
+  sources: Record<string, string>,
+): EngineSettings {
+  if (settings.rendering?.profile !== undefined || settings.rendering?.renderPath !== undefined)
+    return settings;
+  const explicitPresetPath = definition.renderPathByPreset?.[basePreset];
+  const path =
+    explicitPresetPath ??
+    (!mobile && facts.runtime !== 'wechat'
+      ? DEFAULT_DESKTOP_RENDER_PATH_BY_PRESET[basePreset]
+      : undefined);
+  if (path === undefined) return settings;
+  const next: EngineSettings = {
+    ...settings,
+    rendering: { ...settings.rendering, renderPath: path },
+  };
+  sources['rendering.renderPath'] =
+    explicitPresetPath !== undefined
+      ? `renderPathByPreset.${basePreset}`
+      : `default-render-path.${basePreset}`;
+  validateDomainSettings(next);
+  return next;
+}
+
 /** Pure device/quality composition; no native object, environment read or global state. */
 export function resolveEngineStartup(
   input: unknown,
@@ -772,16 +811,7 @@ export function resolveEngineStartup(
       useSaved ? 'user' : 'project',
       sources,
     );
-    const path = definition.renderPathByPreset?.[basePreset];
-    if (
-      path !== undefined &&
-      settings.rendering?.profile === undefined &&
-      settings.rendering?.renderPath === undefined
-    ) {
-      settings = { ...settings, rendering: { ...settings.rendering, renderPath: path } };
-      sources['rendering.renderPath'] = `renderPathByPreset.${basePreset}`;
-      validateDomainSettings(settings);
-    }
+    settings = applyPresetRenderPath(settings, definition, basePreset, facts, mobile, sources);
     if (useSaved && project?.groups) {
       for (const group of Object.keys(project.groups))
         sources[`quality.${group}`] = 'project-group';
@@ -805,7 +835,7 @@ export function resolveEngineStartup(
                 ? (settings.rendering?.view?.maxRenderShortSide ??
                     mobileSceneShortSide(quality.effectiveGroups.resolution))
                 : undefined,
-              mobile,
+              mobile ? facts.platform : 'base',
             ),
             configurationRevision: revision,
           },

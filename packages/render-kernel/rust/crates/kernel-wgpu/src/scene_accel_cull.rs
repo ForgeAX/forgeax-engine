@@ -25,12 +25,20 @@ pub const TLAS_BUILD_MODE_FAST_TRACE: u32 = 1;
 pub const DYNAMIC_BLAS_MAX_FRAMES_SINCE_LAST_UPDATE: u32 = 60;
 /// UE 5.9.0 `r.RayTracing.DynamicGeometry.PriorityBasedUpdate.LastUpdateWeight = 0.01`.
 pub const DYNAMIC_BLAS_LAST_UPDATE_WEIGHT: f32 = 0.01;
+/// UE 5.9.0 `LUMEN_MAX_VIEWS - 1 = 3` additional camera origins for multi-view TLAS culling.
+pub const RT_MAX_EXTRA_VIEWS: usize = 3;
 
 /// Optional camera-centered distance and solid-angle TLAS culling policy aligned with
-/// UE 5.9.0 `RayTracingInstanceCulling.cpp` (`r.RayTracing.Culling = 3`).
+/// UE 5.9.0 `RayTracingInstanceCulling.cpp` (`r.RayTracing.Culling = 3`) and multi-view
+/// `RayTracingScene.cpp` (`LUMEN_MAX_VIEWS = 4`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneRtCullConfig {
     pub camera_pos: [f32; 3],
+    /// Additional active view origins (up to `RT_MAX_EXTRA_VIEWS = 3`) for stereo / split-screen
+    /// multi-view TLAS culling: an instance is retained if ANY active view keeps it.
+    pub extra_camera_positions: [[f32; 3]; RT_MAX_EXTRA_VIEWS],
+    /// Number of active entries in `extra_camera_positions` (`0..=3`).
+    pub extra_camera_count: u8,
     /// Maximum world distance from `camera_pos` for NearField TLAS (`0.0` disables distance culling).
     pub max_distance: f32,
     /// Minimum projected angular radius in radians (`r^2 / dist^2 < tan^2(angle)`; `0.0` disables).
@@ -57,6 +65,8 @@ impl Default for SceneRtCullConfig {
     fn default() -> Self {
         Self {
             camera_pos: [0.0; 3],
+            extra_camera_positions: [[0.0; 3]; RT_MAX_EXTRA_VIEWS],
+            extra_camera_count: 0,
             max_distance: 0.0,
             min_solid_angle_rad: 0.0,
             far_field_max_distance: 0.0,
@@ -182,6 +192,47 @@ impl SceneRtCullConfig {
             ..Self::default()
         }
     }
+
+    /// Populates up to `RT_MAX_EXTRA_VIEWS` (3) additional active camera origins for multi-view
+    /// TLAS culling (`LUMEN_MAX_VIEWS = 4`), zeroing unused slots for deterministic `PartialEq`.
+    pub fn set_extra_camera_positions(&mut self, positions: &[[f32; 3]]) {
+        self.extra_camera_positions = [[0.0; 3]; RT_MAX_EXTRA_VIEWS];
+        let mut count = 0usize;
+        for &pos in positions.iter().take(RT_MAX_EXTRA_VIEWS) {
+            if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() {
+                self.extra_camera_positions[count] = pos;
+                count += 1;
+            }
+        }
+        self.extra_camera_count = count as u8;
+    }
+
+    /// Returns the active slice of additional camera origins (`0..=3`).
+    #[inline]
+    pub fn active_extra_camera_positions(&self) -> &[[f32; 3]] {
+        let n = (self.extra_camera_count as usize).min(RT_MAX_EXTRA_VIEWS);
+        &self.extra_camera_positions[..n]
+    }
+}
+
+/// Computes minimum squared distance from `p` to the primary view and any active extra views.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn min_point_dist_sq_views(p: [f32; 3], cfg: &SceneRtCullConfig) -> f32 {
+    let dx0 = p[0] - cfg.camera_pos[0];
+    let dy0 = p[1] - cfg.camera_pos[1];
+    let dz0 = p[2] - cfg.camera_pos[2];
+    let mut best = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+    for &cam in cfg.active_extra_camera_positions() {
+        let dx = p[0] - cam[0];
+        let dy = p[1] - cam[1];
+        let dz = p[2] - cam[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < best {
+            best = d2;
+        }
+    }
+    best
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -233,7 +284,8 @@ fn transform_aabb(
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn aabb_camera_distance_sq(
+fn aabb_camera_distance_sq_from(
+    cam_pos: [f32; 3],
     bmin: [f32; 3],
     bmax: [f32; 3],
     center_dist_sq: f32,
@@ -241,15 +293,63 @@ fn aabb_camera_distance_sq(
     cfg: &SceneRtCullConfig,
 ) -> f32 {
     if cfg.use_distance_to_box {
-        distance_point_to_aabb_sq(cfg.camera_pos, bmin, bmax)
+        distance_point_to_aabb_sq(cam_pos, bmin, bmax)
     } else {
         let d = (center_dist_sq.sqrt() - radius).max(0.0);
         d * d
     }
 }
 
-/// Evaluates UE 5.9.0 `RayTracing::ShouldCullBounds` for a NearField world AABB.
-/// Returns `true` if the AABB should be KEPT in the NearField TLAS.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn passes_aabb_tlas_cull_for_view(
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius_sq: f32,
+    radius: f32,
+    cam_pos: [f32; 3],
+    check_primary_view_dir: bool,
+    cfg: &SceneRtCullConfig,
+) -> bool {
+    let dx = cx - cam_pos[0];
+    let dy = cy - cam_pos[1];
+    let dz = cz - cam_pos[2];
+    if check_primary_view_dir && cfg.culling_mode == RT_CULL_MODE_BEHIND_CAMERA {
+        let vd = cfg.view_dir;
+        let vlen2 = vd[0] * vd[0] + vd[1] * vd[1] + vd[2] * vd[2];
+        if vlen2 > 1e-8 {
+            let inv_vlen = vlen2.sqrt().recip();
+            let dot = (vd[0] * dx + vd[1] * dy + vd[2] * dz) * inv_vlen;
+            if dot >= -radius {
+                return true;
+            }
+        }
+    }
+    let center_dist_sq = dx * dx + dy * dy + dz * dz;
+    let dist_sq = aabb_camera_distance_sq_from(cam_pos, bmin, bmax, center_dist_sq, radius, cfg);
+    let far_enough =
+        cfg.max_distance > 0.0 && dist_sq > cfg.max_distance * cfg.max_distance;
+    let angle_small = if cfg.min_solid_angle_rad > 0.0 && center_dist_sq > radius_sq {
+        let clamped_rad = cfg.min_solid_angle_rad.min(89.99_f32.to_radians());
+        let ratio = clamped_rad.tan();
+        radius_sq < (ratio * ratio) * center_dist_sq
+    } else {
+        false
+    };
+    if cfg.culling_mode >= RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE {
+        !(far_enough || angle_small)
+    } else {
+        !(far_enough && angle_small)
+    }
+}
+
+/// Evaluates UE 5.9.0 `RayTracing::ShouldCullBounds` for a NearField world AABB across the
+/// primary view and up to `RT_MAX_EXTRA_VIEWS` additional views (`LUMEN_MAX_VIEWS = 4`).
+/// Returns `true` if ANY active view keeps the AABB in the NearField TLAS.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn passes_aabb_tlas_cull(
     bmin: [f32; 3],
@@ -272,40 +372,33 @@ pub(crate) fn passes_aabb_tlas_cull(
     if !radius.is_finite() {
         return true;
     }
-    let dx = cx - cfg.camera_pos[0];
-    let dy = cy - cfg.camera_pos[1];
-    let dz = cz - cfg.camera_pos[2];
-    if cfg.culling_mode == RT_CULL_MODE_BEHIND_CAMERA {
-        let vd = cfg.view_dir;
-        let vlen2 = vd[0] * vd[0] + vd[1] * vd[1] + vd[2] * vd[2];
-        if vlen2 > 1e-8 {
-            let inv_vlen = vlen2.sqrt().recip();
-            let dot = (vd[0] * dx + vd[1] * dy + vd[2] * dz) * inv_vlen;
-            if dot >= -radius {
-                return true;
-            }
+    if passes_aabb_tlas_cull_for_view(
+        bmin,
+        bmax,
+        cx,
+        cy,
+        cz,
+        radius_sq,
+        radius,
+        cfg.camera_pos,
+        true,
+        cfg,
+    ) {
+        return true;
+    }
+    for &extra_cam in cfg.active_extra_camera_positions() {
+        if passes_aabb_tlas_cull_for_view(
+            bmin, bmax, cx, cy, cz, radius_sq, radius, extra_cam, false, cfg,
+        ) {
+            return true;
         }
     }
-    let center_dist_sq = dx * dx + dy * dy + dz * dz;
-    let dist_sq = aabb_camera_distance_sq(bmin, bmax, center_dist_sq, radius, cfg);
-    let far_enough =
-        cfg.max_distance > 0.0 && dist_sq > cfg.max_distance * cfg.max_distance;
-    let angle_small = if cfg.min_solid_angle_rad > 0.0 && center_dist_sq > radius_sq {
-        let clamped_rad = cfg.min_solid_angle_rad.min(89.99_f32.to_radians());
-        let ratio = clamped_rad.tan();
-        radius_sq < (ratio * ratio) * center_dist_sq
-    } else {
-        false
-    };
-    if cfg.culling_mode >= RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE {
-        !(far_enough || angle_small)
-    } else {
-        !(far_enough && angle_small)
-    }
+    false
 }
 
-/// Evaluates UE 5.9.0 `RayTracing::CullBounds` for a FarField world AABB (`FarFieldCullingRadius`).
-/// Returns `true` if the AABB should be KEPT in the FarField TLAS.
+/// Evaluates UE 5.9.0 `RayTracing::CullBounds` for a FarField world AABB (`FarFieldCullingRadius`)
+/// across all active views (`LUMEN_MAX_VIEWS = 4`).
+/// Returns `true` if ANY active view keeps the AABB in the FarField TLAS.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn passes_far_field_aabb_cull(
     bmin: [f32; 3],
@@ -325,12 +418,25 @@ pub(crate) fn passes_far_field_aabb_cull(
     if !radius.is_finite() {
         return true;
     }
-    let dx = cx - cfg.camera_pos[0];
-    let dy = cy - cfg.camera_pos[1];
-    let dz = cz - cfg.camera_pos[2];
-    let center_dist_sq = dx * dx + dy * dy + dz * dz;
-    let dist_sq = aabb_camera_distance_sq(bmin, bmax, center_dist_sq, radius, cfg);
-    dist_sq <= cfg.far_field_max_distance * cfg.far_field_max_distance
+    let max_d2 = cfg.far_field_max_distance * cfg.far_field_max_distance;
+    let check_cam = |cam_pos: [f32; 3]| -> bool {
+        let dx = cx - cam_pos[0];
+        let dy = cy - cam_pos[1];
+        let dz = cz - cam_pos[2];
+        let center_dist_sq = dx * dx + dy * dy + dz * dz;
+        let dist_sq =
+            aabb_camera_distance_sq_from(cam_pos, bmin, bmax, center_dist_sq, radius, cfg);
+        dist_sq <= max_d2
+    };
+    if check_cam(cfg.camera_pos) {
+        return true;
+    }
+    for &extra_cam in cfg.active_extra_camera_positions() {
+        if check_cam(extra_cam) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]

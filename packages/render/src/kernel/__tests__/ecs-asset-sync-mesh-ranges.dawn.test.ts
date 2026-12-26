@@ -16,12 +16,18 @@ import { DirectionalLight, MeshFilter, MeshRenderer } from '../../components/ind
 import { KernelRenderHost } from '../kernel-render-host';
 import { createOwnedHeadlessKernel as createDawnKernel } from './owned-kernel.fixture';
 
-function buildQuadGrid(cols: number, rows: number, halfExtent: number): MeshAsset {
+function buildQuadGrid(
+  cols: number,
+  rows: number,
+  halfExtent: number,
+  colorRgba?: readonly [number, number, number, number],
+): MeshAsset {
   const count = cols * rows;
   const position = new Float32Array(count * 3);
   const normal = new Float32Array(count * 3);
   const uv = new Float32Array(count * 2);
   const tangent = new Float32Array(count * 4);
+  const color = colorRgba ? new Float32Array(count * 4) : undefined;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const i = r * cols + c;
@@ -39,6 +45,12 @@ function buildQuadGrid(cols: number, rows: number, halfExtent: number): MeshAsse
       tangent[i * 4 + 1] = 0;
       tangent[i * 4 + 2] = 0;
       tangent[i * 4 + 3] = 1;
+      if (color && colorRgba) {
+        color[i * 4] = colorRgba[0];
+        color[i * 4 + 1] = colorRgba[1];
+        color[i * 4 + 2] = colorRgba[2];
+        color[i * 4 + 3] = colorRgba[3];
+      }
     }
   }
   const indices: number[] = [];
@@ -49,7 +61,7 @@ function buildQuadGrid(cols: number, rows: number, halfExtent: number): MeshAsse
     }
   }
   return createMeshBuilder({
-    attributes: { position, normal, uv, tangent },
+    attributes: { position, normal, uv, tangent, ...(color ? { color } : {}) },
     indices: Uint16Array.from(indices),
   })
     .build()
@@ -63,8 +75,14 @@ function regionStats(
   x1: number,
   y0: number,
   y1: number,
-): { readonly meanR: number; readonly meanB: number; readonly meanLuma: number } {
+): {
+  readonly meanR: number;
+  readonly meanG: number;
+  readonly meanB: number;
+  readonly meanLuma: number;
+} {
   let rSum = 0;
+  let gSum = 0;
   let bSum = 0;
   let lSum = 0;
   let n = 0;
@@ -75,6 +93,7 @@ function regionStats(
       const g = pixels[off + 1] ?? 0;
       const b = pixels[off + 2] ?? 0;
       rSum += r;
+      gSum += g;
       bSum += b;
       lSum += r * 0.2126 + g * 0.7152 + b * 0.0722;
       n++;
@@ -82,6 +101,7 @@ function regionStats(
   }
   return {
     meanR: n > 0 ? rSum / n : 0,
+    meanG: n > 0 ? gSum / n : 0,
     meanB: n > 0 ? bSum / n : 0,
     meanLuma: n > 0 ? lSum / n : 0,
   };
@@ -320,6 +340,125 @@ describe('EcsAssetSync procedural mesh range edits [dawn-gpu]', () => {
       expect(left5.meanR - left5.meanB).toBeLessThan(2);
       expect(right5.meanR - right5.meanB).toBeLessThan(2);
       expect(regionMeanAbsDiff(rb4.pixels, rb5.pixels, W, 8, 88, 24, 72)).toBeGreaterThan(10);
+    } finally {
+      host.dispose();
+      kernel.dispose();
+      assets.dispose();
+    }
+  });
+
+  it('preserves mesh COLOR_0 vertex colors on triplanar and diffuseTransmission standard material variants on GPU', async () => {
+    const kernel = await createDawnKernel();
+    const host = KernelRenderHost.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 256,
+    }).unwrap();
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+
+    try {
+      const greenMesh = assets
+        .createOwned(buildQuadGrid(3, 3, 0.75, [0.05, 0.75, 0.08, 1]))
+        .unwrap();
+      const flatNormalTex = assets
+        .createOwned({
+          kind: 'texture',
+          shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+          format: 'rgba8unorm',
+          colorSpace: 'linear',
+          mips: { kind: 'none' },
+          data: new Uint8Array([128, 128, 255, 255]),
+        })
+        .unwrap();
+      const triplanarMat = assets
+        .create(
+          Materials.standard({
+            baseColor: [1, 1, 1, 1],
+            roughness: 0.9,
+            metallic: 0,
+            normalTexture: flatNormalTex,
+            triplanar: { space: 'world', scale: 0.35, sharpness: 4 },
+          }),
+        )
+        .unwrap();
+      const dtMat = assets
+        .create(
+          Materials.standard({
+            baseColor: [1, 1, 1, 1],
+            roughness: 0.9,
+            metallic: 0,
+            diffuseTransmission: 0.35,
+          }),
+        )
+        .unwrap();
+
+      world
+        .spawn({
+          component: DirectionalLight,
+          data: {
+            direction: new Float32Array([0, 0, -1]),
+            color: new Float32Array([1, 1, 1]),
+            intensity: 3.0,
+            castShadow: false,
+            cascadeCount: 1,
+            mapSize: 256,
+            shadowDistance: 12,
+          },
+        })
+        .unwrap();
+
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([-1.15, 0, 0]) } },
+          { component: MeshFilter, data: { assetHandle: greenMesh } },
+          { component: MeshRenderer, data: { materials: [triplanarMat] } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([1.15, 0, 0]) } },
+          { component: MeshFilter, data: { assetHandle: greenMesh } },
+          { component: MeshRenderer, data: { materials: [dtMat] } },
+        )
+        .unwrap();
+
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0, 0, 4.2]) } },
+          {
+            component: Camera,
+            data: {
+              ...perspective({ fov: (50 * Math.PI) / 180, aspect: 1, near: 0.1, far: 50 }),
+              clearColor: new Float32Array([0.02, 0.02, 0.04, 1]),
+            },
+          },
+        )
+        .unwrap();
+
+      const W = 96;
+      const H = 96;
+      host
+        .renderWorld(world, {
+          width: W,
+          height: H,
+          deltaSeconds: 1 / 60,
+          elapsedSeconds: 0,
+          readbackTicketId: 9201,
+        })
+        .unwrap();
+      const rb = (await host.readbackTicket(9201)).unwrap();
+      const leftStats = regionStats(rb.pixels, W, 12, 40, 28, 68);
+      const rightStats = regionStats(rb.pixels, W, 56, 84, 28, 68);
+
+      // Both quads have linear green COLOR_0 [0.05, 0.75, 0.08] with white baseColor [1, 1, 1].
+      // Without vertexColors propagation, both render neutral white/gray (meanG ~= meanR ~= meanB).
+      expect(leftStats.meanG).toBeGreaterThan(80);
+      expect(leftStats.meanG).toBeGreaterThan(leftStats.meanR * 1.8);
+      expect(leftStats.meanG).toBeGreaterThan(leftStats.meanB * 1.8);
+      expect(rightStats.meanG).toBeGreaterThan(80);
+      expect(rightStats.meanG).toBeGreaterThan(rightStats.meanR * 1.8);
+      expect(rightStats.meanG).toBeGreaterThan(rightStats.meanB * 1.8);
     } finally {
       host.dispose();
       kernel.dispose();

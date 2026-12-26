@@ -30,7 +30,6 @@ import type {
 } from '../graph/types.js';
 import type { BindingSetId } from '../handles.js';
 import { readGraphAtmosphereBundle } from '../pipeline/features/atmosphere-sky-feature.js';
-import { addKernelForwardSsaoPasses } from '../pipeline/features/gtao-feature.js';
 import {
   PREPASS_DEPTH_PRIMED_EXTRA_KEY,
   SCENE_VELOCITY_DEPTH_EXTRA_KEY,
@@ -325,6 +324,7 @@ function addForwardDepthPrepassSubphase(
       hzbDepthSource = allocated.prepassCenterDepth;
       hzbSourceIsMsaa = false;
       allocated.targets.resolvedDepth = allocated.prepassCenterDepth;
+      allocated.targets.usesMsaaCenterDepthOnly = true;
       allocated.targets.setExtra('resolvedDepth', allocated.prepassCenterDepth);
       allocated.targets.setExtra('opaque-depth', allocated.prepassCenterDepth);
       allocated.targets.setExtra('prepass-depth', allocated.prepassCenterDepth);
@@ -520,7 +520,6 @@ function addForwardOpaqueAndLegacyAoSubphase(
   depthSeeded: boolean,
   hasOcclusionRetest: boolean,
   forwardTwoPhaseHzb: boolean,
-  screenDepth: KernelGraphTextureHandle,
   forwardHzb: KernelGraphTextureHandle | undefined,
   projectedSun: KernelGraphTextureHandle | undefined,
   forwardScreenSurface: KernelGraphTextureHandle | undefined,
@@ -596,21 +595,6 @@ function addForwardOpaqueAndLegacyAoSubphase(
       );
       if (!gbufRes.ok) return gbufRes;
     }
-  }
-  if (
-    forwardScreenSurface === undefined &&
-    !isMsaa &&
-    topology.aoEnabled === true &&
-    topology.directTargetOutput !== true &&
-    deps?.hdrpAoShaders !== undefined
-  ) {
-    return addKernelForwardSsaoPasses(builder, {
-      targets: allocated.targets,
-      mainDepth: screenDepth,
-      hdrFormat: topology.hdrFormat,
-      isMsaaDepth: false,
-      shaders: deps.hdrpAoShaders,
-    });
   }
   return ok(undefined);
 }
@@ -700,7 +684,6 @@ function addForwardGeometryLane(
     hasOcclusionRetest ||
       (velocityPrimedMainDepth && prepassOcclusionRetest && !splitUnfoggedOpaque),
     forwardTwoPhaseHzb,
-    screenDepth,
     forwardHzb,
     preScreenRes.value.projectedSun,
     forwardScreenSurface,
@@ -749,7 +732,6 @@ export function createDesktopForwardKernelPipeline(
       const compositeOnly = fwdTopo.compositeOnly === true;
       const opaqueResolve = isMsaa ? allocated.resolveColorTargets : undefined;
 
-      let screenDepth: KernelGraphTextureHandle = allocated.mainDepth;
       let forwardHzb: KernelGraphTextureHandle | undefined = allocated.forwardHzb;
       let forwardScreenSurface: KernelGraphTextureHandle | undefined;
 
@@ -807,7 +789,6 @@ export function createDesktopForwardKernelPipeline(
             ctx.graph.fail(fwdRes.error);
             return;
           }
-          screenDepth = fwdRes.value.screenDepth;
           forwardHzb = fwdRes.value.forwardHzb;
           forwardScreenSurface = fwdRes.value.forwardScreenSurface;
         },
@@ -834,25 +815,6 @@ export function createDesktopForwardKernelPipeline(
           if (!midRes.ok) {
             ctx.graph.fail(midRes.error);
             return;
-          }
-          if (
-            forwardScreenSurface === undefined &&
-            isMsaa &&
-            fwdTopo.aoEnabled === true &&
-            deps?.hdrpAoShaders !== undefined
-          ) {
-            const aoDepth = allocated.targets.resolvedDepth ?? screenDepth;
-            const fwdAoRes = addKernelForwardSsaoPasses(builder, {
-              targets: allocated.targets,
-              mainDepth: aoDepth,
-              hdrFormat: fwdTopo.hdrFormat,
-              isMsaaDepth: aoDepth === allocated.mainDepth,
-              shaders: deps.hdrpAoShaders,
-            });
-            if (!fwdAoRes.ok) {
-              ctx.graph.fail(fwdAoRes.error);
-              return;
-            }
           }
           const finRes = addSrpGeometryFinalizePasses(
             builder,

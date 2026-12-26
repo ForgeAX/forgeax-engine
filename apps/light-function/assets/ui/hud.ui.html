@@ -148,6 +148,31 @@
       </div>
 
       <div class="control-block">
+        <span class="control-label">单槽分辨率（UE SlotResolution）</span>
+        <div class="seg-group seg-3" role="group" aria-label="单槽分辨率">
+          <button type="button" class="seg-btn active" data-slot-res="128">128</button>
+          <button type="button" class="seg-btn" data-slot-res="256">256</button>
+          <button type="button" class="seg-btn" data-slot-res="512">512</button>
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label">图集烘焙超采样（UE 4× SS）</span>
+        <div class="seg-group seg-2" role="group" aria-label="烘焙超采样">
+          <button type="button" class="seg-btn active" data-supersample="0">1× 默认</button>
+          <button type="button" class="seg-btn" data-supersample="1">4× 超采样</button>
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label">延迟光函数路径（r.Deferred.UsesLightFunctionAtlas）</span>
+        <div class="seg-group seg-2" role="group" aria-label="延迟光函数路径">
+          <button type="button" class="seg-btn active" data-deferred-lf="atlas">Atlas (Path B)</button>
+          <button type="button" class="seg-btn" data-deferred-lf="screen">屏幕空间 (Path A)</button>
+        </div>
+      </div>
+
+      <div class="control-block">
         <span class="control-label">渲染管线路径</span>
         <div class="seg-group seg-2" role="group" aria-label="渲染路径">
           <button type="button" class="seg-btn active" data-lane="deferred">延迟渲染</button>

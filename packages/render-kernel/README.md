@@ -126,6 +126,17 @@ use the normal opaque path. At 4x MSAA a late single-sample depth reader can
 still require a depth resolve or a separate center-sample pass. Position-only
 vertex support controls how to draw depth, not whether a mobile view needs it.
 
+Features can declare `needsResolvedDepth` for their single-sample depth input.
+An enabled reader requests the shared result. A feature that reads multisampled
+depth directly declares `false`. Omitted declarations keep the legacy inference.
+For example, sky and aerial perspective can read opaque 4x depth directly on
+capable backends. WebGL2 still gets a center sample.
+
+Adjacent compatible raster passes can share a resolve with a conditional last
+draw when either outcome publishes the same transient color subresource.
+Automatic stores can discard private samples after their last use. Explicit
+stores, later readers and subgraph barriers retain their original guarantees.
+
 ### Forward instance occlusion
 
 Call `host.enableOcclusionCull({ draw: true })` once to opt into indirect
@@ -172,6 +183,15 @@ delta. A camera edit can change the grid even when no lights changed. Only an
 accepted delta advances the comparison copy. A rejected delta owns a snapshot
 for retry, so rebuilding the next view cannot mutate its pending indices.
 
+### Cloud quality
+
+The volumetrics group selects the cloud row from EffectsQuality. Low disables the layer,
+Medium sets the distance to the full view budget to 25,000 m and High to 15,000 m.
+The three groups and post-processing share the 0/1/3 projection. Effects rows 2, 3 and
+Cine agree on both cloud settings. A layer can supply a positive distance in metres.
+See [Volumetric Clouds](../render/features/volumetric-clouds.md) for the sampling equation,
+explicit limits and shadow inputs.
+
 ### Shadow quality
 
 A resolved shadow map budget of zero disables dynamic shadow casting and
@@ -183,6 +203,8 @@ cascade limit alone disables the directional shadow map and leaves local
 shadows available.
 
 ### Native screen UI
+
+A retained stage made entirely of premultiplied rectangles with unit opacity and no effective clipping interpolates only UVs. The pipeline uses the existing instance stride, vertex transform, sampler and blend order. Any rounded corner, partial clip, opacity effect or alpha conversion selects the general pipeline for the whole stage. Both pipelines are created on demand per target format.
 
 The mobile V8 player uses retained Blitz layers by default when the native document reports Vello GPU support, including on GLES, Vulkan and Metal. The standard renderer reserves one dynamic texture ID with a 1×1 backing. A full-scene recording or a standalone readback allocates the required extent before drawing. The first CPU upload after native painting is synchronous because a matching viewport does not guarantee matching storage. A clean paint retains the last accepted revision. Layered recordings draw over the final surface via `screen-native-ui`. A full-scene Vello recording needs that pass followed by a read of its output in `screen-ui-composite`. The two routes use different graph keys. CPU documents keep the RGBA route.
 
@@ -298,7 +320,12 @@ Published `@forgeax/engine` npm tarballs are single-package, cross-platform arch
   - Adding `{ outputPath }` writes the `.rhitape` atomically on the native worker and returns `{ kind: 'rhi-tape', digest, path, bytes }` without copying raw tape bytes into JS.
   - Pre-capture snapshots use a two-phase Read-Before-Write (RBW) strategy: potentially GPU-writable resources are snapshotted Smallest-First at frame begin (prioritizing storage & single-mip targets ahead of mipmapped static PBR textures), write-before-read and unreferenced seeds are pruned at frame end, and referenced read-only static assets are read back at frame end. Resources exceeding `maxResourceBytes` (default 128 MiB) or `byteBudget` (default 2 GiB) are recorded in `unseededResources` (`omitted: true`) and begin replay at zero.
 - **Two-phase C-ABI & Cargo feature gating**: Both `@forgeax/engine-render-kernel/native` (Node-API) and `@forgeax/engine-render-kernel/native-cabi` (V8 Host) drive `kernel_arm_rhi_capture` / `kernel_take_rhi_capture`. `forgeax-render-kernel-wgpu/rhi-debug` is enabled in `forgeax-native-runtime`'s `default` dev/desktop feature set and disabled in `c-abi-only` static release builds for zero release overhead.
+- **Acceleration structure history**. Before capture, the recorder validates every submitted TLAS instance against the current BLAS handles. It reuses matching rows from the last complete build and keeps that build intact if a handle cannot be resolved. Replacement builds retain their dependencies before releasing old references. While recording, each build still emits its own instance list.
 - **HWRT & CLI replay**: Hardware Ray Query (`BLAS` / `TLAS`) frames captured via `captureRhiFrame` inspect and replay through `forgeax rhi` (`rhi.summary`, `rhi.inspect`, `rhi.read`, `rhi.timing`) backed by native Rust `.rhitape` v7 replay. See compiled coverage in `packages/render-kernel/src/__tests__/native-rhi-capture.unit.test.ts` and `packages/devkit/src/__tests__/rhi-debug-native-capture.integration.test.ts`.
+
+## Regular virtual shadow map casters
+
+The standard renderer checks regular raster programs after graph preparation and before assigning a frame ID or starting a recorder. Adjacent draws with the same layout key share one check. A missing program discards the prepared frame, including any pending scene packet, so the next attempt can retry without losing shadow invalidations. Direct controller and bridge consumers retain their choice of raster resolver.
 
 ## Orthographic shadow geometry
 

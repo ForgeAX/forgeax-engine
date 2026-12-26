@@ -320,9 +320,8 @@ function lightSubsurfaceSpecimen(world: App['world'], wax: boolean, mode: string
     .spawn({
       component: Skylight,
       data: {
-        color: [0.08, 0.095, 0.11],
-        intensity: 0.14,
-        ambientIrradiance: [0.055, 0.06, 0.065],
+        color: [0.02871, 0.0324, 0.03609],
+        intensity: 1,
       },
     })
     .unwrap();
@@ -352,7 +351,7 @@ function lightStudio(
       world
         .spawn({
           component: Skylight,
-          data: { intensity: 1, color: [1, 1, 1], ambientIrradiance: [0.16, 0.16, 0.16] },
+          data: { intensity: 1.05093, color: [1, 1, 1] },
         })
         .unwrap();
   } else if (!specimen && mode !== 'off') {
@@ -364,7 +363,6 @@ function lightStudio(
           equirect: sky,
           intensity: 1,
           color: [1, 1, 1],
-          ambientIrradiance: [0.22, 0.22, 0.22],
         },
       })
       .unwrap();

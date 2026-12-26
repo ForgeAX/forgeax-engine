@@ -15,6 +15,7 @@ import {
   CloudLayerInvalidParameterError,
   CloudLayerOwnerConflictError,
 } from './errors';
+import { type CloudViewSettings, invalidCloudView } from './tracing/view';
 
 function definedProps<T extends object>(source: T): T {
   const out: Record<string, unknown> = {};
@@ -83,7 +84,7 @@ export interface CloudAdoptionSource {
   readonly uniformExtinctionPerMeter?: number;
   readonly programValues?: Readonly<Record<string, CloudParameterValue>>;
 }
-interface ExtractedCookedCloudGeometry {
+interface ExtractedCookedCloudGeometry extends CloudViewSettings {
   readonly adoption?: CloudAdoptionSource;
   readonly lightEnvironment?: CloudLightingEnvironment;
   readonly shadowMap?: CookedCloudShadow;
@@ -181,11 +182,47 @@ function extractCloudBounds(field: ReadCloudField): Result<CloudBounds, CloudLay
     traceLimitMeters: field('traceLimitMeters') as number,
   };
   for (const [name, value] of Object.entries(bounds)) {
-    if (!Number.isFinite(value) || value <= 0)
+    if (name === 'bottomMeters') {
+      if (!Number.isFinite(value) || value < 0)
+        return invalidCloudInput(name, value, 'finite and nonnegative');
+    } else if (!Number.isFinite(value) || value <= 0)
       return invalidCloudInput(name, value, 'finite and greater than zero');
   }
   return ok(bounds);
 }
+
+// View sampling varies independently of cooked material and texture identity.
+function readCloudView(
+  world: World,
+  owner: EntityHandle,
+  previous?: CloudViewSettings,
+): CloudViewSettings {
+  const read = world[worldRead];
+  const viewMinSamples = read.getFieldValue(
+    owner,
+    VolumetricCloudLayer,
+    'viewMinSamples',
+  ) as number;
+  const viewDistanceToMaxSamplesMeters = read.getFieldValue(
+    owner,
+    VolumetricCloudLayer,
+    'viewDistanceToMaxSamplesMeters',
+  ) as number;
+  const viewTraceDownsample = read.getFieldValue(
+    owner,
+    VolumetricCloudLayer,
+    'viewTraceDownsample',
+  ) as number;
+  if (
+    previous !== undefined &&
+    previous.viewMinSamples === viewMinSamples &&
+    previous.viewDistanceToMaxSamplesMeters === viewDistanceToMaxSamplesMeters &&
+    previous.viewTraceDownsample === viewTraceDownsample
+  )
+    return previous;
+  return { viewMinSamples, viewDistanceToMaxSamplesMeters, viewTraceDownsample };
+}
+
 function validateCloudShadowInputs(
   selfShadow: number,
   shadowSamples: number,
@@ -810,6 +847,11 @@ function reuseCookedCloud(
     !cachedCloudSunMatches(world, entry.layer.shadowSettings?.directionToLight)
   )
     return undefined;
+  const view = readCloudView(world, owner, entry.layer);
+  if (view !== entry.layer) {
+    if (invalidCloudView(view)) return undefined;
+    entry.layer = { ...entry.layer, ...view };
+  }
   const layer = entry.layer;
   if (layer.status === 'sampled' || layer.status === 'program') {
     const wind = readCloudWind(world, owner);
@@ -850,6 +892,9 @@ function extractCookedCloud(
   const material = field('material') as AssetHandle<'cloud-material', CloudMaterialAsset>;
   const cooked = world.assets?.read(material);
   if (!cooked?.ok) return invalidCloudInput('material', material, 'a loaded cooked cloud material');
+  const view = readCloudView(world, owner);
+  const issue = invalidCloudView(view);
+  if (issue) return err(issue);
   const result = tryResult<ExtractedCookedCloudLayer, CloudLayerError>((u) => {
     const bounds = u(extractCloudBounds(field));
     const extinction = field('extinctionOverridePerMeter') as number;
@@ -863,6 +908,7 @@ function extractCookedCloud(
       );
     const geometry: ExtractedCookedCloudGeometry = {
       ...bounds,
+      ...view,
       lighting: u(extractCloudLighting(field)),
       initializationRevision: field('initializationRevision') ?? 0,
       shadowSettings: u(extractCloudShadow(world, field)),

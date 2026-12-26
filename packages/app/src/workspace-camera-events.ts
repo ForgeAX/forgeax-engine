@@ -1,4 +1,5 @@
 import type { CanvasInputBoundary } from '@forgeax/engine-input';
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import type { EngineWorkspaceCameraResult, EngineWorkspacePreview } from './workspace';
 
 /** Same camera transactions, with input sampled in the game document rather than its parent. */
@@ -22,7 +23,7 @@ export function bindWorkspaceCameraEvents(
     interaction = undefined;
     if (!current) return;
     if (abort) await target.abortCameraInteraction?.({ ...identity, ...current });
-    else await target.commitCamera?.({ ...identity, ...current, operationId: crypto.randomUUID() });
+    else await target.commitCamera?.({ ...identity, ...current, operationId: createRandomUuid() });
   };
   const enqueue = (run: () => unknown | Promise<unknown>) => {
     queue = queue
@@ -54,7 +55,7 @@ export function bindWorkspaceCameraEvents(
     canvas.setPointerCapture(event.pointerId);
     enqueue(async () => {
       const state = (await target.getCamera(identity)) as EngineWorkspaceCameraResult;
-      const next = { interactionId: crypto.randomUUID(), expectedVersion: state.version ?? 0 };
+      const next = { interactionId: createRandomUuid(), expectedVersion: state.version ?? 0 };
       await target.beginCameraInteraction?.({
         ...identity,
         ...next,

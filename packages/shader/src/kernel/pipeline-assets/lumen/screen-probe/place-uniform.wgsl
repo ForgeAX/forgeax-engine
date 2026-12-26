@@ -1,5 +1,5 @@
 
-// Pass 4A: Uniform 16x16 Screen Probe Placement + 16-pt Footprint Disocclusion + Probe Speed.
+// Pass 4A: Uniform Screen Probe Placement (8x8 / 16x16 / 32x32) + 16-pt Footprint Disocclusion + Probe Speed.
 // Writes uniform probes into sp_probe_hdr0 / sp_probe_hdr1 / sp_probe_speed and records
 // current uniform probe positions into out_sp_hdr0_hist for next-frame reprojection.
 
@@ -15,6 +15,11 @@ __FX_TPL_0__
 @group(0) @binding(7) var<storage, read_write> sp_probe_speed: array<f32>;
 @group(0) @binding(8) var<storage, read_write> sp_adaptive_header: array<u32>;
 @group(0) @binding(9) var out_sp_hdr0_hist: texture_storage_2d<rgba16float, write>;
+
+fn sp_tile_jitter(frame_u: u32, tile_size: i32) -> vec2<i32> {
+  let s = lumen_sobol8(frame_u);
+  return clamp(vec2<i32>(floor(s * f32(tile_size))), vec2<i32>(0), vec2<i32>(tile_size - 1));
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -37,17 +42,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  let tile_size = i32(select(u32(u_lumen.sp_scalability.x + 0.5), 16u, u_lumen.sp_scalability.x < 1.0));
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
   let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
   let n_mode = u32(u_lumen.screen_frame.w + 0.5);
   let frame_u = u32(u_lumen.screen_frame.z);
-  let tile_jit = lumen_screen_tile_jitter(frame_u);
-  let tile_origin = pc * 16;
+  let tile_jit = sp_tile_jitter(frame_u, tile_size);
+  let tile_origin = pc * tile_size;
 
   var chosen = clamp(tile_origin + tile_jit, vec2<i32>(0), d_dims - vec2<i32>(1));
   var depth = textureLoad(t_depth, chosen, 0);
   if (depth <= 0.0) {
-    chosen = clamp(tile_origin + vec2<i32>(8, 8), vec2<i32>(0), d_dims - vec2<i32>(1));
+    let half_tile = tile_size / 2;
+    chosen = clamp(tile_origin + vec2<i32>(half_tile, half_tile), vec2<i32>(0), d_dims - vec2<i32>(1));
     depth = textureLoad(t_depth, chosen, 0);
   }
 
@@ -71,14 +78,20 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       cam_d = length(wp - u_lumen.cam_pos_maxdist.xyz);
       valid = 1.0;
 
-      // UE 5.8.1 footprint disocclusion (>= 40% disoccluded samples across tile) + probe world speed.
+      // UE 5.9.0 footprint disocclusion (>= 40% disoccluded samples across tile) + probe world speed.
       if (u_lumen.refl_params.w > 0.5) {
         let g_dims = vec2<i32>(textureDimensions(t_gi_geom_hist, 0));
+        let sub_step = max(tile_size / 4, 1);
+        let sub_half = max(sub_step / 2, 0);
         var valid_pts = 0u;
         var disocc_pts = 0u;
         for (var sy = 0; sy < 4; sy = sy + 1) {
           for (var sx = 0; sx < 4; sx = sx + 1) {
-            let sp = clamp(tile_origin + vec2<i32>(sx * 4 + 2, sy * 4 + 2), vec2<i32>(0), d_dims - vec2<i32>(1));
+            let sp = clamp(
+              tile_origin + vec2<i32>(sx * sub_step + sub_half, sy * sub_step + sub_half),
+              vec2<i32>(0),
+              d_dims - vec2<i32>(1),
+            );
             let sd = textureLoad(t_depth, sp, 0);
             if (sd <= 0.0) {
               continue;

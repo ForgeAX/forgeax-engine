@@ -29,6 +29,9 @@ fn cloud_secondary_optical_depth(positionMeters: vec3f, planetPositionMeters: ve
   density: CloudDensityControls, pattern: texture_2d<f32>, mask: texture_2d<f32>,
   profile: texture_2d<f32>, body: texture_3d<f32>, wrapSampler: sampler,
   settings: CloudSampledTraceSettings, lighting: CloudTraceLighting) -> f32 {
+#ifdef CLOUD_NO_SECONDARY_MARCH
+  return 0.0;
+#else
   if lighting.shadow.x < 0.5 || lighting.shadow.z <= 0.0 { return 0.0; }
   let interval = cloud_shell_interval(planetPositionMeters, directionToLight,
     settings.planetRadiusMeters, settings.layer.x, settings.layer.y,
@@ -54,6 +57,7 @@ fn cloud_secondary_optical_depth(positionMeters: vec3f, planetPositionMeters: ve
     }
   }
   return tau;
+#endif
 }
 
 struct CloudTraceResult {

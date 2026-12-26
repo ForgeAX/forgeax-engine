@@ -98,7 +98,7 @@ __FX_TPL_24__
   }
   if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
     discard;
-  }
+  }__FX_DEFERRED_OUTPUT_ALPHA__
   if (!is_front && u_view.clip_meta.z > 0.5 && (has_cp0 || has_cp1)) {
     let d0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w;
     let d1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w;

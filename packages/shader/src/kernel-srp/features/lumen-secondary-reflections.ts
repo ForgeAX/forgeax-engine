@@ -36,10 +36,23 @@ import {
   type LumenCustomHitGraphHandles,
   type LumenCustomHitShaders,
 } from './lumen-custom-hit.js';
+import {
+  addLumenReflHwrtAndPbrHitPasses,
+  computeReflTileCounts,
+  computeReflTraceExtent,
+  type LumenReflectionDownsampleFactor,
+  type LumenReflPbrHitPassContext,
+  type LumenReflTileBuffers,
+  type LumenReflTileGraphHandles,
+  type LumenReflTileShaders,
+} from './lumen-reflection-passes.js';
 
 const COLOR_DOMAIN_LINEAR_HDR = 1;
 const DRAW_FLAG_INSTANCING = 1;
 const PASS_ATTACHMENT_ID_LUMEN_FRONT_LAYER = 14;
+const LUMEN_UNIFORM_BYTES = 880;
+const REFL_FLAG_SECONDARY = 1 << 1;
+const REFL_FLAG_SKIP_DENOISE = 1 << 2;
 
 /**
  * Lightweight 4-BGL `LAYOUT_FAMILY_DEPTH_POSITION_ONLY` prepass shader (zero material texture
@@ -388,10 +401,44 @@ export type LumenSecondarySizeDesc =
 export interface LumenSecondaryReflContext {
   readonly name: string;
   readonly assets: KernelAssetApi;
-  readonly isReflActive: () => boolean;
+  readonly isReflActive: (frame?: KernelStandardPipelineFrame) => boolean;
   readonly fullSizeDesc?: LumenSecondarySizeDesc | undefined;
   readonly halfSizeDesc?: LumenSecondarySizeDesc | undefined;
   readonly getUbo: () => { readonly offset: number; readonly length: number };
+  /**
+   * Optional primary 880-byte `LumenUniforms` backing bytes. When provided, each secondary pass
+   * (`slw` / `front-layer`) uploads its own UBO slice with exact `refl_extra.x = downsampleFactor`,
+   * `refl_extra.y = maxReflRays`, and `refl_extra.w = reflFlags` (fixing shared-UBO mismatch).
+   */
+  readonly getUboBytes?: (() => Uint8Array) | undefined;
+  /** Optional secondary downsample factor (`1` = full-res, `2` = half-res). Defaults to `2`. */
+  readonly getDownsampleFactor?:
+    | ((kind: 'slw' | 'front-layer') => LumenReflectionDownsampleFactor)
+    | undefined;
+  /**
+   * Optional denoising enable toggle (UE `r.Water.SingleLayer.Reflection.Denoising`).
+   * Defaults to `false` for 1x1 full-res `slw` mirror water, `true` otherwise.
+   */
+  readonly isDenoisingEnabled?:
+    | ((kind: 'slw' | 'front-layer', downsampleFactor: LumenReflectionDownsampleFactor) => boolean)
+    | undefined;
+  /** Optional render dimensions resolver for secondary tile classification and UBO ray cap. */
+  readonly getRenderDims?:
+    | ((frame: KernelStandardPipelineFrame) => { readonly rw: number; readonly rh: number })
+    | undefined;
+  /**
+   * Optional 8x8 tile classification shaders and buffers shared sequentially with primary
+   * reflections so secondary trace/resolve/denoise/spatial execute only on active water/glass tiles.
+   */
+  readonly tiles?:
+    | {
+        readonly shaders: LumenReflTileShaders;
+        readonly bufs: LumenReflTileBuffers;
+        readonly graphBufs: LumenReflTileGraphHandles;
+      }
+    | undefined;
+  /** Optional UE 5.9.0 two-stage Standard PBR Hit Lighting bookmark/compaction context. */
+  readonly pbrHit?: LumenReflPbrHitPassContext | undefined;
   readonly getHalfGroups: (frame: KernelStandardPipelineFrame) => readonly [number, number];
   readonly getFullGroups: (frame: KernelStandardPipelineFrame) => readonly [number, number];
   readonly shaders: {
@@ -484,9 +531,79 @@ interface SecondaryReflTextures {
   readonly reflRaw: KernelGraphTextureHandle;
   readonly reflRay: KernelGraphTextureHandle;
   readonly reflOut: KernelGraphTextureHandle;
-  readonly reflHist: SecondaryHistPair;
-  readonly reflMeta: SecondaryHistPair;
-  readonly reflFilt: KernelGraphTextureHandle;
+  readonly reflHist: SecondaryHistPair | undefined;
+  readonly reflMeta: SecondaryHistPair | undefined;
+  readonly reflFilt: KernelGraphTextureHandle | undefined;
+}
+
+type UniformSliceWriter = {
+  readonly writeUniform: (bytes: Uint8Array) => {
+    readonly offset: number;
+    readonly length: number;
+  };
+};
+
+type SecUboGetter = (
+  frame: KernelStandardPipelineFrame,
+  res: UniformSliceWriter,
+) => { readonly offset: number; readonly length: number };
+
+function resolveSecondaryDims(
+  ctx: LumenSecondaryReflContext,
+  frame: KernelStandardPipelineFrame,
+  scale: number,
+): { readonly rw: number; readonly rh: number } {
+  if (ctx.getRenderDims !== undefined) return ctx.getRenderDims(frame);
+  const [gx, gy] = ctx.getFullGroups(frame);
+  if (gx > 0 && gy > 0) return { rw: gx * 8, rh: gy * 8 };
+  return {
+    rw: Math.max(1, Math.round((frame.width || 1) * scale)),
+    rh: Math.max(1, Math.round((frame.height || 1) * scale)),
+  };
+}
+
+function createSecondaryUboAccessor(
+  ctx: LumenSecondaryReflContext,
+  scale: number,
+  secDs: LumenReflectionDownsampleFactor,
+  denoisingEnabled: boolean,
+): {
+  readonly getForPass: SecUboGetter;
+  readonly getLatest: () => { readonly offset: number; readonly length: number };
+} {
+  const secUboBytes = new Uint8Array(LUMEN_UNIFORM_BYTES);
+  const secUboF32 = new Float32Array(secUboBytes.buffer);
+  let lastFrame: KernelStandardPipelineFrame | undefined;
+  let lastSlice = { offset: 0, length: 0 };
+  let hasUploaded = false;
+
+  const getForPass: SecUboGetter = (frame, res) => {
+    if (ctx.getUboBytes === undefined) {
+      lastSlice = ctx.getUbo();
+      hasUploaded = true;
+      return lastSlice;
+    }
+    if (lastFrame !== frame || !hasUploaded) {
+      const src = ctx.getUboBytes();
+      secUboBytes.fill(0);
+      secUboBytes.set(src.subarray(0, Math.min(src.byteLength, LUMEN_UNIFORM_BYTES)));
+      const { rw, rh } = resolveSecondaryDims(ctx, frame, scale);
+      const { maxReflRays } = computeReflTraceExtent(rw, rh, secDs);
+      const prevFlags = Math.round(secUboF32[211] ?? 0) & 1;
+      const secFlags =
+        prevFlags | REFL_FLAG_SECONDARY | (denoisingEnabled ? 0 : REFL_FLAG_SKIP_DENOISE);
+      secUboF32[208] = secDs;
+      secUboF32[209] = maxReflRays;
+      secUboF32[211] = secFlags;
+      lastSlice = res.writeUniform(secUboBytes);
+      lastFrame = frame;
+      hasUploaded = true;
+    }
+    return lastSlice;
+  };
+
+  const getLatest = () => (hasUploaded ? lastSlice : ctx.getUbo());
+  return { getForPass, getLatest };
 }
 
 function importSecondaryHistPair(
@@ -520,9 +637,12 @@ function createSecondaryReflTextures(
   depthFormat: GPUTextureFormat,
   scale: number,
   reuseMainDepth: boolean,
+  secDs: LumenReflectionDownsampleFactor,
+  denoisingEnabled: boolean,
 ): Result<SecondaryReflTextures, KernelError> {
   const fullOpt: LumenSecondarySizeDesc = ctx.fullSizeDesc ?? (scale !== 1 ? { scale } : {});
   const halfOpt: LumenSecondarySizeDesc = ctx.halfSizeDesc ?? { scale: scale * 0.5 };
+  const traceOpt: LumenSecondarySizeDesc = secDs === 1 ? fullOpt : halfOpt;
   let prepassDepth: KernelGraphTextureHandle | undefined;
   let frontDepthTex: KernelGraphTextureHandle = mainDepth;
   if (!reuseMainDepth) {
@@ -543,13 +663,13 @@ function createSecondaryReflTextures(
   if (!normalRough.ok) return normalRough;
   const reflRaw = builder.createTexture(`${prefix}.refl-raw`, {
     format: 'rgba16float',
-    ...halfOpt,
+    ...traceOpt,
     colorDomain: COLOR_DOMAIN_LINEAR_HDR,
   });
   if (!reflRaw.ok) return reflRaw;
   const reflRay = builder.createTexture(`${prefix}.refl-ray`, {
     format: 'rgba16float',
-    ...halfOpt,
+    ...traceOpt,
   });
   if (!reflRay.ok) return reflRay;
   const reflOut = builder.createTexture(`${prefix}.refl-resolved`, {
@@ -558,21 +678,29 @@ function createSecondaryReflTextures(
     colorDomain: COLOR_DOMAIN_LINEAR_HDR,
   });
   if (!reflOut.ok) return reflOut;
-  const reflHist = importSecondaryHistPair(
-    builder,
-    ctx,
-    `${prefix}.refl-history`,
-    COLOR_DOMAIN_LINEAR_HDR,
-  );
-  if (!reflHist.ok) return reflHist;
-  const reflMeta = importSecondaryHistPair(builder, ctx, `${prefix}.refl-meta-history`);
-  if (!reflMeta.ok) return reflMeta;
-  const reflFilt = builder.createTexture(`${prefix}.refl-filt`, {
-    format: 'rgba16float',
-    ...fullOpt,
-    colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-  });
-  if (!reflFilt.ok) return reflFilt;
+  let reflHist: SecondaryHistPair | undefined;
+  let reflMeta: SecondaryHistPair | undefined;
+  let reflFilt: KernelGraphTextureHandle | undefined;
+  if (denoisingEnabled) {
+    const histRes = importSecondaryHistPair(
+      builder,
+      ctx,
+      `${prefix}.refl-history`,
+      COLOR_DOMAIN_LINEAR_HDR,
+    );
+    if (!histRes.ok) return histRes;
+    reflHist = histRes.value;
+    const metaRes = importSecondaryHistPair(builder, ctx, `${prefix}.refl-meta-history`);
+    if (!metaRes.ok) return metaRes;
+    reflMeta = metaRes.value;
+    const filtRes = builder.createTexture(`${prefix}.refl-filt`, {
+      format: 'rgba16float',
+      ...fullOpt,
+      colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+    });
+    if (!filtRes.ok) return filtRes;
+    reflFilt = filtRes.value;
+  }
   return ok({
     prepassDepth,
     prepassDepthView: builder.view(prepassDepth ?? mainDepth, { aspect: 'depth-only' }),
@@ -581,9 +709,9 @@ function createSecondaryReflTextures(
     reflRaw: reflRaw.value,
     reflRay: reflRay.value,
     reflOut: reflOut.value,
-    reflHist: reflHist.value,
-    reflMeta: reflMeta.value,
-    reflFilt: reflFilt.value,
+    reflHist,
+    reflMeta,
+    reflFilt,
   });
 }
 
@@ -592,10 +720,18 @@ function addSecondaryDenoisePasses(
   ctx: LumenSecondaryReflContext,
   prefix: string,
   tex: SecondaryReflTextures,
-  isActive: () => boolean,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+  getSecUbo: SecUboGetter,
 ): Result<void, KernelError> {
+  if (tex.reflHist === undefined || tex.reflMeta === undefined || tex.reflFilt === undefined) {
+    return ok(undefined);
+  }
+  const reflHist = tex.reflHist;
+  const reflMeta = tex.reflMeta;
+  const reflFilt = tex.reflFilt;
   const h = ctx.handles;
   const s = ctx.shaders;
+  const tiles = ctx.tiles;
   // 7. UE 5.9.0 LumenReflectionDenoiserTemporal: surface + virtual hit-depth reprojection with
   // 21-tap YCoCg variance clamping (reuses refl-denoise in secondary-surface !has_mr mode).
   let denoiseBg: BindingSetId | 0 = 0;
@@ -603,34 +739,55 @@ function addSecondaryDenoisePasses(
     when: isActive,
     textureReads: [
       tex.reflOut,
-      tex.reflHist.read,
-      tex.reflMeta.read,
+      reflHist.read,
+      reflMeta.read,
       tex.prepassDepthView,
       tex.normalRough.write,
       h.dummyReflRead,
       tex.normalRough.read,
       h.sceneVelocity,
     ],
-    textureWrites: [tex.reflHist.write, tex.reflMeta.write],
-    prepare(_frame, res) {
-      const u = ctx.getUbo();
+    ...(tiles !== undefined
+      ? { bufferReads: [tiles.graphBufs.activeTileArgs, tiles.graphBufs.activeTiles] }
+      : {}),
+    textureWrites: [reflHist.write, reflMeta.write],
+    prepare(frame, res) {
+      if (tiles !== undefined && tiles.bufs.activeTiles === 0) {
+        denoiseBg = 0;
+        return;
+      }
+      const u = getSecUbo(frame, res);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
       res.bindTexture(b, 1, tex.reflOut);
-      res.bindTexture(b, 2, tex.reflHist.read);
-      res.bindTexture(b, 3, tex.reflMeta.read);
+      res.bindTexture(b, 2, reflHist.read);
+      res.bindTexture(b, 3, reflMeta.read);
       res.bindTexture(b, 4, tex.prepassDepthView);
       res.bindTexture(b, 5, tex.normalRough.write);
       res.bindTexture(b, 6, h.dummyReflRead);
       res.bindTexture(b, 7, tex.normalRough.read);
-      res.bindTexture(b, 8, tex.reflHist.write);
-      res.bindTexture(b, 9, tex.reflMeta.write);
+      res.bindTexture(b, 8, reflHist.write);
+      res.bindTexture(b, 9, reflMeta.write);
       res.bindTexture(b, 10, h.sceneVelocity);
       res.bindTexture(b, 11, h.dummyReflRead);
+      if (tiles !== undefined) {
+        b.bindBuffer(12, tiles.bufs.activeTiles, 0);
+      }
       denoiseBg = b.finish();
     },
     encode(pass, frame) {
       if (denoiseBg === 0) return;
+      if (tiles !== undefined) {
+        if (tiles.bufs.activeTileArgs !== 0) {
+          pass.dispatchIndirect(
+            tiles.shaders.reflDenoiseTiled,
+            denoiseBg,
+            tiles.bufs.activeTileArgs,
+            0,
+          );
+        }
+        return;
+      }
       const [gx, gy] = ctx.getFullGroups(frame);
       if (gx > 0 && gy > 0) pass.dispatch(s.reflDenoise, denoiseBg, 0, 0, gx, gy, 1);
     },
@@ -642,28 +799,49 @@ function addSecondaryDenoisePasses(
   const pSpatial = builder.addComputePass(`${prefix}.refl-spatial`, {
     when: isActive,
     textureReads: [
-      tex.reflHist.write,
-      tex.reflMeta.write,
+      reflHist.write,
+      reflMeta.write,
       tex.prepassDepthView,
       tex.normalRough.write,
       h.dummyReflRead,
     ],
-    textureWrites: [tex.reflFilt],
-    prepare(_frame, res) {
-      const u = ctx.getUbo();
+    ...(tiles !== undefined
+      ? { bufferReads: [tiles.graphBufs.activeTileArgs, tiles.graphBufs.activeTiles] }
+      : {}),
+    textureWrites: [reflFilt],
+    prepare(frame, res) {
+      if (tiles !== undefined && tiles.bufs.activeTiles === 0) {
+        spatialBg = 0;
+        return;
+      }
+      const u = getSecUbo(frame, res);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
-      res.bindTexture(b, 1, tex.reflHist.write);
-      res.bindTexture(b, 2, tex.reflMeta.write);
+      res.bindTexture(b, 1, reflHist.write);
+      res.bindTexture(b, 2, reflMeta.write);
       res.bindTexture(b, 3, tex.prepassDepthView);
       res.bindTexture(b, 4, tex.normalRough.write);
       res.bindTexture(b, 5, h.dummyReflRead);
-      res.bindTexture(b, 6, tex.reflFilt);
+      res.bindTexture(b, 6, reflFilt);
       res.bindTexture(b, 7, h.dummyReflRead);
+      if (tiles !== undefined) {
+        b.bindBuffer(8, tiles.bufs.activeTiles, 0);
+      }
       spatialBg = b.finish();
     },
     encode(pass, frame) {
       if (spatialBg === 0) return;
+      if (tiles !== undefined) {
+        if (tiles.bufs.activeTileArgs !== 0) {
+          pass.dispatchIndirect(
+            tiles.shaders.reflSpatialTiled,
+            spatialBg,
+            tiles.bufs.activeTileArgs,
+            0,
+          );
+        }
+        return;
+      }
       const [gx, gy] = ctx.getFullGroups(frame);
       if (gx > 0 && gy > 0) pass.dispatch(s.reflSpatial, spatialBg, 0, 0, gx, gy, 1);
     },
@@ -681,14 +859,14 @@ function addSecondarySurfacePreparationPasses(
   depthFormat: GPUTextureFormat,
   queueRange: readonly [number, number],
   tex: SecondaryReflTextures,
-  isActive: () => boolean,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
   waterGbuffer?: LumenSlwDeferredGbufferSource,
 ): Result<void, KernelError> {
   const normalRough = tex.normalRough.write;
   if (waterGbuffer !== undefined) {
     let unpackBg: BindingSetId | 0 = 0;
     return builder.addComputePass(`${prefix}.unpack-water-gbuffer`, {
-      when: (frame) => !frame.compositeOnly && isActive(),
+      when: (frame) => !frame.compositeOnly && isActive(frame),
       textureReads: [waterGbuffer.normalPacked, waterGbuffer.specular],
       textureWrites: [normalRough],
       prepare(_frame, res) {
@@ -713,12 +891,12 @@ function addSecondarySurfacePreparationPasses(
   const copyDepth = builder.addCopyTexturePass(`${prefix}.copy-depth`, {
     source: mainDepth,
     destination: prepassDepth,
-    when: (frame) => !frame.compositeOnly && isActive(),
+    when: (frame) => !frame.compositeOnly && isActive(frame),
   });
   if (!copyDepth.ok) return copyDepth;
   // 2. Rasterize front-most secondary surface normal + roughness + exact Reverse-Z depth.
   return builder.addRasterPass(`${prefix}.prepass`, {
-    when: (frame) => !frame.compositeOnly && isActive(),
+    when: (frame) => !frame.compositeOnly && isActive(frame),
     colorAttachments: [
       { target: normalRough, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
       { target: tex.frontDepthTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
@@ -784,23 +962,189 @@ function addSecondarySurfacePreparationPasses(
   });
 }
 
+function addSecondaryTileClassificationPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: LumenSecondaryReflContext,
+  prefix: string,
+  tex: SecondaryReflTextures,
+  scale: number,
+  secDs: LumenReflectionDownsampleFactor,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+  getSecUbo: SecUboGetter,
+): Result<void, KernelError> {
+  const tiles = ctx.tiles;
+  if (tiles === undefined) return ok(undefined);
+  const { shaders: ts, bufs: tb, graphBufs: tgh } = tiles;
+  const h = ctx.handles;
+
+  let initBg: BindingSetId | 0 = 0;
+  const pInit = builder.addComputePass(`${prefix}.refl-tile-init`, {
+    when: isActive,
+    bufferWrites: [
+      tgh.activeTileArgs,
+      tgh.clearTileArgs,
+      tgh.traceTileArgs,
+      tgh.clearTraceTileArgs,
+      h.reflCtrl,
+    ],
+    prepare(frame, res) {
+      getSecUbo(frame, res);
+      if (tb.activeTileArgs === 0) {
+        initBg = 0;
+        return;
+      }
+      const b = res.beginBindingSet();
+      b.bindBuffer(5, tb.activeTileArgs, 0);
+      b.bindBuffer(7, tb.clearTileArgs, 0);
+      b.bindBuffer(10, tb.traceTileArgs, 0);
+      b.bindBuffer(12, tb.clearTraceTileArgs, 0);
+      b.bindBuffer(14, ctx.getBuffers().reflCtrl, 0);
+      initBg = b.finish();
+    },
+    encode(pass) {
+      if (initBg !== 0) pass.dispatch(ts.initIndirect, initBg, 0, 0, 1, 1, 1);
+    },
+  });
+  if (!pInit.ok) return pInit;
+
+  let clsBg: BindingSetId | 0 = 0;
+  const pClassify = builder.addComputePass(`${prefix}.refl-classify-tiles`, {
+    when: isActive,
+    textureReads: [tex.prepassDepthView, tex.normalRough.write, h.dummyReflRead],
+    bufferWrites: [
+      tgh.activeTileArgs,
+      tgh.activeTiles,
+      tgh.clearTileArgs,
+      tgh.clearTiles,
+      tgh.tileMask,
+    ],
+    prepare(frame, res) {
+      if (tb.activeTiles === 0) {
+        clsBg = 0;
+        return;
+      }
+      const u = getSecUbo(frame, res);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindTexture(b, 1, tex.prepassDepthView);
+      res.bindTexture(b, 2, tex.normalRough.write);
+      res.bindTexture(b, 3, h.dummyReflRead);
+      res.bindTexture(b, 4, h.dummyReflRead);
+      b.bindBuffer(5, tb.activeTileArgs, 0);
+      b.bindBuffer(6, tb.activeTiles, 0);
+      b.bindBuffer(7, tb.clearTileArgs, 0);
+      b.bindBuffer(8, tb.clearTiles, 0);
+      b.bindBuffer(9, tb.tileMask, 0);
+      clsBg = b.finish();
+    },
+    encode(pass, frame) {
+      if (clsBg === 0) return;
+      const { rw, rh } = resolveSecondaryDims(ctx, frame, scale);
+      const { resolveTilesX, resolveTilesY } = computeReflTileCounts(rw, rh);
+      pass.dispatch(ts.classifyTiles, clsBg, 0, 0, resolveTilesX, resolveTilesY, 1);
+    },
+  });
+  if (!pClassify.ok) return pClassify;
+
+  if (secDs === 2) {
+    let cls2Bg: BindingSetId | 0 = 0;
+    const pClassify2x2 = builder.addComputePass(`${prefix}.refl-classify-trace-tiles-2x2`, {
+      when: isActive,
+      bufferReads: [tgh.tileMask],
+      bufferWrites: [
+        tgh.traceTileArgs,
+        tgh.traceTiles,
+        tgh.clearTraceTileArgs,
+        tgh.clearTraceTiles,
+      ],
+      prepare(frame, res) {
+        if (tb.traceTiles === 0) {
+          cls2Bg = 0;
+          return;
+        }
+        const u = getSecUbo(frame, res);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindBuffer(9, tb.tileMask, 0);
+        b.bindBuffer(10, tb.traceTileArgs, 0);
+        b.bindBuffer(11, tb.traceTiles, 0);
+        b.bindBuffer(12, tb.clearTraceTileArgs, 0);
+        b.bindBuffer(13, tb.clearTraceTiles, 0);
+        cls2Bg = b.finish();
+      },
+      encode(pass, frame) {
+        if (cls2Bg === 0) return;
+        const { rw, rh } = resolveSecondaryDims(ctx, frame, scale);
+        const { traceTiles2x2X, traceTiles2x2Y } = computeReflTileCounts(rw, rh);
+        pass.dispatch(
+          ts.classifyTraceTiles2x2,
+          cls2Bg,
+          0,
+          0,
+          Math.ceil(traceTiles2x2X / 8),
+          Math.ceil(traceTiles2x2Y / 8),
+          1,
+        );
+      },
+    });
+    if (!pClassify2x2.ok) return pClassify2x2;
+  }
+
+  let clearTrBg: BindingSetId | 0 = 0;
+  const pClearTr = builder.addComputePass(`${prefix}.refl-clear-unused-trace-tiles`, {
+    when: isActive,
+    bufferReads:
+      secDs === 1
+        ? [tgh.clearTileArgs, tgh.clearTiles]
+        : [tgh.clearTraceTileArgs, tgh.clearTraceTiles],
+    textureWrites: [tex.reflRaw, tex.reflRay],
+    prepare(_frame, res) {
+      const tileBuf = secDs === 1 ? tb.clearTiles : tb.clearTraceTiles;
+      if (tileBuf === 0) {
+        clearTrBg = 0;
+        return;
+      }
+      const b = res.beginBindingSet();
+      b.bindBuffer(0, tileBuf, 0);
+      res.bindTexture(b, 1, tex.reflRaw);
+      res.bindTexture(b, 2, tex.reflRay);
+      clearTrBg = b.finish();
+    },
+    encode(pass) {
+      if (clearTrBg === 0) return;
+      const args = secDs === 1 ? tb.clearTileArgs : tb.clearTraceTileArgs;
+      if (args !== 0) pass.dispatchIndirect(ts.clearUnusedTraceTiles, clearTrBg, args, 0);
+    },
+  });
+  return pClearTr;
+}
+
 function addSecondaryTracePass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: LumenSecondaryReflContext,
   prefix: string,
   kind: 'slw' | 'front-layer',
   tex: SecondaryReflTextures,
-  isActive: () => boolean,
+  secDs: LumenReflectionDownsampleFactor,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+  getSecUbo: SecUboGetter,
 ): Result<void, KernelError> {
   const h = ctx.handles;
   const s = ctx.shaders;
+  const tiles = ctx.tiles;
   const normalRough = tex.normalRough.write;
+  const useTiled = tiles !== undefined;
+  const tiledPrevSc =
+    kind === 'slw' ? (h.prevSceneColor ?? h.dummyReflRead) : (h.prevSceneColor ?? h.dummyReflRead);
   const secondaryPrevColor =
     kind === 'slw' && s.reflTraceSecondary !== undefined && s.reflTraceSecondary !== 0
       ? h.prevSceneColor
       : undefined;
-  const traceShader =
-    secondaryPrevColor !== undefined ? (s.reflTraceSecondary as ShaderProgramId) : s.reflTrace;
+  const traceShader = useTiled
+    ? tiles.shaders.reflTraceTiled
+    : secondaryPrevColor !== undefined
+      ? (s.reflTraceSecondary as ShaderProgramId)
+      : s.reflTrace;
   let traceBg: BindingSetId | 0 = 0;
   return builder.addComputePass(`${prefix}.refl-trace`, {
     when: isActive,
@@ -815,14 +1159,30 @@ function addSecondaryTracePass(
       h.giGeomRead,
       h.rcFinalIrr,
       h.rcOcc,
-      ...(secondaryPrevColor !== undefined ? [secondaryPrevColor] : []),
+      ...(useTiled ? [tiledPrevSc] : secondaryPrevColor !== undefined ? [secondaryPrevColor] : []),
     ],
-    bufferReads: [h.rcUbo, h.rcIndir, h.rcMeta],
+    bufferReads: [
+      h.rcUbo,
+      h.rcIndir,
+      h.rcMeta,
+      ...(useTiled
+        ? secDs === 1
+          ? [tiles.graphBufs.activeTileArgs, tiles.graphBufs.activeTiles]
+          : [tiles.graphBufs.traceTileArgs, tiles.graphBufs.traceTiles]
+        : []),
+    ],
     textureWrites: [tex.reflRaw, tex.reflRay],
     bufferWrites: [h.reflCtrl, h.reflHwrtRays],
-    prepare(_frame, res) {
+    prepare(frame, res) {
+      if (useTiled) {
+        const tileBuf = secDs === 1 ? tiles.bufs.activeTiles : tiles.bufs.traceTiles;
+        if (tileBuf === 0) {
+          traceBg = 0;
+          return;
+        }
+      }
       const bufs = ctx.getBuffers();
-      const u = ctx.getUbo();
+      const u = getSecUbo(frame, res);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
       res.bindTexture(b, 1, tex.prepassDepthView);
@@ -844,23 +1204,267 @@ function addSecondaryTracePass(
       b.bindBuffer(17, bufs.reflCtrl, 0);
       b.bindBuffer(18, bufs.reflHwrtRays, 0);
       res.bindTexture(b, 19, h.dummyReflRead);
-      if (secondaryPrevColor !== undefined) {
+      if (useTiled) {
+        res.bindTexture(b, 21, tiledPrevSc);
+        const tileBuf = secDs === 1 ? tiles.bufs.activeTiles : tiles.bufs.traceTiles;
+        b.bindBuffer(22, tileBuf, 0);
+      } else if (secondaryPrevColor !== undefined) {
         res.bindTexture(b, 21, secondaryPrevColor);
       }
       traceBg = b.finish();
     },
     encode(pass, frame) {
       if (traceBg === 0) return;
-      const [gx, gy] = ctx.getHalfGroups(frame);
+      if (useTiled) {
+        const args = secDs === 1 ? tiles.bufs.activeTileArgs : tiles.bufs.traceTileArgs;
+        if (args !== 0) pass.dispatchIndirect(traceShader, traceBg, args, 0);
+        return;
+      }
+      const [gx, gy] = secDs === 1 ? ctx.getFullGroups(frame) : ctx.getHalfGroups(frame);
       if (gx > 0 && gy > 0) pass.dispatch(traceShader, traceBg, 0, 0, gx, gy, 1);
     },
   });
 }
 
+function addSecondaryCtrlAndSetupPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: LumenSecondaryReflContext,
+  prefix: string,
+  kind: 'slw' | 'front-layer',
+  tex: SecondaryReflTextures,
+  scale: number,
+  secDs: LumenReflectionDownsampleFactor,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+  secUbo: { readonly getForPass: SecUboGetter },
+): Result<void, KernelError> {
+  const h = ctx.handles;
+  const s = ctx.shaders;
+  const tiles = ctx.tiles;
+  if (tiles !== undefined) {
+    const clsRes = addSecondaryTileClassificationPasses(
+      builder,
+      ctx,
+      prefix,
+      tex,
+      scale,
+      secDs,
+      isActive,
+      secUbo.getForPass,
+    );
+    if (!clsRes.ok) return clsRes;
+  } else {
+    let clearCtrlBg: BindingSetId | 0 = 0;
+    const pClearCtrl = builder.addComputePass(`${prefix}.refl-clear-ctrl`, {
+      when: isActive,
+      bufferWrites: [h.reflCtrl],
+      prepare(frame, res) {
+        secUbo.getForPass(frame, res);
+        const bufs = ctx.getBuffers();
+        const b = res.beginBindingSet();
+        b.bindBuffer(0, bufs.reflCtrl, 0);
+        clearCtrlBg = b.finish();
+      },
+      encode(pass) {
+        if (clearCtrlBg !== 0 && s.clearReflCtrl !== 0) {
+          pass.dispatch(s.clearReflCtrl, clearCtrlBg, 0, 0, 1, 1, 1);
+        }
+      },
+    });
+    if (!pClearCtrl.ok) return pClearCtrl;
+  }
+
+  const pTrace = addSecondaryTracePass(
+    builder,
+    ctx,
+    prefix,
+    kind,
+    tex,
+    secDs,
+    isActive,
+    secUbo.getForPass,
+  );
+  if (!pTrace.ok) return pTrace;
+
+  const setupIndirectShader =
+    tiles !== undefined ? tiles.shaders.reflSetupIndirect : s.spSetupIndirect;
+  let indBg: BindingSetId | 0 = 0;
+  return builder.addComputePass(`${prefix}.refl-setup-indirect`, {
+    when: isActive,
+    bufferReads: [h.reflCtrl],
+    bufferWrites: [h.reflIndirectArgs],
+    prepare(frame, res) {
+      const bufs = ctx.getBuffers();
+      const u = secUbo.getForPass(frame, res);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      b.bindBuffer(1, bufs.reflCtrl, 0);
+      b.bindBuffer(2, bufs.reflIndirectArgs, 0);
+      indBg = b.finish();
+    },
+    encode(pass) {
+      if (indBg !== 0) pass.dispatch(setupIndirectShader, indBg, 0, 0, 1, 1, 1);
+    },
+  });
+}
+
+function addSecondaryClearEmptyTilesPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  tiles: NonNullable<LumenSecondaryReflContext['tiles']>,
+  prefix: string,
+  tex: SecondaryReflTextures,
+  secDs: LumenReflectionDownsampleFactor,
+  denoisingEnabled: boolean,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+): Result<void, KernelError> {
+  const { shaders: ts, bufs: tb, graphBufs: tgh } = tiles;
+  const { reflOut, reflRay } = tex;
+  if (
+    denoisingEnabled &&
+    tex.reflHist !== undefined &&
+    tex.reflMeta !== undefined &&
+    tex.reflFilt !== undefined
+  ) {
+    const reflHistW = tex.reflHist.write;
+    const reflMetaW = tex.reflMeta.write;
+    const reflFiltT = tex.reflFilt;
+    let clearEmptyBg: BindingSetId | 0 = 0;
+    return builder.addComputePass(`${prefix}.refl-clear-empty-tiles`, {
+      when: isActive,
+      bufferReads: [tgh.clearTileArgs, tgh.clearTiles],
+      textureWrites: [reflOut, reflHistW, reflMetaW, reflFiltT],
+      prepare(_frame, res) {
+        if (tb.clearTiles === 0) {
+          clearEmptyBg = 0;
+          return;
+        }
+        const b = res.beginBindingSet();
+        b.bindBuffer(0, tb.clearTiles, 0);
+        res.bindTexture(b, 1, reflOut);
+        res.bindTexture(b, 2, reflHistW);
+        res.bindTexture(b, 3, reflMetaW);
+        res.bindTexture(b, 4, reflFiltT);
+        clearEmptyBg = b.finish();
+      },
+      encode(pass) {
+        if (clearEmptyBg !== 0 && tb.clearTileArgs !== 0) {
+          pass.dispatchIndirect(ts.clearEmptyTiles, clearEmptyBg, tb.clearTileArgs, 0);
+        }
+      },
+    });
+  }
+  if (secDs === 1) {
+    let clearResBg: BindingSetId | 0 = 0;
+    return builder.addComputePass(`${prefix}.refl-clear-empty-tiles`, {
+      when: isActive,
+      bufferReads: [tgh.clearTileArgs, tgh.clearTiles],
+      textureWrites: [reflOut, reflRay],
+      prepare(_frame, res) {
+        if (tb.clearTiles === 0) {
+          clearResBg = 0;
+          return;
+        }
+        const b = res.beginBindingSet();
+        b.bindBuffer(0, tb.clearTiles, 0);
+        res.bindTexture(b, 1, reflOut);
+        res.bindTexture(b, 2, reflRay);
+        clearResBg = b.finish();
+      },
+      encode(pass) {
+        if (clearResBg !== 0 && tb.clearTileArgs !== 0) {
+          pass.dispatchIndirect(ts.clearUnusedTraceTiles, clearResBg, tb.clearTileArgs, 0);
+        }
+      },
+    });
+  }
+  return ok(undefined);
+}
+
+function addSecondaryResolveAndDenoisePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: LumenSecondaryReflContext,
+  prefix: string,
+  tex: SecondaryReflTextures,
+  secDs: LumenReflectionDownsampleFactor,
+  denoisingEnabled: boolean,
+  isActive: (frame?: KernelStandardPipelineFrame) => boolean,
+  secUbo: { readonly getForPass: SecUboGetter },
+): Result<void, KernelError> {
+  const h = ctx.handles;
+  const s = ctx.shaders;
+  const tiles = ctx.tiles;
+  const { prepassDepthView, reflRaw, reflRay, reflOut } = tex;
+  const normalRough = tex.normalRough.write;
+  const useTiledResolve = tiles !== undefined && (denoisingEnabled || secDs === 1);
+  if (useTiledResolve) {
+    const pClear = addSecondaryClearEmptyTilesPass(
+      builder,
+      tiles,
+      prefix,
+      tex,
+      secDs,
+      denoisingEnabled,
+      isActive,
+    );
+    if (!pClear.ok) return pClear;
+  }
+
+  let resBg: BindingSetId | 0 = 0;
+  const pResolve = builder.addComputePass(`${prefix}.refl-resolve`, {
+    when: isActive,
+    textureReads: [reflRaw, reflRay, prepassDepthView, normalRough, h.dummyReflRead],
+    ...(useTiledResolve
+      ? { bufferReads: [tiles.graphBufs.activeTileArgs, tiles.graphBufs.activeTiles] }
+      : {}),
+    textureWrites: [reflOut],
+    prepare(frame, res) {
+      if (useTiledResolve && tiles.bufs.activeTiles === 0) {
+        resBg = 0;
+        return;
+      }
+      const u = secUbo.getForPass(frame, res);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindTexture(b, 1, reflRaw);
+      res.bindTexture(b, 2, reflRay);
+      res.bindTexture(b, 3, prepassDepthView);
+      res.bindTexture(b, 4, normalRough);
+      res.bindTexture(b, 5, h.dummyReflRead);
+      res.bindTexture(b, 6, reflOut);
+      res.bindTexture(b, 7, h.dummyReflRead);
+      if (useTiledResolve) {
+        b.bindBuffer(8, tiles.bufs.activeTiles, 0);
+      }
+      resBg = b.finish();
+    },
+    encode(pass, frame) {
+      if (resBg === 0) return;
+      if (useTiledResolve) {
+        if (tiles.bufs.activeTileArgs !== 0) {
+          pass.dispatchIndirect(
+            tiles.shaders.reflResolveTiled,
+            resBg,
+            tiles.bufs.activeTileArgs,
+            0,
+          );
+        }
+        return;
+      }
+      const [gx, gy] = ctx.getFullGroups(frame);
+      if (gx > 0 && gy > 0) pass.dispatch(s.reflResolve, resBg, 0, 0, gx, gy, 1);
+    },
+  });
+  if (!pResolve.ok) return pResolve;
+
+  if (!denoisingEnabled) return ok(undefined);
+  return addSecondaryDenoisePasses(builder, ctx, prefix, tex, isActive, secUbo.getForPass);
+}
+
 /**
  * Installs a secondary-surface UE 5.9.0 Lumen reflection sub-pipeline (`SingleLayerWater` or
- * `FrontLayerTranslucency`) into the active `KernelRenderGraph`. Reuses the exact same
- * `refl-trace-v2` -> `sp-setup-indirect` -> `refl-trace-hwrt` -> `refl-resolve` shaders.
+ * `FrontLayerTranslucency`) into the active `KernelRenderGraph`. Reuses Lumen's reflection
+ * shaders with a dedicated per-secondary 880-byte `LumenUniforms` UBO slice, optional 8x8 tile
+ * classification indirect dispatch, 1x1 full-res / skip-denoise support, and optional two-stage
+ * Standard PBR Hit Lighting compaction.
  */
 export function addLumenSecondaryReflPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
@@ -874,7 +1478,11 @@ export function addLumenSecondaryReflPasses(
   const prefix = `${ctx.name}.${kind}`;
   const scale = renderScale !== undefined && renderScale > 0 ? renderScale : 1;
   const depthFormat = mainDepth.format as GPUTextureFormat;
-  const isActive = () => ctx.isReflActive();
+  const isActive = (frame?: KernelStandardPipelineFrame) => ctx.isReflActive(frame);
+  const secDs: LumenReflectionDownsampleFactor = ctx.getDownsampleFactor?.(kind) ?? 2;
+  const denoisingEnabled =
+    ctx.isDenoisingEnabled?.(kind, secDs) ?? !(kind === 'slw' && secDs === 1);
+  const secUbo = createSecondaryUboAccessor(ctx, scale, secDs, denoisingEnabled);
 
   const texRes = createSecondaryReflTextures(
     builder,
@@ -884,11 +1492,12 @@ export function addLumenSecondaryReflPasses(
     depthFormat,
     scale,
     waterGbuffer !== undefined,
+    secDs,
+    denoisingEnabled,
   );
   if (!texRes.ok) return texRes;
   const tex = texRes.value;
-  const { prepassDepthView, frontDepthTex, reflRaw, reflRay, reflOut } = tex;
-  const normalRough = tex.normalRough.write;
+  const { frontDepthTex, reflRaw, reflOut } = tex;
 
   const prepRes = addSecondarySurfacePreparationPasses(
     builder,
@@ -904,55 +1513,21 @@ export function addLumenSecondaryReflPasses(
   );
   if (!prepRes.ok) return prepRes;
 
+  const pSetup = addSecondaryCtrlAndSetupPasses(
+    builder,
+    ctx,
+    prefix,
+    kind,
+    tex,
+    scale,
+    secDs,
+    isActive,
+    secUbo,
+  );
+  if (!pSetup.ok) return pSetup;
+
   const h = ctx.handles;
   const s = ctx.shaders;
-
-  // 3a. GPU-timeline clear of shared reflCtrl counter (queue.writeBuffer runs before submit, not mid-encoder).
-  let clearCtrlBg: BindingSetId | 0 = 0;
-  const pClearCtrl = builder.addComputePass(`${prefix}.refl-clear-ctrl`, {
-    when: isActive,
-    bufferWrites: [h.reflCtrl],
-    prepare(_frame, res) {
-      const bufs = ctx.getBuffers();
-      const b = res.beginBindingSet();
-      b.bindBuffer(0, bufs.reflCtrl, 0);
-      clearCtrlBg = b.finish();
-    },
-    encode(pass) {
-      if (clearCtrlBg !== 0 && s.clearReflCtrl !== 0) {
-        pass.dispatch(s.clearReflCtrl, clearCtrlBg, 0, 0, 1, 1, 1);
-      }
-    },
-  });
-  if (!pClearCtrl.ok) return pClearCtrl;
-
-  // 3b. Half-res ray generation, UE 5.9.0 Screen-Space HZB Trace against PrevSceneColor (for SLW),
-  // and HWRT wave compaction.
-  const pTrace = addSecondaryTracePass(builder, ctx, prefix, kind, tex, isActive);
-  if (!pTrace.ok) return pTrace;
-
-  // 4. Indirect dispatch setup for compacted water/glass rays (0 workgroups when 0 pixels covered).
-  let indBg: BindingSetId | 0 = 0;
-  const pInd = builder.addComputePass(`${prefix}.refl-setup-indirect`, {
-    when: isActive,
-    bufferReads: [h.reflCtrl],
-    bufferWrites: [h.reflIndirectArgs],
-    prepare(_frame, res) {
-      const bufs = ctx.getBuffers();
-      const u = ctx.getUbo();
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, u.offset, u.length);
-      b.bindBuffer(1, bufs.reflCtrl, 0);
-      b.bindBuffer(2, bufs.reflIndirectArgs, 0);
-      indBg = b.finish();
-    },
-    encode(pass) {
-      if (indBg !== 0) pass.dispatch(s.spSetupIndirect, indBg, 0, 0, 1, 1, 1);
-    },
-  });
-  if (!pInd.ok) return pInd;
-
-  // 4b. Optional Custom Surface Hit Lighting clear (zero overhead when no custom surfaces exist).
   const secCustom = ctx.customHit;
   const secCustomCtx: CustomHitPassContext | undefined =
     secCustom !== undefined
@@ -960,11 +1535,11 @@ export function addLumenSecondaryReflPasses(
           prefix: `${prefix}.refl`,
           consumer: 'refl',
           when: (frame) =>
-            isActive() && secCustom.isEnabled(frame) && hasCustomHitEvalMaterials(frame),
+            isActive(frame) && secCustom.isEnabled(frame) && hasCustomHitEvalMaterials(frame),
           getShaders: secCustom.getShaders,
           bufs: secCustom.bufs,
           graphBufs: secCustom.graphBufs,
-          getUbo: ctx.getUbo,
+          getUbo: secUbo.getLatest,
           getWlg: () => ctx.getBuffers().wlg,
           rcBufs: {
             ubo: () => ctx.getBuffers().rcUbo,
@@ -987,82 +1562,49 @@ export function addLumenSecondaryReflPasses(
     if (!pCustomClear.ok) return pCustomClear;
   }
 
-  // 5. Wave-compacted HWRT trace against Scene TLAS + Surface Cache / Hit Lighting + Far Field + Sky.
-  let hwrtBg: BindingSetId | 0 = 0;
-  const hwrtTexR: KernelGraphTextureHandle[] = [
-    h.rcFinalIrr,
-    h.rcOcc,
-    ...(h.atmoIblCube !== undefined ? [h.atmoIblCube] : []),
-    ...(h.lightFunctionAtlas !== undefined ? [h.lightFunctionAtlas] : []),
-  ];
-  const hwrtBufW: KernelGraphBufferHandle[] =
-    secCustom !== undefined ? [secCustom.graphBufs.ctrl, secCustom.graphBufs.hits] : [];
-  const pHwrt = builder.addComputePass(`${prefix}.refl-trace-hwrt`, {
-    when: isActive,
-    textureReads: hwrtTexR,
-    bufferReads: [
-      h.reflCtrl,
-      h.reflHwrtRays,
-      h.reflIndirectArgs,
-      h.rcUbo,
-      h.rcIndir,
-      h.rcMeta,
-      h.scUpdateCtx,
-      h.wlgBuf,
-    ],
-    ...(hwrtBufW.length > 0 ? { bufferWrites: hwrtBufW } : {}),
-    textureWrites: [reflRaw],
-    prepare(frame, res) {
+  const pHwrt = addLumenReflHwrtAndPbrHitPasses(builder, {
+    prefix,
+    isActive,
+    getUbo: secUbo.getForPass,
+    reflTraceHwrtShader: s.reflTraceHwrt,
+    linearSampler: s.linearSampler,
+    repeatSampler: s.repeatSampler,
+    reflRaw,
+    rcFinalIrr: h.rcFinalIrr,
+    rcOcc: h.rcOcc,
+    atmoIblCube: h.atmoIblCube,
+    lightFunctionAtlas: h.lightFunctionAtlas,
+    reflCtrl: h.reflCtrl,
+    reflHwrtRays: h.reflHwrtRays,
+    reflIndirectArgs: h.reflIndirectArgs,
+    rcUbo: h.rcUbo,
+    rcIndir: h.rcIndir,
+    rcMeta: h.rcMeta,
+    scUpdateCtx: h.scUpdateCtx,
+    wlgBuf: h.wlgBuf,
+    customHitWriteBufs:
+      secCustom !== undefined ? [secCustom.graphBufs.ctrl, secCustom.graphBufs.hits] : undefined,
+    getBuffers: (frame) => {
       const bufs = ctx.getBuffers();
-      const u = ctx.getUbo();
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, u.offset, u.length);
-      res.bindSceneTlas(b, 1);
-      res.bindSceneRtInstances(b, 2);
-      res.bindSceneRtTriangles(b, 3);
-      b.bindBuffer(4, bufs.reflCtrl, 0);
-      b.bindBuffer(5, bufs.reflHwrtRays, 0);
-      b.bindBuffer(6, bufs.rcUbo, 0);
-      b.bindBuffer(7, bufs.rcIndir, 0);
-      b.bindBuffer(8, bufs.rcMeta, 0);
-      res.bindTexture(b, 9, h.rcFinalIrr);
-      res.bindTexture(b, 10, h.rcOcc);
-      b.bindSampler(11, s.linearSampler);
-      res.bindTexture(b, 12, reflRaw);
-      res.bindSceneRtTexTable(b, 13);
-      res.bindSceneLights(b, 14);
-      res.bindSceneLightTree(b, 15);
-      b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
-        dimension: 'cube',
-        baseArrayLayer: 0,
-      });
-      b.bindSceneScMeshCards(18);
-      b.bindSceneScCards(19);
-      b.bindSceneScPageTable(20);
-      b.bindSceneScDepthAtlas(21);
-      b.bindSceneScFinalAtlas(22);
-      b.bindSampler(23, s.repeatSampler);
-      b.bindSceneScFeedbackRaw(24);
-      b.bindBuffer(25, bufs.wlg, 0);
-      b.bindSceneFarFieldTlas(26);
-      b.bindSceneFarFieldRtInstances(27);
       const useRealCustom =
         secCustom?.isEnabled(frame) === true &&
         hasCustomHitEvalMaterials(frame) &&
         secCustom.bufs.ctrl !== 0 &&
         secCustom.bufs.hits !== 0;
-      b.bindBuffer(28, useRealCustom ? secCustom.bufs.ctrl : bufs.dummyCustomCtrl, 0);
-      b.bindBuffer(29, useRealCustom ? secCustom.bufs.hits : bufs.dummyCustomHits, 0);
-      ctx.bindLightMods(frame, b, 30);
-      b.bindSceneScIndirectAtlas(36);
-      hwrtBg = b.finish();
+      return {
+        rcUbo: bufs.rcUbo,
+        rcIndir: bufs.rcIndir,
+        rcMeta: bufs.rcMeta,
+        wlg: bufs.wlg,
+        reflCtrl: bufs.reflCtrl,
+        reflHwrtRays: bufs.reflHwrtRays,
+        reflIndirectArgs: bufs.reflIndirectArgs,
+        customCtrl: useRealCustom ? secCustom.bufs.ctrl : bufs.dummyCustomCtrl,
+        customHits: useRealCustom ? secCustom.bufs.hits : bufs.dummyCustomHits,
+      };
     },
-    encode(pass) {
-      const ind = ctx.getBuffers().reflIndirectArgs;
-      if (hwrtBg !== 0 && ind !== 0) {
-        pass.dispatchIndirect(s.reflTraceHwrt, hwrtBg, ind, 0);
-      }
-    },
+    bindLightMods: ctx.bindLightMods,
+    pbrHit: ctx.pbrHit,
   });
   if (!pHwrt.ok) return pHwrt;
 
@@ -1071,37 +1613,19 @@ export function addLumenSecondaryReflPasses(
     if (!pCustomResolve.ok) return pCustomResolve;
   }
 
-  // 6. Full-res 2x2 tent + 5-tap GGX resolve (reuses refl-resolve in secondary-surface mode).
-  let resBg: BindingSetId | 0 = 0;
-  const pResolve = builder.addComputePass(`${prefix}.refl-resolve`, {
-    when: isActive,
-    textureReads: [reflRaw, reflRay, prepassDepthView, normalRough, h.dummyReflRead],
-    textureWrites: [reflOut],
-    prepare(_frame, res) {
-      const u = ctx.getUbo();
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, u.offset, u.length);
-      res.bindTexture(b, 1, reflRaw);
-      res.bindTexture(b, 2, reflRay);
-      res.bindTexture(b, 3, prepassDepthView);
-      res.bindTexture(b, 4, normalRough);
-      res.bindTexture(b, 5, h.dummyReflRead);
-      res.bindTexture(b, 6, reflOut);
-      res.bindTexture(b, 7, h.dummyReflRead);
-      resBg = b.finish();
-    },
-    encode(pass, frame) {
-      if (resBg === 0) return;
-      const [gx, gy] = ctx.getFullGroups(frame);
-      if (gx > 0 && gy > 0) pass.dispatch(s.reflResolve, resBg, 0, 0, gx, gy, 1);
-    },
-  });
-  if (!pResolve.ok) return pResolve;
+  const pFinish = addSecondaryResolveAndDenoisePasses(
+    builder,
+    ctx,
+    prefix,
+    tex,
+    secDs,
+    denoisingEnabled,
+    isActive,
+    secUbo,
+  );
+  if (!pFinish.ok) return pFinish;
 
-  const denoiseRes = addSecondaryDenoisePasses(builder, ctx, prefix, tex, isActive);
-  if (!denoiseRes.ok) return denoiseRes;
-
-  return ok({ reflTex: tex.reflFilt, frontDepthTex, isActive });
+  return ok({ reflTex: tex.reflFilt ?? reflOut, frontDepthTex, isActive: () => isActive() });
 }
 
 export function installOptionalLumenSecondaryRefl(

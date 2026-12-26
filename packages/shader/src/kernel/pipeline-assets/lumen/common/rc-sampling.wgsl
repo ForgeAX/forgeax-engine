@@ -24,14 +24,21 @@ fn rc_probe_world_pos(wc: vec3<i32>, spacing: f32, probe_idx: u32) -> vec3<f32> 
   return (vec3<f32>(wc) + vec3<f32>(0.5)) * spacing + rc_meta[probe_idx].world_offset_valid.xyz;
 }
 
+fn rc_one_over_cached_pre_exposure() -> f32 {
+  let cached_pre_exp = bitcast<f32>(u_rc.params5.w);
+  return select(1.0, 1.0 / cached_pre_exp, (u_rc.params4.w & 1u) != 0u && cached_pre_exp > 0.0);
+}
+
 fn sample_rc_probe_radiance(probe_idx: u32, dir: vec3<f32>) -> vec4<f32> {
   let pool_coord = vec2<f32>(rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w));
   let oct_res = f32(u_rc.params0.w);
-  let border_res = u_rc.params3.y; // 18.0
+  let border_res = u_rc.params3.y; // octRes + 2 (10.0 / 18.0 / 34.0)
   let oct_uv = rc_equi_area_encode(dir);
   let tex_dims = vec2<f32>(textureDimensions(t_rc_final_rad, 0));
   let atlas_px = pool_coord * border_res + vec2<f32>(1.0) + oct_uv * oct_res;
-  return textureSampleLevel(t_rc_final_rad, s_lin, atlas_px / tex_dims, 0.0);
+  let s = textureSampleLevel(t_rc_final_rad, s_lin, atlas_px / tex_dims, 0.0);
+  // UE 5.9.0 LumenRadianceCacheInterpolation.ush:501: undo CachedLightingPreExposure on read.
+  return vec4<f32>(s.rgb * rc_one_over_cached_pre_exposure(), s.a);
 }
 
 fn sample_rc_probe_irradiance(probe_idx: u32, eval_n: vec3<f32>) -> vec4<f32> {
@@ -41,7 +48,21 @@ fn sample_rc_probe_irradiance(probe_idx: u32, eval_n: vec3<f32>) -> vec4<f32> {
   let oct_uv = rc_equi_area_encode(eval_n);
   let tex_dims = vec2<f32>(textureDimensions(t_rc_final_irr, 0));
   let atlas_px = pool_coord * border_res + vec2<f32>(1.0) + oct_uv * irr_int;
-  return textureSampleLevel(t_rc_final_irr, s_lin, atlas_px / tex_dims, 0.0);
+  let s = textureSampleLevel(t_rc_final_irr, s_lin, atlas_px / tex_dims, 0.0);
+  return vec4<f32>(s.rgb * rc_one_over_cached_pre_exposure(), s.a);
+}
+
+fn sample_rc_probe_sky_visibility(probe_idx: u32, dir: vec3<f32>) -> f32 {
+  if ((u_rc.params4.w & 2u) == 0u) {
+    return 0.0;
+  }
+  let pool_coord = vec2<f32>(rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w));
+  let oct_res = f32(u_rc.params0.w);
+  let border_res = u_rc.params3.z; // octRes + 2 (10.0 / 18.0 / 34.0)
+  let oct_uv = rc_equi_area_encode(dir);
+  let tex_dims = vec2<f32>(textureDimensions(t_rc_occ, 0));
+  let atlas_px = pool_coord * border_res + vec2<f32>(1.0) + oct_uv * oct_res;
+  return saturate(textureSampleLevel(t_rc_occ, s_lin, atlas_px / tex_dims, 0.0).w);
 }
 
 fn sample_rc_probe_visibility(
@@ -81,18 +102,21 @@ fn sample_rc_probe_visibility(
   return select(vis, 0.0, vis < 0.05);
 }
 
-// UE 5.8.1 LumenRadianceCacheInterpolation.ush:335-360:
-// Sphere-ray parallax reprojection with exact solid-angle energy CorrectionFactor.
-fn SampleRadianceCacheProbeWithParallaxCorrection(
+// UE 5.9.0 LumenRadianceCacheInterpolation.ush:335-360:
+// Sphere-ray parallax reprojection with configurable ReprojectionRadiusScale
+// (1.5 for ScreenProbeGather, 10.0 for Reflections and TranslucencyVolume) and exact
+// solid-angle energy CorrectionFactor.
+fn SampleRadianceCacheProbeWithParallaxCorrectionScale(
   probe_idx: u32,
   probe_pos: vec3<f32>,
   wp: vec3<f32>,
   rd: vec3<f32>,
   spacing: f32,
+  reproj_radius_scale: f32,
 ) -> vec4<f32> {
   let oc = wp - probe_pos;
   let probe_t_min = RC_SQRT3 * spacing;
-  let reproj_radius = RC_REPROJECTION_RADIUS_SCALE * probe_t_min;
+  let reproj_radius = reproj_radius_scale * probe_t_min;
   let b = dot(oc, rd);
   let c = dot(oc, oc) - reproj_radius * reproj_radius;
   let disc = b * b - c;
@@ -115,7 +139,24 @@ fn SampleRadianceCacheProbeWithParallaxCorrection(
   return vec4<f32>(max(s.rgb, vec3<f32>(0.0)) * correction_factor, max(s.a, 0.05));
 }
 
-fn sample_rc_radiance_parallax_level(
+fn SampleRadianceCacheProbeWithParallaxCorrection(
+  probe_idx: u32,
+  probe_pos: vec3<f32>,
+  wp: vec3<f32>,
+  rd: vec3<f32>,
+  spacing: f32,
+) -> vec4<f32> {
+  return SampleRadianceCacheProbeWithParallaxCorrectionScale(
+    probe_idx,
+    probe_pos,
+    wp,
+    rd,
+    spacing,
+    RC_REPROJECTION_RADIUS_SCALE,
+  );
+}
+
+fn sample_rc_radiance_parallax_level_scale(
   wp: vec3<f32>,
   wn: vec3<f32>,
   view_dir: vec3<f32>,
@@ -123,6 +164,7 @@ fn sample_rc_radiance_parallax_level(
   rd: vec3<f32>,
   stoch: vec3<f32>,
   clipmap: u32,
+  reproj_radius_scale: f32,
 ) -> vec4<f32> {
   let res = i32(u_rc.params0.x);
   let origin_f = u_rc.clipmap_origin[clipmap];
@@ -150,7 +192,14 @@ fn sample_rc_radiance_parallax_level(
     let sp_pos = rc_probe_world_pos(origin_cell + slc, spacing, sp_idx);
     if (sample_rc_backface_weight(sp_pos - wp, wn, spacing) > 0.10) {
       if (sample_rc_probe_visibility(sp_idx, sp_pos, bias_pos, spacing) > 0.25) {
-        let ssamp = SampleRadianceCacheProbeWithParallaxCorrection(sp_idx, sp_pos, wp, rd, spacing);
+        let ssamp = SampleRadianceCacheProbeWithParallaxCorrectionScale(
+          sp_idx,
+          sp_pos,
+          wp,
+          rd,
+          spacing,
+          reproj_radius_scale,
+        );
         if (ssamp.a > 0.0005) {
           return ssamp;
         }
@@ -186,7 +235,14 @@ fn sample_rc_radiance_parallax_level(
         if (vis_w <= 1e-4) {
           continue;
         }
-        let samp = SampleRadianceCacheProbeWithParallaxCorrection(p_idx, probe_pos, wp, rd, spacing);
+        let samp = SampleRadianceCacheProbeWithParallaxCorrectionScale(
+          p_idx,
+          probe_pos,
+          wp,
+          rd,
+          spacing,
+          reproj_radius_scale,
+        );
         if (samp.a <= 0.0005) {
           continue;
         }
@@ -201,6 +257,27 @@ fn sample_rc_radiance_parallax_level(
     return vec4<f32>(0.0);
   }
   return vec4<f32>(rad_sum / w_sum, dist_sum / w_sum);
+}
+
+fn sample_rc_radiance_parallax_level(
+  wp: vec3<f32>,
+  wn: vec3<f32>,
+  view_dir: vec3<f32>,
+  max_safe_bias: f32,
+  rd: vec3<f32>,
+  stoch: vec3<f32>,
+  clipmap: u32,
+) -> vec4<f32> {
+  return sample_rc_radiance_parallax_level_scale(
+    wp,
+    wn,
+    view_dir,
+    max_safe_bias,
+    rd,
+    stoch,
+    clipmap,
+    RC_REPROJECTION_RADIUS_SCALE,
+  );
 }
 
 fn sample_rc_radiance_parallax(
@@ -521,6 +598,7 @@ fn sample_rc_radiance_parallax_volume_level(
   let base = vec3<i32>(floor(f));
   let frac = fract(f);
 
+  let reproj_scale = select(RC_REPROJECTION_RADIUS_SCALE, 10.0, (u_rc.params4.w & 4u) != 0u);
   // Stochastic 1-probe fast path (mid-air volume: Chebyshev visibility without surface-normal rejection).
   let sdx = select(0, 1, stoch.x < frac.x);
   let sdy = select(0, 1, stoch.y < frac.y);
@@ -530,7 +608,7 @@ fn sample_rc_radiance_parallax_volume_level(
   if (sp_idx != RC_INVALID_PROBE_INDEX && rc_meta[sp_idx].world_offset_valid.w > 0.1) {
     let sp_pos = rc_probe_world_pos(origin_cell + slc, spacing, sp_idx);
     if (sample_rc_probe_visibility(sp_idx, sp_pos, wp, spacing) > 0.25) {
-      let ssamp = SampleRadianceCacheProbeWithParallaxCorrection(sp_idx, sp_pos, wp, rd, spacing);
+      let ssamp = SampleRadianceCacheProbeWithParallaxCorrectionScale(sp_idx, sp_pos, wp, rd, spacing, reproj_scale);
       if (ssamp.a > 0.0005) {
         return ssamp;
       }
@@ -561,7 +639,7 @@ fn sample_rc_radiance_parallax_volume_level(
         if (vis_w <= 1e-4) {
           continue;
         }
-        let samp = SampleRadianceCacheProbeWithParallaxCorrection(p_idx, probe_pos, wp, rd, spacing);
+        let samp = SampleRadianceCacheProbeWithParallaxCorrectionScale(p_idx, probe_pos, wp, rd, spacing, reproj_scale);
         if (samp.a <= 0.0005) {
           continue;
         }
@@ -596,4 +674,98 @@ fn sample_rc_radiance_parallax_volume(
     }
   }
   return vec4<f32>(0.0);
+}
+
+// UE 5.9.0 LumenReflections.cpp:57-112:
+// Rough reflection ray shortening & Radiance Cache interpolation with ReprojectionRadiusScale = 10.0.
+fn rc_compute_reflection_cutoff(
+  wp: vec3<f32>,
+  wn: vec3<f32>,
+  roughness: f32,
+  u: LumenUniforms,
+) -> vec2<f32> {
+  let max_dist = max(u.cam_pos_maxdist.w, 12.0);
+  if (u_rc.params2.y == 0u || roughness < 0.2) {
+    return vec2<f32>(max_dist, 0.0);
+  }
+  let rc_cov = rc_compute_probe_cutoff(wp, wn, u);
+  if (rc_cov.y < 0.5) {
+    return vec2<f32>(max_dist, 0.0);
+  }
+  // MinRoughness = 0.2 -> MaxTraceDistance = 50.0m, MaxRoughness = 0.35 -> MinTraceDistance = 10.0m.
+  let rough_t = saturate((roughness - 0.2) / 0.15);
+  let target_dist = mix(50.0, 10.0, rough_t);
+  return vec2<f32>(min(max_dist, max(rc_cov.x, target_dist)), 1.0);
+}
+
+fn rc_sample_radiance_for_reflection(
+  wp: vec3<f32>,
+  wn: vec3<f32>,
+  rd: vec3<f32>,
+  stoch: vec3<f32>,
+  u: LumenUniforms,
+) -> vec4<f32> {
+  if (u_rc.params2.y == 0u) {
+    return vec4<f32>(0.0);
+  }
+  let to_cam = u.cam_pos_maxdist.xyz - wp;
+  let cam_dist = length(to_cam);
+  let view_dir = select(wn, to_cam / max(cam_dist, 1e-4), cam_dist > 1e-4);
+  let max_safe_bias = min(cam_dist * 0.45, 0.75);
+  let num_clipmaps = u_rc.params0.y;
+  for (var c: u32 = 0u; c < num_clipmaps; c = c + 1u) {
+    let s = sample_rc_radiance_parallax_level_scale(wp, wn, view_dir, max_safe_bias, rd, stoch, c, 10.0);
+    if (s.a > 0.001) {
+      return s;
+    }
+  }
+  return vec4<f32>(0.0);
+}
+
+fn rc_sample_sky_visibility(
+  wp: vec3<f32>,
+  wn: vec3<f32>,
+  rd: vec3<f32>,
+  stoch: vec3<f32>,
+  u: LumenUniforms,
+) -> f32 {
+  if (u_rc.params2.y == 0u || (u_rc.params4.w & 2u) == 0u) {
+    return 0.0;
+  }
+  let to_cam = u.cam_pos_maxdist.xyz - wp;
+  let cam_dist = length(to_cam);
+  let view_dir = select(wn, to_cam / max(cam_dist, 1e-4), cam_dist > 1e-4);
+  let max_safe_bias = min(cam_dist * 0.45, 0.75);
+  let res = i32(u_rc.params0.x);
+  let num_clipmaps = u_rc.params0.y;
+  let max_c = f32(res - 1);
+  for (var c: u32 = 0u; c < num_clipmaps; c = c + 1u) {
+    let origin_f = u_rc.clipmap_origin[c];
+    let origin_cell = vec3<i32>(round(origin_f.xyz));
+    let spacing = origin_f.w;
+    let raw_bias = (wn * 0.2 + view_dir * 0.5) * (0.75 * spacing);
+    let bias_len = length(raw_bias);
+    let bias_vec = select(raw_bias, raw_bias * (max_safe_bias / max(bias_len, 1e-4)), bias_len > max_safe_bias);
+    let bias_pos = wp + bias_vec;
+    let f = bias_pos / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+    if (f.x < 0.0 || f.x > max_c || f.y < 0.0 || f.y > max_c || f.z < 0.0 || f.z > max_c) {
+      continue;
+    }
+    let base = vec3<i32>(floor(f));
+    let frac = fract(f);
+    let sdx = select(0, 1, stoch.x < frac.x);
+    let sdy = select(0, 1, stoch.y < frac.y);
+    let sdz = select(0, 1, stoch.z < frac.z);
+    let slc = clamp(base + vec3<i32>(sdx, sdy, sdz), vec3<i32>(0), vec3<i32>(res - 1));
+    let sp_idx = rc_lookup_probe_index(slc, c);
+    if (sp_idx != RC_INVALID_PROBE_INDEX && rc_meta[sp_idx].world_offset_valid.w > 0.1) {
+      let sp_pos = rc_probe_world_pos(origin_cell + slc, spacing, sp_idx);
+      if (sample_rc_backface_weight(sp_pos - wp, wn, spacing) > 0.10) {
+        if (sample_rc_probe_visibility(sp_idx, sp_pos, bias_pos, spacing) > 0.25) {
+          return sample_rc_probe_sky_visibility(sp_idx, rd);
+        }
+      }
+    }
+  }
+  return 0.0;
 }

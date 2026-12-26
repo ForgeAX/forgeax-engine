@@ -51,7 +51,15 @@ export const game: Plugin.Object<Record<string, never>> = {
 ## Device defaults and explicit quality
 
 `resolveEngineStartup` is the pure composition entry. Device settings are merged
-root-to-leaf, then project settings. A project preset overrides stored choices at startup. With device-default, a
+root-to-leaf, then project settings. All platforms share the 5-level quality vocabulary
+(`low`, `medium`, `high`, `epic`, `cinematic`), while concrete budgets resolve from
+`(platform, tier)` using a base table plus platform deltas (`android` and `ios` layer
+mobile shadow cascades, single-level AO, bloom, and SSR deltas on top of base). On
+desktop hosts (non-mobile, non-WeChat), the built-in default render path binds `high`,
+`epic`, and `cinematic` to `'deferred'` and `low`/`medium` to `'forward'` whenever
+neither `settings.rendering.renderPath`, `settings.rendering.profile`, nor
+`renderPathByPreset` is explicitly set; mobile and WeChat hosts default to `'forward'`.
+A project preset overrides stored choices at startup. With device-default, a
 stored choice can replace the recommendation and explicit project groups take
 precedence individually. A later `setQuality` call supplies a new explicit selection.
 On Android browser and native hosts the Low preset starts with

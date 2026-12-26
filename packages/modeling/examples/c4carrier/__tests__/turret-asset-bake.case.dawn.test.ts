@@ -8,7 +8,7 @@ import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { CASE_FOV, checkerTexture, createCaseRenderer, layoutView, type Rgb } from '../../case/render';
 import { LOW_NORMALS, SLOTS, UV_ATLAS } from '../asset';
-import { fitView, meshPositions, TURRET_AMBIENT } from '../frame';
+import { fitView, meshPositions, TURRET_SKY } from '../frame';
 
 /**
  * C-600 turret asset, stage 2: the baked low mesh beside the high-poly source on one camera
@@ -118,7 +118,7 @@ describe.skipIf(!READY)('C-600 turret asset: baked low beside the high (Dawn)', 
     }
     slotColors.Default = [0.5, 0.52, 0.55];
     const make = (view: ReturnType<typeof fitView>, materials: Record<string, (t: TextureSink) => StandardMaterialOptions>) =>
-      createCaseRenderer({ width: WIDTH, height: HEIGHT, slots: slotColors, view, clearColor: CLEAR, far: 400, ambientIrradiance: TURRET_AMBIENT, checker: checkerTexture(2048, 256), materials: { ...slotMaterials, ...materials } });
+      createCaseRenderer({ width: WIDTH, height: HEIGHT, slots: slotColors, view, clearColor: CLEAR, far: 400, skyColor: TURRET_SKY, checker: checkerTexture(2048, 256), materials: { ...slotMaterials, ...materials } });
 
     const pair = compare('baked', true);
     const lowBaked = lowOnly('baked');

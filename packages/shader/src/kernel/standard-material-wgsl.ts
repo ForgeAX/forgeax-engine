@@ -354,7 +354,15 @@ function buildFragmentGeometryHeaderWgsl(
     .replaceAll('__FX_TPL_0__', String(camExpr))
     .replaceAll('__FX_TPL_1__', String(mipBiasExpr))
     .replaceAll('__FX_TPL_2__', String(frameTimeExpr))
-    .replaceAll('__FX_TPL_3__', standardNormalBasis(key.flatShading, 'raw_mat_flags'));
+    .replaceAll(
+      '__FX_TPL_3__',
+      standardNormalBasis(
+        key.flatShading,
+        'raw_mat_flags',
+        false,
+        key.twoSidedNormalFlip === false,
+      ),
+    );
 }
 
 function buildForwardOutputFinalizerWgsl(
@@ -602,7 +610,7 @@ function buildForwardEnvAndSsrLookupWgsl(
     if (u_view.ssr_proj_meta.w > 0.5) {
       let _ao_dims = vec2<i32>(textureDimensions(t_ssao_mask, 0));
       let _ao_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), _ao_dims - vec2<i32>(1));
-      ao = ao * textureLoad(t_ssao_mask, _ao_px, 0).r;
+      ao = min(ao, textureLoad(t_ssao_mask, _ao_px, 0).r);
     }
   }
   let _lumen_tr_gi = vec4<f32>(0.0);

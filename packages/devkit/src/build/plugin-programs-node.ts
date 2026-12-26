@@ -242,7 +242,7 @@ function collectCompiledNodeChunks(
     for (const [moduleId, rendered] of Object.entries(chunk.modules)) {
       if (rendered.renderedLength === 0) continue;
       const cleanId = moduleId.split('?')[0] ?? moduleId;
-      if (cleanId.startsWith('/')) watchFiles.add(cleanId);
+      if (isAbsolute(cleanId)) watchFiles.add(cleanId);
     }
     modules[chunk.fileName] = rewriteModuleSpecifiers(
       chunk.code,
@@ -476,7 +476,7 @@ export async function compileNodePluginPrograms(
   const { modules, entryFiles } = collectCompiledNodeChunks(output, bindings, watchFiles);
   for (const [, value] of entries) {
     const cleanId = value.module.split('?')[0] ?? value.module;
-    if (cleanId.startsWith('/')) watchFiles.add(cleanId);
+    if (isAbsolute(cleanId)) watchFiles.add(cleanId);
   }
   const imports = Object.fromEntries(
     [...bindings.values()].map(({ key, binding }) => [key, binding]),

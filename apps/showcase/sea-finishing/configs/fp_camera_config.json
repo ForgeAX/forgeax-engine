@@ -1,0 +1,20 @@
+{
+  "default": {
+    "id": "default",
+    "yaw_limit_deg": 165.0,
+    "pitch_limit_deg": 35.0,
+    "fov_deg": 72.0,
+    "eye_height_m": 1.62,
+    "hands_screen_share_min": 0.15,
+    "hands_screen_share_max": 0.3,
+    "walk_speed_mps": 2.6,
+    "movement_heartbeat_ms": 80,
+    "movement_message_timeout_ms": 450,
+    "max_render_short_side_px": 1080,
+    "render_pipeline_capacity": 3,
+    "render_task_yield": "none",
+    "render_backend": "webgpu",
+    "render_worker": false,
+    "prepare_voyage_pipelines": true
+  }
+}

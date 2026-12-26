@@ -62,5 +62,5 @@ export function meshPositions(mesh: { readonly attributes: { readonly position?:
   throw new Error('mesh has no float position attribute');
 }
 
-/** Constant diffuse irradiance of the turret case renders: the bevel and underside faces that neither light reaches stay readable instead of exact black. */
-export const TURRET_AMBIENT = [1, 1, 1] as const;
+const SKY_RADIANCE = 1 / Math.PI;
+export const TURRET_SKY = [SKY_RADIANCE, SKY_RADIANCE, SKY_RADIANCE] as const;

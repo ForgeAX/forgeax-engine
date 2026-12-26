@@ -1,11 +1,6 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { createPrimitiveMesh } from '@forgeax/engine/geometry';
-import {
-  Atmosphere,
-  DirectionalLight,
-  Skylight,
-  TONEMAP_ACES_FILMIC,
-} from '@forgeax/engine/render';
+import { Atmosphere, DirectionalLight, Skylight } from '@forgeax/engine/render';
 import { defineFeature, type FeatureCheck } from '../../lab/feature';
 import { spawnCamera, spawnMesh, standard } from '../../lab/stage';
 import { proceduralEquirect } from './support/scene';
@@ -40,7 +35,6 @@ export default defineFeature({
     spawnCamera(world, {
       eye: [0, 0.3, 4],
       target: [0, 0.5, 0],
-      data: { tonemap: TONEMAP_ACES_FILMIC },
     });
     spawnMesh(world, stageSphere, standard(world, { baseColor: [0.9, 0.9, 0.9, 1] }), {
       pos: [0, 0.3, 0],

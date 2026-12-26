@@ -82,14 +82,20 @@ function dot4(
 }
 
 describe('Stream 4: Radiance Cache P0-A #2 + P0-B #11A', () => {
-  it('scales Radiance Cache firefly clamp by OneOverPreExposure instead of hardcoded 20.0', () => {
+  it('scales Radiance Cache firefly clamp by OneOverPreExposure or CachedLightingPreExposure', () => {
     expect(WGSL_LUMEN_RC_TRACE).toContain('u_lumen.pre_exposure.y');
-    expect(WGSL_LUMEN_RC_TRACE).toContain('let max_ray_intensity = 20.0 * one_over_pre_exp;');
     expect(WGSL_LUMEN_RC_TRACE).toContain(
-      'lumen_clamp_ray_intensity(sc_fast.xyz, max_ray_intensity)',
+      'let max_ray_intensity = select(20.0 * one_over_pre_exp, 20.0, use_cached_pre_exp);',
     );
-    expect(WGSL_LUMEN_RC_TRACE).toContain('lumen_clamp_ray_intensity(hit_rad, max_ray_intensity)');
-    expect(WGSL_LUMEN_RC_TRACE).toContain('lumen_clamp_ray_intensity(ff.rgb, max_ray_intensity)');
+    expect(WGSL_LUMEN_RC_TRACE).toContain(
+      'lumen_clamp_ray_intensity(sc_fast.xyz * cached_pre_exp, max_ray_intensity)',
+    );
+    expect(WGSL_LUMEN_RC_TRACE).toContain(
+      'lumen_clamp_ray_intensity(hit_rad * cached_pre_exp, max_ray_intensity)',
+    );
+    expect(WGSL_LUMEN_RC_TRACE).toContain(
+      'lumen_clamp_ray_intensity(ff.rgb * cached_pre_exp, max_ray_intensity)',
+    );
     expect(WGSL_LUMEN_RC_TRACE).not.toContain('lumen_clamp_ray_intensity(sc_fast.xyz, 20.0)');
     expect(WGSL_LUMEN_RC_TRACE).not.toContain('lumen_clamp_ray_intensity(hit_rad, 20.0)');
     expect(WGSL_LUMEN_RC_TRACE).not.toContain('lumen_clamp_ray_intensity(ff.rgb, 20.0)');
@@ -107,7 +113,7 @@ describe('Stream 4: Radiance Cache P0-A #2 + P0-B #11A', () => {
     expect(WGSL_LUMEN_TV_MARK_RC).toContain('let clipmap_bias = u_tv.rc_params.x;');
     expect(WGSL_LUMEN_TV_MARK_RC).toContain('tv_mark_rc_trilinear_corners(wp, clipmap)');
     expect(WGSL_LUMEN_TV_MARK_RC).toContain('RC_USED_PROBE_INDEX');
-    expect(LUMEN_TV_RC_CLIPMAP_BIAS).toBe(1);
+    expect(LUMEN_TV_RC_CLIPMAP_BIAS).toBe(3);
   });
 
   it('exposes mid-air volume RC cutoff and parallax-corrected sampling without surface-normal rejection', () => {

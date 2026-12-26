@@ -1,12 +1,7 @@
 import type { CreateAppOptions } from '@forgeax/engine/app';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { createPrimitiveMesh } from '@forgeax/engine/geometry';
-import {
-  DEFAULT_STANDARD_PROFILE,
-  Skylight,
-  TONEMAP_ACES_FILMIC,
-  VolumetricFog,
-} from '@forgeax/engine/render';
+import { DEFAULT_STANDARD_PROFILE, Skylight, VolumetricFog } from '@forgeax/engine/render';
 import type { TextureAsset } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';
 import { spawnCamera, spawnGround, spawnMesh, standard, unlit } from '../../lab/stage';
@@ -47,7 +42,6 @@ export default defineFeature({
     spawnCamera(world, {
       eye: [0, 1.5, 5],
       target: [0, 1, 0],
-      data: { tonemap: TONEMAP_ACES_FILMIC },
     });
     world
       .spawn({ component: Skylight, data: { color: [0.4, 0.4, 0.5], intensity: 0.03 } as never })

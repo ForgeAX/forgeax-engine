@@ -108,7 +108,8 @@ describe('Lumen P0 Stream 2 (Screen Probe, Short-Range AO, Two-Sided Foliage, Cl
 
   it('P0-A #3: removes pre-weight 10.0 clamps in gather/trace-hwrt and clamps post-weight in composite-oct', () => {
     expect(WGSL_LUMEN_SP_GATHER).not.toContain('lumen_clamp_ray_intensity(rad, 10.0)');
-    expect(WGSL_LUMEN_SP_TRACE_HWRT).not.toContain(', 10.0)');
+    expect(WGSL_LUMEN_SP_TRACE_HWRT).not.toContain('lumen_clamp_ray_intensity(rad, 10.0)');
+    expect(WGSL_LUMEN_SP_TRACE_HWRT).not.toContain('lumen_clamp_ray_intensity(hit_rad, 10.0)');
     expect(WGSL_LUMEN_SP_COMPOSITE_OCT).toContain('const SP_MAX_RAY_INTENSITY: f32 = 10.0;');
     expect(WGSL_LUMEN_SP_COMPOSITE_OCT).toContain(
       'let weighted_rad = max(tr.rgb, vec3<f32>(0.0)) * sample_weight;',
@@ -321,7 +322,7 @@ describe('Lumen P0 Stream 2 (Screen Probe, Short-Range AO, Two-Sided Foliage, Cl
 
       const hzbRes = makeRes();
       computePasses.get('lumen-hwrt.hzb')?.prepare?.(frame, hzbRes);
-      expect(capturedUboBytes).toBe(212 * 4);
+      expect(capturedUboBytes).toBe(220 * 4);
       // Verify prev_inv_view_proj (offset 152..167) is inverse of prev_view_proj (offset 32..47)
       expect(capturedUbo?.[152]).toBeCloseTo(0.5, 5);
       expect(capturedUbo?.[157]).toBeCloseTo(0.5, 5);
@@ -431,7 +432,7 @@ describe('Lumen P0 Stream 2 (Screen Probe, Short-Range AO, Two-Sided Foliage, Cl
       'let seeded_hist = select(min(prev_hist + 1u, 1024u), 5u, is_resampled && prev_hist == 0u);',
     );
     expect(WGSL_LUMEN_SC_RAD_INTEGRATE).toContain(
-      'let alpha = select(1.0 / (1.0 + min(f32(hist_count), 5.0)), 1.0, hist_count <= 1u);',
+      'let alpha = select(1.0 / (1.0 + min(f32(hist_count), 4.0)), 1.0, hist_count <= 1u);',
     );
   });
 

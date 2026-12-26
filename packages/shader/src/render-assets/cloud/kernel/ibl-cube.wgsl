@@ -38,7 +38,7 @@ fn fs_main(input: CloudIblCubeVertex) -> @location(0) vec4f {
   let ray = CloudRay(cloud.camera.xyz, dir);
   let settings = CloudSampledTraceSettings(
     cloud.layer,
-    CLOUD_PLANET_RADIUS_METERS,
+    cloud_radius_meters(),
     CLOUD_UNTRACED_DEPTH_METERS,
     15000.0,
     4u,

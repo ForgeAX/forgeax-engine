@@ -1,6 +1,6 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { createPrimitiveMesh } from '@forgeax/engine/geometry';
-import { SkyboxBackground, Skylight, TONEMAP_ACES_FILMIC } from '@forgeax/engine/render';
+import { SkyboxBackground, Skylight } from '@forgeax/engine/render';
 import type { EquirectAsset } from '@forgeax/engine/types';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { spawnCamera, spawnMesh, standard } from '../../lab/stage';
@@ -41,7 +41,6 @@ export default defineFeature({
     spawnCamera(world, {
       eye: [0, 0, 4],
       target: [0, 0, 0],
-      data: { tonemap: TONEMAP_ACES_FILMIC },
     });
     const equirect = sceneAssets.create(proceduralEquirect()).unwrap();
     const skylight = world

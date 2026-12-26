@@ -506,7 +506,7 @@ describe('Forward surface inputs', () => {
   it('omits translucent lighting only when the entry declares an opaque surface', () => {
     expect(code).not.toContain('kernel_sample_lumen_translucency_gi');
     expect(code).not.toContain('_lumen_tr_ssr');
-    expect(code).toContain('ao = ao * textureLoad(t_ssao_mask');
+    expect(code).toContain('ao = min(ao, textureLoad(t_ssao_mask');
     expect(code).toContain('let raw_ssr = kernel_trace_inline_ssr(');
     const stripped = stripUnsupportedForwardExtrasWgsl(code);
     expect(stripped).not.toContain('kernel_trace_inline_ssr(');

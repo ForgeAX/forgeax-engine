@@ -203,6 +203,63 @@ describe('pack-source-revision-conflict preservation', () => {
     expect(catalog.diagnostics[0]?.path).toBe(packPath);
     expect(catalog.diagnostics[0]?.cause?.code).toBe('pack-source-revision-conflict');
   }, 30_000);
+
+  it('emits pack-source-mutation-unsupported directly from scanInventory and buildCatalogProjection (never wrapped in pack-malformed-meta)', async () => {
+    const root = await makeTempDir('pack-live-isolation-err-');
+    const packPath = join(root, 'scene.pack.ts');
+    await writeFile(
+      packPath,
+      `import { definePack, definePackageId } from '@forgeax/engine/pack/source';
+import { createRenderer } from '@forgeax/engine/render';
+export default definePack({
+  schemaVersion: '2.0.0',
+  packageId: definePackageId('01900000-0000-7000-8000-000000000023'),
+  name: 'Bad Live Import',
+  parameters: [
+    {
+      name: 'exposure',
+      type: 'f32',
+      default: 1,
+      apply: { asset: 'scene/main', path: ['entities', 'cam', 'components', 'Camera', 'exposure'] },
+    },
+  ],
+  build: () => {
+    void createRenderer;
+    return { ok: true, value: {} };
+  },
+});`,
+    );
+
+    const scanned = await scanInventory([root], {
+      scriptablePack: { metadataOnly: true },
+    });
+    expect(scanned.ok).toBe(false);
+    if (scanned.ok) throw new Error('expected pack-source-mutation-unsupported');
+    expect(scanned.error.code).toBe('pack-source-mutation-unsupported');
+    expect(scanned.error.code).not.toBe('pack-malformed-meta');
+    expect(scanned.error.hint).toContain('createRenderer from @forgeax/engine/render');
+    expect(scanned.error.hint).not.toContain('meta.schema.json');
+    expect(scanned.error.detail).toMatchObject({
+      code: 'pack-source-mutation-unsupported',
+      sourcePath: packPath,
+      reason: expect.stringContaining('createRenderer from @forgeax/engine/render'),
+    });
+
+    const catalog = await buildCatalogProjection([root], {
+      scanOptions: { scriptablePack: { metadataOnly: true } },
+      importerPolicy: () => ({
+        disposition: 'publish',
+        expected: 'fixture',
+        hint: 'fixture',
+      }),
+    });
+    expect(catalog.authority).toBe('degraded');
+    expect(catalog.diagnostics).toHaveLength(1);
+    expect(catalog.diagnostics[0]?.code).toBe('pack-source-mutation-unsupported');
+    expect(catalog.diagnostics[0]?.path).toBe(packPath);
+    expect(catalog.diagnostics[0]?.hint).toContain('createRenderer from @forgeax/engine/render');
+    expect(catalog.diagnostics[0]?.cause?.code).toBe('pack-source-mutation-unsupported');
+  }, 30_000);
 });
 
 describe('incremental PackScanCache and immutable node_modules packs', () => {

@@ -24,6 +24,7 @@ import {
 } from '@forgeax/engine-scene';
 import type { Handle, SceneAsset, SceneEntity, SceneEntityAddress } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import { foldMountOverrides, type KeyedMountOverride } from './scene-utils/mount-override-fold';
 
 /** The collector needs identity lookup, not an authoring registry implementation. */
@@ -883,7 +884,7 @@ export function serializeSceneAssetToPack(
     kind: 'internal-text-package',
     assets: [
       {
-        guid: guid ?? crypto.randomUUID(),
+        guid: guid ?? createRandomUuid(),
         kind: 'scene',
         payload: externalized.value.payload,
         refs: externalized.value.refs.map((reference) => reference.guid),

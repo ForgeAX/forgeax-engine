@@ -39,7 +39,7 @@ describe('resolveCloudSkyRadiance (UE 5.9 GetSkySHDiffuseSimple alignment)', () 
     expect(out?.[2]).toBeCloseTo(0.36 * 1.85, 6);
   });
 
-  it('adds additive ambientIrradiance / PI decoded onto skylight for specified-equirect Skylight', () => {
+  it('uses only the bound image when a constant sky is also present', () => {
     const sh = new Float32Array(28);
     sh[3] = 0.1;
     sh[7] = 0.2;
@@ -52,9 +52,9 @@ describe('resolveCloudSkyRadiance (UE 5.9 GetSkySHDiffuseSimple alignment)', () 
       },
       { skyColor: [0.05, 0.06, 0.07], groundColor: [0.05, 0.06, 0.07], intensity: 1 },
     );
-    expect(out?.[0]).toBeCloseTo(0.1 * 1.5 + 0.05, 6);
-    expect(out?.[1]).toBeCloseTo(0.2 * 1.5 + 0.06, 6);
-    expect(out?.[2]).toBeCloseTo(0.3 * 1.5 + 0.07, 6);
+    expect(out?.[0]).toBeCloseTo(0.1 * 1.5, 6);
+    expect(out?.[1]).toBeCloseTo(0.2 * 1.5, 6);
+    expect(out?.[2]).toBeCloseTo(0.3 * 1.5, 6);
   });
 
   it('clamps negative SH DC ringing to zero', () => {

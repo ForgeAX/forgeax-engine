@@ -1,0 +1,156 @@
+{
+  "dawn_mist": {
+    "id": "dawn_mist",
+    "sun_elevation_deg": 8.0,
+    "sun_azimuth_deg": 95.0,
+    "sky_tint": "#a8c4e8",
+    "exposure_bias": 0.0,
+    "fog_density": 0.012,
+    "hour": 6.5,
+    "clock_anchor": true,
+    "sun_intensity": 1.6,
+    "sun_color": [
+      1,
+      0.76,
+      0.52
+    ],
+    "ambient_intensity": 0.6,
+    "fog_color": "#a3b5cf",
+    "night_fill": 0.14,
+    "fish_phase_id": "dawn_mist",
+    "sky_zenith": "#698fbd",
+    "sky_horizon": "#f6c4a0"
+  },
+  "clear_noon": {
+    "id": "clear_noon",
+    "sun_elevation_deg": 55.0,
+    "sun_azimuth_deg": 180.0,
+    "sky_tint": "#4fa8ff",
+    "exposure_bias": 0.15,
+    "fog_density": 0.008,
+    "hour": 12.0,
+    "clock_anchor": true,
+    "sun_intensity": 3.2,
+    "sun_color": [
+      0.916805,
+      0.825805,
+      0.708805
+    ],
+    "ambient_intensity": 0.5,
+    "fog_color": "#88b5d9",
+    "night_fill": 0.0,
+    "fish_phase_id": "clear_noon",
+    "sky_zenith": "#4389cd",
+    "sky_horizon": "#a4d2e8"
+  },
+  "dusk_warm": {
+    "id": "dusk_warm",
+    "sun_elevation_deg": 18.0,
+    "sun_azimuth_deg": 260.0,
+    "sky_tint": "#ffb45a",
+    "exposure_bias": 0.05,
+    "fog_density": 0.01,
+    "hour": 16.5,
+    "clock_anchor": true,
+    "sun_intensity": 2.1,
+    "sun_color": [
+      1,
+      0.72,
+      0.45
+    ],
+    "ambient_intensity": 0.55,
+    "fog_color": "#d7b18d",
+    "night_fill": 0.06,
+    "fish_phase_id": "dusk_warm",
+    "sky_zenith": "#5c79b1",
+    "sky_horizon": "#ecb485"
+  },
+  "sunset": {
+    "id": "sunset",
+    "sun_elevation_deg": 4.0,
+    "sun_azimuth_deg": 270.0,
+    "sky_tint": "#ff7a3d",
+    "exposure_bias": -0.05,
+    "fog_density": 0.014,
+    "hour": 18.3,
+    "clock_anchor": true,
+    "sun_intensity": 1.15,
+    "sun_color": [
+      1,
+      0.48,
+      0.22
+    ],
+    "ambient_intensity": 0.48,
+    "fog_color": "#c88a76",
+    "night_fill": 0.22,
+    "fish_phase_id": "sunset",
+    "sky_zenith": "#344c7f",
+    "sky_horizon": "#f39c63"
+  },
+  "blue_hour": {
+    "id": "blue_hour",
+    "sun_elevation_deg": -2.0,
+    "sun_azimuth_deg": 285.0,
+    "sky_tint": "#6b7fd7",
+    "exposure_bias": -0.2,
+    "fog_density": 0.018,
+    "hour": 19.1,
+    "clock_anchor": true,
+    "sun_intensity": 0.035,
+    "sun_color": [
+      0.58,
+      0.63,
+      0.9
+    ],
+    "ambient_intensity": 0.32,
+    "fog_color": "#6076a4",
+    "night_fill": 0.43,
+    "fish_phase_id": "blue_hour",
+    "sky_zenith": "#263d6a",
+    "sky_horizon": "#7089bf"
+  },
+  "overcast": {
+    "id": "overcast",
+    "sun_elevation_deg": 35.0,
+    "sun_azimuth_deg": 200.0,
+    "sky_tint": "#8fa3b8",
+    "exposure_bias": -0.1,
+    "fog_density": 0.022,
+    "hour": 11.0,
+    "clock_anchor": false,
+    "sun_intensity": 2.1,
+    "sun_color": [
+      0.83,
+      0.88,
+      0.95
+    ],
+    "ambient_intensity": 0.48,
+    "fog_color": "#91a7b9",
+    "night_fill": 0.0,
+    "fish_phase_id": "overcast",
+    "sky_zenith": "#718b9e",
+    "sky_horizon": "#a4b8c6"
+  },
+  "night": {
+    "id": "night",
+    "sun_elevation_deg": -42.0,
+    "sun_azimuth_deg": 0.0,
+    "sky_tint": "#142540",
+    "exposure_bias": -0.1,
+    "fog_density": 0.01,
+    "hour": 0.0,
+    "clock_anchor": true,
+    "sun_intensity": 0.02,
+    "sun_color": [
+      0.42,
+      0.53,
+      0.82
+    ],
+    "ambient_intensity": 0.27,
+    "fog_color": "#243a59",
+    "night_fill": 0.55,
+    "fish_phase_id": "blue_hour",
+    "sky_zenith": "#0b1832",
+    "sky_horizon": "#243c60"
+  }
+}

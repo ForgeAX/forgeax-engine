@@ -33,8 +33,20 @@ Choose `@forgeax/engine/three` when porting existing Three.js applications or li
 
 ### Ambient lighting
 
-Camera-visible `AmbientLight` colors add equally to both halves of the
-native Skylight. The adapter converts linear RGB times intensity to radiance
-once by dividing by pi. When the scene binds an environment map, its
-diffuse lighting combines with this input. The map retains sole ownership of
-its specular reflection. No per-light shader loop is needed.
+The Three.js adapter folds camera-visible `AmbientLight` and
+`HemisphereLight` objects into the renderer's diffuse input. It converts
+linear RGB times intensity to radiance once by dividing by pi. Ambient light
+contributes equally to the two hemispheres. Hemisphere light preserves its
+sky and ground colors. An environment map adds diffuse irradiance and owns
+the specular reflection. The adapter does not create or edit an ECS `Skylight`.
+
+### Tone mapping
+
+The renderer accepts Three.js tone-mapping constants. It translates them by name before selecting the shader curve.
+NoToneMapping (0) and render targets use the untonemapped route. Linear (1), Reinhard (2), Cineon (3),
+ACESFilmic (4), AgX (6) and Neutral (7) preserve their Three.js meanings. CustomToneMapping (5) has no
+built-in curve in this adapter. The Three.js ACESFilmic curve uses an RRT/ODT approximation with a 1/0.6
+exposure adjustment. The native Filmic curve uses a different transform.
+
+The numeric domains differ. For example, Three.js AgX is 6 and the native shader selector for AgX is 5.
+These values select operators, independent of quality levels and output device formats.

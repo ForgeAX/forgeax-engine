@@ -281,3 +281,116 @@ describe('1-Pass Forward LDR direct-to-swapchain graph', () => {
     expect(boundShadowCalls).toEqual([[101, 0, 0]]);
   });
 });
+
+describe('graded scene output with a fixed scene-size cap', () => {
+  const compile = (
+    overrides: Partial<KernelStandardGraphTopology>,
+    temporal?: 'kernel.taa' | 'kernel.tsr',
+  ) => {
+    const topology = makeDirectLdrTopology({
+      directTargetOutput: false,
+      directOutputMergedPass: false,
+      outputContract: 'standard-output-v2',
+      fixedSceneScale: true,
+      surfaceWidth: 2460,
+      surfaceHeight: 1080,
+      renderScale: 0.5,
+      ...overrides,
+    });
+    const features = [makeUiOverlayFeature()];
+    if (temporal)
+      features.push({
+        name: temporal,
+        stage: 'before-post',
+        enabled: true,
+        install: () => ok(undefined),
+      });
+    return compileKernelRenderPipeline(createKernelStandardPipeline(topology), features, {
+      surfaceSize: { width: 2460, height: 1080 },
+    })
+      .unwrap()
+      .inspect();
+  };
+
+  it.each([false, true])('finishes at display size before UI with FXAA = %s', (fxaaEnabled) => {
+    const info = compile({ fxaaEnabled });
+    const target = (name: string) =>
+      info.passes.find((p) => p.name === name)?.colorAttachments?.[0]?.target;
+    expect(target('standard-grade')).toBe('standard-grade-output');
+    expect(info.resources.find((t) => t.name === 'standard-grade-output')?.format).toBe(
+      'rgba8unorm',
+    );
+    expect(target('standard-scene-fxaa')).toBe(
+      fxaaEnabled ? 'standard-scene-fxaa-output' : undefined,
+    );
+    expect(target('standard-final')).toBe('standard-swapchain');
+    expect(target('ui-overlay-before-present')).toBe('standard-swapchain');
+    const names = info.passes.map((p) => p.name);
+    expect(names.indexOf('standard-final')).toBeLessThan(
+      names.indexOf('ui-overlay-before-present'),
+    );
+  });
+
+  it('leaves full resolution and temporally reconstructed grading on the display', () => {
+    for (const info of [
+      compile({ renderScale: 1 }),
+      compile({ fixedSceneScale: false }),
+      compile({}, 'kernel.taa'),
+      compile({}, 'kernel.tsr'),
+    ]) {
+      expect(
+        info.passes.find((p) => p.name === 'standard-grade')?.colorAttachments?.[0]?.target,
+      ).toBe('standard-swapchain');
+      expect(info.passes.map((p) => p.name)).not.toContain('standard-final');
+    }
+  });
+});
+
+describe('Deferred forward-opaque SSAO uniform flag', () => {
+  const probeHasSsaoMask = (
+    features: readonly { readonly name: string; readonly enabled?: boolean }[],
+    input: Record<string, unknown>,
+  ) => {
+    const passes = new StandardRendererPasses({
+      features,
+      historyPool: { invalidate() {} },
+    } as unknown as StandardRendererPassHost);
+    const internal = passes as unknown as {
+      prepareForwardInlineSsrState: (
+        i: Record<string, unknown>,
+        w: number,
+        h: number,
+        fmt: GPUTextureFormat,
+        direct: boolean,
+      ) => void;
+      buildViewSsrTail: (i: Record<string, unknown>) => { readonly hasSsaoMask: boolean };
+    };
+    internal.prepareForwardInlineSsrState(input, 1280, 720, 'rgba16float', false);
+    return internal.buildViewSsrTail(input).hasSsaoMask;
+  };
+
+  it('sets hasSsaoMask (ssr_proj_meta.w) when Deferred AO is active and clears it when Lumen or SSGI suppresses AO', () => {
+    expect(probeHasSsaoMask([], { deferredPath: true, deferredAo: { enabled: true } })).toBe(true);
+    expect(probeHasSsaoMask([], { deferredPath: true, deferredAo: { enabled: false } })).toBe(
+      false,
+    );
+    expect(
+      probeHasSsaoMask([{ name: 'kernel.lumen', enabled: true }], {
+        deferredPath: true,
+        deferredAo: { enabled: true },
+      }),
+    ).toBe(false);
+    expect(
+      probeHasSsaoMask([{ name: 'kernel.ssgi', enabled: true }], {
+        deferredPath: true,
+        deferredAo: { enabled: true },
+      }),
+    ).toBe(false);
+    expect(
+      probeHasSsaoMask([{ name: 'kernel.lumen', enabled: false }], {
+        deferredPath: true,
+        deferredAo: { enabled: true },
+      }),
+    ).toBe(true);
+  });
+});

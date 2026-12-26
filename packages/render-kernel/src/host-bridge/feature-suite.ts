@@ -314,11 +314,10 @@ export class KernelSrpFeatureSuite {
       (envBinding.envCubeIntensity ?? 0) > 0 &&
       atmosphereSignature !== undefined;
     const tint = envBinding.envCubeTint;
-    const ground = envBinding.envCubeGroundColor;
     let signature = atmosphereSignature;
     if (active && signature !== undefined) {
       if (tint) signature = `${signature}|rgb:${tint[0]},${tint[1]},${tint[2]}`;
-      if (ground) signature = `${signature}|grd:${ground[0]},${ground[1]},${ground[2]}`;
+      if (this.lumenActive) signature = `${signature}|gi:1`;
     }
     const synced = this.atmosphere.syncIbl(
       active,
@@ -707,7 +706,7 @@ export class KernelSrpFeatureSuite {
       ...o,
     });
     if (!cr.ok) return cr;
-    this.autoExposureHalfRes = o?.mode === 'ue-eye-adaptation';
+    this.autoExposureHalfRes = o?.mode === 'auto';
     Object.defineProperty(cr.value.feature, 'autoExposureHalfRes', {
       get: () => this.autoExposureHalfRes,
       enumerable: true,
@@ -1014,7 +1013,7 @@ export class KernelSrpFeatureSuite {
         this.tsr.setEmitHalfOutput(
           (params.viewCam.bloom?.enabled === true ||
             params.viewCam.localExposure !== undefined ||
-            params.viewCam.autoExposure?.mode === 'ue-eye-adaptation' ||
+            params.viewCam.autoExposure?.mode === 'auto' ||
             params.viewCam.lensFlare !== undefined) &&
             this.renderer.supportsCompute &&
             !params.motionBlurActive &&

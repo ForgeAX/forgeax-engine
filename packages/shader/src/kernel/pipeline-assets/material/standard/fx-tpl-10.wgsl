@@ -7,6 +7,7 @@ struct ShadowViewUniform {
   clip_plane: vec4<f32>,
   clip_plane1: vec4<f32>,
   clip_meta: vec4<f32>,
+  translated_world_origin: vec4<f32>,
 };
 __FX_TPL_0__
 @group(0) @binding(0) var<uniform> u_view: ShadowViewUniform;

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ts from 'typescript';
 import {
@@ -136,13 +136,17 @@ if (sdkOwnedSources.length > 0) {
   };
   const program = ts.createProgram(rootNames, compilerOptions);
   const contentSrcRoot = resolve(packageRoot, 'src/content');
+  const isInsideContentSrc = (fileName) => {
+    const rel = relative(contentSrcRoot, resolve(fileName));
+    return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  };
   const contentFiles = program
     .getSourceFiles()
     .filter(
       (sf) =>
         !sf.isDeclarationFile &&
-        sf.fileName.startsWith(`${contentSrcRoot}/`) &&
-        !sf.fileName.includes('/__tests__/'),
+        isInsideContentSrc(sf.fileName) &&
+        !sf.fileName.replaceAll('\\', '/').includes('/__tests__/'),
     );
   const errors = contentFiles
     .flatMap((sf) => ts.getPreEmitDiagnostics(program, sf))

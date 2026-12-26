@@ -31,7 +31,7 @@ describe('clearcoat physical shader layer', () => {
     expect(root).toContain('clearcoatRoughnessValue * clearcoatRoughnessValue');
     expect(root).toContain('evaluateStandardClearcoatReflection(');
     expect(root).toContain(
-      'standardSpecularOcclusion(clearcoatNoV, ao * screenAo, clearcoatRoughnessValue)',
+      'standardSpecularOcclusion(clearcoatNoV, combinedAo, clearcoatRoughnessValue)',
     );
     expect(root).not.toContain('clearcoatIbl * skylight.colorR');
   });

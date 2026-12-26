@@ -84,17 +84,28 @@ fn kernel_light_function_uv(light_index: u32, uv: vec2<f32>) -> vec3<f32> {
   let raw = textureSampleLevel(t_light_function_atlas, s_env_cube, atlas_uv, 0.0);
   return decodeLightFunctionSample(raw, u32(atlas.y));
 }
-fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: vec3<f32>) -> vec3<f32> {
-  if (__FX_SIMPLE_VIEW__) { return vec3<f32>(1.0); }
-  let color = kernel_light_function(light_index, world_pos);
+fn kernel_light_is_deferred_screen_space(light_index: u32) -> bool {
+  if (__FX_SIMPLE_VIEW__) { return false; }
+  if (arrayLength(&s_light_function_info) <= 1u || s_light_function_info[0].params.z <= 0.0) {
+    return false;
+  }
   let index = light_index + 1u;
-  if (index >= arrayLength(&s_light_modifiers)) { return color; }
+  if (index >= arrayLength(&s_light_function_info)) {
+    return false;
+  }
+  let packed_meta = bitcast<u32>(s_light_function_info[index].params.y);
+  return (packed_meta & 0x8000u) != 0u;
+}
+fn kernel_light_modifiers_only(light_index: u32, light: SceneLightGpu, world_pos: vec3<f32>) -> vec3<f32> {
+  if (__FX_SIMPLE_VIEW__) { return vec3<f32>(1.0); }
+  let index = light_index + 1u;
+  if (index >= arrayLength(&s_light_modifiers)) { return vec3<f32>(1.0); }
   let modifier = s_light_modifiers[index];
   let ies_slice = modifier.slices.x;
   let cookie_slice = modifier.slices.y;
-  if (ies_slice == 0u && cookie_slice == 0u && modifier.projection.z == 0.0) { return color; }
+  if (ies_slice == 0u && cookie_slice == 0u && modifier.projection.z == 0.0) { return vec3<f32>(1.0); }
   let outgoing = world_pos - light.position_range.xyz;
-  if (dot(outgoing, outgoing) <= 1e-12) { return color; }
+  if (dot(outgoing, outgoing) <= 1e-12) { return vec3<f32>(1.0); }
   let kind = light.flags_meta.x;
   var ies = 1.0;
   var cookie = vec3<f32>(1.0);
@@ -131,5 +142,10 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   }
   let range_term = dot(outgoing, outgoing) * modifier.projection.z;
   let range_factor = saturate(1.0 - range_term * range_term);
-  return color * ies * cookie * range_factor * range_factor;
+  return vec3<f32>(ies) * cookie * (range_factor * range_factor);
+}
+fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: vec3<f32>) -> vec3<f32> {
+  if (__FX_SIMPLE_VIEW__) { return vec3<f32>(1.0); }
+  let color = kernel_light_function(light_index, world_pos);
+  return color * kernel_light_modifiers_only(light_index, light, world_pos);
 }

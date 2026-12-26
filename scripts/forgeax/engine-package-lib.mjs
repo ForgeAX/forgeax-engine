@@ -734,3 +734,115 @@ export async function engineStage(label, operation, timeoutMs) {
     clearTimeout(timeout);
   }
 }
+
+const WINDOWS_CMD_LINEBREAK_RE = /[\r\n]/;
+
+function assertNoWindowsCmdLineBreaks(value) {
+  if (WINDOWS_CMD_LINEBREAK_RE.test(value)) {
+    throw new TypeError('Windows cmd.exe arguments cannot contain CR or LF characters');
+  }
+}
+
+function escapeWindowsCmdPercent(value) {
+  return value.replace(/%/g, '%%cd:~,%');
+}
+
+function quoteWindowsBatchArg(value) {
+  let quoted = '"';
+  let backslashes = 0;
+  for (const ch of value) {
+    if (ch === '\\') {
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '"') {
+      quoted += `${'\\'.repeat(backslashes * 2)}""`;
+    } else {
+      quoted += `${'\\'.repeat(backslashes)}${ch}`;
+    }
+    backslashes = 0;
+  }
+  return `${quoted}${'\\'.repeat(backslashes * 2)}"`;
+}
+
+/**
+ * Escapes one argument for `cmd.exe /d /s /c "..."` invoked with `windowsVerbatimArguments: true`
+ * targeting Windows batch shims (`pnpm.cmd` / `corepack.cmd`). Double-quoting with `""` and
+ * neutralizing `%` prevents BatBadBut double-parse injection while preserving spaces literally.
+ */
+export function escapeWindowsCmdArg(arg) {
+  const raw = String(arg);
+  assertNoWindowsCmdLineBreaks(raw);
+  return escapeWindowsCmdPercent(quoteWindowsBatchArg(raw));
+}
+
+export function buildWindowsCmdCommand(file, commandArgs) {
+  const cmd = String(file);
+  assertNoWindowsCmdLineBreaks(cmd);
+  if (cmd.includes('"')) {
+    throw new TypeError('Windows cmd.exe command name cannot contain double quotes');
+  }
+  const quotedCmd = `"${escapeWindowsCmdPercent(cmd)}"`;
+  const line = [quotedCmd, ...commandArgs.map(escapeWindowsCmdArg)].join(' ');
+  return `"${line}"`;
+}
+
+function resolveWindowsPnpmNative(version, env, pathExists, pathModule) {
+  if (!version) return undefined;
+  const corepackHome =
+    env.COREPACK_HOME ||
+    (env.LOCALAPPDATA ? pathModule.resolve(env.LOCALAPPDATA, 'node', 'corepack') : undefined);
+  if (!corepackHome) return undefined;
+  const candidate = pathModule.resolve(corepackHome, 'v1', 'pnpm', version, 'pnpm-native.exe');
+  return pathExists(candidate) ? candidate : undefined;
+}
+
+/**
+ * Resolves `corepack` / `pnpm` process invocation cleanly on Windows without relying on
+ * unquoted `cmd.exe` pass-through. Prefers bundled `corepack.js`, then Corepack's cached
+ * `pnpm-native.exe`, and falls back to verbatim-quoted `cmd.exe /d /s /c`.
+ */
+export function resolvePackageManagerInvocation(file, commandArgs, options = {}) {
+  const {
+    platform = process.platform,
+    execPath = process.execPath,
+    pnpmVersion,
+    env = process.env,
+    pathExists = existsSync,
+    pathModule = { dirname, resolve },
+  } = options;
+  if (platform !== 'win32' || (file !== 'corepack' && file !== 'pnpm')) {
+    return { file, args: commandArgs };
+  }
+  const corepackCli = pathModule.resolve(
+    pathModule.dirname(execPath),
+    'node_modules',
+    'corepack',
+    'dist',
+    'corepack.js',
+  );
+  if (pathExists(corepackCli)) {
+    return {
+      file: execPath,
+      args: [corepackCli, ...(file === 'pnpm' ? ['pnpm'] : []), ...commandArgs],
+    };
+  }
+  const requestedSpec = file === 'corepack' ? commandArgs[0] : `pnpm@${pnpmVersion ?? ''}`;
+  const pnpmMatch = /^pnpm(?:@(\d+\.\d+\.\d+))?$/.exec(requestedSpec ?? '');
+  if (file === 'pnpm' || pnpmMatch !== null) {
+    const nativePnpm = resolveWindowsPnpmNative(
+      pnpmMatch?.[1] ?? pnpmVersion,
+      env,
+      pathExists,
+      pathModule,
+    );
+    if (nativePnpm !== undefined) {
+      return { file: nativePnpm, args: file === 'corepack' ? commandArgs.slice(1) : commandArgs };
+    }
+  }
+  return {
+    file: env.ComSpec || 'cmd.exe',
+    args: ['/d', '/s', '/c', buildWindowsCmdCommand(file, commandArgs)],
+    windowsVerbatimArguments: true,
+  };
+}

@@ -1,0 +1,412 @@
+{
+  "default": {
+    "id": "default",
+    "origin": [
+      0.15,
+      -0.24,
+      -0.66
+    ],
+    "rod_pitch_rad": -1.16,
+    "rod_start_m": -0.3,
+    "rod_end_m": 2.15,
+    "rod_segments": 24,
+    "rod_radius_scale": [
+      0.6,
+      0.065
+    ],
+    "grip_along_m": -0.12,
+    "grip_length_m": 0.46,
+    "grip_local": [
+      0,
+      0.105,
+      -0.031
+    ],
+    "palm_tilt_rad": 0.26,
+    "grip_roll_rad": -1.6,
+    "cuff_offset_m": -0.08,
+    "reel_center": [
+      0,
+      -0.125,
+      -0.015
+    ],
+    "crank_x_m": -0.115,
+    "crank_radius_m": 0.045,
+    "knob_scale": 0.3,
+    "line_radius_m": 0.002,
+    "line_segments": 16,
+    "line_sag_m": 0.65,
+    "guide_every": 2,
+    "guide_scale": 0.12,
+    "guide_offset_m": 0.014,
+    "charge_seconds": 1.1,
+    "cast_seconds": 0.65,
+    "bite_delay_seconds": 4.5,
+    "bite_window_seconds": 2.6,
+    "hook_seconds": 0.66,
+    "land_seconds": 1.4,
+    "recover_seconds": 1.2,
+    "cast_distance_m": [
+      6,
+      36
+    ],
+    "cast_arc_m": 5,
+    "charge_pitch_rad": 0.62,
+    "cast_pitch_rad": -0.16,
+    "hook_pitch_rad": 0.4,
+    "land_pitch_rad": 0.65,
+    "idle_bend_m": 0.015,
+    "fight_bend_m": 0.72,
+    "idle_sway_rad": 0.003,
+    "fight_sway_rad": 0.04,
+    "sway_hz": 1.4,
+    "reel_rps": 1.7,
+    "retrieve_mps": 5.8,
+    "initial_tension": 0.28,
+    "reel_tension_per_second": 0.18,
+    "release_per_second": 0.28,
+    "pull_per_second": 0.12,
+    "pull_hz": 1.3,
+    "landing_distance_m": 4,
+    "float_scale": [
+      0.6,
+      1.5,
+      0.6
+    ],
+    "float_y_m": 0.1,
+    "float_bob_m": 0.055,
+    "fish_scale": [
+      4,
+      1.6,
+      1.2
+    ],
+    "fish_lift_m": 0.85,
+    "fill_position": [
+      0,
+      -0.16,
+      -0.45
+    ],
+    "fill_color": [
+      0.85,
+      0.9,
+      1
+    ],
+    "fill_intensity": 0.3,
+    "fill_range_m": 1.4,
+    "cast_key": "Space",
+    "reel_key": "KeyR",
+    "cancel_key": "KeyX",
+    "max_delta_seconds": 0.05,
+    "hand_wrist_min_m": -0.31,
+    "hand_cell_m": 0.002,
+    "reel_body_scale": [
+      0.6,
+      0.5,
+      0.6
+    ],
+    "reel_foot_radius_scale": 0.5,
+    "reel_axle_radius_scale": 0.25,
+    "reel_handle_radius_scale": 0.2,
+    "reel_spool_scale": [
+      0.45,
+      0.45,
+      0.45
+    ],
+    "rope_mesh_radius_m": 0.022,
+    "grip_curl_rad": 1.3,
+    "finger_spacing_scale": 0.9,
+    "left_grip_scale": 0.82,
+    "guide_taper": 0.65,
+    "detail": {
+      "bodyRadius": [
+        0.04,
+        0.047,
+        0.035
+      ],
+      "spoolRadius": 0.038,
+      "spoolLength": 0.05,
+      "spoolOffset": 0.062,
+      "spoolLip": 0.004,
+      "spoolGrooves": 12,
+      "rotorRadius": 0.049,
+      "bailRadius": 0.002,
+      "bailSegments": 24,
+      "rotorRatio": 4.8,
+      "spoolStroke": 0.009,
+      "knobRadius": [
+        0.008,
+        0.012,
+        0.008
+      ],
+      "geometrySegments": 24,
+      "geometryRings": 12,
+      "leftCurl": 1.3,
+      "leftGrip": [
+        0,
+        0.047,
+        0.02
+      ],
+      "castSupportAlong": -0.29,
+      "wristFlex": 0.12,
+      "sleeveRadius": 0.038,
+      "sleeveMeshRadius": 0.05,
+      "sleeveMeshLength": 0.075,
+      "leftElbow": [
+        -0.3,
+        -0.5,
+        0.4
+      ],
+      "rightElbow": [
+        0.3,
+        -0.5,
+        0.4
+      ],
+      "handBlendRate": 8,
+      "poseRate": 14,
+      "steerRate": 7.5,
+      "steerAngle": 0.47,
+      "steerRoll": 0.19,
+      "steerBend": 0.17,
+      "steerRelief": 0.09,
+      "steerPenalty": 0.04,
+      "fishLateralMeters": 2.0,
+      "fishLateralHz": 0.23,
+      "fightPitch": 0.18,
+      "reelBob": 0.015,
+      "retrievePitch": -0.06,
+      "leftKey": "KeyQ",
+      "rightKey": "KeyE",
+      "guideStemRadius": 0.0015,
+      "wrapWidth": 0.009,
+      "gripBandRadius": 0.018,
+      "gripBandCount": 4,
+      "skinColor": [
+        0.46,
+        0.275,
+        0.2,
+        1
+      ],
+      "skinRoughness": 0.64,
+      "skinNormal": 0.2,
+      "rodColor": [
+        0.028,
+        0.042,
+        0.048,
+        1
+      ],
+      "metalColor": [
+        0.38,
+        0.43,
+        0.45,
+        1
+      ],
+      "lineColor": [
+        0.21,
+        0.32,
+        0.28,
+        1
+      ],
+      "handMin": [
+        -0.125,
+        -0.31,
+        -0.105
+      ],
+      "handMax": [
+        0.125,
+        0.215,
+        0.065
+      ],
+      "palmCenter": [
+        0,
+        0.047,
+        0.002
+      ],
+      "palmRadius": [
+        0.042,
+        0.06,
+        0.028
+      ],
+      "palmBlend": 0.019,
+      "handVolumes": [
+        {
+          "center": [
+            0.027,
+            0.036,
+            -0.01
+          ],
+          "radius": [
+            0.02,
+            0.032,
+            0.016
+          ],
+          "blend": 0.017
+        },
+        {
+          "center": [
+            -0.024,
+            0.038,
+            -0.007
+          ],
+          "radius": [
+            0.017,
+            0.034,
+            0.017
+          ],
+          "blend": 0.016
+        },
+        {
+          "center": [
+            0,
+            0.062,
+            0.012
+          ],
+          "radius": [
+            0.018,
+            0.02,
+            0.01
+          ],
+          "blend": 0.009
+        },
+        {
+          "center": [
+            0,
+            -0.004,
+            0.002
+          ],
+          "radius": [
+            0.027,
+            0.04,
+            0.026
+          ],
+          "blend": 0.02
+        }
+      ],
+      "thumbGripPoints": [
+        [
+          0.038,
+          0.032,
+          -0.004
+        ],
+        [
+          0.052,
+          0.035,
+          -0.007
+        ],
+        [
+          0.073,
+          0.041,
+          -0.012
+        ],
+        [
+          0.091,
+          0.05,
+          -0.018
+        ]
+      ],
+      "tendonRadius": 0.003,
+      "tendonBlend": 0.01,
+      "tendonStartY": 0.022,
+      "tendonStartZ": 0.025,
+      "tendonEndZ": 0.016,
+      "tendonRootSpread": 0.55,
+      "creaseDepth": 0.00065,
+      "creaseWidth": 0.003,
+      "creasePosition": 0.28,
+      "fingerRootRadius": [
+        0.01,
+        0.018,
+        0.012
+      ],
+      "fingerRootOffsetY": -0.006,
+      "fingerRootBlend": 0.009,
+      "fingerBaseBlend": 0.007,
+      "fingerTipBlend": 0.0032,
+      "forearmCenter": [
+        0,
+        -0.025,
+        0.003
+      ],
+      "forearmRadius": [
+        0.031,
+        0.065,
+        0.029
+      ],
+      "forearmBlend": 0.019,
+      "thumbBaseBlend": 0.0085,
+      "thumbTipBlend": 0.0042,
+      "skinSurface": {
+        "skinBase": [
+          0.48,
+          0.285,
+          0.2
+        ],
+        "warmColor": [
+          0.51,
+          0.225,
+          0.17
+        ],
+        "palmColor": [
+          0.56,
+          0.35,
+          0.27
+        ],
+        "mottleScale": 65,
+        "mottleStrength": 0.14,
+        "warmStrength": 0.32,
+        "palmStrength": 0.22,
+        "poreScale": 850,
+        "poreColorStrength": 0.13,
+        "poreHeight": 3.5e-05,
+        "wrinkleScale": 1050,
+        "wrinkleHeight": 4.5e-05,
+        "wrinkleColorStrength": 0.16,
+        "wrinkleWarp": 0.7,
+        "wristCenter": -0.007,
+        "wristWidth": 0.018,
+        "knuckleCenter": 0.098,
+        "knuckleWidth": 0.019,
+        "normalEpsilon": 0.00016,
+        "normalStrength": 0.8,
+        "roughness": 0.58,
+        "roughnessVariation": 0.06
+      },
+      "cuffDistM": 0.08,
+      "upperArmM": 0.24,
+      "forearmM": 0.26,
+      "castBackSwing": 1.32,
+      "castFollowThrough": -0.28,
+      "reelPullPitch": 0.09,
+      "idleHookDrop": 0.2,
+      "idleHookSize": 0.065,
+      "idleHookRadius": 0.0025,
+      "idleHookSegments": 10,
+      "fightSteerTapSeconds": 0.95,
+      "fightSteerSuccessSeconds": 1.4,
+      "fightBendRate": 11,
+      "fightBendReleaseRate": 7,
+      "fightBendPower": 0.62,
+      "fishPullSideBendM": 0.13,
+      "bobberCameraBackM": 2.5,
+      "bobberCameraHeightM": 1.05,
+      "bobberCameraMinY": 0.85,
+      "steerReleaseRate": 4.5,
+      "steerOffsetM": 0.34,
+      "hookedHookSizeRangeM": [
+        0.025,
+        0.065
+      ],
+      "hookedHookSizePerFishLength": 0.065,
+      "hookedHookRadiusRatio": 0.045
+    },
+    "inspection": {
+      "drag_yaw_rad_per_px": 0.0085,
+      "drag_pitch_rad_per_px": 0.0075,
+      "turn_rad_per_second": 1.4,
+      "tilt_rad_per_second": 1.1,
+      "zoom_step": 0.1,
+      "zoom_range": [
+        0.6,
+        1.85
+      ]
+    }
+  }
+}

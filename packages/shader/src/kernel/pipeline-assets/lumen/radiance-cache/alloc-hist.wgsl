@@ -1,14 +1,29 @@
 
 // Pass RC-3: Allocate newly marked USED cells from LIFO FreeList / bump allocator
-// and accumulate the 16-bucket log2 update priority histogram.
+// and accumulate the 16-bucket log2 update priority histogram in UE 5.9.0 trace-cost units
+// (downsampled cost = 1 for probes >= DownsampleDistanceFromCamera [40m], normal cost = 4).
 
 __FX_TPL_0__
+
+const RC_PROBE_TRACE_COST_DOWNSAMPLED: i32 = 1;
+const RC_PROBE_TRACE_COST_NORMAL: i32 = 4;
 
 @group(0) @binding(0) var<uniform> u_rc: RcUniforms;
 @group(0) @binding(1) var<storage, read_write> rc_indir_curr: array<u32>;
 @group(0) @binding(2) var<storage, read_write> rc_meta: array<RcProbeMeta>;
 @group(0) @binding(3) var<storage, read> rc_free_list: array<u32>;
 @group(0) @binding(4) var<storage, read_write> rc_ctrl: array<atomic<i32>>;
+
+fn rc_probe_is_far_downsampled(probe_center: vec3<f32>) -> bool {
+  let ds_dist = bitcast<f32>(u_rc.params5.z);
+  if (ds_dist <= 0.0) {
+    return false;
+  }
+  let res_f = f32(u_rc.params0.x);
+  let cam_approx = (u_rc.clipmap_origin[0].xyz + vec3<f32>(res_f * 0.5)) * u_rc.clipmap_origin[0].w;
+  let d = probe_center - cam_approx;
+  return dot(d, d) >= ds_dist * ds_dist;
+}
 
 fn rc_priority_bucket(
   last_traced: u32,
@@ -57,6 +72,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let clipmap = idx / vol;
   let frame_num = u_rc.params1.x;
+  let spacing = u_rc.clipmap_origin[clipmap].w;
 
   if (entry == RC_USED_PROBE_INDEX) {
     let rem = idx - clipmap * vol;
@@ -88,8 +104,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<u32>(frame_num, RC_FRAME_NEVER_TRACED, 1u, 0u),
         vec4<u32>(0u),
       );
+      let probe_center = (vec3<f32>(wc) + vec3<f32>(0.5)) * spacing;
+      let trace_cost = select(
+        RC_PROBE_TRACE_COST_NORMAL,
+        RC_PROBE_TRACE_COST_DOWNSAMPLED,
+        rc_probe_is_far_downsampled(probe_center),
+      );
       atomicAdd(&rc_ctrl[6], 1);
-      atomicAdd(&rc_ctrl[16], 1); // Bucket 0 (newly allocated, never traced)
+      atomicAdd(&rc_ctrl[10], 1); // bucket0Count (probe count for diagnostics)
+      atomicAdd(&rc_ctrl[11], RC_PROBE_TRACE_COST_DOWNSAMPLED); // minNewProbeTraceCost
+      atomicAdd(&rc_ctrl[16], trace_cost); // Bucket 0 cost
     } else {
       rc_indir_curr[idx] = RC_INVALID_PROBE_INDEX;
       atomicAdd(&rc_ctrl[8], 1); // overflowThisFrame
@@ -102,15 +126,23 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let last_traced = m.frames.y;
     let rc_epoch = u_rc.params5.x;
     let local_rc_frame = u_rc.params5.y;
+    let probe_center = (vec3<f32>(m.world_cell_level.xyz) + vec3<f32>(0.5)) * spacing;
     var stale_local = false;
     if (local_rc_frame != 0u && last_traced < local_rc_frame && u_rc.local_dirty_sphere.w > 0.0) {
-      let spacing = u_rc.clipmap_origin[clipmap].w;
-      let probe_center = (vec3<f32>(m.world_cell_level.xyz) + vec3<f32>(0.5)) * spacing;
       stale_local = length(probe_center - u_rc.local_dirty_sphere.xyz) <= u_rc.local_dirty_sphere.w + spacing * 2.0;
     }
     let stale_global = (rc_epoch != 0u) && (m.reserved.y != rc_epoch);
-    let local_jump = u_rc.params5.z != 0u;
+    let local_jump = (u_rc.params4.w & 8u) != 0u;
     let bucket = rc_priority_bucket(last_traced, frame_num, clipmap, stale_global, stale_local, local_jump);
-    atomicAdd(&rc_ctrl[16u + bucket], 1);
+    let trace_cost = select(
+      RC_PROBE_TRACE_COST_NORMAL,
+      RC_PROBE_TRACE_COST_DOWNSAMPLED,
+      rc_probe_is_far_downsampled(probe_center),
+    );
+    if (bucket == 0u) {
+      atomicAdd(&rc_ctrl[10], 1);
+      atomicAdd(&rc_ctrl[11], RC_PROBE_TRACE_COST_DOWNSAMPLED);
+    }
+    atomicAdd(&rc_ctrl[16u + bucket], trace_cost);
   }
 }

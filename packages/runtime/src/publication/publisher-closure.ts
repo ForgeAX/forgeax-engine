@@ -22,6 +22,7 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import { type PublishedAssetPatch, publishAssetPatch } from './asset-patch';
+import { cloneOwnedPublicationAsset } from './clone-asset';
 import type { RenderPublication } from './record';
 
 export class PublishedAssetClosure {
@@ -178,7 +179,7 @@ export function buildPacketAssetRow(
   return {
     handle,
     revision: assetRevision,
-    value: structuredClone(value),
+    value: cloneOwnedPublicationAsset(value),
     ...(value.kind === 'material'
       ? publishedProjections.row(handle, materialProjections.get(handle), retired)
       : {}),
@@ -281,7 +282,7 @@ export function buildAddedAssetVersions(
     rows.push(
       preparedRevision !== undefined && preparedMesh?.(handle, preparedRevision)
         ? { handle, revision, preparedRevision }
-        : { handle, revision, value: structuredClone(value) },
+        : { handle, revision, value: cloneOwnedPublicationAsset(value) },
     );
   }
   return rows;

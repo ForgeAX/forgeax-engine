@@ -558,3 +558,47 @@ export function packDeclarationWhitespace(decl: string, maxLineChars = 110): str
   flush();
   return `${prefix}${out.join('\n')}`;
 }
+
+/**
+ * Removes redundant spaces around structural punctuation outside string
+ * literals while preserving every symbol, field name, type, and default.
+ * Used only as a last resort when a multi-symbol batch remains over budget
+ * after line packing.
+ */
+export function tightenDeclarationSpacing(decl: string): string {
+  let out = '';
+  let i = 0;
+  while (i < decl.length) {
+    const ch = decl[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < decl.length) {
+        const inner = decl[i];
+        out += inner;
+        if (inner === '\\' && i + 1 < decl.length) {
+          out += decl[i + 1];
+          i += 2;
+          continue;
+        }
+        i++;
+        if (inner === quote) break;
+      }
+      continue;
+    }
+    if (ch === '/' && decl[i + 1] === '/') {
+      const nl = decl.indexOf('\n', i);
+      const end = nl < 0 ? decl.length : nl;
+      out += decl.slice(i, end);
+      i = end;
+      continue;
+    }
+    const nextQuote = decl.slice(i).search(/["'`]|\/\//);
+    const segEnd = nextQuote < 0 ? decl.length : i + nextQuote;
+    const seg = decl.slice(i, segEnd).replace(/\s*([;,:=|&{}()[\]<>])\s*/g, '$1');
+    out += seg;
+    i = segEnd;
+  }
+  return out;
+}

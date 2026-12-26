@@ -1,0 +1,62 @@
+{
+  "han": {
+    "id": "han",
+    "position": [
+      -4.98,
+      1.82,
+      -15.45
+    ],
+    "yaw_rad": -0.18,
+    "uniform": "npc_han",
+    "phase": 0.0,
+    "travel_m": 0.0,
+    "carry": false,
+    "outfit": "fish_buyer_boss",
+    "face_player": true,
+    "talk_radius_m": null,
+    "talk_prompt_key": null,
+    "talk_pitch_deg": null,
+    "foot_planted": null,
+    "tutorial_dialogue_only": false
+  },
+  "liu": {
+    "id": "liu",
+    "position": [
+      12.22,
+      2.1,
+      -12.38
+    ],
+    "yaw_rad": 0.0,
+    "uniform": "npc_liu",
+    "phase": 4.0,
+    "travel_m": 0.0,
+    "carry": false,
+    "outfit": "tackle_boss",
+    "face_player": true,
+    "talk_radius_m": null,
+    "talk_prompt_key": null,
+    "talk_pitch_deg": null,
+    "foot_planted": null,
+    "tutorial_dialogue_only": false
+  },
+  "axi": {
+    "id": "axi",
+    "position": [
+      1.4,
+      1.82,
+      -24.2
+    ],
+    "yaw_rad": 0.0,
+    "uniform": "npc_liu",
+    "phase": 1.8,
+    "travel_m": 0.0,
+    "carry": false,
+    "outfit": "harbor_guide",
+    "face_player": true,
+    "talk_radius_m": 3.0,
+    "talk_prompt_key": "tutorial.story.talk_prompt",
+    "talk_pitch_deg": -7.0,
+    "foot_planted": true,
+    "tutorial_dialogue_only": true
+  }
+}

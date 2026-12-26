@@ -1,9 +1,11 @@
 
-// Pass RC-8: Budgeted Indirect HWRT Radiance Cache Trace (UE 5.8.1 Clarberg 16x16 equal-area oct).
-// Dispatched indirectly with (4, numTraced, 1) x (8, 8, 1):
-//   - Full resolution (downsample == 0): all 4 quadrants trace 16x16 = 256 rays per probe.
-//   - Cold-start burst (downsample == 1): quadrant 0 traces 8x8 = 64 rays and fills 2x2 blocks.
-// Negative alpha encodes backface hit distance so rc-finalize computes UE ProbeValid cleanly.
+// Pass RC-8: Budgeted Indirect HWRT Radiance Cache Trace (UE 5.9.0 Clarberg 8x8 / 16x16 / 32x32 oct).
+// Dispatched indirectly with (tiles_per_probe, numTraced, 1) x (8, 8, 1):
+//   - Full resolution (downsample == 0): tiles_per_probe = (octRes/8)^2 workgroups (1, 4, or 16).
+//   - Half-res (downsample == 1, >= 40m or Bucket-0 burst): traces (octRes/2)^2 rays with UE
+//     top-left texel center (0.25, 0.25) and fills 2x2 blocks for smooth refinement transitions.
+//   - Stores radiance in CachedLightingPreExposure space with MaxRayIntensity = 20.0 & FP16 quantization.
+//   - Negative alpha encodes backface hit distance; 60000.0 encodes unoccluded sky miss.
 
 enable wgpu_ray_query;
 enable wgpu_binding_array;
@@ -53,9 +55,13 @@ fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  let quad_idx = wid.x;
+  let oct_res_u = max(u_rc.params0.w, 8u);
+  let oct_res = i32(oct_res_u);
+  let tiles_per_axis = max(oct_res_u / 8u, 1u);
+  let tiles_per_probe = tiles_per_axis * tiles_per_axis;
+  let tile_idx = wid.x;
   let trace_idx = wid.y;
-  if (trace_idx >= u_rc.params1.z || quad_idx >= 4u) {
+  if (trace_idx >= u_rc.params1.z || tile_idx >= tiles_per_probe) {
     return;
   }
   let entry = rc_trace_list[trace_idx];
@@ -64,28 +70,32 @@ fn cs_main(
   if (probe_idx >= u_rc.params0.z) {
     return;
   }
-  if (downsample != 0u && quad_idx != 0u) {
+
+  let trace_res_u = select(oct_res_u, max(oct_res_u >> 1u, 1u), downsample != 0u);
+  let active_tiles_per_axis = max((trace_res_u + 7u) / 8u, 1u);
+  let active_tiles = active_tiles_per_axis * active_tiles_per_axis;
+  if (tile_idx >= active_tiles) {
     return;
   }
 
-  let oct_res = i32(u_rc.params0.w); // 16
+  let tile_x = tile_idx % active_tiles_per_axis;
+  let tile_y = tile_idx / active_tiles_per_axis;
+  let trace_coord = vec2<u32>(tile_x * 8u + lid.x, tile_y * 8u + lid.y);
+  if (trace_coord.x >= trace_res_u || trace_coord.y >= trace_res_u) {
+    return;
+  }
+
   let pool_coord = rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w);
   let pool_base = pool_coord * oct_res;
   let spacing = entry.world_center_spacing.w;
   let probe_pos = entry.world_center_spacing.xyz + rc_meta[probe_idx].world_offset_valid.xyz;
 
-  let quad_ox = i32(quad_idx & 1u) * 8;
-  let quad_oy = i32(quad_idx >> 1u) * 8;
-  let oct_coord = select(
-    vec2<i32>(quad_ox + i32(lid.x), quad_oy + i32(lid.y)),
-    vec2<i32>(i32(lid.x) * 2, i32(lid.y) * 2),
-    downsample != 0u,
-  );
-  let uv_center = select(
-    (vec2<f32>(oct_coord) + vec2<f32>(0.5)) / f32(oct_res),
-    (vec2<f32>(oct_coord) + vec2<f32>(1.0)) / f32(oct_res),
-    downsample != 0u,
-  );
+  let oct_coord = select(vec2<i32>(trace_coord), vec2<i32>(trace_coord) * 2, downsample != 0u);
+  // UE 5.9.0 LumenRadianceCacheHardwareRayTracing.usf:372:
+  // Trace towards top-left texel center (0.25, 0.25) when downsampled so a quarter of texels
+  // align exactly with full-res texel centers on subsequent refinement.
+  let texel_center = select(vec2<f32>(0.5, 0.5), vec2<f32>(0.25, 0.25), downsample != 0u);
+  let uv_center = (vec2<f32>(trace_coord) + texel_center) / f32(trace_res_u);
   let rd = rc_equi_area_decode(uv_center);
 
   let max_dist = min(max(u_lumen.cam_pos_maxdist.w, spacing * 24.0), 250.0);
@@ -94,17 +104,23 @@ fn cs_main(
   // so t_rc_occ, filter.wgsl bidirectional occlusion, and sample_rc_probe_visibility preserve
   // exact blocking across 0.15m thin partition walls without skipping through them.
   let probe_tmin = 0.006;
-  // UE 5.9.0 LumenTracingCommon.ush:120-128 & LumenRadianceCacheHardwareRayTracing.usf:437:
-  // Scale MaxRayIntensity by OneOverPreExposure so firefly clamp operates in pre-exposed space.
-  let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
-  let max_ray_intensity = 20.0 * one_over_pre_exp;
 
-  var out_val = vec4<f32>(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen), max_dist);
+  // UE 5.9.0 LumenRadianceCacheHardwareRayTracing.usf:456:
+  // Multiply traced radiance by CachedLightingPreExposure BEFORE MaxRayIntensity (20.0 in
+  // pre-exposed space) clamping and FP16 quantization.
+  let raw_cached_pre_exp = bitcast<f32>(u_rc.params5.w);
+  let use_cached_pre_exp = (u_rc.params4.w & 1u) != 0u && raw_cached_pre_exp > 0.0;
+  let cached_pre_exp = select(1.0, raw_cached_pre_exp, use_cached_pre_exp);
+  let one_over_pre_exp = select(1.0, u_lumen.pre_exposure.y, u_lumen.pre_exposure.y > 0.0);
+  let max_ray_intensity = select(20.0 * one_over_pre_exp, 20.0, use_cached_pre_exp);
+
+  // Unoccluded sky miss encodes distance 60000.0 (< FP16 max 65504, cleanly distinct from geometry hits).
+  var out_val = vec4<f32>(lumen_sample_sky(rd, -1.0, t_sky_env, s_lin, u_lumen) * cached_pre_exp, 60000.0);
 
   let hit = rt_trace_primary_masked(probe_pos, rd, probe_tmin, max_dist, RT_MASK_OPAQUE_GI);
 
   if (hit.kind != RAY_QUERY_INTERSECTION_NONE) {
-    let hit_t = clamp(hit.t, 0.005, max_dist);
+    let hit_t = clamp(hit.t, 0.005, max_dist * 0.99);
     let inst_idx = hit.instance_custom_data;
     if (inst_idx < arrayLength(&rt_instances)) {
       let inst = rt_instances[inst_idx];
@@ -119,17 +135,23 @@ fn cs_main(
           out_val = vec4<f32>(0.0, 0.0, 0.0, -hit_t);
           used_sc = true;
         } else if (sc_fast.w > 0.5) {
-          out_val = vec4<f32>(lumen_clamp_ray_intensity(sc_fast.xyz, max_ray_intensity), hit_t);
+          out_val = vec4<f32>(lumen_clamp_ray_intensity(sc_fast.xyz * cached_pre_exp, max_ray_intensity), hit_t);
           used_sc = true;
         }
       }
-      if (lighting_mode == 1u && !used_sc && (inst.geom.z & RT_MAT_FLAG_CUSTOM_SURFACE) != 0u) {
+      if (
+        lighting_mode == 1u &&
+        (u_rc.params4.w & 4u) == 0u &&
+        !used_sc &&
+        (inst.geom.z & RT_MAT_FLAG_CUSTOM_SURFACE) != 0u
+      ) {
         let custom_bin = rt_lookup_custom_bin(inst.ids.w);
         if (custom_bin != RT_CUSTOM_BIN_NONE) {
           let wc = rc_meta[probe_idx].world_cell_level;
           let wc_hash = bitcast<u32>((wc.x * 73856093) ^ (wc.y * 19349663) ^ (wc.z * 83492791) ^ (wc.w * 265443576));
-          let ray_seed = wc_hash ^ u32(oct_coord.x * 16 + oct_coord.y);
-          let h = lumen_pcg3d(vec3<u32>(wc_hash, u32(oct_coord.x * 16 + oct_coord.y), u_rc.params1.x));
+          let oct_flat = u32(oct_coord.x * oct_res + oct_coord.y);
+          let ray_seed = wc_hash ^ oct_flat;
+          let h = lumen_pcg3d(vec3<u32>(wc_hash, oct_flat, u_rc.params1.x));
           let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
           let out_p = pool_base + oct_coord;
           let rec = RtCustomHitRecord(
@@ -154,11 +176,12 @@ fn cs_main(
           // Multi-bounce & soft shadow seeded on world cell (pool-order-independent determinism).
           let wc = rc_meta[probe_idx].world_cell_level;
           let wc_hash = bitcast<u32>((wc.x * 73856093) ^ (wc.y * 19349663) ^ (wc.z * 83492791) ^ (wc.w * 265443576));
-          let ray_seed = wc_hash ^ u32(oct_coord.x * 16 + oct_coord.y);
-          let h = lumen_pcg3d(vec3<u32>(wc_hash, u32(oct_coord.x * 16 + oct_coord.y), u_rc.params1.x));
+          let oct_flat = u32(oct_coord.x * oct_res + oct_coord.y);
+          let ray_seed = wc_hash ^ oct_flat;
+          let h = lumen_pcg3d(vec3<u32>(wc_hash, oct_flat, u_rc.params1.x));
           let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
           let hit_rad = lumen_eval_hit_lighting(hit_pos, -rd, surf, hit_t, max_dist, stoch, ray_seed, false, true);
-          let rad = lumen_clamp_ray_intensity(hit_rad, max_ray_intensity);
+          let rad = lumen_clamp_ray_intensity(hit_rad * cached_pre_exp, max_ray_intensity);
           out_val = vec4<f32>(rad, hit_t);
         }
       }
@@ -168,13 +191,22 @@ fn cs_main(
   } else if (u_lumen.far_field0.x > 0.5) {
     let wc = rc_meta[probe_idx].world_cell_level;
     let wc_hash = bitcast<u32>((wc.x * 73856093) ^ (wc.y * 19349663) ^ (wc.z * 83492791) ^ (wc.w * 265443576));
-    let ray_seed = wc_hash ^ u32(oct_coord.x * 16 + oct_coord.y);
-    let h = lumen_pcg3d(vec3<u32>(wc_hash, u32(oct_coord.x * 16 + oct_coord.y), u_rc.params1.x));
+    let oct_flat = u32(oct_coord.x * oct_res + oct_coord.y);
+    let ray_seed = wc_hash ^ oct_flat;
+    let h = lumen_pcg3d(vec3<u32>(wc_hash, oct_flat, u_rc.params1.x));
     let stoch = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
     let ff = rt_trace_far_field_continuation(probe_pos, rd, max_dist, RT_MASK_OPAQUE_GI, 0.14, ray_seed, false, stoch);
     if (ff.w >= 0.0) {
-      out_val = vec4<f32>(lumen_clamp_ray_intensity(ff.rgb, max_ray_intensity), ff.w);
+      out_val = vec4<f32>(
+        lumen_clamp_ray_intensity(ff.rgb * cached_pre_exp, max_ray_intensity),
+        clamp(ff.w, max_dist, 49000.0),
+      );
     }
+  }
+
+  if (out_val.a > 0.0005) {
+    let q_rnd = lumen_ign(vec2<f32>(pool_base + oct_coord), f32(u_rc.params1.x & 63u));
+    out_val = vec4<f32>(lumen_quantize_fp16(out_val.rgb, q_rnd), out_val.a);
   }
 
   if (downsample != 0u) {

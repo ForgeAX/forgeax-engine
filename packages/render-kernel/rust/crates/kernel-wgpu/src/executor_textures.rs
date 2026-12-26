@@ -179,10 +179,7 @@ impl WgpuKernelExecutor {
         desc: &wgpu::TextureDescriptor<'_>,
     ) -> Option<wgpu::Texture> {
         let limits = self.device.limits();
-        if !self
-            .device
-            .features()
-            .contains(desc.format.required_features())
+        if !self.device_features.contains(desc.format.required_features())
             || desc.size.width > limits.max_texture_dimension_2d
             || desc.size.height > limits.max_texture_dimension_2d
             || desc.size.depth_or_array_layers > limits.max_texture_array_layers
@@ -492,7 +489,7 @@ impl WgpuKernelExecutor {
         let had_old_texture = if let Some(old) = self.textures.remove(&tex_id) {
             let old_bytes = Self::tex_bytes(&old);
             self.defer_or_destroy_texture(old.texture);
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_texture_bindings(tex_id);
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_texture(&self.device, tex_id);
             }
@@ -682,7 +679,7 @@ impl WgpuKernelExecutor {
     }
 
     pub(super) fn invalidate_borrowed_texture_consumers(&mut self, tex_id: u32) {
-        self.invalidate_frame_bg_cache();
+        self.invalidate_frame_texture_bindings(tex_id);
         self.scene_accel.mark_textures_dirty();
         if let Some(ref mut s4) = self.scene_4bgl {
             s4.clear_bound_texture(&self.device, tex_id);
@@ -698,7 +695,7 @@ impl WgpuKernelExecutor {
         if let Some(tex) = self.textures.remove(&tex_id) {
             let bytes = Self::tex_bytes(&tex);
             self.defer_or_destroy_texture(tex.texture);
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_texture_bindings(tex_id);
             self.scene_accel.mark_textures_dirty();
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_texture(&self.device, tex_id);
@@ -868,7 +865,7 @@ impl WgpuKernelExecutor {
                 current.format,
                 "kernel.dynamic-tex",
             );
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_texture_bindings(tex_id);
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_texture(&self.device, tex_id);
             }
@@ -918,7 +915,7 @@ impl WgpuKernelExecutor {
                 self.ui_compositor.retire_for_texture(tex_id);
                 self.retire_full_ui_output(tex_id);
             }
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_texture_bindings(tex_id);
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_texture(&self.device, tex_id);
             }

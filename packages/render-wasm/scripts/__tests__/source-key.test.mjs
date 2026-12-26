@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { hashWgpuSource } from '../content-key.mjs';
+import { hashWgpuSource, normalizeTextLineEndings } from '../content-key.mjs';
 
 function git(root, ...args) {
   execFileSync('git', ['-C', root, ...args], { stdio: 'ignore' });
@@ -54,4 +54,15 @@ test('source fingerprint survives SDK expansion and changes with maintained code
   assert.equal(await hashWgpuSource(root), original);
   await writeFile(join(root, 'source.rs'), 'repaired');
   assert.notEqual(await hashWgpuSource(root), original);
+});
+
+test('normalizeTextLineEndings normalizes UTF-8 CRLF while leaving binary buffers untouched', () => {
+  assert.deepEqual(
+    normalizeTextLineEndings(Buffer.from('fn main() {\r\n  return;\r\n}\r\n', 'utf8')),
+    Buffer.from('fn main() {\n  return;\n}\n', 'utf8'),
+  );
+  const wasmBinary = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x0a, 0x01, 0x00]);
+  assert.deepEqual(normalizeTextLineEndings(wasmBinary), wasmBinary);
+  const invalidUtf8 = Buffer.from([0xff, 0xfe, 0x0d, 0x0a, 0x80]);
+  assert.deepEqual(normalizeTextLineEndings(invalidUtf8), invalidUtf8);
 });

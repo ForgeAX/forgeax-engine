@@ -43,7 +43,7 @@ const inputDescriptor = Object.freeze({
     antialias: 0,
   },
   ao: {
-    requestedMethod: 'gtao',
+    requestedMethod: 'ssao',
     effectiveMethod: 'ssao',
     radius: FORWARD_GTAO_FIXTURE.radius,
     bias: FORWARD_GTAO_FIXTURE.bias,
@@ -131,7 +131,7 @@ async function captureFragment(backendKind: FragmentCapture['backend']): Promise
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       renderPath: 'forward',
-      ambientOcclusion: { enabled: false, method: 'gtao' },
+      ambientOcclusion: { enabled: false, method: 'ssao' },
     },
     captureGpuTimings: true,
     profiler,
@@ -312,7 +312,7 @@ async function captureFragment(backendKind: FragmentCapture['backend']): Promise
     });
     if (ao === undefined) throw new Error(`${backendKind} SSAO is missing from inspection`);
     const passNames = [...renderer.inspect().output.graphPassNames];
-    expect(passNames).toEqual(expect.arrayContaining(['ssao-calc', 'main']));
+    expect(passNames).toEqual(expect.arrayContaining(['ssao-calc', 'ssao-smooth', 'main']));
     expect(passNames).not.toContain('ssao-blur');
     const visibility = await captureTarget('ssao-calc');
     const linearHdr = await captureLinearHdr();
@@ -337,7 +337,7 @@ async function captureFragment(backendKind: FragmentCapture['backend']): Promise
         cameraConfig: {
           width: FORWARD_GTAO_FIXTURE.width,
           height: FORWARD_GTAO_FIXTURE.height,
-          algorithm: 'gtao',
+          algorithm: 'ssao',
           quality: AMBIENT_OCCLUSION_QUALITY_HIGH,
         },
         operation: failureOperation,
@@ -357,7 +357,7 @@ async function captureFragment(backendKind: FragmentCapture['backend']): Promise
   }
 }
 
-it('compares Forward SSAO with a GTAO request across WebGPU and wgpu-WebGL2 with one fixed workload', {
+it('compares Forward SSAO across WebGPU and wgpu-WebGL2 with one fixed workload', {
   timeout: 300_000,
 }, async () => {
   let webgpuResult: FragmentCapture | undefined;
@@ -384,19 +384,44 @@ it('compares Forward SSAO with a GTAO request across WebGPU and wgpu-WebGL2 with
     expect(webgpuCapture.linearHdr.format).toBe('rgba16float');
     expect(webglCapture.linearHdr.format).toBe('rgba16float');
 
+    const summarizeWorst = (a: Uint8Array, b: Uint8Array, width: number) => {
+      const diffs: { x: number; y: number; gpu: number; gl: number; d: number }[] = [];
+      let diffCount = 0;
+      for (let i = 0; i < a.length; i++) {
+        const d = Math.abs((a[i] ?? 0) - (b[i] ?? 0));
+        if (d > 0) {
+          diffCount += 1;
+          diffs.push({ x: i % width, y: Math.floor(i / width), gpu: a[i] ?? 0, gl: b[i] ?? 0, d });
+        }
+      }
+      diffs.sort((u, v) => v.d - u.d || u.y - v.y || u.x - v.x);
+      return { diffCount, top: diffs.slice(0, 12) };
+    };
     const visibility = byteErrorMetrics(
       webgpuCapture.visibility.bytes,
       webglCapture.visibility.bytes,
     );
-    expect(visibility.maxAbsolute).toBeLessThanOrEqual(
-      GTAO_COMPARISON_BUDGET.filteredVisibilityMaxByteError,
-    );
-    expect(visibility.rms).toBeLessThanOrEqual(
-      GTAO_COMPARISON_BUDGET.filteredVisibilityRmsByteError,
-    );
     const linear = linearErrorMetrics(
       rgba16FloatRgb(webgpuCapture.linearHdr),
       rgba16FloatRgb(webglCapture.linearHdr),
+    );
+    const diag = () =>
+      JSON.stringify({
+        visibility,
+        worstCalc: summarizeWorst(
+          webgpuCapture.visibility.bytes,
+          webglCapture.visibility.bytes,
+          webgpuCapture.visibility.width,
+        ),
+        linear,
+        webgpuPasses: webgpuCapture.passNames,
+        webglPasses: webglCapture.passNames,
+      });
+    expect(visibility.maxAbsolute, diag()).toBeLessThanOrEqual(
+      GTAO_COMPARISON_BUDGET.filteredVisibilityMaxByteError,
+    );
+    expect(visibility.rms, diag()).toBeLessThanOrEqual(
+      GTAO_COMPARISON_BUDGET.filteredVisibilityRmsByteError,
     );
     expect(linear.maxAbsolute).toBeLessThanOrEqual(
       GTAO_COMPARISON_BUDGET.linearLightingMaxAbsoluteError,

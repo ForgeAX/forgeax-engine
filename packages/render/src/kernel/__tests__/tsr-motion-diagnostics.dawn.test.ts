@@ -713,7 +713,7 @@ describe('TSR 09.1.2 & 09.1.3 — 4-metric trajectory, fault-injection falsifier
             far: 50,
           }),
           bloom: { enabled: true, intensity: 0.25, threshold: 0.8 },
-          autoExposure: { mode: 'ue-eye-adaptation', minEv: -2, maxEv: 2, fallback: 1.0 },
+          autoExposure: { mode: 'auto', minEv: -2, maxEv: 2, fallback: 1.0 },
           clearColor: new Float32Array([0.07, 0.08, 0.1, 1]),
         })
         .unwrap();

@@ -22,7 +22,8 @@ __FX_TPL_2__
   let _multi = mix(_md, _mm, metallic);
   let _spec_ao = saturate(pow(max(ndotv + ao, 0.0), r2) - 1.0 + ao);
   let _kd_ibl = max(vec3<f32>(1.0) - _sd - _md, vec3<f32>(0.0)) * (1.0 - metallic);
-  var indirect_diffuse = (__FX_TPL_11__) * (_kd_ibl * env_irr + light_map_rgb * light_map_intensity) * ao;
+  let _diff_ao = kernel_ao_multi_bounce(ao, base * (1.0 - metallic));
+  var indirect_diffuse = (__FX_TPL_11__) * (_kd_ibl * env_irr + light_map_rgb * light_map_intensity) * _diff_ao;
   var indirect_specular = __FX_TPL_4__;__FX_TPL_5__
   var ambient = indirect_diffuse + indirect_specular;__FX_TPL_6__
   var emissive_out = emissive;__FX_TPL_7__

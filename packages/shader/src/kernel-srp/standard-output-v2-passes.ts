@@ -6,6 +6,7 @@
 import {
   STANDARD_OUTPUT_V2_DITHER_POLICY,
   STANDARD_OUTPUT_V2_ENTRY_POINTS,
+  STANDARD_OUTPUT_V2_GAMUT,
   type StandardOutputV2EntryPoint,
 } from '../embedded-wgsl.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
@@ -31,7 +32,7 @@ import {
   COLOR_DOMAIN_LINEAR_HDR,
   COLOR_DOMAIN_LINEAR_LDR,
 } from './kernel-interfaces.js';
-import type { BindingSetId, BufferId, ShaderProgramId } from './kernel-primitives.js';
+import type { BindingSetId, BufferId, ShaderProgramId, TextureId } from './kernel-primitives.js';
 import { type KernelError, ok, type Result } from './kernel-primitives.js';
 import {
   addBarrelDistortionPass,
@@ -517,7 +518,7 @@ function resolveV2PassPolicyWords(
     return {
       linearGrade: route.linearGrade ? 1 : 0,
       ditherPolicy: route.ditherPolicy,
-      finishInGrade: !route.needsLinearLdrSeam && !route.usesFxaa ? 1 : 0,
+      finishInGrade: !route.needsLinearLdrSeam && route.finishInGrade ? 1 : 0,
     };
   }
   if (uboKind === 'encode') {
@@ -557,13 +558,60 @@ function stampV2PassUniformBytes(
   dstU32[39] = policy.finishInGrade;
 }
 
+function hasIdentityWhiteBalance(f32: Float32Array): boolean {
+  return (
+    f32[4] === 1 &&
+    f32[5] === 0 &&
+    f32[6] === 0 &&
+    f32[8] === 0 &&
+    f32[9] === 1 &&
+    f32[10] === 0 &&
+    f32[12] === 0 &&
+    f32[13] === 0 &&
+    f32[14] === 1
+  );
+}
+
+// Test exactly the pass bytes that feed fs_grade, including the stamped encode policy.
+export function selectSrgbGrade(
+  f32: Float32Array,
+  u32: Uint32Array,
+): StandardOutputV2EntryPoint | undefined {
+  const neutral =
+    u32[36] === STANDARD_OUTPUT_V2_GAMUT.srgb &&
+    u32[37] === 0 &&
+    f32[16] === 0 &&
+    f32[17] === 0 &&
+    f32[23] === 0 &&
+    f32[24] === 0 &&
+    hasIdentityWhiteBalance(f32);
+  if (!neutral) return undefined;
+  if (u32[38] === STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding) {
+    return STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeSrgb;
+  }
+  // Only Filmic's fused UNORM8 store has a positive quantization step.
+  if (
+    u32[38] === STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish &&
+    (f32[22] ?? 0) > 0 &&
+    f32[32] === 0
+  ) {
+    return STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeSrgbFilmic;
+  }
+  return undefined;
+}
+
 function resolveV2ShaderId(
   frame: KernelStandardPipelineFrame,
   entryPoint: StandardOutputV2EntryPoint,
   destFormat: GPUTextureFormat,
   packedToneMode: number | undefined,
+  srgbGrade: StandardOutputV2EntryPoint | undefined,
 ): ShaderProgramId {
   if (frame.getStandardOutputV2Shader !== undefined) {
+    if (srgbGrade) {
+      const specialized = frame.getStandardOutputV2Shader(srgbGrade, destFormat, packedToneMode);
+      if (specialized) return specialized;
+    }
     const id = frame.getStandardOutputV2Shader(entryPoint, destFormat, packedToneMode);
     if (id !== 0) return id;
   }
@@ -612,6 +660,30 @@ export function bindV2CandidateBuffer(
   b0.bindUniformSlice(3, neutral.offset, neutral.length);
 }
 
+function canUseFilmicLut(desc: V2PassDescriptor): boolean {
+  return (
+    desc.outputContract !== 'standard-output-v1' &&
+    desc.entryPoint === STANDARD_OUTPUT_V2_ENTRY_POINTS.grade &&
+    desc.route.finalEntryPoint === STANDARD_OUTPUT_V2_ENTRY_POINTS.spatialFinish &&
+    !desc.bindColorLut &&
+    desc.secondaryImage === undefined &&
+    isUnorm8DisplayFormat(desc.source.format) &&
+    desc.ae.resolveBufferId === undefined &&
+    desc.ae.bufferHandle === undefined
+  );
+}
+
+export function isBoundedFilmic(f: Float32Array): boolean {
+  const inversePreExposure = f[0] ?? 0;
+  const exposure = f[1] ?? 0;
+  return (
+    f[3] === TONEMAP_SHADER_MODE.filmic &&
+    inversePreExposure > 0 &&
+    exposure >= 0 &&
+    exposure * inversePreExposure <= 1
+  );
+}
+
 function addStandardOutputV2Pass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   desc: V2PassDescriptor,
@@ -640,6 +712,9 @@ function addStandardOutputV2Pass(
     STANDARD_OUTPUT_V2_UBO_FLOATS,
   );
 
+  const allowFilmicLut = canUseFilmicLut(desc);
+  let srgbGrade: StandardOutputV2EntryPoint | undefined;
+  let lutShader = 0 as ShaderProgramId;
   let bg0 = 0;
   let bg1 = 0;
   return builder.addRasterPass(desc.passName, {
@@ -665,7 +740,7 @@ function addStandardOutputV2Pass(
       );
       // Tone mapping can change while this graph is reused.
       passUboF32[22] =
-        frame.camera.postProcessing !== false && passUboF32[3] === TONEMAP_SHADER_MODE.ueFilmic
+        frame.camera.postProcessing !== false && passUboF32[3] === TONEMAP_SHADER_MODE.filmic
           ? quantizationStep
           : 0;
       const u = res.writeUniform(passUboBytes);
@@ -677,9 +752,31 @@ function addStandardOutputV2Pass(
       if (desc.secondaryImage !== undefined) res.bindTexture(b0, 4, desc.secondaryImage);
       bg0 = b0.finish();
 
-      if (desc.bindColorLut && frame.colorLutTextureId > 0) {
+      srgbGrade =
+        desc.entryPoint === STANDARD_OUTPUT_V2_ENTRY_POINTS.grade
+          ? selectSrgbGrade(passUboF32, passUboU32)
+          : undefined;
+      lutShader = 0 as ShaderProgramId;
+      let lut: TextureId | undefined = desc.bindColorLut ? frame.colorLutTextureId : undefined;
+      if (
+        allowFilmicLut &&
+        srgbGrade === STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeSrgb &&
+        frame.camera.postProcessing !== false &&
+        frame.getStandardOutputV2Shader !== undefined &&
+        isBoundedFilmic(passUboF32)
+      ) {
+        const texture = frame.getFilmicLut?.();
+        if (texture) {
+          lutShader = frame.getStandardOutputV2Shader(
+            STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeFilmicLut,
+            desc.destination.format,
+          );
+          if (lutShader) lut = texture;
+        }
+      }
+      if (lut) {
         const b1 = res.beginBindingSet();
-        b1.bindTexture(0, frame.colorLutTextureId);
+        b1.bindTexture(0, lut);
         b1.bindSampler(1, frame.postSampler);
         bg1 = b1.finish();
       } else {
@@ -689,12 +786,15 @@ function addStandardOutputV2Pass(
     encode(pass, frame) {
       if (bg0 === 0) return;
       // The graph can outlive the camera mode. Select from the bytes bound by this prepare.
-      const shader = resolveV2ShaderId(
-        frame,
-        desc.entryPoint,
-        desc.destination.format,
-        desc.uboKind === 'grade' ? passUboF32[3] : undefined,
-      );
+      const shader =
+        lutShader ||
+        resolveV2ShaderId(
+          frame,
+          desc.entryPoint,
+          desc.destination.format,
+          desc.uboKind === 'grade' ? passUboF32[3] : undefined,
+          srgbGrade,
+        );
       if (shader === 0) return;
       if (desc.preserveOutsidePixels && frame.camera.scissor !== undefined) {
         const sc = frame.camera.scissor;
@@ -823,7 +923,7 @@ function addGradeOrGlarePass(
   });
 }
 
-function addStandardOutputV2DirectOrFxaa(
+function addEncodedOutputPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: V2RouteExecutionContext,
 ): Result<void, KernelError> {
@@ -839,7 +939,10 @@ function addStandardOutputV2DirectOrFxaa(
       ? resolveRenderScaledExtent(surfaceWidth, surfaceHeight, renderScale, true)
       : { scale: renderScale ?? 1 };
   const sceneTarget = {
-    format: ctx.route.fxaaIntermediateFormat ?? ctx.topology.outputFormat,
+    format:
+      ctx.route.gradeTargetKind === 'scene-encoded'
+        ? ('rgba8unorm' as const)
+        : (ctx.route.fxaaIntermediateFormat ?? ctx.topology.outputFormat),
     colorDomain: COLOR_DOMAIN_DISPLAY_ENCODED,
     ...size,
   };
@@ -856,7 +959,7 @@ function addStandardOutputV2DirectOrFxaa(
     ae: ctx.ae,
   };
   let source = interRes.value;
-  if (upscale) {
+  if (upscale && ctx.route.usesFxaa) {
     const aa = builder.createTexture('standard-scene-fxaa-output', sceneTarget);
     if (!aa.ok) return aa;
     const filtered = addStandardOutputV2Pass(builder, {
@@ -1025,6 +1128,7 @@ function planV2RouteFromSeam(
 ): StandardOutputV2RoutePlan {
   return planStandardOutputV2Route({
     spatialUpscale:
+      (topology.outputContract !== 'standard-output-v1' || topology.fxaaEnabled === true) &&
       topology.fixedSceneScale === true &&
       (topology.renderScale ?? 1) < 0.999 &&
       topology.hasLensFlare !== true &&
@@ -1097,7 +1201,7 @@ export function addStandardOutputV2Phase(
     if (!seamRes.ok) return seamRes;
     debugLinesHandled = seamRes.value;
   } else {
-    const directRes = addStandardOutputV2DirectOrFxaa(builder, ctx);
+    const directRes = addEncodedOutputPasses(builder, ctx);
     if (!directRes.ok) return directRes;
   }
 
@@ -1131,7 +1235,7 @@ function resolveV2PackPolicyFlags(
     return {
       ditherPolicy: route.ditherPolicy,
       gradeLinear: route.linearGrade,
-      gradeFinish: !route.needsLinearLdrSeam && !route.usesFxaa,
+      gradeFinish: !route.needsLinearLdrSeam && route.finishInGrade,
       encodeFinish: !route.usesFxaa,
     };
   }

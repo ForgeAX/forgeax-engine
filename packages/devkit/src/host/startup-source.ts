@@ -436,7 +436,10 @@ export function hostStartupScript(
     const frame = leaf.frame ?? bestFrame?.frame;
     if (leaf.depth === 0 && !frame) return [];
     const headline = [leaf.code, leaf.message].filter(Boolean).join(': ');
-    const extras = [leaf.expected ? 'expected ' + leaf.expected : '', leaf.hint ? 'hint: ' + leaf.hint : ''].filter(Boolean).join('; ');
+    const extras = [
+      leaf.expected && !headline.includes(leaf.expected) ? 'expected ' + leaf.expected : '',
+      leaf.hint && !headline.includes(leaf.hint) ? 'hint: ' + leaf.hint : '',
+    ].filter(Boolean).join('; ');
     const summary = headline ? (extras ? headline + '; ' + extras : headline) : extras;
     const out = [];
     if (summary) out.push('rootCause: ' + summary);

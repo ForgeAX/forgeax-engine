@@ -3,8 +3,10 @@ import {
   TONEMAP_ACES_FILMIC,
   TONEMAP_AGX,
   TONEMAP_CINEON,
+  TONEMAP_FILMIC,
   TONEMAP_LINEAR,
   TONEMAP_NEUTRAL,
+  TONEMAP_NONE,
   TONEMAP_REINHARD,
   TONEMAP_REINHARD_EXTENDED,
 } from '@forgeax/engine/render';
@@ -13,6 +15,8 @@ import { spawnStage } from '../../lab/stage';
 import { spawnHdrRamp } from './shared/scenes';
 
 const CURVES = [
+  [TONEMAP_FILMIC, 'filmic'],
+  [TONEMAP_NONE, 'none'],
   [TONEMAP_LINEAR, 'linear'],
   [TONEMAP_REINHARD, 'reinhard'],
   [TONEMAP_REINHARD_EXTENDED, 'reinhard-extended'],
@@ -30,14 +34,14 @@ export default defineFeature({
   catalog: 'Tone Mapping',
   kind: 'visual',
   summary:
-    'Camera.tonemap selects Linear, Reinhard, Reinhard Extended, Cineon, ACES Filmic, AgX or Neutral for the HDR-to-display curve. The toggle compares AgX with Linear.',
+    'Camera.tonemap selects the output curve. The toggle compares Filmic and Linear at a fixed exposure.',
   expect:
-    'ON (AgX): the bright spheres roll off toward desaturated near-white and the ramp stays readable. OFF (Linear): the three brightest spheres clip to identical saturated orange. The checks cycle all seven curves.',
+    'ON applies the Filmic toe and shoulder to the HDR ramp. OFF clamps the exposed ramp to the display range. The checks exercise all nine curve IDs, including compatibility modes.',
   setup({ app, world, frames, hud }) {
     const { camera } = spawnStage(world, {
       eye: [0, 1.2, 5],
       target: [0, 0.7, 0],
-      data: { tonemap: TONEMAP_AGX },
+      data: { tonemap: TONEMAP_FILMIC },
     });
     spawnHdrRamp(world);
     const setCurve = (value: number): void => {
@@ -46,7 +50,7 @@ export default defineFeature({
     };
     return {
       toggle(on) {
-        setCurve(on ? TONEMAP_AGX : TONEMAP_LINEAR);
+        setCurve(on ? TONEMAP_FILMIC : TONEMAP_LINEAR);
       },
       async checks() {
         const checks = new CheckList();
@@ -60,7 +64,7 @@ export default defineFeature({
             JSON.stringify(output.error),
           );
         }
-        setCurve(TONEMAP_AGX);
+        setCurve(TONEMAP_FILMIC);
         await frames(2);
         return checks.items;
       },

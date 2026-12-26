@@ -2,7 +2,7 @@
 // Runs in standard Ubuntu CI `vitest-dawn` on every PR:
 //   1. Masked cutout SceneVelocity depth/velocity prepass parity with forward-opaque
 //      under UV transform + flipY + separate green-channel alphaTexture.
-//   2. UE 5.8 Eye Adaptation (`ue-eye-adaptation`) dark -> bright -> dark convergence.
+//   2. Histogram Eye Adaptation (`auto`) dark -> bright -> dark convergence.
 
 import { describe, expect, it } from 'vitest';
 import {
@@ -295,7 +295,7 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
     }).unwrap();
     const autoExp = createAutoExposureKernelFeature(assets, {
       hdrFormat: 'rgba16float',
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
       compensationEv: 0,
       rangeEv: [-4, 6],
       rates: [3.5, 2.0],
@@ -336,10 +336,10 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
               deltaSeconds: 0.12,
               camera: {
                 ...cam,
-                tonemap: 'ue-filmic' as const,
+                tonemap: 'filmic' as const,
                 exposure: 1.0,
                 autoExposure: {
-                  mode: 'ue-eye-adaptation',
+                  mode: 'auto',
                   compensationEv: 0,
                   rangeEv: [-4, 6],
                   rates: [3.5, 2.0],
@@ -397,7 +397,7 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
     }).unwrap();
     const autoExp = createAutoExposureKernelFeature(assets, {
       hdrFormat: 'rgba16float',
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
       compensationEv: 0,
       rangeEv: [-20, 11],
       rates: [3.0, 1.0],
@@ -452,10 +452,10 @@ describe('render-kernel lighting & masked velocity Dawn invariants', () => {
               deltaSeconds: 0.1,
               camera: {
                 ...cam,
-                tonemap: 'ue-filmic' as const,
+                tonemap: 'filmic' as const,
                 exposure: 1.0,
                 autoExposure: {
-                  mode: 'ue-eye-adaptation',
+                  mode: 'auto',
                   compensationEv: 0,
                   rangeEv: [-20, 11],
                   rates: [3.0, 1.0],

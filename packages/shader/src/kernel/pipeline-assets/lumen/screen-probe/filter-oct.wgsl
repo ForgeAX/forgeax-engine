@@ -1,9 +1,10 @@
 
-// Pass 4G (x3): UE 5.8.1 LumenScreenProbeFiltering.usf ScreenProbeFilterGatherTracesCS
-// - 4 cardinal taps x 3 passes (expand to 12 taps ONLY when ScreenProbeMoving > 0.01 or disoccluded)
+// Pass 4G (x3): UE 5.9.0 LumenScreenProbeFiltering.usf ScreenProbeFilterGatherTracesCS
+// - Supports both 8x8 and 16x16 octahedral probe radiance atlases (dispatched as gridW*(oct/8) x atlasH*(oct/8))
+// - 4 cardinal taps x 3 passes (expand to 12 taps ONLY when ScreenProbeMoving > 0.01 or lighting jump)
 // - Clarberg Equal-Area octahedral ray direction, MaxRadianceHitAngle = 10 deg
 // - Allows valid coplanar neighbors to fill invalid/uncovered center oct texels
-// - Supports Adaptive Screen Probes (filters against surrounding uniform tile neighbors)
+// - Supports Adaptive Screen Probes (up to 4 slots per tile)
 // - Pass 2 writes directly to spOctHistWrite so post-spatial history feeds next-frame IS PDF.
 
 __FX_TPL_0__
@@ -18,6 +19,8 @@ __FX_TPL_0__
 @group(0) @binding(7) var<storage, read> sp_adaptive_header: array<u32>;
 @group(0) @binding(8) var<storage, read> sp_adaptive_indices: array<u32>;
 
+const SP_MAX_ADAPTIVE_SLOTS_PER_TILE: u32 = 4u;
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
@@ -27,15 +30,22 @@ fn cs_main(
   let grid_h = i32(u_lumen.probe_grid.y + 0.5);
   let atlas_h = i32(u_lumen.rc_origin0.x + 0.5);
   let max_adaptive = u32(u_lumen.rc_origin0.y + 0.5);
-  let pc = vec2<i32>(wid.xy);
+  let tile_size_u = select(u32(u_lumen.sp_scalability.x + 0.5), 16u, u_lumen.sp_scalability.x < 1.0);
+  let oct_res = select(u32(u_lumen.sp_scalability.y + 0.5), 8u, u_lumen.sp_scalability.y < 1.0);
+  let sub_n = select(1u, 2u, oct_res == 16u);
+  let oct_i = i32(oct_res);
+  let inv_oct = 1.0 / f32(oct_res);
+
+  let pc = vec2<i32>(wid.xy / vec2<u32>(sub_n));
   if (pc.x >= grid_w || pc.y >= atlas_h) {
     return;
   }
 
+  let oct_cell = (wid.xy % vec2<u32>(sub_n)) * 8u + lid.xy;
   let uniform_count = u32(grid_w * grid_h);
   let probe_idx = u32(pc.y * grid_w + pc.x);
   let total_probes = uniform_count + min(sp_ctrl[1], max_adaptive);
-  let oct_px = pc * 8 + vec2<i32>(lid.xy);
+  let oct_px = pc * oct_i + vec2<i32>(oct_cell);
   if (probe_idx >= total_probes) {
     textureStore(out_sp_oct, oct_px, vec4<f32>(0.0));
     return;
@@ -57,11 +67,14 @@ fn cs_main(
   var tile_c = pc;
   if (probe_idx >= uniform_count) {
     let packed_px = sp_adaptive_tile[probe_idx - uniform_count];
-    tile_c = vec2<i32>(i32((packed_px & 0xffffu) >> 4u), i32(((packed_px >> 16u) & 0xffffu) >> 4u));
+    tile_c = vec2<i32>(
+      i32((packed_px & 0xffffu) / tile_size_u),
+      i32(((packed_px >> 16u) & 0xffffu) / tile_size_u),
+    );
   }
 
-  let jit = lumen_probe_jitter(tile_c, lid.xy, frame_u);
-  let cone_dir = rc_equi_area_decode((vec2<f32>(lid.xy) + jit) * 0.125);
+  let jit = lumen_probe_jitter(tile_c, oct_cell, frame_u);
+  let cone_dir = rc_equi_area_decode((vec2<f32>(oct_cell) + jit) * inv_oct);
   let inv_max_angle = 1.0 / (10.0 * PI / 180.0);
 
   let b_disocc = c1.w >= 2.0;
@@ -113,12 +126,10 @@ fn cs_main(
       best_pos_w = exp2(-1000.0 * rel_d * rel_d);
     }
     // UE 5.9.0 FILTER_SEARCH_ADAPTIVE_PROBES (LumenScreenProbeFiltering.usf:318-344):
-    // When uniform neighbor lies on a different depth plane (e.g. foreground banner vs background wall),
-    // search that tile's adaptive probes so background probes share radiance cleanly instead of going unfiltered.
     if (best_pos_w < 0.05) {
-      let num_adapt = min(sp_adaptive_header[nidx], 2u);
+      let num_adapt = min(sp_adaptive_header[nidx], SP_MAX_ADAPTIVE_SLOTS_PER_TILE);
       for (var a = 0u; a < num_adapt; a = a + 1u) {
-        let a_idx = sp_adaptive_indices[nidx * 2u + a];
+        let a_idx = sp_adaptive_indices[nidx * SP_MAX_ADAPTIVE_SLOTS_PER_TILE + a];
         let g_idx = uniform_count + a_idx;
         if (g_idx >= total_probes) {
           continue;
@@ -140,7 +151,7 @@ fn cs_main(
     if (best_pos_w <= 1e-4) {
       continue;
     }
-    let ns = textureLoad(t_sp_oct_in, best_nc * 8 + vec2<i32>(lid.xy), 0);
+    let ns = textureLoad(t_sp_oct_in, best_nc * oct_i + vec2<i32>(oct_cell), 0);
     if (ns.a <= 0.0005) {
       continue;
     }

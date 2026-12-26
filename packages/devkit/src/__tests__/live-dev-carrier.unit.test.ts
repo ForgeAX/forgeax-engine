@@ -1359,6 +1359,25 @@ describe('live readiness waiting', () => {
       expect(fixtures.spawn).toHaveBeenCalledTimes(3);
       expect(fixtures.browser.open).toHaveBeenCalledTimes(4);
 
+      // 3c. Even when the running project child supports warm in-place reload (writable stdin),
+      // `--rebuild` must tear it down and spawn a cold backend instead of writing an in-place reload.
+      const warmStdinWrite = vi.fn(() => true);
+      (
+        fixtures.child as unknown as { stdin?: { writable: boolean; write: typeof warmStdinWrite } }
+      ).stdin = {
+        writable: true,
+        write: warmStdinWrite,
+      };
+      try {
+        const coldRebuilt = await request(port, '/reload', 'POST', { rebuild: true });
+        expect(coldRebuilt).toMatchObject({ ok: true, value: { phase: 'ready' } });
+        expect(warmStdinWrite).not.toHaveBeenCalled();
+        expect(fixtures.spawn).toHaveBeenCalledTimes(4);
+        expect(fixtures.browser.open).toHaveBeenCalledTimes(5);
+      } finally {
+        delete (fixtures.child as unknown as { stdin?: unknown }).stdin;
+      }
+
       // 4. Latched shader fault forces a full reload even without --force/--rebuild on unchanged inputs.
       let faultLatched = true;
       fixtures.session.report.mockImplementation(() => ({
@@ -1387,7 +1406,7 @@ describe('live readiness waiting', () => {
       const recovered = await request(port, '/reload', 'POST');
       expect(recovered).toMatchObject({ ok: true, value: { phase: 'ready' } });
       expect(fixtures.browser.open.mock.calls.length).toBe(prevOpenAfterFault + 1);
-      expect(fixtures.spawn).toHaveBeenCalledTimes(4);
+      expect(fixtures.spawn).toHaveBeenCalledTimes(5);
     } finally {
       if (prevOpenImpl) fixtures.browser.open.mockImplementation(prevOpenImpl);
       if (prevWaitImpl) fixtures.page.waitForFunction.mockImplementation(prevWaitImpl);

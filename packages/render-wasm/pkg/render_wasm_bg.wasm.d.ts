@@ -141,12 +141,12 @@ export const wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number
 export const wasmwgpurenderkernel_write_texture_layer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
 export const wasmwgpurenderkernel_write_texture_region: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
 export const wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
-export const wasm_bindgen__convert__closures_____invoke__h2b785c91edd7b83c: (a: number, b: number, c: any) => [number, number];
-export const wasm_bindgen__convert__closures_____invoke__h2b785c91edd7b83c_141: (a: number, b: number, c: any) => [number, number];
-export const wasm_bindgen__convert__closures_____invoke__h2b785c91edd7b83c_142: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h5a45bccabca1d988: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h5a45bccabca1d988_141: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h5a45bccabca1d988_142: (a: number, b: number, c: any) => [number, number];
 export const wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-export const wasm_bindgen__convert__closures_____invoke__h0f4d0f9107228cfe: (a: number, b: number, c: any) => void;
-export const wasm_bindgen__convert__closures_____invoke__h0f4d0f9107228cfe_140: (a: number, b: number, c: any) => void;
+export const wasm_bindgen__convert__closures_____invoke__h04b6311d4504e2db: (a: number, b: number, c: any) => void;
+export const wasm_bindgen__convert__closures_____invoke__h04b6311d4504e2db_140: (a: number, b: number, c: any) => void;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
 export const __wbindgen_exn_store: (a: number) => void;

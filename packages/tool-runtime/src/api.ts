@@ -1,4 +1,5 @@
 import { domainFailureError } from './errors.js';
+import { createRandomUuid } from './random-uuid.js';
 import { createToolRuntime } from './runtime.js';
 import type {
   ToolCallerIdentity,
@@ -106,7 +107,7 @@ function failRun<TResult>(
   hint: string,
   detail?: import('./types.js').JsonValue,
 ): ToolRun<TResult> {
-  const id = `api:${crypto.randomUUID()}`;
+  const id = `api:${createRandomUuid()}`;
   const failure = domainFailureError(code, expected, hint, detail);
   const terminal: Promise<ToolTerminal<TResult>> = Promise.resolve({
     outcome: 'failed',

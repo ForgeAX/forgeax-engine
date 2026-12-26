@@ -12,8 +12,6 @@ export interface ScenePreviewLightingSettings {
   readonly color: ScenePreviewLightingVector;
   /** Pitch, yaw and roll in degrees, applied as a YXZ Euler rotation. */
   readonly rotation: ScenePreviewLightingVector;
-  readonly groundColor: ScenePreviewLightingVector;
-  readonly ambientIrradiance: ScenePreviewLightingVector;
   readonly keyIntensity: number;
   readonly keyColor: ScenePreviewLightingVector;
   /** Bearing of the directional light in degrees, measured from +Z toward +X. */

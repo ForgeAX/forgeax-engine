@@ -1,5 +1,7 @@
 import type { LightFunctionAtlasFormat, LightFunctionUvMode } from '@forgeax/engine-types';
 import {
+  LIGHT_FUNCTION_ATLAS_MAX_ATLAS_RESOLUTION,
+  LIGHT_FUNCTION_ATLAS_SLOT_RESOLUTION_MIN,
   LIGHT_FUNCTION_DEFAULT_DISABLED_BRIGHTNESS,
   LIGHT_FUNCTION_DEFAULT_FADE_DISTANCE,
   LIGHT_FUNCTION_UV_MODE_VALUE,
@@ -8,6 +10,43 @@ import {
   type LightFunctionAtlasSlotResolution,
   type LightFunctionAtlasStatsData,
 } from './contracts/index.js';
+
+import {
+  computeLightFunctionFadeFraction,
+  LIGHT_FUNCTION_FADE_SKIP_THRESHOLD,
+} from './light-function-screen.js';
+
+/** Bit 8 of `LightFunctionBakeUniforms.texelSizeTimeFlags.w`: enables UE 5.9 4x bake supersampling. */
+export const LIGHT_FUNCTION_BAKE_FLAG_SUPERSAMPLE = 0x100;
+
+/**
+ * Bit 15 of `LightFunctionAtlasLightInfo.params.y`: marks a light handled by UE 5.9 Path A
+ * (full-resolution screen-space Deferred pass) so batched `standard-deferred-lighting` skips it
+ * while Forward / Translucent / Volumetric Fog / Lumen still read its Path B Atlas slot.
+ */
+export const LIGHT_FUNCTION_INFO_FLAG_DEFERRED_SCREEN_SPACE = 0x8000;
+
+/**
+ * Clamp requested Atlas slot resolution against platform 2D texture limits and the 32K
+ * u16 half-texel precision ceiling (UE 5.9 `LightFunctionAtlas.cpp:GetLightFunctionAtlasSetup`).
+ */
+export function clampLightFunctionSlotResolution(
+  requestedSlotResolution: number,
+  edgeSize: number,
+  maxTextureDimension2D = 8192,
+): number {
+  const safeEdge = Math.max(1, Math.round(edgeSize));
+  const platformMax =
+    Number.isFinite(maxTextureDimension2D) && maxTextureDimension2D > 0
+      ? Math.floor(maxTextureDimension2D)
+      : 8192;
+  const maxAtlasDim = Math.min(platformMax, LIGHT_FUNCTION_ATLAS_MAX_ATLAS_RESOLUTION);
+  const maxPerSlot = Math.max(1, Math.floor(maxAtlasDim / safeEdge));
+  const requested = Number.isFinite(requestedSlotResolution)
+    ? Math.max(LIGHT_FUNCTION_ATLAS_SLOT_RESOLUTION_MIN, Math.round(requestedSlotResolution))
+    : 128;
+  return Math.min(requested, maxPerSlot);
+}
 
 export const lightFunctionAtlasBytesPerPixel = (format: LightFunctionAtlasFormat): number =>
   format === 'r8unorm' ? 1 : format === 'rgba16float' ? 8 : 4;
@@ -84,8 +123,12 @@ export interface LightFunctionSnapshot {
   readonly usesEntityVideo?: boolean | undefined;
   /** Optional asset GUID for telemetry and debug HUD labels. */
   readonly materialGuid?: string | undefined;
+  /** True when the material can be baked view-independently into the 2D Atlas (default `true`). */
+  readonly atlasCompatible?: boolean | undefined;
   /** Cooked ShaderRegistry keys per Atlas format (`rgba8unorm` / `r8unorm` / `rgba16float`). */
   readonly bakeShaderKeys?: Readonly<Partial<Record<LightFunctionAtlasFormat, string>>> | undefined;
+  /** Cooked ShaderRegistry key for UE Path A full-resolution screen-space pass (`light-function-screen`). */
+  readonly screenShaderKey?: string | undefined;
   /** Sanitized projection scale in meters `[x, y, z]`. */
   readonly scale: readonly [number, number, number];
   /** Radial camera fade distance in meters (`<= 0` disables fade). */
@@ -121,6 +164,11 @@ export interface LightFunctionAtlasCandidate {
   readonly axisY?: ArrayLike<number> | undefined;
   /** Cosine of Spot outer cone half-angle (for Spot). */
   readonly cosOuter?: number | undefined;
+  /** World-space influence radius in meters for Point/Spot/Rect (used for UE Path A fade & scissor). */
+  readonly range?: number | undefined;
+  /** RectAreaLight world-space width/height in meters (extends bounding sphere radius). */
+  readonly rectWidth?: number | undefined;
+  readonly rectHeight?: number | undefined;
   /** Attached LightFunction component snapshot. */
   readonly lightFunction: LightFunctionSnapshot;
 }
@@ -173,6 +221,35 @@ export interface LightFunctionAtlasLightRecord {
   readonly worldToLight: Float32Array;
 }
 
+/** One light routed to UE 5.9 Path A (full-resolution screen-space Deferred Light Function). */
+export interface LightFunctionScreenSpaceLightRecord {
+  readonly entityKey: number;
+  readonly sourceEntity: number;
+  readonly kind: LightFunctionLightKind;
+  readonly lightType: LightFunctionAtlasLightTypeCode;
+  readonly uvMode: 0 | 1;
+  readonly fadeDistance: number;
+  readonly disabledBrightness: number;
+  /** UE 5.9 `GetLightFunctionFadeFraction` result in `(1/256, 1]`. */
+  readonly fadeFraction: number;
+  readonly tanOuter: number;
+  readonly boundsCenter: readonly [number, number, number];
+  /** Influence bounding sphere radius in meters (`Infinity` for Directional). */
+  readonly boundsRadius: number;
+  readonly materialHandle: number;
+  readonly materialGuid?: string | undefined;
+  readonly screenShaderKey?: string | undefined;
+  readonly worldToLight: Float32Array;
+}
+
+/** View parameters used for UE 5.9 Path A `GetLightFunctionFadeFraction` & screen scissor. */
+export interface LightFunctionScreenViewInput {
+  readonly viewProj: ArrayLike<number>;
+  readonly proj?: ArrayLike<number> | undefined;
+  readonly width: number;
+  readonly height: number;
+}
+
 /**
  * Decoupled frame-level plan produced by Prepare and consumed by Record / Pass.
  *
@@ -188,6 +265,8 @@ export interface LightFunctionAtlasFramePlan {
   readonly emitDegradedDiagnostic: boolean;
   readonly format: LightFunctionAtlasFormat;
   readonly formatFlags: 0 | 1 | 2;
+  readonly supersample: boolean;
+  readonly deferredUsesAtlas: boolean;
   readonly edgeSize: number;
   readonly slotResolution: LightFunctionAtlasSlotResolution;
   readonly atlasResolution: number;
@@ -199,6 +278,8 @@ export interface LightFunctionAtlasFramePlan {
   readonly slotsToBake: readonly LightFunctionAtlasBakeSlot[];
   /** 1-based per-light GPU records to pack into `@binding(42)` SSBO (slot 0 is zero sentinel). */
   readonly lightRecords: readonly LightFunctionAtlasLightRecord[];
+  /** Deferred lights routed to UE 5.9 Path A full-resolution screen-space evaluation. */
+  readonly screenSpaceLights: readonly LightFunctionScreenSpaceLightRecord[];
   /** `lfIndex` for the primary directional light (`0` if absent/disabled/evicted/degraded). */
   readonly primaryDirectionalLfIndex: number;
   /** Mapping from cluster/local light `entityKey` -> `lfIndex` (`1..N`). */
@@ -219,6 +300,12 @@ export interface LightFunctionAtlasPlanInput {
   readonly settings: LightFunctionAtlasSettingsData;
   /** True when `device.limits.maxSampledTexturesPerShaderStage >= 28` and extended lighting is admitted. */
   readonly extendedLightingAvailable: boolean;
+  /** Platform `maxTextureDimension2D` limit (defaults to WebGPU guaranteed 8192). */
+  readonly maxTextureDimension2D?: number | undefined;
+  /** True when rendering on the Deferred path where UE Path A screen-space passes can execute. */
+  readonly deferredScreenSpaceAvailable?: boolean | undefined;
+  /** Active camera matrices and viewport dimensions for UE `GetLightFunctionFadeFraction`. */
+  readonly screenView?: LightFunctionScreenViewInput | undefined;
   readonly cameraPosition: ArrayLike<number>;
   /** Optional positions of all active scene views; ranks punctual/rect lights by min squared distance across views. */
   readonly cameraPositions?: readonly ArrayLike<number>[] | undefined;
@@ -584,6 +671,8 @@ export interface LightFunctionInfoSceneOrder {
   readonly lightCount: number;
   readonly uvScale: number;
   readonly formatFlags: number;
+  /** Entity keys handled by UE Path A full-resolution screen-space Deferred pass. */
+  readonly screenSpaceEntityKeys?: ReadonlySet<number> | undefined;
 }
 
 /**
@@ -601,6 +690,8 @@ export function packLightFunctionInfoBuffer(
   const floats =
     out !== undefined && out.length >= requiredFloats ? out : new Float32Array(requiredFloats);
   const words = new Uint32Array(floats.buffer, floats.byteOffset, requiredFloats);
+  const screenKeys = sceneOrder?.screenSpaceEntityKeys;
+  const hasScreenSpace = screenKeys !== undefined && screenKeys.size > 0;
 
   if (sceneOrder === undefined) {
     words.fill(0, 0, LIGHT_FUNCTION_INFO_STRIDE_FLOATS);
@@ -608,6 +699,7 @@ export function packLightFunctionInfoBuffer(
     words.fill(0);
     floats[0] = sceneOrder.uvScale;
     floats[1] = sceneOrder.formatFlags;
+    floats[2] = hasScreenSpace ? 1 : 0;
   }
 
   for (let i = 0; i < records.length; i += 1) {
@@ -615,15 +707,27 @@ export function packLightFunctionInfoBuffer(
     const slot = sceneOrder === undefined ? i + 1 : sceneOrder.slotByLight.get(rec.entityKey);
     if (slot === undefined) continue;
     const base = slot * LIGHT_FUNCTION_INFO_STRIDE_FLOATS;
+    const isScreen = hasScreenSpace && screenKeys.has(rec.entityKey);
     floats[base] = rec.fadeDistance;
-    words[base + 1] = packLightFunctionInfoParamsY(
-      rec.lightType,
-      rec.uvMode,
-      rec.disabledBrightness,
-    );
+    words[base + 1] =
+      (packLightFunctionInfoParamsY(rec.lightType, rec.uvMode, rec.disabledBrightness) |
+        (isScreen ? LIGHT_FUNCTION_INFO_FLAG_DEFERRED_SCREEN_SPACE : 0)) >>>
+      0;
     words[base + 2] = packAtlasMinUvPair(rec.minU, rec.minV);
     floats[base + 3] = rec.tanOuter;
     floats.set(rec.worldToLight, base + 4);
+  }
+
+  // Ensure Path A lights without an Atlas slot (e.g. atlas-incompatible or evicted) still carry
+  // the deferred screen-space skip bit while leaving worldToLight[3].w == 0 (white fallback for non-deferred).
+  if (hasScreenSpace && sceneOrder !== undefined) {
+    for (const entityKey of screenKeys) {
+      const slot = sceneOrder.slotByLight.get(entityKey);
+      if (slot === undefined) continue;
+      const base = slot * LIGHT_FUNCTION_INFO_STRIDE_FLOATS;
+      words[base + 1] =
+        ((words[base + 1] ?? 0) | LIGHT_FUNCTION_INFO_FLAG_DEFERRED_SCREEN_SPACE) >>> 0;
+    }
   }
 
   return {
@@ -648,6 +752,7 @@ export function packLightFunctionBakeUniforms(
   frameTimeSeconds: number,
   formatFlags: 0 | 1 | 2,
   out?: Float32Array,
+  supersample = false,
 ): PackedLightFunctionBakeUniforms {
   const slotCount = slots.length;
   const requiredFloats = slotCount * LIGHT_FUNCTION_BAKE_UBO_STRIDE_FLOATS;
@@ -655,6 +760,8 @@ export function packLightFunctionBakeUniforms(
     out !== undefined && out.length >= requiredFloats ? out : new Float32Array(requiredFloats);
   const words = new Uint32Array(floats.buffer, floats.byteOffset, requiredFloats);
   const safeTime = Number.isFinite(frameTimeSeconds) ? Math.fround(frameTimeSeconds) : 0;
+  const packedFlags =
+    ((formatFlags & 0xff) | (supersample ? LIGHT_FUNCTION_BAKE_FLAG_SUPERSAMPLE : 0)) >>> 0;
 
   for (let i = 0; i < slotCount; i += 1) {
     const slot = slots[i] as LightFunctionAtlasBakeSlot;
@@ -666,11 +773,11 @@ export function packLightFunctionBakeUniforms(
     floats[base + 1] = scale;
     floats[base + 2] = -(slot.originX + 0.5) * scale;
     floats[base + 3] = -(slot.originY + 0.5) * scale;
-    // texelSizeTimeFlags: (1/slotRes, 1/slotRes, frameTime, bitcast<f32>(formatFlags))
+    // texelSizeTimeFlags: (1/slotRes, 1/slotRes, frameTime, bitcast<f32>(formatFlags | supersampleFlag))
     floats[base + 4] = invRes;
     floats[base + 5] = invRes;
     floats[base + 6] = safeTime;
-    words[base + 7] = formatFlags >>> 0;
+    words[base + 7] = packedFlags;
   }
 
   return {
@@ -692,7 +799,7 @@ interface MutableBakeSlot {
   gridY: number;
   originX: number;
   originY: number;
-  slotResolution: 64 | 128 | 256;
+  slotResolution: LightFunctionAtlasSlotResolution;
   materialHandle: number;
   materialInstanceId: number;
   primaryEntityKey: number;
@@ -797,6 +904,38 @@ function minDistanceSqToViews(
   return dx * dx + dy * dy + dz * dz;
 }
 
+interface MutableScreenLightRecord {
+  entityKey: number;
+  sourceEntity: number;
+  kind: LightFunctionLightKind;
+  lightType: LightFunctionAtlasLightTypeCode;
+  uvMode: 0 | 1;
+  fadeDistance: number;
+  disabledBrightness: number;
+  fadeFraction: number;
+  tanOuter: number;
+  readonly boundsCenter: [number, number, number];
+  boundsRadius: number;
+  materialHandle: number;
+  materialGuid: string | undefined;
+  screenShaderKey: string | undefined;
+  readonly worldToLight: Float32Array;
+}
+
+function computeCandidateBoundsRadius(candidate: LightFunctionAtlasCandidate): number {
+  if (candidate.kind === 'directional') return Number.POSITIVE_INFINITY;
+  const range = candidate.range;
+  if (range === undefined || !Number.isFinite(range) || range <= 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (candidate.kind === 'rect-area') {
+    const hw = (candidate.rectWidth ?? 1) * 0.5;
+    const hh = (candidate.rectHeight ?? 1) * 0.5;
+    return Math.hypot(range, hw, hh);
+  }
+  return range;
+}
+
 /**
  * Per-renderer stateless Light Function Atlas slot allocator.
  *
@@ -810,6 +949,8 @@ export class LightFunctionAtlasAllocator {
   private readonly activeSlots: MutableBakeSlot[] = [];
   private readonly recordPool: MutableLightRecord[] = [];
   private readonly activeRecords: MutableLightRecord[] = [];
+  private readonly screenRecordPool: MutableScreenLightRecord[] = [];
+  private readonly activeScreenRecords: MutableScreenLightRecord[] = [];
   private readonly assignmentPool: MutableSlotAssignment[] = [];
   private readonly activeAssignments: MutableSlotAssignment[] = [];
   private readonly slotByMaterialKey = new Map<number, number>();
@@ -824,15 +965,178 @@ export class LightFunctionAtlasAllocator {
     this.emittedDegradedDiagnostic = false;
   }
 
+  private buildPlanResult(params: {
+    readonly enabled: boolean;
+    readonly degraded: boolean;
+    readonly emitDegradedDiagnostic: boolean;
+    readonly format: LightFunctionAtlasFormat;
+    readonly formatFlags: 0 | 1 | 2;
+    readonly supersample: boolean;
+    readonly deferredUsesAtlas: boolean;
+    readonly edgeSize: number;
+    readonly slotResolution: number;
+    readonly atlasResolution: number;
+    readonly maxSlots: number;
+    readonly uvScale: number;
+    readonly activeLights: number;
+    readonly deduplicatedCount: number;
+    readonly evictedCount: number;
+    readonly primaryDirectionalLfIndex: number;
+    readonly primaryFallbackBrightness: number;
+    readonly hasPhysicalAtlas: boolean;
+  }): LightFunctionAtlasFramePlan {
+    const stats = this.buildStats({
+      activeLights: params.activeLights,
+      uniqueSlots: this.activeSlots.length,
+      deduplicatedCount: params.deduplicatedCount,
+      evictedCount: params.evictedCount,
+      screenSpaceCount: this.activeScreenRecords.length,
+      degraded: params.degraded,
+      enabled: params.enabled,
+      supersample: params.supersample,
+      deferredUsesAtlas: params.deferredUsesAtlas,
+      format: params.format,
+      edgeSize: params.edgeSize,
+      slotResolution: params.slotResolution,
+      atlasResolution: params.atlasResolution,
+      maxSlots: params.maxSlots,
+      hasPhysicalAtlas: params.hasPhysicalAtlas,
+    });
+    return {
+      enabled: params.enabled,
+      degraded: params.degraded,
+      emitDegradedDiagnostic: params.emitDegradedDiagnostic,
+      format: params.format,
+      formatFlags: params.formatFlags,
+      supersample: params.supersample,
+      deferredUsesAtlas: params.deferredUsesAtlas,
+      edgeSize: params.edgeSize,
+      slotResolution: params.slotResolution,
+      atlasResolution: params.atlasResolution,
+      uvScale: params.uvScale,
+      loadOp: 'clear',
+      slotsToBake: this.activeSlots as readonly LightFunctionAtlasBakeSlot[],
+      lightRecords: this.activeRecords as readonly LightFunctionAtlasLightRecord[],
+      screenSpaceLights: this.activeScreenRecords as readonly LightFunctionScreenSpaceLightRecord[],
+      primaryDirectionalLfIndex: params.primaryDirectionalLfIndex,
+      localLfIndexByEntity: this.localLfIndexByEntity,
+      fallbackBrightnessByEntity: this.fallbackBrightnessByEntity,
+      primaryFallbackBrightness: params.primaryFallbackBrightness,
+      stats,
+    };
+  }
+
+  private assignCandidate(
+    candidate: LightFunctionAtlasCandidate,
+    edgeSize: number,
+    slotResolution: number,
+    atlasResolution: number,
+    maxSlots: number,
+    format: LightFunctionAtlasFormat,
+    deferredScreenSpaceAvailable: boolean,
+    deferredUsesAtlas: boolean,
+    screenView: LightFunctionScreenViewInput | undefined,
+    counters: {
+      deduplicatedCount: number;
+      evictedCount: number;
+      primaryDirectionalLfIndex: number;
+      primaryFallbackBrightness: number;
+    },
+  ): void {
+    const lf = candidate.lightFunction;
+    const atlasCompatible = lf.atlasCompatible !== false;
+    let hasAtlasSlot = false;
+    let evicted = false;
+
+    if (atlasCompatible) {
+      let slotIndex = this.lookupAssignedSlot(candidate);
+      if (slotIndex !== undefined) {
+        counters.deduplicatedCount += 1;
+        this.incrementSlotLightCount(slotIndex);
+        hasAtlasSlot = true;
+      } else if (this.activeSlots.length >= maxSlots) {
+        counters.evictedCount += 1;
+        evicted = true;
+      } else {
+        slotIndex = this.allocateBakeSlot(candidate, edgeSize, slotResolution, format);
+        hasAtlasSlot = true;
+      }
+      if (hasAtlasSlot && slotIndex !== undefined) {
+        const lfIndex = this.appendLightRecord(
+          candidate,
+          slotIndex,
+          edgeSize,
+          slotResolution,
+          atlasResolution,
+        );
+        if (candidate.isPrimaryDirectional) {
+          counters.primaryDirectionalLfIndex = lfIndex;
+        } else {
+          this.localLfIndexByEntity.set(candidate.entityKey, lfIndex);
+        }
+      }
+    }
+
+    const wantsScreenSpace =
+      deferredScreenSpaceAvailable && (!deferredUsesAtlas || !atlasCompatible || evicted);
+    const routedToScreenSpace =
+      wantsScreenSpace && this.tryRouteCandidateToScreenSpace(candidate, screenView);
+
+    if (!hasAtlasSlot && !routedToScreenSpace) {
+      if (candidate.isPrimaryDirectional) {
+        counters.primaryFallbackBrightness = lf.disabledBrightness;
+      } else {
+        this.fallbackBrightnessByEntity.set(candidate.entityKey, lf.disabledBrightness);
+      }
+    }
+  }
+
+  private tryRouteCandidateToScreenSpace(
+    candidate: LightFunctionAtlasCandidate,
+    screenView: LightFunctionScreenViewInput | undefined,
+  ): boolean {
+    const boundsRadius = computeCandidateBoundsRadius(candidate);
+    const fadeFraction =
+      candidate.kind === 'directional' || screenView === undefined
+        ? 1
+        : computeLightFunctionFadeFraction(
+            screenView.viewProj,
+            screenView.proj,
+            screenView.width,
+            screenView.height,
+            candidate.position ?? [0, 0, 0],
+            boundsRadius,
+          );
+    if (fadeFraction <= LIGHT_FUNCTION_FADE_SKIP_THRESHOLD) {
+      return false;
+    }
+    this.appendScreenSpaceRecord(candidate, fadeFraction, boundsRadius);
+    return true;
+  }
+
   planFrame(input: LightFunctionAtlasPlanInput): LightFunctionAtlasFramePlan {
-    const { settings, extendedLightingAvailable, cameraPosition, cameraPositions, candidates } =
-      input;
+    const {
+      settings,
+      extendedLightingAvailable,
+      maxTextureDimension2D,
+      deferredScreenSpaceAvailable = false,
+      screenView,
+      cameraPosition,
+      cameraPositions,
+      candidates,
+    } = input;
     const edgeSize = settings.edgeSize;
-    const slotResolution = settings.slotResolution;
+    const slotResolution = clampLightFunctionSlotResolution(
+      settings.slotResolution,
+      edgeSize,
+      maxTextureDimension2D,
+    );
     const atlasResolution = edgeSize * slotResolution;
     const maxSlots = edgeSize * edgeSize;
     const format = settings.format;
     const formatFlags = lightFunctionAtlasFormatFlags(format);
+    const supersample = settings.supersample === true;
+    const deferredUsesAtlas = settings.deferredUsesAtlas !== false;
     // Power-of-two atlases (up to 32768) have exact u16/65536 minUv encoding and use the
     // exact half-texel span; non-power-of-two edgeSizes deduct 2/65536 to offset ceil rounding.
     const isPowerOfTwoAtlas =
@@ -844,6 +1148,7 @@ export class LightFunctionAtlasAllocator {
     this.activeSortEntries.length = 0;
     this.activeSlots.length = 0;
     this.activeRecords.length = 0;
+    this.activeScreenRecords.length = 0;
     this.activeAssignments.length = 0;
     this.slotByMaterialKey.clear();
     for (const byEntity of this.entityVideoSlotsByMaterial.values()) {
@@ -854,58 +1159,35 @@ export class LightFunctionAtlasAllocator {
     this.fallbackBrightnessByEntity.clear();
 
     const activeLights = candidates.length;
-    let primaryDirectionalLfIndex = 0;
-    let primaryFallbackBrightness = 1;
-    let deduplicatedCount = 0;
-    let evictedCount = 0;
-    let degraded = false;
-    let emitDegradedDiagnostic = false;
-
     if (!settings.enabled || activeLights === 0) {
-      const stats = this.buildStats({
-        activeLights,
-        uniqueSlots: 0,
-        deduplicatedCount: 0,
-        evictedCount: 0,
-        degraded: false,
-        enabled: settings.enabled,
-        format,
-        edgeSize,
-        slotResolution,
-        atlasResolution,
-        maxSlots,
-        hasPhysicalAtlas: false,
-      });
-      return {
+      return this.buildPlanResult({
         enabled: settings.enabled,
         degraded: false,
         emitDegradedDiagnostic: false,
         format,
         formatFlags,
+        supersample,
+        deferredUsesAtlas,
         edgeSize,
         slotResolution,
         atlasResolution,
+        maxSlots,
         uvScale,
-        loadOp: 'clear',
-        slotsToBake: this.activeSlots as readonly LightFunctionAtlasBakeSlot[],
-        lightRecords: this.activeRecords as readonly LightFunctionAtlasLightRecord[],
+        activeLights,
+        deduplicatedCount: 0,
+        evictedCount: 0,
         primaryDirectionalLfIndex: 0,
-        localLfIndexByEntity: this.localLfIndexByEntity,
-        fallbackBrightnessByEntity: this.fallbackBrightnessByEntity,
         primaryFallbackBrightness: 1,
-        stats,
-      };
+        hasPhysicalAtlas: false,
+      });
     }
 
     // Capability gate (<28 sampled textures per stage): skip Atlas and attenuate
     // affected lights on CPU by `disabledBrightness` + emit one-shot diagnostic.
     if (!extendedLightingAvailable) {
-      degraded = true;
-      if (!this.emittedDegradedDiagnostic) {
-        this.emittedDegradedDiagnostic = true;
-        emitDegradedDiagnostic = true;
-      }
-      evictedCount = activeLights;
+      const emitDegradedDiagnostic = !this.emittedDegradedDiagnostic;
+      this.emittedDegradedDiagnostic = true;
+      let primaryFallbackBrightness = 1;
       for (let i = 0; i < activeLights; i += 1) {
         const candidate = candidates[i] as LightFunctionAtlasCandidate;
         const brightness = candidate.lightFunction.disabledBrightness;
@@ -915,113 +1197,142 @@ export class LightFunctionAtlasAllocator {
           this.fallbackBrightnessByEntity.set(candidate.entityKey, brightness);
         }
       }
-      const stats = this.buildStats({
-        activeLights,
-        uniqueSlots: 0,
-        deduplicatedCount: 0,
-        evictedCount,
-        degraded: true,
+      return this.buildPlanResult({
         enabled: true,
+        degraded: true,
+        emitDegradedDiagnostic,
         format,
+        formatFlags,
+        supersample,
+        deferredUsesAtlas,
         edgeSize,
         slotResolution,
         atlasResolution,
         maxSlots,
+        uvScale,
+        activeLights,
+        deduplicatedCount: 0,
+        evictedCount: activeLights,
+        primaryDirectionalLfIndex: 0,
+        primaryFallbackBrightness,
         hasPhysicalAtlas: false,
       });
-      return {
-        enabled: true,
-        degraded,
-        emitDegradedDiagnostic,
-        format,
-        formatFlags,
-        edgeSize,
-        slotResolution,
-        atlasResolution,
-        uvScale,
-        loadOp: 'clear',
-        slotsToBake: this.activeSlots as readonly LightFunctionAtlasBakeSlot[],
-        lightRecords: this.activeRecords as readonly LightFunctionAtlasLightRecord[],
-        primaryDirectionalLfIndex: 0,
-        localLfIndexByEntity: this.localLfIndexByEntity,
-        fallbackBrightnessByEntity: this.fallbackBrightnessByEntity,
-        primaryFallbackBrightness,
-        stats,
-      };
     }
 
     this.sortCandidates(candidates, cameraPosition, cameraPositions, activeLights);
 
-    // Stateless 0-based physical slot assignment with MaterialInstanceId deduplication.
+    const counters = {
+      deduplicatedCount: 0,
+      evictedCount: 0,
+      primaryDirectionalLfIndex: 0,
+      primaryFallbackBrightness: 1,
+    };
     for (let s = 0; s < this.activeSortEntries.length; s += 1) {
       const entry = this.activeSortEntries[s] as MutableSortEntry;
-      const candidate = candidates[entry.index] as LightFunctionAtlasCandidate;
-      const lf = candidate.lightFunction;
-      let slotIndex = this.lookupAssignedSlot(candidate);
-
-      if (slotIndex !== undefined) {
-        deduplicatedCount += 1;
-        this.incrementSlotLightCount(slotIndex);
-      } else if (this.activeSlots.length >= maxSlots) {
-        evictedCount += 1;
-        if (candidate.isPrimaryDirectional) {
-          primaryFallbackBrightness = lf.disabledBrightness;
-        } else {
-          this.fallbackBrightnessByEntity.set(candidate.entityKey, lf.disabledBrightness);
-        }
-        continue;
-      } else {
-        slotIndex = this.allocateBakeSlot(candidate, edgeSize, slotResolution, format);
-      }
-
-      const lfIndex = this.appendLightRecord(
-        candidate,
-        slotIndex,
+      this.assignCandidate(
+        candidates[entry.index] as LightFunctionAtlasCandidate,
         edgeSize,
         slotResolution,
         atlasResolution,
+        maxSlots,
+        format,
+        deferredScreenSpaceAvailable,
+        deferredUsesAtlas,
+        screenView,
+        counters,
       );
-      if (candidate.isPrimaryDirectional) {
-        primaryDirectionalLfIndex = lfIndex;
-      } else {
-        this.localLfIndexByEntity.set(candidate.entityKey, lfIndex);
-      }
     }
 
-    const stats = this.buildStats({
-      activeLights,
-      uniqueSlots: this.activeSlots.length,
-      deduplicatedCount,
-      evictedCount,
-      degraded: false,
-      enabled: true,
-      format,
-      edgeSize,
-      slotResolution,
-      atlasResolution,
-      maxSlots,
-      hasPhysicalAtlas: this.activeSlots.length > 0,
-    });
-
-    return {
+    return this.buildPlanResult({
       enabled: true,
       degraded: false,
       emitDegradedDiagnostic: false,
       format,
       formatFlags,
+      supersample,
+      deferredUsesAtlas,
       edgeSize,
       slotResolution,
       atlasResolution,
+      maxSlots,
       uvScale,
-      loadOp: 'clear',
-      slotsToBake: this.activeSlots as readonly LightFunctionAtlasBakeSlot[],
-      lightRecords: this.activeRecords as readonly LightFunctionAtlasLightRecord[],
-      primaryDirectionalLfIndex,
-      localLfIndexByEntity: this.localLfIndexByEntity,
-      fallbackBrightnessByEntity: this.fallbackBrightnessByEntity,
-      primaryFallbackBrightness,
-      stats,
-    };
+      activeLights,
+      deduplicatedCount: counters.deduplicatedCount,
+      evictedCount: counters.evictedCount,
+      primaryDirectionalLfIndex: counters.primaryDirectionalLfIndex,
+      primaryFallbackBrightness: counters.primaryFallbackBrightness,
+      hasPhysicalAtlas: this.activeSlots.length > 0,
+    });
+  }
+
+  private appendScreenSpaceRecord(
+    candidate: LightFunctionAtlasCandidate,
+    fadeFraction: number,
+    boundsRadius: number,
+  ): void {
+    const lf = candidate.lightFunction;
+    const poolIdx = this.activeScreenRecords.length;
+    const tanOuter = computeTanOuter(candidate);
+    const lightType = lightTypeCodeOf(candidate.kind);
+    const uvMode: 0 | 1 = lf.uvMode === 'clamp' ? 1 : 0;
+    const sourceEntity = candidate.sourceEntity ?? candidate.entityKey;
+    const cx = candidate.position?.[0] ?? 0;
+    const cy = candidate.position?.[1] ?? 0;
+    const cz = candidate.position?.[2] ?? 0;
+
+    let rec = this.screenRecordPool[poolIdx];
+    if (rec === undefined) {
+      rec = {
+        entityKey: candidate.entityKey,
+        sourceEntity,
+        kind: candidate.kind,
+        lightType,
+        uvMode,
+        fadeDistance: lf.fadeDistance,
+        disabledBrightness: lf.disabledBrightness,
+        fadeFraction,
+        tanOuter,
+        boundsCenter: [cx, cy, cz],
+        boundsRadius,
+        materialHandle: lf.materialHandle,
+        materialGuid: lf.materialGuid,
+        screenShaderKey: lf.screenShaderKey,
+        worldToLight: new Float32Array(16),
+      };
+      this.screenRecordPool[poolIdx] = rec;
+    } else {
+      rec.entityKey = candidate.entityKey;
+      rec.sourceEntity = sourceEntity;
+      rec.kind = candidate.kind;
+      rec.lightType = lightType;
+      rec.uvMode = uvMode;
+      rec.fadeDistance = lf.fadeDistance;
+      rec.disabledBrightness = lf.disabledBrightness;
+      rec.fadeFraction = fadeFraction;
+      rec.tanOuter = tanOuter;
+      rec.boundsCenter[0] = cx;
+      rec.boundsCenter[1] = cy;
+      rec.boundsCenter[2] = cz;
+      rec.boundsRadius = boundsRadius;
+      rec.materialHandle = lf.materialHandle;
+      rec.materialGuid = lf.materialGuid;
+      rec.screenShaderKey = lf.screenShaderKey;
+    }
+
+    buildLightFunctionWorldToLight(
+      {
+        kind: candidate.kind,
+        position: candidate.position,
+        direction: candidate.direction,
+        axisX: candidate.axisX,
+        axisY: candidate.axisY,
+        anchor: lf.anchor,
+        scale: lf.scale,
+        rollDeg: lf.rollDeg,
+      },
+      rec.worldToLight,
+    );
+    this.activeScreenRecords.push(rec);
   }
 
   private lookupAssignedSlot(candidate: LightFunctionAtlasCandidate): number | undefined {
@@ -1045,7 +1356,7 @@ export class LightFunctionAtlasAllocator {
   private allocateBakeSlot(
     candidate: LightFunctionAtlasCandidate,
     edgeSize: number,
-    slotResolution: 64 | 128 | 256,
+    slotResolution: LightFunctionAtlasSlotResolution,
     format: LightFunctionAtlasStatsData['format'],
   ): number {
     const lf = candidate.lightFunction;
@@ -1231,8 +1542,11 @@ export class LightFunctionAtlasAllocator {
     readonly uniqueSlots: number;
     readonly deduplicatedCount: number;
     readonly evictedCount: number;
+    readonly screenSpaceCount: number;
     readonly degraded: boolean;
     readonly enabled: boolean;
+    readonly supersample: boolean;
+    readonly deferredUsesAtlas: boolean;
     readonly format: LightFunctionAtlasStatsData['format'];
     readonly edgeSize: number;
     readonly slotResolution: LightFunctionAtlasStatsData['slotResolution'];
@@ -1250,8 +1564,11 @@ export class LightFunctionAtlasAllocator {
       uniqueSlots: input.uniqueSlots,
       deduplicatedCount: input.deduplicatedCount,
       evictedCount: input.evictedCount,
+      screenSpaceCount: input.screenSpaceCount,
       degraded: input.degraded,
       enabled: input.enabled,
+      supersample: input.supersample,
+      deferredUsesAtlas: input.deferredUsesAtlas,
       format: input.format,
       edgeSize: input.edgeSize,
       slotResolution: input.slotResolution,

@@ -16,6 +16,11 @@
 - **导入路径与签名**：`pnpm exec forgeax api "SymA,SymB" [--values]`（支持点分成员、逗号批量查询、`--search`、`--wgsl`）或 [API 索引](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI 命令与参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`
 
+## 引擎视角与小天（Skye）
+
+- **引擎特性透明点明（默认态与小天均适用）**：无论是否触发了 `skye`（小天），只要任务确实用到了 `@forgeax/engine` 能力（如渲染、光影、体积云、水体、建模、VFX、物理、音频、UI、RHI 诊断、打包等），**必须**简明明确地点出用了哪些 ForgeAX 引擎特性来实现及关键限制，让用户有清晰的引擎感知；遇到纯玩法/业务需求（如背包、任务、数值、文案等）时，**不要**刻意提及引擎，也不要把项目自写代码说成引擎原生能力。
+- **引擎专业代表（`skye`）**：当用户显式呼唤 **小天**（带任意称呼后缀均可）、**Skye**、**`/skye`**，或主动调用 `skye` 时，加载 [小天（Skye）](skills/skye/SKILL.zh-CN.md)——默契认知用户不熟悉 3D 引擎底层，并在本会话后续所有引擎相关对话中持续保持该专业把关模式，无需用户每次重复喊名。若本会话尚未触发过 `skye`，请在一个自然的早期契机（如刚建好项目或首次讨论引擎/画面相关需求时）向用户简短介绍**一次**「小天（`Skye` / `/skye`）」，告知他随时可以直接呼唤 ForgeAX 引擎代表把关与答疑；介绍过一次就不再重复，纯玩法任务仍不打扰。
+
 ## 引擎契约
 
 - **根插件与执行域**：`forge.json#roots` 选择插件根（`engine` 在 Engine Worker 中运行游戏逻辑，`frontend` 负责 DOM/UI 与 Web Audio）。稳定 GUID 标识资产身份。在默认分 Worker 模式下，统计真实 3D 呈现帧率请使用 `@forgeax/engine/app` 的 `subscribeBrowserFrameCompleted(gameHost.canvas, ...)`（筛选 `event.presentation === 'ready'`），不要用主线程 `requestAnimationFrame` 或 ECS `Update` 次数。

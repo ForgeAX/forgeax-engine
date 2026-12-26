@@ -187,6 +187,7 @@ export interface KernelStandardGraphTopology {
   readonly virtualShadowMapDebug?: boolean | undefined;
   readonly deferredPath?: boolean | undefined;
   readonly deferredAo?: boolean | undefined;
+  readonly deferredAoLevels?: 1 | 2 | 3 | undefined;
   readonly deferredGtao?: boolean | undefined;
   readonly deferredGtaoSpatialFilter?: boolean | undefined;
   readonly deferredGtaoTemporalFilter?: boolean | undefined;
@@ -199,6 +200,12 @@ export interface KernelStandardGraphTopology {
   /** SSAO evaluation scale relative to the internal scene. Visibility is resolved at scene size. */
   readonly forwardSsaoScale?: number | undefined;
   readonly forwardFullDepthSsao?: boolean | undefined;
+  readonly forwardAoLevels?: 1 | 2 | 3 | undefined;
+  readonly forwardGtao?: boolean | undefined;
+  readonly forwardGtaoSpatialFilter?: boolean | undefined;
+  readonly forwardGtaoTemporalFilter?: boolean | undefined;
+  readonly forwardGtaoDownsample?: boolean | undefined;
+  readonly forwardGtaoCompute?: boolean | undefined;
   readonly hzbMipCount?: number | undefined;
   readonly deferredSubsurface?: boolean | undefined;
   readonly hasForwardOnlyDeferred?: boolean | undefined;

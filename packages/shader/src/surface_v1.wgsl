@@ -3,6 +3,7 @@
 // Engine-owned input ABI for authored Standard material surfaces.
 struct SurfaceInput {
   positionOS : vec3<f32>,
+  // Render space. A translated view shifts this position along with the camera.
   positionWS : vec3<f32>,
   // Triangle orientation is independent of the interpolated shading basis.
   geometricNormalWS : vec3<f32>,
@@ -38,6 +39,24 @@ struct SurfaceInput {
   instanceCustomDataOffset : u32,
 };
 
+// Use absolute coordinates for world-anchored patterns. Keep lighting in render space.
+fn surfaceAbsolutePositionWS(input : SurfaceInput) -> vec3<f32> {
+  var position = input.positionWS;
+#ifdef KERNEL_SURFACE_SCENE_VIEW
+  // The main view stores -camera even when the scene rows were never translated.
+  if (u_view.subsurface_profile_meta.z != 0u) {
+    position -= u_view.translated_world_origin.xyz;
+  }
+#endif
+#ifdef KERNEL_SURFACE_SHADOW_VIEW
+  position -= u_view.translated_world_origin.xyz;
+#endif
+#ifdef KERNEL_SURFACE_UNIFORM_VIEW
+  position -= u_scene.translated_world_origin.xyz;
+#endif
+  return position;
+}
+
 // Surface output is consumed by the Standard BRDF and pass family.
 struct SurfaceData {
   baseColor : vec3<f32>,
@@ -69,6 +88,10 @@ struct SurfaceData {
 #ifdef SUBSURFACE_SHADING_MODEL
   // Linear per-pixel transmittance RGB and scattering opacity multiplier.
   subsurface : vec4<f32>,
+#endif
+#ifdef SURFACE_DIFFUSE_TRANSMISSION
+  // Compact deferred cutouts only. Linear tint and diffuse fraction, independent of coverage.
+  diffuseTransmission : vec4<f32>,
 #endif
 };
 
@@ -277,6 +300,9 @@ fn surfaceEmissionOnly(input : SurfaceInput, emissive : vec3<f32>, opacity : f32
 #endif
 #ifdef SUBSURFACE_SHADING_MODEL
     vec4f(1.0),
+#endif
+#ifdef SURFACE_DIFFUSE_TRANSMISSION
+    vec4f(0.0),
 #endif
   );
 }

@@ -1392,15 +1392,21 @@ export function addGeometryPostSubpasses(
   isMsaa: boolean,
 ): Result<void, KernelError> {
   if (isMsaa && allocated.externalDepth !== undefined) {
-    const resolveDepth = addDepthResolvePass(
-      builder,
-      allocated.mainDepth,
-      allocated.externalDepth,
-      'standard-external-depth-resolve',
-      true,
-      { compositeOnly: topology.compositeOnly === true },
-    );
-    if (!resolveDepth.ok) return resolveDepth;
+    const extSrc = topology.supportsScene4Bgl
+      ? allocated.mainDepth
+      : (allocated.targets.resolvedDepth ?? allocated.mainDepth);
+    const extSrcIsMsaa = extSrc === allocated.mainDepth;
+    if (topology.supportsScene4Bgl || !extSrcIsMsaa) {
+      const resolveDepth = addDepthResolvePass(
+        builder,
+        extSrc,
+        allocated.externalDepth,
+        'standard-external-depth-resolve',
+        extSrcIsMsaa,
+        { compositeOnly: topology.compositeOnly === true },
+      );
+      if (!resolveDepth.ok) return resolveDepth;
+    }
   }
   return ok(undefined);
 }
@@ -1487,22 +1493,29 @@ export function addOptionalOpaqueSnapshots(
   isMsaa: boolean,
 ): Result<KernelGraphTextureHandle | undefined, KernelError> {
   let pairedMediumBackdrop: KernelGraphTextureHandle | undefined;
-  if (topology.hasSingleLayerMedium === true && isMsaa && allocated.msaaColor !== undefined) {
+  if (
+    topology.hasSingleLayerMedium === true &&
+    topology.supportsScene4Bgl &&
+    isMsaa &&
+    allocated.msaaColor !== undefined
+  ) {
     const pairedRes = addMediumMsaaPairedResolves(builder, allocated);
     if (!pairedRes.ok) return pairedRes;
     pairedMediumBackdrop = pairedRes.value;
   } else if (allocated.opaqueDepthSnapshot !== undefined) {
     const snapSource = allocated.targets.resolvedDepth ?? allocated.mainDepth;
     const snapIsMsaa = snapSource === allocated.mainDepth && isMsaa;
-    const snapRes = addDepthResolvePass(
-      builder,
-      snapSource,
-      allocated.opaqueDepthSnapshot,
-      'standard-opaque-depth-snapshot',
-      snapIsMsaa,
-      { compositeOnly: topology.compositeOnly === true },
-    );
-    if (!snapRes.ok) return snapRes;
+    if (topology.supportsScene4Bgl || !snapIsMsaa) {
+      const snapRes = addDepthResolvePass(
+        builder,
+        snapSource,
+        allocated.opaqueDepthSnapshot,
+        'standard-opaque-depth-snapshot',
+        snapIsMsaa,
+        { compositeOnly: topology.compositeOnly === true },
+      );
+      if (!snapRes.ok) return snapRes;
+    }
   }
   if (allocated.opaqueColorSnapshot !== undefined) {
     const copyCol = builder.addCopyTexturePass('standard-opaque-color-snapshot', {
@@ -1595,12 +1608,15 @@ function resolveDebugOverlayDepth(
   if (!scaled && (!isMsaa || allocated.targets.resolvedDepth !== undefined)) {
     return ok(allocated.targets.resolvedDepth ?? allocated.mainDepth);
   }
+  const srcDepth = allocated.targets.resolvedDepth ?? allocated.mainDepth;
+  const srcIsMsaa = srcDepth === allocated.mainDepth && isMsaa;
+  if (!topology.supportsScene4Bgl && srcIsMsaa) {
+    return ok(allocated.mainDepth);
+  }
   const fullDepthRes = builder.createTexture('standard-debug-lines-depth', {
     format: 'depth32float',
   });
   if (!fullDepthRes.ok) return fullDepthRes;
-  const srcDepth = allocated.targets.resolvedDepth ?? allocated.mainDepth;
-  const srcIsMsaa = srcDepth === allocated.mainDepth && isMsaa;
   const res = addDepthResolvePass(
     builder,
     srcDepth,

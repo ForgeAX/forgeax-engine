@@ -18,6 +18,7 @@ import {
   type RenderError,
   Skylight,
   SpotLight,
+  TONEMAP_NONE,
 } from '@forgeax/engine-render';
 import {
   buildFrameModel,
@@ -922,7 +923,10 @@ async function authorLightingScene(
   world
     .spawn(
       { component: Transform, data: { pos: [0, 0, 3], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
-      { component: Camera, data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 10 } },
+      {
+        component: Camera,
+        data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 10, tonemap: TONEMAP_NONE },
+      },
     )
     .unwrap();
   const light = world

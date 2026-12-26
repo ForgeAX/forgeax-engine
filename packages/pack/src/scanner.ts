@@ -637,6 +637,18 @@ function isRevisionConflictError(value: unknown): value is PackAuthoringError {
 function scriptableLoadError(sourcePath: string, error: PackAuthoringError): PackError {
   if (error.code === 'pack-source-revision-conflict')
     return makeRevisionConflictError(error, sourcePath);
+  if (error.code === 'pack-source-mutation-unsupported')
+    return new PackError({
+      code: error.code,
+      expected: error.expected,
+      hint: error.hint,
+      detail: {
+        code: error.code,
+        sourcePath: String(error.detail.sourcePath ?? sourcePath),
+        reason: typeof error.detail.reason === 'string' ? error.detail.reason : error.hint,
+      },
+      cause: error,
+    });
   if (error.code === 'pack-module-not-found')
     return new PackError({
       code: error.code,

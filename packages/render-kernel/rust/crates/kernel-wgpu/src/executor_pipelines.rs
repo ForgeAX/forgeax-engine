@@ -404,6 +404,7 @@ pub(crate) fn compute_split_stream_bindings(
     Some((bindings, selected_count))
 }
 
+#[cfg(test)]
 /// Builds the full `vertex_buffer_layouts` override for a split-stream PSO, placing selected
 /// per-vertex streams into non-instance slots while keeping every shader `step_mode == "instance"`
 /// layout at its original slot index. Empty intermediate slots are left as stride-0/0-attr
@@ -419,6 +420,15 @@ pub(crate) fn build_split_stream_vb_layouts(
 )> {
     let (bindings, binding_count) =
         compute_split_stream_bindings(shader_vb_layouts, streams.len(), selector)?;
+    let out = selected_vertex_buffer_layouts(shader_vb_layouts, streams, &bindings[..binding_count]);
+    Some((out, bindings, binding_count))
+}
+
+fn selected_vertex_buffer_layouts(
+    shader_vb_layouts: &[NativeVertexBufferLayout],
+    streams: &[NativeMeshVertexStreamDesc],
+    bindings: &[SplitStreamBinding],
+) -> Vec<NativeVertexBufferLayout> {
     let max_instance_slot = shader_vb_layouts
         .iter()
         .enumerate()
@@ -426,7 +436,7 @@ pub(crate) fn build_split_stream_vb_layouts(
         .map(|(idx, _)| idx + 1)
         .max()
         .unwrap_or(0);
-    let max_vertex_slot = bindings[..binding_count]
+    let max_vertex_slot = bindings
         .iter()
         .map(|b| (b.gpu_slot as usize) + 1)
         .max()
@@ -444,7 +454,7 @@ pub(crate) fn build_split_stream_vb_layouts(
             out[idx] = vb.clone();
         }
     }
-    for b in &bindings[..binding_count] {
+    for b in bindings {
         let st = &streams[b.stream_index];
         out[b.gpu_slot as usize] = NativeVertexBufferLayout {
             array_stride: st.array_stride,
@@ -452,42 +462,54 @@ pub(crate) fn build_split_stream_vb_layouts(
             attributes: st.attributes.clone(),
         };
     }
-    Some((out, bindings, binding_count))
+    out
 }
 
 pub(crate) fn split_selected_stream_layout_key(
     streams: &[NativeMeshVertexStreamDesc],
     bindings: &[SplitStreamBinding],
-) -> String {
-    let is_contiguous_prefix = bindings
+) -> Vec<SelectedVertexStream> {
+    bindings
         .iter()
-        .enumerate()
-        .all(|(idx, b)| b.gpu_slot as usize == idx && b.stream_index == idx);
-    if is_contiguous_prefix {
-        return split_vertex_stream_layout_key(&streams[..bindings.len()]);
-    }
-    let mut key = String::with_capacity(bindings.len() * 36);
-    for (idx, b) in bindings.iter().enumerate() {
-        let st = &streams[b.stream_index];
-        if idx > 0 {
-            key.push('|');
-        }
-        key.push_str(&b.gpu_slot.to_string());
-        key.push('=');
-        key.push_str(&st.array_stride.to_string());
-        key.push(':');
-        for (a, at) in st.attributes.iter().enumerate() {
-            if a > 0 {
-                key.push(',');
+        .map(|binding| {
+            let stream = &streams[binding.stream_index];
+            SelectedVertexStream {
+                slot: binding.gpu_slot,
+                stride: stream.array_stride,
+                attributes: stream.attributes.clone(),
             }
-            key.push_str(&at.shader_location.to_string());
-            key.push('@');
-            key.push_str(&at.offset.to_string());
-            key.push(':');
-            key.push_str(&at.format);
-        }
-    }
-    key
+        })
+        .collect()
+}
+
+pub(crate) fn matches_split_layout(
+    layout: &[SelectedVertexStream],
+    streams: &[NativeMeshVertexStreamDesc],
+    bindings: &[SplitStreamBinding],
+) -> bool {
+    layout.len() == bindings.len()
+        && layout.iter().zip(bindings).all(|(key, binding)| {
+            let stream = &streams[binding.stream_index];
+            key.slot == binding.gpu_slot
+                && key.stride == stream.array_stride
+                && key.attributes == stream.attributes
+        })
+}
+
+// Use the same borrowed lookup during draw recording and pipeline preparation.
+// Only a cache miss needs an owned layout and shader vertex-buffer overrides.
+fn cached_split_pipeline<'a>(
+    shader: &'a NativeShader,
+    pass: SplitPassKey,
+    colors: &[wgpu::TextureFormat],
+    streams: &[NativeMeshVertexStreamDesc],
+    bindings: &[SplitStreamBinding],
+) -> Option<&'a PsoEntry> {
+    let bucket = shader.split_pso_variants.get(&pass)?;
+    let hit = bucket.iter().find(|variant| {
+        variant.colors == colors && matches_split_layout(&variant.layout, streams, bindings)
+    })?;
+    Some(&hit.entry)
 }
 
 #[inline]
@@ -666,6 +688,7 @@ impl WgpuKernelExecutor {
 
     #[inline]
     pub(super) fn invalidate_frame_bg_cache(&mut self) {
+        self.frame_batch.binding_retirements = Default::default();
         self.frame_bg_cache.clear();
         self.frame_bg_index.clear();
     }
@@ -804,32 +827,28 @@ impl WgpuKernelExecutor {
         let key = [w0, w1, w2, w3];
         let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
         let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
-        let (variant_key, vb_override) = {
+        let pass = (key, target_samples, pass_depth_format);
+        let (layout, vb_override) = {
             let Some(streams) = self.meshes.vertex_streams.get(&mesh_id) else {
                 return false;
             };
             let Some(shader) = self.shaders.get(&shader_id) else {
                 return false;
             };
-            let Some((vb_override, bindings, binding_count)) = build_split_stream_vb_layouts(
+            let Some((bindings, count)) = compute_split_stream_bindings(
                 &shader.desc.vertex_buffer_layouts,
-                streams,
+                streams.len(),
                 shader.max_vertex_stream_count,
             ) else {
                 return false;
             };
-            let stream_key = split_selected_stream_layout_key(streams, &bindings[..binding_count]);
-            let variant_key = (
-                key,
-                target_samples,
-                pass_color_formats.to_vec(),
-                pass_depth_format,
-                stream_key,
-            );
-            if shader.split_pso_variants.contains_key(&variant_key) {
+            let selected = &bindings[..count];
+            if cached_split_pipeline(shader, pass, pass_color_formats, streams, selected).is_some() {
                 return true;
             }
-            (variant_key, vb_override)
+            let vb_override =
+                selected_vertex_buffer_layouts(&shader.desc.vertex_buffer_layouts, streams, selected);
+            (split_selected_stream_layout_key(streams, selected), vb_override)
         };
         if let Some(entry) = self.compile_render_pipeline_entry(
             w0,
@@ -843,7 +862,11 @@ impl WgpuKernelExecutor {
             Some(&vb_override),
         ) {
             if let Some(s) = self.shaders.get_mut(&shader_id) {
-                s.split_pso_variants.insert(variant_key, entry);
+                s.split_pso_variants.entry(pass).or_default().push(SplitPipeline {
+                    colors: pass_color_formats.to_vec(),
+                    layout,
+                    entry,
+                });
             }
         }
         true
@@ -866,18 +889,10 @@ impl WgpuKernelExecutor {
         let shader = self.shaders.get(&shader_id)?;
         shader
             .split_pso_variants
+            .get(&(key, target_samples, pass_depth_format))?
             .iter()
-            .find_map(|((k, s, fmts, dfmt, _), entry)| {
-                if *k == key
-                    && *s == target_samples
-                    && fmts.as_slice() == pass_color_formats
-                    && *dfmt == pass_depth_format
-                {
-                    Some(entry)
-                } else {
-                    None
-                }
-            })
+            .find(|variant| variant.colors == pass_color_formats)
+            .map(|variant| &variant.entry)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -905,15 +920,13 @@ impl WgpuKernelExecutor {
             streams.len(),
             shader.max_vertex_stream_count,
         )?;
-        let stream_key = split_selected_stream_layout_key(streams, &bindings[..binding_count]);
-        let variant_key = (
-            key,
-            target_samples,
-            pass_color_formats.to_vec(),
-            pass_depth_format,
-            stream_key,
-        );
-        let entry = shader.split_pso_variants.get(&variant_key)?;
+        let entry = cached_split_pipeline(
+            shader,
+            (key, target_samples, pass_depth_format),
+            pass_color_formats,
+            streams,
+            &bindings[..binding_count],
+        )?;
         entry.touch(self.executed_frame_count);
         Some((entry, bindings, binding_count))
     }
@@ -1672,8 +1685,7 @@ impl WgpuKernelExecutor {
         }
         let opaque_sig = self.observed_opaque_pass.clone();
         let transp_sig = self.observed_transparent_pass.clone();
-        let mut seen: std::collections::HashSet<([u32; 4], Option<String>)> =
-            std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         // Collect uncompiled PSOs and group by `shader_key` so each shader compiles all its
         // variants contiguously and (when `eager_reclaim` is active on mobile) releases its
         // `wgpu::ShaderModule` (Naga IR + Metal MTLLibrary) immediately after its group finishes.
@@ -1727,7 +1739,7 @@ impl WgpuKernelExecutor {
                 mat.variant_flags,
             );
             let w = key.to_u32x4();
-            let split_info: Option<(u32, String)> = if !self
+            let split_info = if !self
                 .meshes
                 .external_vb
                 .contains_key(&mesh_id)
@@ -1755,14 +1767,14 @@ impl WgpuKernelExecutor {
             let pso = pso_table.get_or_admit(key, PsoStatus::Ready);
             if let Some((split_mesh_id, stream_key)) = split_info {
                 let target_samples = if *sample_count > 1 { 4 } else { 1 };
-                let variant_key = (
-                    w,
-                    target_samples,
-                    color_formats.clone(),
-                    *depth_format,
-                    stream_key,
-                );
-                if !shader.split_pso_variants.contains_key(&variant_key) {
+                let pass = (w, target_samples, *depth_format);
+                let compiled = shader.split_pso_variants.get(&pass).is_some_and(|variants| {
+                    variants.iter().any(|variant| {
+                        variant.colors.as_slice() == color_formats.as_slice()
+                            && variant.layout == stream_key
+                    })
+                });
+                if !compiled {
                     pending.push((
                         shader_key,
                         w,
@@ -2693,5 +2705,47 @@ mod tests {
                 },
             ]
         );
+
+        let streams: Vec<_> = (0..5)
+            .map(|slot| NativeMeshVertexStreamDesc {
+                offset: u64::from(slot) * 128,
+                size: 128,
+                array_stride: 16,
+                attributes: vec![NativeVertexAttribute {
+                    format: "float32x3".to_owned(),
+                    offset: 0,
+                    shader_location: slot,
+                }],
+            })
+            .collect();
+        let selected = &bindings[..b_count];
+        let declaration = split_selected_stream_layout_key(&streams, selected);
+        // A reallocation changes only the binding ranges. The pipeline declaration
+        // still agrees, even if an unselected stream has a different layout.
+        let matches = |source: &[NativeMeshVertexStreamDesc], slots: &[SplitStreamBinding]| {
+            matches_split_layout(&declaration, source, slots)
+        };
+        let mut relocated = streams.clone();
+        relocated[3].offset += 4096;
+        relocated[3].size *= 2;
+        relocated[2].attributes.clear();
+        assert!(matches(&relocated, selected));
+        assert!(!matches(&streams, &selected[..1]));
+        let mut changed_slot = selected.to_vec();
+        changed_slot[1].gpu_slot += 1;
+        assert!(!matches(&streams, &changed_slot));
+        for field in 0..5 {
+            let mut changed = streams.clone();
+            let stream = &mut changed[3];
+            match field {
+                0 => stream.array_stride += 4,
+                1 => stream.attributes[0].shader_location += 1,
+                2 => stream.attributes[0].offset += 4,
+                3 => stream.attributes[0].format = "uint32x2".to_string(),
+                _ => stream.attributes.clear(),
+            }
+            assert!(!matches(&changed, selected));
+            assert_ne!(declaration, split_selected_stream_layout_key(&changed, selected));
+        }
     }
 }

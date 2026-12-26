@@ -160,6 +160,7 @@ import {
 } from './standard-renderer-helpers.js';
 import {
   needsForwardInDeferred,
+  prepareStandardVsmRasterPrograms,
   StandardRendererPasses,
   type StandardRendererPassHost,
 } from './standard-renderer-passes.js';
@@ -175,6 +176,7 @@ import {
   isClipCapCandidate,
   materialCanDiscard,
   resolveFloat16Filterable,
+  resolveMaxColorAttachmentBytesPerSample,
   resolveNewMaterialSetup,
   resolveR16FloatRenderable,
   resolveRg16FloatRenderable,
@@ -225,6 +227,7 @@ export class KernelStandardSceneRenderer {
   readonly rg16floatRenderable: boolean;
   readonly rgba16floatRenderable: boolean;
   supportsStorageTexture: boolean;
+  readonly maxColorAttachmentBytesPerSample: number | undefined;
   readonly headless: boolean;
   /** Shared double-buffered temporal history pool for SRP features (GTAO, TAA, Volumetric Fog, SSR). */
   readonly historyPool: TemporalHistoryPool;
@@ -393,6 +396,7 @@ export class KernelStandardSceneRenderer {
     this.rg16floatRenderable = resolveRg16FloatRenderable(kernel);
     this.rgba16floatRenderable = resolveRgba16FloatRenderable(kernel);
     this.supportsStorageTexture = resolveSupportsStorageTexture(kernel);
+    this.maxColorAttachmentBytesPerSample = resolveMaxColorAttachmentBytesPerSample(kernel);
     this.shadowMapSize = Math.max(256, options.shadowMapSize ?? 1024);
     this.staticShadowBudgetBytes = Math.max(
       0,
@@ -449,6 +453,7 @@ export class KernelStandardSceneRenderer {
       get supportsStorageTexture() {
         return owner.supportsStorageTexture;
       },
+      maxColorAttachmentBytesPerSample: this.maxColorAttachmentBytesPerSample,
       headless: this.headless,
       get shadowMapSize() {
         return owner.shadowMapSize;
@@ -3475,6 +3480,15 @@ export class KernelStandardSceneRenderer {
       return prepRes;
     }
     const prepared = prepRes.value;
+    if (!prepareStandardVsmRasterPrograms(prepared.virtualShadowMapPlan)) {
+      this.discardPreparedFrame(scenePacket);
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'VirtualShadowMap',
+        'a supported directional VSM configuration',
+        'resource-allocation-failed',
+      );
+    }
     const frameId = ++this.framesSubmitted;
     const recRes =
       transport !== 'immediate'

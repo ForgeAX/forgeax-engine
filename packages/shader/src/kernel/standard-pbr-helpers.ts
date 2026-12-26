@@ -12,10 +12,13 @@ export function standardNormalBasis(
   flatShading: boolean | undefined,
   flags: 'mat_flags' | 'raw_mat_flags' = 'mat_flags',
   defaultOpaque = false,
+  preserveBackfaceNormal = false,
 ): string {
-  const front = defaultOpaque
-    ? '  let eff_front = is_front;'
-    : `  let eff_front = is_front != ((${flags} & 4096u) != 0u);`;
+  const front = preserveBackfaceNormal
+    ? '  let eff_front = true;'
+    : defaultOpaque
+      ? '  let eff_front = is_front;'
+      : `  let eff_front = is_front != ((${flags} & 4096u) != 0u);`;
   if (flatShading === false) {
     return `${front}\n${PIPELINE_WGSL_ASSETS['core/forward-smooth-normal']}`;
   }

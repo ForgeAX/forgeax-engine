@@ -4,6 +4,7 @@ import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import LIGHT_FUNCTION_V1_WGSL from '../../../../shader/src/light-function_v1.wgsl?raw';
 import LIGHT_FUNCTION_ATLAS_BAKE_WGSL from '../../../../shader/src/light-function-atlas-bake.wgsl?raw';
+import LIGHT_FUNCTION_SCREEN_WGSL from '../../../../shader/src/light-function-screen.wgsl?raw';
 import { type CompileOptions, compileShader } from '../../compile.js';
 import { composeLightFunctionSource } from '../compose.js';
 import { cookLightFunctionMaterial } from '../cook.js';
@@ -11,6 +12,8 @@ import {
   LIGHT_FUNCTION_ABI_MODULE,
   LIGHT_FUNCTION_BAKE_FORMAT_DEFINES,
   LIGHT_FUNCTION_FRAGMENT_ENTRY,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
+  LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE,
   LIGHT_FUNCTION_TEMPLATE_MODULE,
   LIGHT_FUNCTION_VERTEX_ENTRY,
   lightFunctionAbiSource,
@@ -626,14 +629,35 @@ fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
       lightFunctionBakePassName('rgba8unorm'),
       lightFunctionBakePassName('r8unorm'),
       lightFunctionBakePassName('rgba16float'),
+      LIGHT_FUNCTION_SCREEN_PASS_NAME,
     ]);
-    expect(validated.value.programs).toHaveLength(3);
-    expect(Object.keys(cookedMic.artifacts)).toHaveLength(3);
+    expect(validated.value.programs).toHaveLength(4);
+    expect(Object.keys(cookedMic.artifacts)).toHaveLength(4);
     expect(cookedMic.refs).toEqual(expect.arrayContaining([textureGuid]));
     expect(validated.value.refs.modules).toContain('demo::lf_pack_test');
+    expect(validated.value.refs.modules).toContain(LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE);
     expect(cookedMic.sourceDependencies?.some((dep) => dep.endsWith('lf_pack_test.wgsl'))).toBe(
       true,
     );
+
+    const screenCatalog = buildMaterialSourceCatalog({
+      engine: [
+        { path: 'engine/light-function-atlas-bake.wgsl', source: LIGHT_FUNCTION_ATLAS_BAKE_WGSL },
+        { path: 'engine/light-function-screen.wgsl', source: LIGHT_FUNCTION_SCREEN_WGSL },
+        { path: 'engine/light-function_v1.wgsl', source: LIGHT_FUNCTION_V1_WGSL },
+      ],
+      project: [{ path: wgslPath, source: wgslSource }],
+    }).unwrap();
+    const cookedWithScreen = await cookLightFunctionMaterial({
+      material: rootGuid,
+      table: { [rootGuid]: root },
+      sources: screenCatalog,
+    });
+    expect(cookedWithScreen.ok).toBe(true);
+    if (cookedWithScreen.ok) {
+      expect(cookedWithScreen.value.screenVariant).toBeDefined();
+      expect(cookedWithScreen.value.screenVariant?.compile.wgsl).toContain('t_scene_depth');
+    }
 
     await expect(
       cooker.cook({

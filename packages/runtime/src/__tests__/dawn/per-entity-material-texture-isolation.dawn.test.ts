@@ -24,7 +24,13 @@ import { shaderManifestUrl } from '../shader-manifest-url.fixture';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import {
+  Camera,
+  DirectionalLight,
+  MeshFilter,
+  MeshRenderer,
+  TONEMAP_NONE,
+} from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -45,8 +51,35 @@ const MAP_MODE_READ = 0x0001;
 // across engine smoke gates so AI users can grep a single constant.
 const EPSILON_BYTE = 12;
 
-function rgbCloseTo(r: number, target: number): boolean {
-  return Math.abs(r - target) <= EPSILON_BYTE;
+function rgbCloseTo(r: number, target: number, epsilon = EPSILON_BYTE): boolean {
+  return Math.abs(r - target) <= epsilon;
+}
+
+async function assertDefaultFilmicThenReadUntonemapped(
+  world: World,
+  cameraEntity: Parameters<World['get']>[0],
+  renderer: Parameters<typeof drawPublished>[0],
+  device: GPUDevice,
+  renderTarget: GPUTexture,
+  defaultView: ReturnType<typeof makeReadbackView>,
+  block: readonly [number, number, number, number],
+) {
+  const [x, y, w, h] = block;
+  const defaultBlockB = defaultView.sampleBlock(x, y, w, h);
+  const filmicWhiteCount = defaultBlockB.filter(
+    ([r, g, b]) => rgbCloseTo(r, 221, 6) && rgbCloseTo(g, 221, 6) && rgbCloseTo(b, 221, 6),
+  ).length;
+  expect(filmicWhiteCount / defaultBlockB.length).toBeGreaterThanOrEqual(0.6);
+
+  const cameraData = world.get(cameraEntity, Camera).unwrap();
+  expect(world.set(cameraEntity, Camera, { ...cameraData, tonemap: TONEMAP_NONE }).ok).toBe(true);
+  for (let f = 0; f < 2; f++) {
+    const drawn = await drawPublished(renderer, world);
+    expect(drawn.ok).toBe(true);
+  }
+  await device.queue.onSubmittedWorkDone();
+  const noneRbi = await readbackPixels(device, renderTarget);
+  return makeReadbackView(noneRbi.bytes, noneRbi.bytesPerRow).sampleBlock(x, y, w, h);
 }
 
 function makeChequerTexture(primaryR: number, primaryG: number, primaryB: number): TextureAsset {
@@ -300,20 +333,22 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
       { component: MeshRenderer, data: { materials: [matB] } },
     );
 
-    world.spawn(
-      {
-        component: Transform,
-        data: {
-          pos: [0, 0, 3],
-          quat: [0, 0, 0, 1],
-          scale: [1, 1, 1],
+    const cameraEntity = world
+      .spawn(
+        {
+          component: Transform,
+          data: {
+            pos: [0, 0, 3],
+            quat: [0, 0, 0, 1],
+            scale: [1, 1, 1],
+          },
         },
-      },
-      {
-        component: Camera,
-        data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100 },
-      },
-    );
+        {
+          component: Camera,
+          data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100 },
+        },
+      )
+      .unwrap();
     world.spawn({
       component: DirectionalLight,
       data: {
@@ -351,7 +386,17 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
     const blockW = 30;
     const blockH = 30;
 
-    const blockB = view.sampleBlock(blockBX, blockBY, blockW, blockH);
+    // Default camera (omitted tonemap -> Filmic 8): unit white stays neutral near sRGB 221,
+    // then switch to explicit TONEMAP_NONE for the original untonemapped 255 pure-white check.
+    const blockB = await assertDefaultFilmicThenReadUntonemapped(
+      world,
+      cameraEntity,
+      renderer,
+      device,
+      renderTarget,
+      view,
+      [blockBX, blockBY, blockW, blockH],
+    );
     const totalSamples = blockB.length;
     let whiteCount = 0;
     for (const [r, g, b] of blockB) {
@@ -520,20 +565,22 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
       { component: MeshRenderer, data: { materials: [matA] } },
     );
 
-    world.spawn(
-      {
-        component: Transform,
-        data: {
-          pos: [0, 0, 3],
-          quat: [0, 0, 0, 1],
-          scale: [1, 1, 1],
+    const cameraEntity = world
+      .spawn(
+        {
+          component: Transform,
+          data: {
+            pos: [0, 0, 3],
+            quat: [0, 0, 0, 1],
+            scale: [1, 1, 1],
+          },
         },
-      },
-      {
-        component: Camera,
-        data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100 },
-      },
-    );
+        {
+          component: Camera,
+          data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100 },
+        },
+      )
+      .unwrap();
     world.spawn({
       component: DirectionalLight,
       data: {
@@ -567,7 +614,17 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
     const blockW = 30;
     const blockH = 30;
 
-    const blockB = view.sampleBlock(blockBX, blockBY, blockW, blockH);
+    // Default camera (omitted tonemap -> Filmic 8): unit white stays neutral near sRGB 221,
+    // then switch to explicit TONEMAP_NONE for the original untonemapped 255 pure-white check.
+    const blockB = await assertDefaultFilmicThenReadUntonemapped(
+      world,
+      cameraEntity,
+      renderer,
+      device,
+      renderTarget,
+      view,
+      [blockBX, blockBY, blockW, blockH],
+    );
     let whiteCount = 0;
     for (const [r, g, b] of blockB) {
       if (rgbCloseTo(r, 255) && rgbCloseTo(g, 255) && rgbCloseTo(b, 255)) {

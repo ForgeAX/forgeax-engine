@@ -1,117 +1,121 @@
 ---
 name: forgeax-engine-vsthree
-description: Controlled A/B visual quality, token, and latency benchmark comparing ForgeAX native APIs directly against upstream Three.js. Use when measuring visual ceiling, authoring intuition, and efficiency across Engine iterations.
+description: Controlled multi-theme A/B visual quality, token, and latency benchmark comparing ForgeAX native APIs against upstream Three.js. Use when running blind visual evolution rounds, diagnosing Engine gaps, or coordinating PR/archival closure.
 ---
 
 # ForgeAX Native vs Vanilla Three.js Visual A/B Benchmark
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-Use this skill to run a fair, repeatable, blind-reviewed A/B experiment comparing **ForgeAX Engine native authoring** directly against **upstream vanilla `three` (Three.js itself, e.g. `three@0.187.0` with no ForgeAX compatibility layer)** on the same high-ceiling 3D visual scene brief, diagnose concrete root causes behind visual or efficiency gaps, iterate the Engine against UE 5.9 source and `rhi-debug` proof, and verify gains in subsequent unguided blind rounds.
+Use this skill to run fair, repeatable, blind-reviewed A/B experiments comparing **ForgeAX Engine native authoring** directly against **upstream vanilla `three` (e.g. `three@0.187.0`, with no ForgeAX compatibility layer)** on identical high-ceiling 3D visual scene briefs, diagnose visual and efficiency root causes against local UE 5.9.0 source and `rhi-debug` evidence, iterate the Engine cleanly, and verify generalization in subsequent unguided blind rounds.
 
-## 1. Control the baseline before launching agents
+## 1. Control the baseline, packing, and scaffolding
 
-Keep every variable outside the rendering stack identical so blind scores and token/time measurements reflect real Engine differences rather than setup noise:
+Keep every variable outside the rendering stack identical so blind verdicts, timings, and token counts reflect real Engine differences:
 
 1. **Workspace isolation**: Create a fresh directory outside the Engine repository (e.g. `~/projects/forgeax-visual-ab/<round-id>/`) with two sibling projects:
    - `arm-native`: ForgeAX Engine native project scaffolded from the candidate tarball's `empty` template.
-   - `arm-vanilla-three`: Minimal Vite + TypeScript + upstream `three` project (e.g. `three@0.187.0`, `@types/three`, `vite`, Playwright/Chromium capture script) with **zero** `@forgeax/*` packages installed.
+   - `arm-vanilla-three`: Minimal Vite + TypeScript + upstream `three` project (`three@0.187.0`, `@types/three`, `vite`, Playwright capture script) with **zero** `@forgeax/*` packages installed.
 2. **Packing a local Engine candidate tarball**:
-   - Work in an isolated Engine worktree (e.g. `.worktrees/<branch>`) with a **clean git working tree** (`pack-engine.mjs` rejects dirty checkouts).
-   - If Rust/WASM crates changed upstream on `main`, refresh local WASM provenance first (`pnpm -F @forgeax/engine-render-wasm fetch-wasm`).
-   - Pack with:
+   - Work in an isolated `.worktrees/<branch>` worktree with a **clean git working tree** (`pack-engine.mjs` rejects dirty checkouts).
+   - In a fresh worktree, ensure pinned View (`node scripts/ci/prepare-view-checkout.mjs`), submodules (`third_party/blitz`, `third_party/wgpu`), and refreshed WASM (`pnpm -F @forgeax/engine-render-wasm fetch-wasm`, plus any updated WASM crates) before building.
+   - Pack with `--templates empty`:
      ```bash
-     pnpm exec node scripts/forgeax/pack-engine.mjs --version 0.8.0-vsthree.rN --output ~/projects/forgeax-visual-ab/engine-packages
+     node scripts/forgeax/pack-engine.mjs --version 0.8.0-vsthree.rN --templates empty --output /tmp/engine-pack-out
      ```
-3. **Neutral `arm-native` scaffolding from a local `.tgz`**:
-   - Always start from the tarball's `authoring/templates/empty` (never `game-3d`, which pre-populates scene/camera/UI packs).
-   - Note: `forgeax project new` installs from npm registry unless the version matches `0.0.0-` or `-local.`. For custom version tags like `0.8.0-vsthree.rN`, extract `package/authoring/templates/empty` from the `.tgz`, pin `"@forgeax/engine": "file:../../engine-packages/forgeax-engine-<version>.tgz"` in `package.json`, run `pnpm install --no-frozen-lockfile`, run `pnpm exec forgeax project init --install false` (removing any extra `@forgeax/engine-devkit` dependency if added), and verify `pnpm typecheck` + `pnpm exec forgeax project build` before handing off.
-4. **Identical model & runtime**: Launch both arms on the same Agent CLI (`agy --dangerously-skip-permissions -i "<prompt>"`), same model (e.g. `Gemini 4 Neon (High)`), and same machine.
+   - **Tarball integrity check**: Verify `tar -tzf <tgz>` contains **0** prebuilt `api-index.json` files (never ship stale indexes) and contains `package/authoring/templates/empty/package.json`.
+3. **Neutral `arm-native` scaffolding**:
+   - Always extract `package/authoring/templates/empty` from the `.tgz` (never `game-3d`, which pre-populates scenes/UI).
+   - Pin `"@forgeax/engine": "file:../../engine-packages/forgeax-engine-<version>.tgz"` in `package.json`, run `pnpm install --no-frozen-lockfile`, copy `node_modules/@forgeax/engine/authoring/skills` into `skills/`, run `pnpm exec forgeax project skill install --json` and `pnpm exec forgeax project skill verify --json`, and confirm no stray `@forgeax/engine-devkit` dependency was added.
+4. **Browser sandbox & host timing hygiene**:
+   - All non-DevKit Chromium/Playwright capture scripts (including `arm-vanilla-three`) MUST start with `chromiumSandbox: true` (only DevKit owns the single sandbox-disabled retry after a confirmed sandbox failure).
+   - Do not overlap heavy local builds (`pnpm build:engine`, `vitest`, `PR-Merger` rebases) with timed A/B rounds. If sibling tracks run concurrently on the same host, mark the round and never compare absolute wall-clock timings against idle-host rounds.
 
-## 2. Standard scene brief, fresh themes, and strict paradigm separation
+## 2. Multi-theme scene brief and strict paradigm separation
 
 Give both arms the **exact same scene brief** and deliverable checklist, changing **only** the rendering-stack preamble:
 
-- **High-ceiling benchmark scenes**: Rotate concrete scene subjects across rounds while keeping the core rendering stress axes covered:
-  - Exterior architecture & masonry/timber/metal PBR contrast,
-  - Wet ground/puddle reflections (`PlanarReflection` / `SSR` / `ReflectionProbe`),
-  - Real water body (`SingleLayerWater` ocean/canal/harbor with waves & shoreline foam),
-  - Volumetric clouds + physical atmosphere or night/dusk skybox + HDR lighting & color temperature contrast (warm practical lights vs cool twilight/moonlight),
-  - Distance fog / aerial perspective, HDR bloom, shadows, contact shadows / AO, and crisp 3D signage/text when relevant.
-- **Self-contained rule**: No external model or texture downloads; all geometry and PBR textures must be procedural or come from Engine-bundled assets (`@forgeax/engine/content`, `@forgeax/engine/water/content`).
-- **Visuals-only rule**: No gameplay complexity, no HUD, no UI overlay, no FPS badge, no watermarks.
-- **Strict zero-coaching rule**: Do **not** mention specific Engine classes, parameters, old skill names, or look-dev recipes in the prompt. Let `arm-native` discover capabilities organically through its installed `AGENTS.md` → `forgeax-engine-authoring` → the generated Feature Tree catalog and per-feature docs.
-- **4 standardized screenshots** (`1280×720` PNG, no HUD, saved under `shots/`):
+- **Standard 5-theme round**: Run **5 distinct pure-3D visual themes** per round (~2/3 environment craft + ~1/3 bespoke multi-part procedural modeling), with zero theme overlap against prior rounds. Rotate across daylight exteriors, rich botanical/foliage scenes, twilight/night wet-reflection streets, interiors/architecture, cosmic/sci-fi, and stylized subjects so wins prove broad Engine strength rather than one lighting preset.
+- **Self-contained & visuals-only**: No external model/texture downloads (all geometry and PBR maps are procedural or from `@forgeax/engine/content` / `@forgeax/engine/water/content`). No gameplay, HUD, UI overlay, FPS counter, or watermark.
+- **Strict zero-coaching rule**: Never mention specific Engine APIs, classes, parameters, old skill names, or look-dev recipes in the prompt. Let `arm-native` discover capabilities organically via `AGENTS.md` → `forgeax-engine-authoring` → the Feature Tree catalog and leaf docs.
+- **4 standardized screenshots** (`1280×720` lossless PNG, saved under `shots/`):
   1. `shots/shot-1-hero.png` — Wide hero establishing shot.
-  2. `shots/shot-2-mid.png` — Mid-range architecture & PBR material craftsmanship.
-  3. `shots/shot-3-closeup.png` — Close-up lighting, wetness, reflections & micro-detail.
-  4. `shots/shot-4-aerial.png` — Elevated oblique aerial overview (layout, water, sky/horizon).
-- **Strict paradigm separation**:
-  - **`arm-vanilla-three` preamble**: Must build and render the entire 3D scene directly with upstream `three` (`three/addons/...` allowed, WebGLRenderer or WebGPURenderer allowed). Must not depend on ForgeAX Engine or any other game engine wrapper.
-  - **`arm-native` preamble**: Must build and render the entire 3D scene purely through ForgeAX native APIs (`@forgeax/engine/<package>`, native Pack/Plugin, native shaders/post-processing). Strictly forbidden from importing `@forgeax/engine/three` or installing `three`.
-- **Cross-arm blindness**: Instruct both arms never to read or inspect sibling `../arm-*` directories, and to stop any dev/preview servers upon completion.
+  2. `shots/shot-2-mid.png` — Mid-range architecture, hero subject & PBR craftsmanship.
+  3. `shots/shot-3-closeup.png` — Close-up lighting, surface detail, foliage/wetness & micro-craft.
+  4. `shots/shot-4-aerial.png` — Elevated oblique aerial overview (layout, terrain/water, horizon/sky).
+- **Strict paradigm isolation & blindness**:
+  - `arm-vanilla-three` renders purely with upstream `three` (`three/addons/...`, WebGLRenderer or WebGPURenderer), zero `@forgeax/*`.
+  - `arm-native` renders purely through ForgeAX native APIs (`@forgeax/engine/<package>`), strictly forbidden from importing `@forgeax/engine/three` or installing `three`.
+  - Both arms are forbidden from inspecting sibling `../arm-*` folders and must stop dev/preview servers on completion.
 
-## 3. Launch and monitor parallel `agy` child sessions in Console
+## 3. Two-layer `5+10` orchestration, model tiering, and session retention
 
-1. Discover the local Console (`console-mac`) and parent session ID via `forgeax-console.sh --local-auth discover` and `sessions list`.
-2. Create two child sessions with `POST /api/sessions`, passing `command: "agy"`, `args: ["--dangerously-skip-permissions", "-i", prompt]`, and `parent: { consoleId, sessionId }`. (`agy` requires `-i`, not a positional prompt.)
-3. Confirm both sessions pass workspace trust and enter `workStatus: "working"` with bound `resumeId` conversation IDs. Measure wall-clock duration from the first `transcript.jsonl` event timestamp after trust confirmation to the final `PLANNER_RESPONSE` timestamp.
-4. Monitor on a timer (every 3–5 minutes; never tight-poll) until both reach `workStatus: "completed"` and all 4 PNGs exist in each `shots/` folder.
+Scale cleanly across 5 parallel themes without bloating the Track Manager's context:
 
-## 4. Audit isolation, seal metrics, and deliver a lossless standalone blind HTML
+1. **Two-layer `5+10` topology**:
+   - **Track Manager** (top reasoning tier) owns theme selection, tarball sealing, parent coordination, combined blind-review HTML, unsealing, forensic audits, and Engine evolution decisions.
+   - **5 Theme Coordinators** (`R<N>{A..E}-Coord`, 1 per theme) each spawn and supervise their 2 paired Workers (`Native` + `Three`), handle workspace trust prompts automatically, monitor on timer/event cadence (`schedule` every 3–5 min; never busy shell sleep loops), run isolation audits, extract transcript metrics, seal `blind-key.json`, stop leftover servers, and report completion upward.
+2. **Model tiering discipline**:
+   - Keep **Track Managers** on the top reasoning tier.
+   - Below Track Manager, split AGY CLI tiers cleanly: use a **medium ops tier** (e.g. `--model gemini-helium-medium`) for Theme Coordinators, Reviewers, Archivers, and `PR-Merger`; use a **high/xhigh creation tier** (e.g. `--model gemini-helium-xhigh`) for 3D scene creation Workers.
+   - Ensure both arms of any matched comparison use the **exact same runtime and model**.
+3. **Desktop `Gemini.app` (`gemini-chat`) worker track (when used)**:
+   - Concurrent shared use is safe when serialized by the bridge FIFO queue (no manual exclusive lock needed).
+   - Run `gemini-chat doctor` preflight, give each Coordinator its own private `--cursor` file and distinct session title prefix, pass `--mcp "Local Shell"` on Turn 1, and operate strictly on sessions created by that track.
+4. **Mandatory post-archival session retention**:
+   - At round sealing, ONLY stop active watches (`gemini-chat watch --stop` / coordinator timers).
+   - **Retain ALL original author and coordinator sessions** (Console and Desktop) throughout blind review, follow-up questions, human feedback, and archival.
+   - Close or delete **only the exact tracked session list** of that round **after** remote archival push to `forgeax-engine-evolve` is verified.
 
-Before showing any images or numbers to the human reviewer:
+## 4. Audit isolation, seal metrics, and deliver interactive lossless blind HTML
 
-1. **Verify paradigm isolation**:
-   - Confirm `arm-native` has **zero** imports of `@forgeax/engine/three` or `three`.
-   - Confirm `arm-vanilla-three` has **zero** `@forgeax/*` dependencies and renders purely with upstream `three`.
-2. **Verify screenshot integrity**: Check all 8 PNGs are `1280×720`, non-blank, free of HUD/watermarks/identifying text.
-3. **Extract exact transcript metrics** from each session's `transcript.jsonl` (keep sealed until after blind scoring):
-   - Wall-clock duration (`endedAt - startedAt`)
-   - Planner step count (`type === "PLANNER_RESPONSE"`)
-   - `input_tokens` (uncached input), `cache_read_tokens`, `output_tokens`, and total tokens
-   - Tool-call breakdown: `read_file` total, Feature Tree reads (feature catalog and per-feature docs), any legacy skill reads, `write_file`/`edit_file` count, `run_command` count, and **failed command count**
-4. **Cryptographically randomize A/B labels & embed Base64**:
-   - Randomly map `{arm-vanilla-three, arm-native}` to `Work A` / `Work B`, copy all 8 PNGs into anonymized `blind-review-rN/work-A/` and `blind-review-rN/work-B/`, and save `sealed-key-and-metrics.json` separately.
-   - Generate a **100% self-contained standalone HTML gallery** (`blind-review-rN/index.html`) with **all PNGs embedded as `data:image/png;base64,...` data URIs** (never external relative `file://` or `src="work-A/..."` links, which break when viewed remotely or copied).
-5. **Enforce strict blindness**: Do **not** reveal which arm finished first, how long either arm took, or token counts before the reviewer gives their blind verdict and critique.
+Before showing any images or numbers to the reviewer:
 
-## 5. Unseal, attribute root causes, and iterate Engine
+1. **Verify paradigm isolation & image integrity**: Confirm 0 `three` / `@forgeax/engine/three` imports in `arm-native`, 0 `@forgeax/*` imports in `arm-vanilla-three`, and that every PNG is exact `1280×720`, non-blank, and free of HUD/watermarks/identifying text.
+2. **Extract sealed metrics from each arm's `transcript.jsonl`**:
+   - Wall-clock duration (`endedAt - startedAt`), **shell execution seconds** (separates CLI/build overhead from model thinking), turns, and planner steps.
+   - Token breakdown (`input_tokens` uncached, `cache_read_tokens`, `output_tokens`, total tokens).
+   - Tool breakdown (`read_file`, Feature Tree catalog & leaf doc reads, file edits, `run_command`, **failed command count**).
+   - **Zero-prompt organic API adoption**: count which newly introduced Engine primitives, flags, and rendering features were discovered and used organically without prompt hints.
+3. **Cryptographically randomize A/B per theme & build interactive Base64 HTML**:
+   - Map `{arm-native, arm-vanilla-three}` to `A` / `B` independently per theme via `crypto.randomInt(2)` and store in `blind-key.json`.
+   - Generate a **100% self-contained single-file blind-review HTML** (combined 5-theme gallery for full rounds, or single-theme for targeted replays) with:
+     - All PNGs embedded losslessly as static `<img src="data:image/png;base64,...">` attributes in HTML (never put megabytes of PNG Base64 exclusively in an inline `<script>` dictionary, which breaks zero-JS/QuickLook/sandboxed viewers; slider/lightbox views can lazily copy `.src` from the static `<img>` elements; 0 external `file://` or relative links; 0 stack leaks outside Base64).
+     - **Interactive per-theme `Select A / Select B` vote buttons**, sticky live progress tally, and a **one-click Copy results button** (with `document.execCommand('copy')` fallback so it works under `file://`).
+     - Collapsible neutral scene brief (stripped of stack names) and a **full-resolution lightbox supporting `Space` A↔B flip and `←`/`→` shot navigation**.
+4. **Strict blindness**: Never leak finish order, duration, or token counts before the reviewer submits their blind verdict.
 
-Once the reviewer delivers their blind verdict:
+## 5. Unseal, attribute root causes, dogfood, and iterate Engine
 
-1. **Unseal results**: Present the A/B mapping, side-by-side table of wall-clock time, steps, uncached input / cache_read / output / total tokens, command failures, and doc-read footprint.
-2. **Separate root causes into three buckets** (backed by transcript logs, scene source, and `rhi-debug` captures):
-   - **True Engine rendering / shader / pipeline bugs**: e.g., broken skylight SH DC lookup for non-Atmosphere clouds, planar reflection orientation bugs, cold-start PMREM probe lag, shadow bias artifacts, fog/bloom/tonemap discrepancies.
-   - **Authoring ergonomics & defaults**: e.g., missing `useTemperature`/`temperature` Kelvin light inputs, required paired defaults (`WaterZoneInput.farWaterLevelM`), cold-frame timeout faults, silent parameter drops, overly complex opt-in wiring.
-   - **Feature Tree & documentation gaps**: missing minimal runnable examples, missing `EngineContent` / `WaterContent` GUID pointers, undocumented opt-in flags (`devkitAppOptions: { water: true }`), or missing feature docs.
-   - Keep one-off agent layout mistakes strictly separate from systematic Engine gaps.
-3. **Engine fix & documentation discipline**:
-   - **Strict alignment with local UE source (UE 5.9.0)**: Inspect the local Unreal Engine 5.9 reference checkout before changing rendering, lighting, shadow, water, fog, or cloud math/shaders. Never invent ad-hoc non-physical hacks; verify every mathematical formula on unit tests and real Dawn GPU tests (`vitest run --project dawn`).
-   - **Mandatory `rhi-debug` GPU proof**: When diagnosing visual artifacts, capture a `.rhitape` (`forgeax dev start --headless true --workers '{"engine":false,"render":false,"kernels":false}' --rhi-capture true` → `forgeax rhi capture`), inspect real pass bindings/uniforms/outputs (`rhi summary --passes`, `rhi inspect`, `rhi read`), and avoid heavy unrolled loops in deferred mega-shaders that blow Lavapipe/llvmpipe CI budgets.
-   - **Pure-information Feature Tree docs**: Document facts (entry points, exact units/defaults/limits, built-in `EngineContent`/`WaterContent`, verified minimal usage, failure codes) inside `packages/<owner>/features/<slug>.md` registered in `schemas/engine-features.json` (where every workspace package maps 1-to-1 to a non-leaf node). Never inject prescriptive art-direction coaching.
-4. **Controlled live verification before PR**:
-   - Pack a fresh candidate `.tgz` (`rN+1`) and verify the fix on a **separate copy** of the native round directory (e.g. `arm-native-verify-<fix>`, never mutating the archived blind `arm-native` directory).
-   - Deliver a standalone Base64 before/after HTML comparison proving the visual fix with zero console/page errors.
-5. **Verification modes (do not conflate)**:
-   - **Mode A (Unguided in-place upgrade)**: Hand the new `.tgz` back to the original `arm-native` session with zero design hints to measure pure Engine/doc upgrade gains.
-   - **Mode B (Fresh matched blind A/B round)**: Launch two new unguided parallel sessions (`arm-native` vs `arm-vanilla-three`) on a fresh scene brief to prove end-to-end generalization.
-   - **Mode C (Capability-ceiling direct tuning)**: Directly tune `arm-native` (still zero Three.js) to separate scene-parameter issues from true Engine rendering limits.
-   - **Automated blank-context subagent blind review (100-point rubric)**: For rapid intermediate checks (`vN → vN+1`), run a fresh blank-context `research` subagent reading only the 8 anonymized PNGs on a 100-point rubric (Composition 15, Lighting/Shadows/Reflections 20, PBR/Wetness/Detail 20, Water/Shoreline 15, Atmosphere/Sky/Clouds 15, Cleanliness/AA 15).
+Once the reviewer delivers their blind verdict and critique:
 
-## 6. Self-Evolution Manager coordination (multi-session loop)
+1. **Unseal & attribute into four buckets** (backed by transcripts, scene source, and GPU captures):
+   - **Rendering / shader / pipeline bugs** (lighting, exposure, tonemapping, shadows, reflections, water, fog, volumetric clouds).
+   - **Authoring ergonomics, defaults & composable geometry gaps** (missing primitives, unit/axis traps, painful TRS conversions, silent parameter drops).
+   - **CLI / DevKit efficiency & shell overhead** (slow cold-frame floors, CLI startup latency, `forgeax api` / `dev look` friction, repeated tool failures). Always verify suspected DevKit wall-clock regressions with a quick **idle-host control probe** on a delivered project before rewriting startup paths, so parallel multi-agent host contention is separated from true load-invariant overhead (turns, pre-code context, error-envelope bloat, redundant cold restarts).
+   - **Feature Tree & documentation gaps** (missing factual contracts, unit ambiguities, missing built-in asset pointers or opt-in switches).
+   - Separate one-off agent layout mistakes from systematic Engine gaps.
+2. **UE 5.9.0 source grounding, clean naming & strategy deduplication**:
+   - Distinguish **new-project defaults** vs **bare CVar defaults**, **scalability preset tables** vs **manual override ranges**, and **deprecated constants** vs active runtime math.
+   - When near-equivalent strategies exist, converge on **one canonical aligned strategy** (avoid parallel duplicates while respecting published numeric/wire version boundaries) and **never embed `UE`/`Ue`/`ue-` prefixes in public or internal identifiers, constants, presets, or filenames** (source-provenance comments are fine).
+3. **Mandatory `rhi-debug` GPU proof**:
+   - For visual defects or multi-pass timing, capture `.rhitape` in single-threaded headless mode (`forgeax dev start --headless true --workers '{"engine":false,"render":false,"kernels":false}' --rhi-capture true` → `forgeax rhi capture`), inspect real pass bindings, uniforms, and RT outputs (`rhi summary --passes`, `rhi inspect`, `rhi read`), and avoid deferred mega-shader loops that blow Lavapipe/llvmpipe CI budgets.
+4. **Composable atomic primitives & pre-blind dogfooding**:
+   - Keep domain-specific presets (such as specific botanical species) out of core Engine packages; sink only general, composable atomic primitives (e.g. ribbon shaping, watertight silhouette subdivision, frame arrays, normal transfer, scatter, batchers).
+   - Before sealing a major modeling or authoring upgrade for blind A/B testing, dogfood it directly in a standalone high-coverage visual showcase on real WebGPU: inspect rendered PNGs, harvest unanimous API friction, and prune unused helpers.
+5. **Pure-fact Feature Tree docs & distinct verification modes**:
+   - Record only factual contracts, exact units/defaults/limits, verified minimal usage, and craft invariants in `packages/<owner>/features/<slug>.md` (1-to-1 package coverage in `schemas/engine-features.json`).
+   - Do not conflate verification modes: **Mode A** (unguided in-place upgrade of an existing session), **Mode B** (fresh matched blind A/B round or verbatim-prompt replay), **Mode C** (direct capability-ceiling tuning to isolate true Engine limits), and optional **blank-context 100-point rubric screening** (Composition 15, Lighting/Reflections 20, PBR/Detail 20, Water/Environment 15, Atmosphere/Sky 15, Cleanliness/AA 15).
 
-When running continuous autonomous Engine self-evolution in `forgeax-engine`:
+## 6. Autonomous `PR-Merger`, remote archival, and continuous skill evolution
 
-1. **Coordinator owns strategy, isolation, PRs, and gates**:
-   - The manager session lives in `forgeax-engine`, owns the round schedule, tracks every round's sealed metrics & blind verdicts, and decides which root causes enter each PR.
-   - Never switch the primary checkout's branch; isolate every Engine change in `.worktrees/<branch>` and clean up merged worktrees.
-2. **Delegate parallel work to focused child sessions**:
-   - **Benchmark pair**: Spawn paired parallel `agy` child sessions (`arm-native` vs `arm-vanilla-three`) in isolated sibling folders under `~/projects/forgeax-visual-ab/<round-id>/` with zero cross-arm access.
-   - **Independent engineering streams**: When multiple unrelated Engine gaps surface (e.g. a rendering bug in `packages/render` vs a Feature Tree/doc/tooling improvement), spawn separate child sessions in separate `.worktrees/<branch>` worktrees so they iterate and verify in parallel without git conflicts.
-   - **Blank-context blind reviewer**: Spawn a fresh read-only subagent for automated intermediate scoring before escalating finalized Base64 blind galleries to the human reviewer.
-3. **Engine PR & CI closure gate**:
-   - Pass all local gates before pushing (`tsc -b`, `check:feature-tree`, `check:package-readmes`, `check:public-api`, `check:public-import-examples`, `check:code-file-lines`, `check:runtime-boundaries:dist`, `skills:check`, `check:doc-links`, `lint`, plus targeted unit & Dawn GPU tests).
-   - Include a concrete `WebGPU-Compatibility-Review: <decision and evidence>` line in the commit message and PR description whenever modifying render/kernel host or WebGPU-sensitive files.
-   - Wait for 100% green CI across all shards (rerun confirmed transient flakes only after local proof), run `pnpm run ci:merge-candidate check --pr <num>`, squash-merge cleanly, and pack the next round's `.tgz` from merged `origin/main`.
-4. **Continuously evolve this skill**: Record every new verified process improvement, pitfall, or gate back into `skills/forgeax-engine-vsthree/SKILL.md` and `SKILL.zh-CN.md`.
+1. **Autonomous `PR-Merger` sub-session**:
+   - Never touch the primary checkout's branch. Run local gates in `.worktrees/<branch>` (`pnpm build:engine`, `check:feature-tree`, `check:package-readmes`, `check:public-api`, `check:function-complexity`, `check:code-file-lines`, `check:runtime-boundaries` source & dist, `skills:check`, `check:doc-links`, `check:no-reports`, `check-root-docs.mjs`, Biome, plus targeted unit/Dawn/browser tests).
+   - Include `WebGPU-Compatibility-Review: <decision and evidence>` in commit and PR descriptions for WebGPU/render-sensitive changes.
+   - Delegate rebase, PR opening, CI shard monitoring, root-cause CI fixes (never weakening tests), `pnpm run ci:merge-candidate check --pr <num>`, squash-merge, and clean worktree removal to a dedicated `PR-Merger` sub-session (`--model gemini-helium-medium`) so the Track Manager can immediately advance the next iteration without blocking on CI.
+2. **Remote archival closure (`forgeax-engine-evolve`)**:
+   - Delegate round archival to a dedicated Archiver sub-session (`--model gemini-helium-medium`): pull latest `main`, archive all lossless PNGs, sources, prompts, sealed keys, metrics, and post-blind user feedback/Q&A, verify remote push, and **only then** close/delete that round's exact tracked sessions.
+3. **Multi-track coordination**:
+   - When sibling evolution tracks run concurrently, coordinate round numbers, tarball suffixes, worktree ownership, PR merge order, and `forgeax-engine-evolve` push locks through the top-level manager to avoid collisions.
+4. **Keep this skill current**:
+   - After any round or review that introduces a new durable workflow rule, gate, or engineering pattern, update both `skills/forgeax-engine-vsthree/SKILL.md` and `SKILL.zh-CN.md` promptly rather than leaving operational lessons only in external handoff notes.

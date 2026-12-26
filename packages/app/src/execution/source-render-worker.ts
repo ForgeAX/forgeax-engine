@@ -41,6 +41,7 @@ import {
   type TaskExecutor,
   textureFormatBlock,
 } from '@forgeax/engine-types';
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import { textureReadbackLayout } from '@forgeax/engine-types/internal/rhi';
 import type { EngineStartupPlan } from '../configuration';
 import { ConfigurationRequests, staleConfiguration } from '../configuration-apply';
@@ -286,7 +287,7 @@ export class SourceRenderWorker {
   private epoch = 1;
   private initializationSent = false;
   private preloaded: RenderWorkerPreload | undefined;
-  private readonly source = crypto.randomUUID();
+  private readonly source = createRandomUuid();
   private publicationCapacity: 2 | 3 | 4;
   private pendingShrink: 2 | 3 | undefined;
   private readonly transferBudgetBytes: number;

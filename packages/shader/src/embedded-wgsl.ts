@@ -44,6 +44,7 @@ import iblSharedSource from './ibl-shared.wgsl?raw';
 import lightFunctionV1 from './light-function_v1.wgsl?raw';
 import lightFunctionAtlasBake from './light-function-atlas-bake.wgsl?raw';
 import lightFunctionAtlasDebugPip from './light-function-atlas-debug-pip.wgsl?raw';
+import lightFunctionScreen from './light-function-screen.wgsl?raw';
 import lightShaftsSource from './light-shafts.wgsl?raw';
 import lightTextureResampleFragment from './light-texture-resample-fragment.wgsl?raw';
 import lightTextureResampleKernel from './light-texture-resample-kernel.wgsl?raw';
@@ -271,6 +272,11 @@ export const ALPHA_HASH_WGSL = shaderSection(
   'var<private> alphaHashTemporalSample',
   'fn applyAlphaHash',
 );
+export const MATERIAL_OUTPUT_ALPHA_WGSL = shaderSection(
+  alphaHashSource,
+  'fn materialOutputAlpha',
+  'fn materialOutputColor',
+);
 export const VERTEX_DISPLACEMENT_WGSL = [
   withoutImportPath(textureCoordinates),
   shaderSection(standardDisplacement, 'fn displaceVertex', '#endif'),
@@ -282,6 +288,7 @@ export const EVAL_DISTANCE_ATTENUATION_WGSL = shaderSection(
 );
 export const LIGHT_FUNCTION_V1_WGSL = lightFunctionV1;
 export const LIGHT_FUNCTION_ATLAS_BAKE_WGSL = lightFunctionAtlasBake;
+export const LIGHT_FUNCTION_SCREEN_WGSL = lightFunctionScreen;
 export const LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL = withoutImportPath(lightFunctionAtlasDebugPip);
 
 export const LIGHT_FUNCTION_PROJECTION_WGSL = shaderSection(
@@ -921,10 +928,14 @@ export const CLOUD_KERNEL_PRELUDE_WGSL = [
 export const CLOUD_KERNEL_REFERENCE_MEDIUM_WGSL = cloudMedium.slice(
   cloudMedium.indexOf('const REFERENCE_MASK_STRENGTH'),
 );
-export const CLOUD_KERNEL_TRACE_WGSL = [
-  cloudKernel(cloudLighting),
-  cloudKernel(cloudShadow),
-  cloudKernel(cloudTrace),
+const CLOUD_KERNEL_NO_SECONDARY_DEFINES: ReadonlySet<string> = new Set([
+  'CLOUD_NO_SECONDARY_MARCH',
+]);
+
+const CLOUD_KERNEL_TRACE_PREFIX_WGSL = [cloudKernel(cloudLighting), cloudKernel(cloudShadow)].join(
+  '\n',
+);
+const CLOUD_KERNEL_TRACE_SUFFIX_WGSL = [
   cloudKernel(cloudReconstruct),
   cloudKernel(cloudCompose),
   shaderSection(
@@ -932,6 +943,23 @@ export const CLOUD_KERNEL_TRACE_WGSL = [
     'fn cloud_mode0_view_sample_phase(',
     'fn cloud_mode0_pack_depth_km(',
   ),
+].join('\n');
+
+export const CLOUD_KERNEL_TRACE_WGSL = [
+  CLOUD_KERNEL_TRACE_PREFIX_WGSL,
+  cloudKernel(cloudTrace),
+  CLOUD_KERNEL_TRACE_SUFFIX_WGSL,
+].join('\n');
+
+/**
+ * Cloud trace kernel compiled with `CLOUD_NO_SECONDARY_MARCH`, replacing the nested secondary
+ * shadow march body with `return 0.0;`. Used on WebGL2 (`!supportsCompute`) where clouds
+ * self-shadow via the Beer Shadow Map instead of a nested secondary density march.
+ */
+export const CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL = [
+  CLOUD_KERNEL_TRACE_PREFIX_WGSL,
+  stripShaderDirectives(cloudTrace, CLOUD_KERNEL_NO_SECONDARY_DEFINES),
+  CLOUD_KERNEL_TRACE_SUFFIX_WGSL,
 ].join('\n');
 
 export {
@@ -965,6 +993,7 @@ export const SINGLE_LAYER_WATER_SURFACE_V1_WGSL = withoutImportPath(
 // --- Wave E Authoritative Material & Surface WGSL ---
 
 export interface SurfaceV1PreambleSwitches {
+  readonly diffuseTransmission?: boolean | undefined;
   readonly eye?: boolean | undefined;
   readonly hair?: boolean | undefined;
   readonly thinTranslucent?: boolean | undefined;
@@ -1128,12 +1157,19 @@ export const STANDARD_GBUFFER_OUTPUT_WGSL = preprocessWgslDefines(
 );
 
 /** Builds the complete `surface_v1.wgsl` preamble (`SurfaceInput`, `SurfaceData`, `SurfaceVertexInput`, `SurfaceLighting`, helpers) for active shading switches. */
-export function buildSurfaceV1PreambleWgsl(switches: SurfaceV1PreambleSwitches = {}): string {
+export function buildSurfaceV1PreambleWgsl(
+  switches: SurfaceV1PreambleSwitches = {},
+  view: 'scene' | 'shadow' | 'uniform' | 'absolute' = 'absolute',
+): string {
   const defines = new Set<string>();
+  if (view === 'scene') defines.add('KERNEL_SURFACE_SCENE_VIEW');
+  if (view === 'shadow') defines.add('KERNEL_SURFACE_SHADOW_VIEW');
+  if (view === 'uniform') defines.add('KERNEL_SURFACE_UNIFORM_VIEW');
   if (switches.eye) defines.add('EYE_SHADING_MODEL');
   if (switches.hair) defines.add('HAIR_SHADING_MODEL');
   if (switches.thinTranslucent) defines.add('THIN_TRANSLUCENT');
   if (switches.subsurface) defines.add('SUBSURFACE_SHADING_MODEL');
+  if (switches.diffuseTransmission) defines.add('SURFACE_DIFFUSE_TRANSMISSION');
   if (switches.instancePayload) defines.add('KERNEL_INSTANCE_PAYLOAD_AVAILABLE');
   if (switches.fragmentDerivatives) defines.add('KERNEL_FRAGMENT_DERIVATIVES_AVAILABLE');
   return preprocessWgslDefines(withoutImportPath(surfaceV1Source), defines);

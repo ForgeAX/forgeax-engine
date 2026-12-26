@@ -13,7 +13,9 @@
 
 use crate::executor::executor_types::{NativeMesh, SlotVec};
 use crate::executor::{create_traceable_buffer, create_traceable_texture, FrameBatchState};
-use crate::surface_cache_card_build::{CardTemplateEntry, SC_MAX_CARDS_PER_MESH};
+use crate::surface_cache_card_build::{
+    build_cards_from_bounds, card_passes_min_size_cull, CardTemplateEntry, SC_MAX_CARDS_PER_MESH,
+};
 use forgeax_render_kernel_core::pso::{
     RENDER_STATE_CULL_BACK, RENDER_STATE_CULL_NONE, RENDER_STATE_DEPTH_GREATER,
     RENDER_STATE_DEPTH_WRITE, RENDER_STATE_FRONT_FACE_CW,
@@ -658,6 +660,7 @@ struct ResidentMeshCards {
     scene_row: u32,
     mesh_id: u32,
     mesh_version: u64,
+    skin_slot: u32,
     material_id: u32,
     material_struct_sig: u64,
     material_param_sig: u64,
@@ -764,6 +767,7 @@ pub struct PendingCardCapture {
     /// Current offset in the synchronized group 2 batch region, if instanced.
     pub batch_offset: Option<u32>,
     pub mesh_id: u32,
+    pub skin_slot: u32,
     pub material_id: u32,
     pub material_queue: u16,
     pub card_shader_id: u32,
@@ -1171,9 +1175,11 @@ pub struct SurfaceCacheState {
     free_page_state_slots: Vec<u32>,
     dirty_page_state_slots: Vec<u32>,
     last_light_hash: u64,
+    last_skin_joints_gen: u64,
     current_cached_pre_exposure: f32,
     exposure_epoch_recaches: u32,
     pub(crate) lighting_storage_specialized_gen: u64,
+    pub(crate) skinned_card_shaders: HashMap<(u32, u8), u32>,
     pub(crate) atlases: Option<SurfaceCacheAtlases>,
     scalability: SurfaceCacheScalabilityConfig,
     /// Optional additional view origins (up to `LUMEN_MAX_VIEWS - 1 = 3`) for stereo / split-screen
@@ -1224,9 +1230,11 @@ impl SurfaceCacheState {
             free_page_state_slots: Vec::new(),
             dirty_page_state_slots: Vec::new(),
             last_light_hash: 0,
+            last_skin_joints_gen: 0,
             current_cached_pre_exposure: 1.0,
             exposure_epoch_recaches: 0,
             lighting_storage_specialized_gen: 0,
+            skinned_card_shaders: HashMap::new(),
             atlases: None,
             scalability: SurfaceCacheScalabilityConfig::default(),
             extra_camera_positions: Vec::new(),
@@ -1272,6 +1280,24 @@ impl SurfaceCacheState {
 
     pub fn should_generate_skeletal_mesh_cards(&self) -> bool {
         self.scalability.skeletal_mesh_cards
+    }
+
+    /// Marks resident skeletal mesh Surface Cache pages dirty for in-place recapture whenever
+    /// uploaded skinning matrices (`s_skin_joints`) advance to a new animation pose generation.
+    pub fn notify_skin_joints_generation(&mut self, skin_joints_gen: u64) {
+        if skin_joints_gen == self.last_skin_joints_gen {
+            return;
+        }
+        self.last_skin_joints_gen = skin_joints_gen;
+        for rmc in self.resident_by_object.values_mut() {
+            if rmc.skin_slot != 0 {
+                for card in &mut rmc.cards {
+                    for page in card.pages.iter_mut().chain(card.hires_pages.iter_mut()) {
+                        page.needs_capture = true;
+                    }
+                }
+            }
+        }
     }
 
     /// Sets additional active camera origins (capped to `LUMEN_MAX_VIEWS - 1 = 3`) so stereo and
@@ -1567,9 +1593,11 @@ impl SurfaceCacheState {
         self.free_page_state_slots.clear();
         self.dirty_page_state_slots.clear();
         self.last_light_hash = 0;
+        self.last_skin_joints_gen = 0;
         self.current_cached_pre_exposure = 1.0;
         self.exposure_epoch_recaches = 0;
         self.lighting_storage_specialized_gen = 0;
+        self.skinned_card_shaders.clear();
         self.atlases = None;
         self.evictable_page_heap.clear();
         self.unlocked_hires_heap.clear();
@@ -2315,8 +2343,8 @@ impl SurfaceCacheState {
             {
                 continue;
             }
-            if scene.skin_slots[row] != 0 {
-                continue; // Skinned/deforming meshes use dynamic BLAS + Hit Lighting.
+            if scene.skin_slots[row] != 0 && !self.should_generate_skeletal_mesh_cards() {
+                continue;
             }
             let id = scene.object_ids[row];
             active_objects.insert(id, scene.instance_batches.get(&id));
@@ -2375,56 +2403,77 @@ impl SurfaceCacheState {
             };
             let mesh_id = scene.mesh_ids[row];
             let mat_id = scene.material_ids[row];
+            let skin_slot = scene.skin_slots[row];
+            let is_skinned = skin_slot != 0;
             let root = &scene.transforms[row];
             let sm_start = scene.submesh_start.get(row).copied().unwrap_or(0) as usize;
             let sm_count = scene.submesh_count.get(row).copied().unwrap_or(0) as usize;
             let mesh_ref = meshes.get(&mesh_id);
             let mesh_version = mesh_ref.map_or(0, |m| m.version);
-            let card_template = mesh_ref
-                .and_then(|m| m.submesh_card_templates.as_deref())
-                .and_then(|tpls| {
-                    if sm_count == 1 && sm_start < tpls.len() {
-                        Some(&tpls[sm_start])
-                    } else if sm_count == 0 && tpls.len() == 1 {
-                        Some(&tpls[0])
-                    } else {
-                        None
-                    }
-                })
-                .filter(|tpl| tpl.has_geometry && !tpl.cards.is_empty());
-            let used_card_template = card_template.is_some();
-            let tight_bounds = card_template.map(|tpl| tpl.local_bounds).or_else(|| {
-                mesh_ref
-                    .and_then(|m| m.submesh_local_bounds.as_deref())
-                    .and_then(|bounds| {
-                        if sm_count > 0 && sm_start < bounds.len() {
-                            let end = (sm_start + sm_count).min(bounds.len());
-                            let mut bmin = bounds[sm_start].0;
-                            let mut bmax = bounds[sm_start].1;
-                            for &(mn, mx) in &bounds[sm_start + 1..end] {
-                                for a in 0..3 {
-                                    bmin[a] = bmin[a].min(mn[a]);
-                                    bmax[a] = bmax[a].max(mx[a]);
-                                }
-                            }
-                            if bmin[0] <= bmax[0] && bmin[1] <= bmax[1] && bmin[2] <= bmax[2] {
-                                Some((bmin, bmax))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-            });
-            let (local_min, local_max, used_tight_bounds) = match tight_bounds {
-                Some((mn, mx)) => (mn, mx, true),
-                None => (scene.local_aabb_min[row], scene.local_aabb_max[row], false),
-            };
             let mat_meta = scene.materials.get(mat_id).ok();
             let double_sided = mat_meta
                 .map(|m| ((m.render_state_bits >> 3) & 3) == 0)
                 .unwrap_or(false);
+            let is_two_sided_foliage =
+                mat_meta.is_some_and(|m| material_is_two_sided_foliage(&m.param_bytes));
+            // UE 5.9.0 `SkeletalMeshSceneProxy.cpp:847-849` & `MeshCardRepresentationUtilities.cpp:912`:
+            // skeletal meshes and two-sided foliage use 6 clean bounds cards (`SetCardsFromBounds`)
+            // and mark `bMostlyTwoSided = true`.
+            let mostly_two_sided = double_sided || is_two_sided_foliage || is_skinned;
+            let raw_card_template = if is_skinned {
+                None
+            } else {
+                mesh_ref
+                    .and_then(|m| m.submesh_card_templates.as_deref())
+                    .and_then(|tpls| {
+                        if sm_count == 1 && sm_start < tpls.len() {
+                            Some(&tpls[sm_start])
+                        } else if sm_count == 0 && tpls.len() == 1 {
+                            Some(&tpls[0])
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|tpl| tpl.has_geometry && !tpl.cards.is_empty())
+            };
+            let card_template = if mostly_two_sided {
+                None
+            } else {
+                raw_card_template
+            };
+            let used_card_template = card_template.is_some();
+            let tight_bounds = if is_skinned {
+                None
+            } else {
+                raw_card_template.map(|tpl| tpl.local_bounds).or_else(|| {
+                    mesh_ref
+                        .and_then(|m| m.submesh_local_bounds.as_deref())
+                        .and_then(|bounds| {
+                            if sm_count > 0 && sm_start < bounds.len() {
+                                let end = (sm_start + sm_count).min(bounds.len());
+                                let mut bmin = bounds[sm_start].0;
+                                let mut bmax = bounds[sm_start].1;
+                                for &(mn, mx) in &bounds[sm_start + 1..end] {
+                                    for a in 0..3 {
+                                        bmin[a] = bmin[a].min(mn[a]);
+                                        bmax[a] = bmax[a].max(mx[a]);
+                                    }
+                                }
+                                if bmin[0] <= bmax[0] && bmin[1] <= bmax[1] && bmin[2] <= bmax[2] {
+                                    Some((bmin, bmax))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                })
+            };
+            let (local_min, local_max, used_tight_bounds) = match tight_bounds {
+                Some((mn, mx)) => (mn, mx, true),
+                None => (scene.local_aabb_min[row], scene.local_aabb_max[row], false),
+            };
             let is_emissive_light_source = mat_meta.is_some_and(|m| {
                 material_is_emissive_light_source(&m.param_bytes)
                     || req.custom_shader_by_queue.contains_key(&m.queue)
@@ -2544,8 +2593,11 @@ impl SurfaceCacheState {
                             || existing.submesh_range != (sm_start, sm_count)
                             || existing.mesh_id != mesh_id
                             || existing.mesh_version != mesh_version
+                            || existing.skin_slot != skin_slot
                             || existing.material_id != mat_id
                             || existing.material_struct_sig != mat_struct_sig
+                            || existing.mostly_two_sided != mostly_two_sided
+                            || existing.is_emissive_light_source != is_emissive_light_source
                             || existing.used_tight_bounds != used_tight_bounds
                             || existing.used_card_template != used_card_template
                             || !approx_eq_mat4(&existing.world_matrix, &world_m)
@@ -2573,66 +2625,41 @@ impl SurfaceCacheState {
                     }
                     let mut entries: Vec<CardTemplateEntry> = Vec::with_capacity(12);
                     if let Some(tpl) = card_template {
-                        let mut dir_has_card = [false; 6];
                         for &e in &tpl.cards {
                             let mapped_dir = if neg_det && (e.dir_index == 4 || e.dir_index == 5) {
                                 e.dir_index ^ 1
                             } else {
                                 e.dir_index
                             };
-                            dir_has_card[(mapped_dir as usize).min(5)] = true;
                             entries.push(CardTemplateEntry {
                                 dir_index: mapped_dir,
                                 ..e
                             });
                         }
-                        // For two-sided materials (e.g. thin curtains/foliage sheets), mirror
-                        // opposite-facing cards into any unpopulated direction so both sides are
-                        // captured without wasting slots on single-sided closed meshes.
-                        if double_sided {
-                            let base_len = entries.len();
-                            for dir in 0..6u8 {
-                                if dir_has_card[dir as usize] || entries.len() >= SC_MAX_CARDS_PER_MESH {
-                                    continue;
-                                }
-                                let opp = dir ^ 1;
-                                let mut mirrored_any = false;
-                                for i in 0..base_len {
-                                    if entries.len() >= SC_MAX_CARDS_PER_MESH {
-                                        break;
-                                    }
-                                    if entries[i].dir_index == opp {
-                                        let mut mirrored = entries[i];
-                                        mirrored.dir_index = dir;
-                                        entries.push(mirrored);
-                                        mirrored_any = true;
-                                    }
-                                }
-                                if !mirrored_any && entries.len() < SC_MAX_CARDS_PER_MESH {
-                                    entries.push(CardTemplateEntry {
-                                        dir_index: dir,
-                                        is_split_layer: false,
-                                        local_min,
-                                        local_max,
-                                    });
-                                }
-                            }
-                        }
                     } else {
-                        for axis_frame in &CARD_AXIS_FRAMES {
-                            entries.push(CardTemplateEntry {
-                                dir_index: axis_frame.dir_index as u8,
-                                is_split_layer: false,
-                                local_min,
-                                local_max,
-                            });
-                        }
+                        // UE 5.9.0 `SetCardsFromBounds`: used for skeletal meshes, two-sided
+                        // foliage (`bMostlyTwoSided`), and fallback un-hydrated meshes.
+                        entries.extend(build_cards_from_bounds(local_min, local_max));
                     }
 
                     let mut cards = Vec::with_capacity(entries.len().min(SC_MAX_CARDS_PER_MESH));
                     let mut card_lookup = [0u32; 6];
                     let sz_signed = if neg_det { -scale[2] } else { scale[2] };
-                    for entry in entries.into_iter().take(SC_MAX_CARDS_PER_MESH) {
+                    for entry in entries.into_iter() {
+                        if cards.len() >= SC_MAX_CARDS_PER_MESH {
+                            break;
+                        }
+                        // UE 5.9.0 `LumenMeshCards.cpp:880-935`: cull sliver cards whose projected
+                        // world-space face area falls below `MeshCardsMinSize` (`0.10m`, 0.2x emissive).
+                        if !card_passes_min_size_cull(
+                            entry.local_min,
+                            entry.local_max,
+                            entry.dir_index,
+                            scale,
+                            is_emissive_light_source,
+                        ) {
+                            continue;
+                        }
                         let axis_frame = &CARD_AXIS_FRAMES[(entry.dir_index as usize).min(5)];
                         let c_center = [
                             0.5 * (entry.local_min[0] + entry.local_max[0]),
@@ -2725,6 +2752,9 @@ impl SurfaceCacheState {
                             hires_pages: Vec::new(),
                         });
                     }
+                    if cards.is_empty() {
+                        continue;
+                    }
                     self.resident_by_object.insert(
                         oid,
                         ResidentMeshCards {
@@ -2733,13 +2763,14 @@ impl SurfaceCacheState {
                             scene_row: row as u32,
                             mesh_id,
                             mesh_version,
+                            skin_slot,
                             material_id: mat_id,
                             material_struct_sig: mat_struct_sig,
                             material_param_sig: mat_param_sig,
                             world_matrix: world_m,
                             world_origin,
                             basis,
-                            mostly_two_sided: double_sided,
+                            mostly_two_sided,
                             is_emissive_light_source,
                             is_far_field,
                             neg_det,
@@ -3220,6 +3251,7 @@ impl SurfaceCacheState {
                         mc.scene_row,
                         batch_offset,
                         mc.mesh_id,
+                        mc.skin_slot,
                         mc.material_id,
                         mat_queue,
                         card_shader_id,
@@ -3288,6 +3320,7 @@ impl SurfaceCacheState {
                             mc.scene_row,
                             batch_offset,
                             mc.mesh_id,
+                            mc.skin_slot,
                             mc.material_id,
                             mat_queue,
                             card_shader_id,
@@ -3619,6 +3652,7 @@ fn pack_gpu_card_page(
     scene_row: u32,
     batch_offset: Option<u32>,
     mesh_id: u32,
+    skin_slot: u32,
     material_id: u32,
     material_queue: u16,
     card_shader_id: u32,
@@ -3647,6 +3681,7 @@ fn pack_gpu_card_page(
                 scene_row,
                 batch_offset,
                 mesh_id,
+                skin_slot,
                 material_id,
                 material_queue,
                 card_shader_id,
@@ -3868,6 +3903,25 @@ fn material_is_emissive_light_source(param_bytes: &[u8]) -> bool {
         }
     };
     read_f32(32) > 1e-4 || read_f32(36) > 1e-4 || read_f32(40) > 1e-4
+}
+
+/// Detects UE 5.9.0 Two-Sided Foliage shading model (`shading_model == 6` in `param_bytes[92..96]`,
+/// matching `scene_accel.rs:940` and `bump-n.wgsl:106`).
+#[inline]
+fn material_is_two_sided_foliage(param_bytes: &[u8]) -> bool {
+    if param_bytes.len() < 96 {
+        return false;
+    }
+    let raw = f32::from_le_bytes([
+        param_bytes[92],
+        param_bytes[93],
+        param_bytes[94],
+        param_bytes[95],
+    ]);
+    if !raw.is_finite() {
+        return false;
+    }
+    ((raw.max(0.0) + 0.5) as u32 & 0xFF) == 6
 }
 
 /// Scans a physical command stream for `PHYS_PREPARE_SURFACE_CACHE` (`0x9d`).

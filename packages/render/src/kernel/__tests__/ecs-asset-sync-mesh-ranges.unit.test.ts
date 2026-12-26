@@ -6,22 +6,31 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createMeshBuilder } from '@forgeax/engine-geometry';
 import type {
+  BufferId,
   KernelSceneSource,
   KernelSceneSourceIncrementalInput,
   KernelStandardMeshInput,
   KernelStandardSceneRenderer,
   KernelSurfaceMaterialInput,
+  SkinVelBufferApi,
 } from '@forgeax/engine-render-kernel';
-import { Materials } from '@forgeax/engine-render-kernel';
+import { kernelErr, Materials } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { type Asset, type MeshAsset, ok } from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { publishAssetPatch } from '../../../../runtime/src/publication/asset-patch';
 import { buildKernelVerticesFromMeshAsset, EcsAssetSync } from '../../bridge/asset-bridge';
 import { EcsSceneBridge as EcsSceneSource } from '../../bridge/ecs-scene-bridge';
-import { MeshFilter, MeshRenderer } from '../../components/index';
+import { Instances, MeshFilter, MeshRenderer } from '../../components/index';
+import { Visibility, VisibilityStateValue } from '../../components/visibility';
 
-function buildGridMesh(cols: number, rows: number, withColor = false): MeshAsset {
+function buildGridMesh(
+  cols: number,
+  rows: number,
+  withColor = false,
+  withUv1 = false,
+  withUv2 = false,
+): MeshAsset {
   const count = cols * rows;
   const position = new Float32Array(count * 3);
   const normal = new Float32Array(count * 3);
@@ -65,6 +74,8 @@ function buildGridMesh(cols: number, rows: number, withColor = false): MeshAsset
       normal,
       uv,
       tangent,
+      ...(withUv1 ? { uv1: uv.slice() } : {}),
+      ...(withUv2 ? { uv2: new Float32Array(count * 2).fill(0.375) } : {}),
       ...(color === undefined ? {} : { color }),
     },
     indices: indexArray,
@@ -74,6 +85,7 @@ function buildGridMesh(cols: number, rows: number, withColor = false): MeshAsset
 }
 
 interface RecordingGpuMesh {
+  vertexCount: number;
   vb: Uint8Array;
   ib: Uint8Array | undefined;
   boundsMin: readonly number[] | undefined;
@@ -96,12 +108,20 @@ function createRecordingSceneSource(
   const vertexRangeCalls: { key: string | number; byteOffset: number; byteLength: number }[] = [];
   const indexRangeCalls: { key: string | number; byteOffset: number; byteLength: number }[] = [];
   const upsertsPerSync: number[][] = [];
+  const meshKeysPerSync: (string | number)[][] = [];
   let rejectUpdates = false;
 
   const source: Record<string, unknown> = {
     namespace: 'mesh-range-test',
+    scopeKey: (key: number | string) => `mesh-range-test:${key}`,
+    getObjectCullMode: () => undefined,
+    getObjectByObjectId: () => undefined,
     supportsScene4Bgl: true,
     supportsSplitVertexStreams: split,
+    registerCustomShader: () => ok(1 as never),
+    updateMaterialExtraParams: () => true,
+    ensureTexture: () => ok(1 as never),
+    ensureSampler: () => ok(1 as never),
     ensureMesh: (input: KernelStandardMeshInput) => {
       const verts =
         split && input.splitVertexData !== undefined ? input.splitVertexData : input.vertices;
@@ -115,6 +135,7 @@ function createRecordingSceneSource(
             ).slice()
           : undefined;
       meshes.set(input.key, {
+        vertexCount: input.vertices.length / 12,
         vb,
         ib,
         boundsMin: input.boundsMin,
@@ -168,6 +189,7 @@ function createRecordingSceneSource(
     },
     syncIncremental: (input: KernelSceneSourceIncrementalInput) => {
       upsertsPerSync.push((input.upserts ?? []).map((u) => u.entityId));
+      meshKeysPerSync.push((input.upserts ?? []).map((u) => u.meshKey));
       return ok({
         hasTransparent: false,
         upserts: input.upserts?.length ?? 0,
@@ -219,6 +241,7 @@ function createRecordingSceneSource(
     vertexRangeCalls,
     indexRangeCalls,
     upsertsPerSync,
+    meshKeysPerSync,
     setRejectUpdates(flag: boolean) {
       rejectUpdates = flag;
     },
@@ -261,6 +284,768 @@ function createTwoEntityScene(
   } as unknown as KernelStandardSceneRenderer).unwrap();
   return { assets, world, meshHandle, materialHandle, entityA, entityB, ecsSource, rec };
 }
+
+function colorSurface() {
+  return Materials.standard({
+    surfaceWgsl:
+      'fn evaluate_surface(input: SurfaceInput) -> SurfaceData { return default_surface_data(input); }',
+  });
+}
+
+function residentVelocityMesh(rec: ReturnType<typeof createRecordingSceneSource>) {
+  return (scopedKey: number | string) => {
+    const index = rec.ensureMeshCalls.findIndex(
+      ({ key }) => rec.source.scopeKey(key) === scopedKey && rec.meshes.has(key),
+    );
+    const upload = rec.ensureMeshCalls[index];
+    const resident = upload && rec.meshes.get(upload.key);
+    return (
+      upload &&
+      resident && {
+        meshId: index + 1,
+        vertexCount: resident.vertexCount,
+        indexCount: upload.ibBytes / 2,
+        isUint32Index: false,
+        hasSplitStreams: true,
+        vertexStrideBytes: 48,
+      }
+    );
+  };
+}
+
+describe('static color layout admission', () => {
+  it('keeps the first resident position stream for instance velocity through motion and material changes', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const scene = new EcsSceneSource(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(10, 10, true)).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    const ordinary = assets.createOwned(Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
+    const transforms = Float32Array.of(...IDENTITY, ...IDENTITY);
+    transforms[28] = 5;
+    const entity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: mesh } },
+        { component: MeshRenderer, data: { materials: [mat] } },
+        { component: Instances, data: { transforms } },
+      )
+      .unwrap();
+    let pairs: Float32Array | undefined;
+    const buffers: SkinVelBufferApi = {
+      createBuffer(_, bytes) {
+        if (bytes) pairs = new Float32Array(bytes.slice().buffer);
+        return ok(1 as BufferId);
+      },
+      writeBuffer(_, __, bytes) {
+        pairs = new Float32Array(bytes.slice().buffer);
+        return ok(undefined);
+      },
+      destroyBuffer: () => ok(undefined),
+    };
+    const frame = (x: number, previous: number, submitted = true) => {
+      transforms[12] = x;
+      world.set(entity, Instances, { transforms: transforms.slice() }).unwrap();
+      scene.sync(world).unwrap();
+      const draws = scene.collectVelocityDraws(residentVelocityMesh(rec), buffers);
+      expect(draws).toMatchObject([{ meshId: 1, instanceCount: 2, indexCount: 486 }]);
+      expect(draws[0]?.vertexStrideBytes).toBeUndefined();
+      expect([pairs?.[12], pairs?.[28], pairs?.[44], pairs?.[60]]).toEqual([x, previous, 5, 5]);
+      scene.notifyFrameReceipt(submitted ? 'ready' : 'skipped');
+      return draws[0]?.writeVelocity;
+    };
+    frame(2, 2);
+    expect(frame(2, 2)).toBe(false);
+    expect(rec.ensureMeshCalls).toHaveLength(1);
+    world.set(entity, MeshRenderer, { materials: [ordinary] }).unwrap();
+    expect(frame(6, 2)).toBe(true);
+    expect(rec.meshKeysPerSync.at(-1)).toContain(Number(mesh));
+    frame(9, 6, false);
+    world.set(entity, MeshRenderer, { materials: [mat] }).unwrap();
+    expect(frame(2, 6)).toBe(true);
+    expect(frame(2, 2)).toBe(false);
+    expect(rec.ensureMeshCalls).toHaveLength(2);
+    assets.dispose();
+  });
+  it.each([
+    'cold',
+    'hidden',
+    'handles',
+  ])('uploads just the drawn layout across %s and activation', (mode) => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const scene = new EcsSceneSource(rec.source);
+    scene.sync(world).unwrap();
+    const mesh = assets.createOwned(buildGridMesh(10, 10, true)).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    const sync = scene.assets;
+    if (!sync) throw new Error('Missing asset bridge');
+    if (mode === 'handles') expect(sync.prepareMeshForMaterial(world, mesh, mat)).toBe(true);
+    const entity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: mesh } },
+        { component: MeshRenderer, data: { materials: [mat] } },
+        { component: Visibility, data: { state: VisibilityStateValue.hidden } },
+      )
+      .unwrap();
+    scene.sync(world).unwrap();
+    if (mode === 'hidden') expect(scene.prepareEntityResources(world, entity)).toBe(true);
+    expect(rec.ensureMeshCalls).toHaveLength(mode === 'cold' ? 0 : 1);
+    world.set(entity, Visibility, { state: VisibilityStateValue.visible }).unwrap();
+    scene.sync(world).unwrap();
+    const key = Number(mesh);
+    const drawn = sync.resolveSubmeshMeshKey(world, key, key, Number(mat));
+    expect(String(drawn)).toMatch(/^legacyvc:/);
+    expect(rec.ensureMeshCalls).toEqual([{ key: drawn, vbBytes: 4800, ibBytes: 972 }]);
+    expect(rec.meshKeysPerSync.at(-1)).toEqual([drawn]);
+    const [velocity] = scene.collectVelocityDraws(residentVelocityMesh(rec));
+    expect(scene.scopeMeshKey(key)).toBe(rec.source.scopeKey(drawn));
+    expect(velocity).toMatchObject({ meshId: 1, indexCount: 486, vertexCount: 100 });
+    expect(rec.meshes.has(key)).toBe(false);
+    const ordinary = assets.createOwned(Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
+    world.set(entity, MeshRenderer, { materials: [ordinary] }).unwrap();
+    scene.sync(world).unwrap();
+    expect(rec.meshes.get(key)?.vb.byteLength).toBe(6400);
+    expect(rec.meshKeysPerSync.at(-1)).toEqual([key]);
+    expect(scene.scopeMeshKey(key)).toBe(rec.source.scopeKey(key));
+    expect(sync.prepareMeshForMaterial(world, mesh, mat)).toBe(true);
+    expect(rec.ensureMeshCalls).toHaveLength(2);
+    expect(rec.removeMeshCalls).toEqual([]);
+    assets.dispose();
+  });
+
+  it('uses the resident color stream UVs before and after adding an ordinary draw', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(3, 3, true, false, true)).unwrap();
+    const mat = assets
+      .createOwned(
+        Materials.standard({
+          surfaceWgsl:
+            'fn evaluate_surface(input: SurfaceInput) -> SurfaceData { var s = default_surface_data(input); s.baseColor = vec3f(input.uv2, input.vertexColor.r); return s; }',
+        }),
+      )
+      .unwrap();
+    try {
+      expect(sync.prepareMeshForMaterial(world, mesh, mat)).toBe(true);
+      const first = sync.ensureMeshCompatibleMaterial(Number(mat), Number(mesh));
+      expect(rec.ensureMeshCalls).toHaveLength(1);
+      expect(first).toMatch(/:uv4/);
+      sync.ensureMesh(world, mesh);
+      expect(sync.ensureMeshCompatibleMaterial(Number(mat), Number(mesh))).toBe(first);
+      expect(rec.ensureMeshCalls).toHaveLength(2);
+    } finally {
+      assets.dispose();
+    }
+  });
+
+  it('does not publish a UV2 variant with the fallback G-buffer after a registration refusal', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(3, 3, true, false, true)).unwrap();
+    const mat = assets
+      .createOwned(
+        Materials.standard({
+          surfaceWgsl:
+            'fn evaluate_surface(input: SurfaceInput) -> SurfaceData { var s = default_surface_data(input); s.baseColor = vec3f(input.uv2, input.vertexColor.r); return s; }',
+        }),
+      )
+      .unwrap();
+    try {
+      sync.ensureMesh(world, mesh);
+      expect(sync.ensureMaterial(world, mat)).toBe(true);
+      const register = rec.source.registerCustomShader.bind(rec.source);
+      let attempts = 0;
+      vi.spyOn(rec.source, 'registerCustomShader').mockImplementation((key, ...args) => {
+        if (String(key).endsWith('|uv:4:gbuf') && ++attempts === 1)
+          return kernelErr('kernel-handle-invalid', 'registerCustomShader', 'program', 'busy');
+        return register(key, ...args);
+      });
+      const put = vi.spyOn(rec.source, 'ensureMaterial');
+      const variant = () => sync.ensureMeshCompatibleMaterial(Number(mat), Number(mesh));
+      expect(variant()).toBe(0);
+      expect(put).not.toHaveBeenCalled();
+      expect(variant()).toMatch(/:uv4/);
+      expect(put.mock.calls[0]?.[0].customDeferredGbufferShaderKey).toMatch(/\|uv:4:gbuf$/);
+      expect(attempts).toBe(2);
+    } finally {
+      assets.dispose();
+    }
+  });
+
+  it('keeps the accepted UV and scrolling state until all replacement passes are ready', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(3, 3, false, true)).unwrap();
+    const tex = assets
+      .createOwned({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(4).fill(255),
+      })
+      .unwrap();
+    const mat = assets.createOwned(Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
+    const key = Number(mat);
+    const layout = () => sync.resolveSubmeshMeshKey(world, Number(mesh), Number(mesh), key, true);
+    try {
+      sync.ensureMesh(world, mesh);
+      expect(sync.ensureMaterial(world, mat)).toBe(true);
+      const next = Materials.standard({
+        baseColor: [1, 1, 1, 1],
+        baseColorTexture: {
+          texture: tex,
+          coordinates: { set: 1, transform: { scroll: [0.2, 0] } },
+        },
+      });
+      if (next.parent !== undefined || !next.passes?.[0]) throw new Error('missing pass');
+      const pass = next.passes[0];
+      assets.replace(mat, { ...next, passes: [pass, { ...pass, name: 'outline' }] }).unwrap();
+      const put = vi
+        .spyOn(rec.source, 'ensureMaterial')
+        .mockReturnValueOnce(kernelErr('kernel-handle-invalid', 'ensureMaterial', 'pass', 'busy'));
+      sync.syncTrackedRevisions(world, 1);
+      expect(put.mock.calls.map(([m]) => m.key)).toEqual([`matpass:${key}:1`]);
+      expect(layout()).toBe(Number(mesh));
+      sync.syncTrackedRevisions(world, 2);
+      expect(sync.getExtraPassMaterialKeys(key)).toHaveLength(1);
+      expect(layout()).not.toBe(Number(mesh));
+      expect(put.mock.calls.some(([m]) => m.key === key && m.uvTransform !== undefined)).toBe(true);
+    } finally {
+      assets.dispose();
+    }
+  });
+
+  it('retries a refused mirror variant and restores the base after partial parameter writes', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mat = assets
+      .createOwned(
+        Materials.standard({
+          surfaceWgsl:
+            'fn evaluate_surface(input: SurfaceInput) -> SurfaceData { var s = default_surface_data(input); s.roughness = input.frameTime; return s; }',
+        }),
+      )
+      .unwrap();
+    const key = Number(mat);
+    const mirror = () => sync.ensureMeshCompatibleMaterial(key, 1, false, true);
+    const refusal = () => kernelErr('kernel-handle-invalid', 'ensureMaterial', 'material', 'busy');
+    try {
+      expect(sync.ensureMaterial(world, mat)).toBe(true);
+      const put = vi.spyOn(rec.source, 'ensureMaterial');
+      put.mockReturnValueOnce(refusal());
+      expect(mirror()).toBe(0);
+      expect(sync.consumeReplacedMaterialKeys()?.has(key)).toBe(true);
+      const vk = mirror();
+      expect(vk).toMatch(/:mr1/);
+      const update = vi
+        .spyOn(rec.source, 'updateMaterialExtraParams')
+        .mockImplementation((k) => k === key);
+      put.mockReturnValueOnce(refusal());
+      sync.syncTrackedRevisions(world, 0.5);
+      expect(update.mock.calls.map(([k]) => k)).toEqual([key, vk]);
+      const partial = update.mock.calls[0]?.[1];
+      update.mockClear();
+      update.mockReturnValue(true);
+      sync.syncTrackedRevisions(world, 0);
+      expect(update.mock.calls.map(([k]) => k)).toEqual([key, vk]);
+      const restored = update.mock.calls[0]?.[1];
+      expect(restored).toEqual(update.mock.calls[1]?.[1]);
+      expect(restored).not.toEqual(partial);
+      expect(
+        Array.from(restored ?? [])
+          .map((a, i) => Number(partial?.[i]) - a)
+          .filter(Boolean),
+      ).toEqual([0.5]);
+    } finally {
+      assets.dispose();
+    }
+  });
+
+  it('retries a rejected additional forward pass without retiring the last complete pass set', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const build = (name: string) => {
+      const base = Materials.unlit([1, 1, 1, 1]);
+      if (base.parent !== undefined || !base.passes?.[0]) throw new Error('missing pass');
+      return { ...base, passes: [base.passes[0], { ...base.passes[0], name }] as const };
+    };
+    const mat = assets.createOwned(build('outline')).unwrap();
+    const key = Number(mat);
+    try {
+      expect(sync.ensureMaterial(world, mat)).toBe(true);
+      const old = sync.getExtraPassMaterialKeys(key);
+      expect(old).toHaveLength(1);
+      const remove = vi.spyOn(rec.source, 'removeMaterial');
+      const orig = rec.source.ensureMaterial.bind(rec.source);
+      let refused = 0;
+      vi.spyOn(rec.source, 'ensureMaterial').mockImplementation((input) => {
+        if (String(input.key).startsWith('matpass:') && !refused++) {
+          return kernelErr('kernel-handle-invalid', 'ensureMaterial', 'pass', 'busy');
+        }
+        return orig(input);
+      });
+      assets.replace(mat, build('glow')).unwrap();
+      sync.syncTrackedRevisions(world);
+      expect(sync.getExtraPassMaterialKeys(key)).toEqual(old);
+      expect(remove).not.toHaveBeenCalledWith(old?.[0]);
+      expect(sync.consumeReplacedMaterialKeys()).toBeUndefined();
+      sync.syncTrackedRevisions(world);
+      expect(refused).toBe(2);
+      expect(sync.consumeReplacedMaterialKeys()?.has(key)).toBe(true);
+      expect(sync.getExtraPassMaterialKeys(key)).toHaveLength(1);
+      sync.syncTrackedRevisions(world);
+      expect(refused).toBe(2);
+    } finally {
+      assets.dispose();
+    }
+  });
+
+  it('readmits a replaced surface with the same module and retries rejected material writes', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const surface = (mask: boolean, transmission: boolean, weight: number) =>
+      Materials.standard({
+        surfaceWgsl:
+          'fn evaluate_surface(input: SurfaceInput) -> SurfaceData { return default_surface_data(input); }',
+        parameters: [{ name: 'weight', type: 'f32' }],
+        values: { weight },
+        alphaClip: mask,
+        staticSwitches: { diffuseTransmission: transmission },
+        renderState: { cullMode: 'none' },
+      });
+    const mat = assets.createOwned(surface(false, false, 0.125)).unwrap();
+    const put = vi.spyOn(rec.source, 'ensureMaterial');
+    const latest = () => put.mock.calls.at(-1)?.[0];
+    try {
+      expect(sync.ensureMaterial(world, mat)).toBe(true);
+      const opaque = latest();
+      expect(opaque?.extraParams).toBeDefined();
+      assets.replace(mat, surface(true, false, 0.25)).unwrap();
+      sync.syncTrackedRevisions(world);
+      const masked = latest();
+      expect(masked?.customShaderKey).not.toBe(opaque?.customShaderKey);
+      assets.replace(mat, surface(true, true, 0.5)).unwrap();
+      sync.syncTrackedRevisions(world);
+      const thin = latest();
+      expect(thin?.customShaderKey).not.toBe(masked?.customShaderKey);
+      assets.replace(mat, surface(true, true, 0.75)).unwrap();
+      const deny = vi.spyOn(rec.source, 'updateMaterialExtraParams').mockReturnValue(false);
+      put.mockClear();
+      put.mockReturnValueOnce(
+        kernelErr('kernel-handle-invalid', 'ensureMaterial', 'material', 'busy'),
+      );
+      sync.syncTrackedRevisions(world);
+      expect(put).toHaveBeenCalledTimes(1);
+      sync.syncTrackedRevisions(world);
+      expect(put).toHaveBeenCalledTimes(2);
+      expect(latest()?.extraParams).toContain(0.75);
+      sync.syncTrackedRevisions(world);
+      expect(put).toHaveBeenCalledTimes(2);
+      deny.mockRestore();
+    } finally {
+      put.mockRestore();
+      assets.dispose();
+    }
+  });
+  it.each([
+    'legacyvc',
+    'uv1',
+  ])('retries the missing %s companion without a second ECS edit', (layout) => {
+    const color = layout === 'legacyvc';
+    const { assets, world, ecsSource, rec, entityB } = createTwoEntityScene(
+      buildGridMesh(10, 10, color, !color),
+    );
+    ecsSource.sync(world).unwrap();
+    const texture = assets
+      .createOwned({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(4).fill(255),
+      })
+      .unwrap();
+    const mat = assets
+      .createOwned(
+        color
+          ? colorSurface()
+          : Materials.standard({
+              baseColor: [1, 1, 1, 1],
+              baseColorTexture: { texture, coordinates: { set: 1 } },
+            }),
+      )
+      .unwrap();
+    const attempt = vi
+      .spyOn(rec.source, 'ensureMesh')
+      .mockReturnValue(kernelErr('kernel-handle-invalid', 'ensureMesh', 'companion', 'busy'));
+    world.set(entityB, MeshRenderer, { materials: [mat] }).unwrap();
+    ecsSource.sync(world).unwrap();
+    expect(attempt).toHaveBeenCalled();
+    // The sibling using the ordinary layout may be re-emitted on the same mesh.
+    const sibling = rec.upsertsPerSync[0]?.[0];
+    expect(rec.upsertsPerSync.at(-1)?.filter((id) => id !== sibling)).toEqual([]);
+    attempt.mockRestore();
+    const calls = rec.meshKeysPerSync.length;
+    ecsSource.sync(world).unwrap();
+    expect(rec.meshKeysPerSync.length).toBeGreaterThan(calls);
+    expect(rec.meshKeysPerSync.at(-1)?.some((k) => String(k).startsWith(`${layout}:`))).toBe(true);
+    expect(ecsSource.assets?.getMeshSyncStats().companionFullUploads).toBe(1);
+    assets.dispose();
+  });
+
+  it('republishes existing rows when preparation wins a revision race and when the surface changes', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const scene = new EcsSceneSource(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(10, 10, true)).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: mesh } },
+        { component: MeshRenderer, data: { materials: [mat] } },
+      )
+      .unwrap();
+    scene.sync(world).unwrap();
+    const first = rec.meshKeysPerSync.at(-1)?.[0];
+    assets.replace(mesh, buildGridMesh(11, 10, true)).unwrap();
+    expect(scene.assets?.prepareMeshForMaterial(world, mesh, mat)).toBe(true);
+    scene.sync(world).unwrap();
+    expect(rec.removeMeshCalls).toEqual([first]);
+    const latest = rec.ensureMeshCalls.at(-1)?.key;
+    expect(rec.meshKeysPerSync.at(-1)).toEqual([latest]);
+    expect(latest).not.toBe(first);
+    expect(scene.collectVelocityDraws(residentVelocityMesh(rec))).toMatchObject([
+      { meshId: 2, vertexCount: 110 },
+    ]);
+    assets.replace(mat, Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
+    scene.sync(world).unwrap();
+    expect(rec.meshKeysPerSync.at(-1)).toEqual([Number(mesh)]);
+    assets.replace(mat, colorSurface()).unwrap();
+    scene.sync(world).unwrap();
+    expect(rec.meshKeysPerSync.at(-1)).toEqual([latest]);
+    expect(rec.ensureMeshCalls).toHaveLength(3);
+    assets.dispose();
+  });
+
+  it('keeps both layouts for different slots of the same mesh', () => {
+    const grid = buildGridMesh(10, 10, true);
+    const first = grid.submeshes[0];
+    if (!first) throw new Error('Missing grid section');
+    const { assets, world, meshHandle, ecsSource, entityA, entityB, materialHandle, rec } =
+      createTwoEntityScene({
+        ...grid,
+        materialSlots: [{ slotName: 'custom' }, { slotName: 'standard' }],
+        submeshes: [
+          { ...first, indexCount: 243 },
+          { ...first, indexOffset: 243, indexCount: 243, materialSlot: 1 },
+        ],
+      });
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    for (const e of [entityA, entityB]) {
+      world.set(e, MeshRenderer, { materials: [mat, materialHandle] }).unwrap();
+    }
+    ecsSource.prepareEntityResources(world, entityA);
+    expect(rec.meshes.size).toBe(2);
+    ecsSource.sync(world).unwrap();
+    expect(rec.ensureMeshCalls).toHaveLength(2);
+    expect(rec.meshes.has(Number(meshHandle))).toBe(true);
+    const velocity = () => ecsSource.collectVelocityDraws(residentVelocityMesh(rec));
+    expect(velocity()).toMatchObject([
+      { meshId: 1, indexCount: 486 },
+      { meshId: 1, indexCount: 486 },
+    ]);
+    const masked = assets
+      .createOwned(Materials.standard({ alphaCutoff: 0.5, baseColor: [1, 1, 1, 1] }))
+      .unwrap();
+    for (const e of [entityA, entityB]) {
+      world.set(e, MeshRenderer, { materials: [masked, mat] }).unwrap();
+    }
+    ecsSource.sync(world).unwrap();
+    expect(velocity()).toMatchObject([
+      { meshId: 1, firstIndex: 243, indexCount: 243 },
+      { meshId: 1, firstIndex: 243, indexCount: 243 },
+    ]);
+    expect(rec.ensureMeshCalls).toHaveLength(2);
+    assets.dispose();
+  });
+
+  it('refreshes position and index bytes after both deferred and mixed revisions, then retires', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource({
+      supportsVertexRange: true,
+      supportsIndexUpdate: true,
+    });
+    const sync = new EcsAssetSync(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(10, 10, true, true)).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    const key = Number(mesh);
+    const warm = () => sync.prepareMeshForMaterial(world, mesh, mat);
+    const draw = () => sync.resolveSubmeshMeshKey(world, key, key, Number(mat));
+    expect(warm()).toBe(true);
+    const first = draw();
+    for (const x of [0.25, 0.75]) {
+      const old = draw();
+      assets
+        .writeRange(mesh, { attribute: 'position', first: 2, values: Float32Array.of(x, 0, 0) })
+        .unwrap();
+      assets
+        .writeRange(mesh, { first: 6, indices: Uint16Array.of(0, x === 0.25 ? 2 : 3, 1) })
+        .unwrap();
+      sync.syncTrackedRevisions(world);
+      expect(warm()).toBe(true);
+      const current = draw();
+      expect(current).not.toBe(old);
+      expect(rec.meshes.has(old)).toBe(false);
+      const fresh = createRecordingSceneSource();
+      const control = new EcsAssetSync(fresh.source);
+      control.ensureMesh(world, mesh);
+      control.ensureMaterial(world, mat);
+      const eager = control.resolveSubmeshMeshKey(world, key, key, Number(mat));
+      expect(rec.meshes.get(current)).toEqual(fresh.meshes.get(eager));
+      if (x === 0.25) {
+        expect(rec.meshes.has(key)).toBe(false);
+        sync.ensureMesh(world, mesh);
+      }
+      expect(rec.meshes.get(key)).toEqual(fresh.meshes.get(key));
+    }
+    expect(rec.removeMeshCalls[0]).toBe(first);
+    expect(rec.vertexRangeCalls.length).toBeGreaterThan(0);
+    expect(rec.indexRangeCalls.length).toBeGreaterThan(0);
+    assets.release(mesh).unwrap();
+    sync.syncTrackedRevisions(world);
+    expect(warm()).toBe(false);
+    expect(rec.meshes.size).toBe(0);
+    assets.dispose();
+  });
+
+  it('keeps the companion when late base preparation fails and succeeds on retry', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(10, 10, true)).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    const ordinary = assets.createOwned(Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
+    expect(sync.prepareMeshForMaterial(world, mesh, mat)).toBe(true);
+    const companion = rec.ensureMeshCalls[0]?.key;
+    vi.spyOn(rec.source, 'ensureMesh').mockReturnValueOnce(
+      kernelErr('kernel-handle-invalid', 'ensureMesh', 'live mesh', 'rejected'),
+    );
+    expect(sync.prepareMeshForMaterial(world, mesh, ordinary)).toBe(false);
+    expect([...rec.meshes.keys()]).toEqual([companion]);
+    expect(sync.prepareMeshForMaterial(world, mesh, ordinary)).toBe(true);
+    expect(sync.prepareMeshForMaterial(world, mesh, mat)).toBe(true);
+    expect([...rec.meshes.keys()]).toEqual([companion, Number(mesh)]);
+    expect(rec.removeMeshCalls).toEqual([]);
+    expect(sync.getMeshSyncStats()).toMatchObject({ fullUploads: 2, companionFullUploads: 1 });
+    assets.dispose();
+  });
+
+  it('retries a rejected base draw without publishing a missing key or requiring another ECS edit', () => {
+    const { assets, world, ecsSource, rec, meshHandle, materialHandle, entityA, entityB } =
+      createTwoEntityScene(buildGridMesh(10, 10, true));
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    for (const e of [entityA, entityB]) {
+      world.set(e, MeshRenderer, { materials: [mat] }).unwrap();
+    }
+    ecsSource.sync(world).unwrap();
+    const companion = rec.ensureMeshCalls[0]?.key;
+    const attempt = vi
+      .spyOn(rec.source, 'ensureMesh')
+      .mockReturnValue(kernelErr('kernel-handle-invalid', 'ensureMesh', 'live mesh', 'rejected'));
+    world.set(entityB, MeshRenderer, { materials: [materialHandle] }).unwrap();
+    ecsSource.sync(world).unwrap();
+    expect(attempt).toHaveBeenCalled();
+    expect(rec.meshKeysPerSync.at(-1)).not.toContain(Number(meshHandle));
+    expect([...rec.meshes.keys()]).toEqual([companion]);
+    attempt.mockRestore();
+    ecsSource.sync(world).unwrap();
+    expect(rec.meshKeysPerSync.at(-1)).toContain(Number(meshHandle));
+    expect([...rec.meshes.keys()]).toEqual([companion, Number(meshHandle)]);
+    expect(rec.removeMeshCalls).toEqual([]);
+    assets.dispose();
+  });
+
+  it('does not retain canceled handles or report rejected uploads as ready', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(10, 10, true)).unwrap();
+    const mat = assets.createOwned(colorSurface()).unwrap();
+    const attempt = vi.spyOn(rec.source, 'ensureMesh');
+    attempt.mockReturnValueOnce(
+      kernelErr('kernel-handle-invalid', 'ensureMesh', 'live mesh', 'rejected'),
+    );
+    expect(sync.prepareMeshForMaterial(world, mesh, mat)).toBe(false);
+    expect(sync.getMeshSyncStats().fullUploads).toBe(0);
+    expect(sync.prepareMeshForMaterial(world, mesh, mat)).toBe(true);
+    assets.release(mesh).unwrap();
+    sync.syncTrackedRevisions(world);
+    expect(rec.removeMeshCalls).toEqual([rec.ensureMeshCalls[0]?.key]);
+    expect(rec.meshes.size).toBe(0);
+    assets.dispose();
+  });
+});
+
+describe('EcsAssetSync companion upload accounting', () => {
+  it.each([
+    { variant: 'legacyvc', split: true },
+    { variant: 'uv1', split: true },
+    { variant: 'uv1', split: false },
+  ])('counts an admitted $variant stream once per revision with split=$split', ({
+    variant,
+    split,
+  }) => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource({
+      supportsVertexRange: true,
+      supportsSplitVertexStreams: split,
+    });
+    const sync = new EcsAssetSync(rec.source);
+    const color = variant === 'legacyvc';
+    const mesh = assets.createOwned(buildGridMesh(10, 10, color, !color)).unwrap();
+    const texture = assets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(4).fill(255),
+      })
+      .unwrap();
+    const mat = assets
+      .create(
+        Materials.standard(
+          color
+            ? {
+                alphaClip: true,
+                surfaceWgsl:
+                  'fn evaluate_surface(input: SurfaceInput) -> SurfaceData { return default_surface_data(input); }',
+              }
+            : { baseColor: [1, 1, 1, 1], baseColorTexture: { texture, coordinates: { set: 1 } } },
+        ),
+      )
+      .unwrap();
+    const key = Number(mesh);
+    const resolve = () => sync.resolveSubmeshMeshKey(world, key, key, Number(mat));
+    try {
+      sync.ensureMesh(world, mesh);
+      sync.ensureMaterial(world, mat);
+      const base = sync.getMeshSyncStats();
+      const baseBytes = 100 * (split ? (color ? 64 : 56) : 48);
+      const indexBytes = 9 * 9 * 6 * Uint16Array.BYTES_PER_ELEMENT;
+      expect(base).toMatchObject({
+        fullUploads: 1,
+        companionFullUploads: 0,
+        packedVertexBytes: baseBytes,
+        uploadedVertexBytes: baseBytes,
+        uploadedIndexBytes: indexBytes,
+      });
+      const attempt = vi.spyOn(rec.source, 'ensureMesh');
+      attempt.mockReturnValueOnce(
+        kernelErr('kernel-handle-invalid', 'ensureMesh', 'live mesh', 'rejected'),
+      );
+      expect(resolve()).toBe(key);
+      expect(sync.getMeshSyncStats()).toEqual(base);
+      attempt.mockRestore();
+
+      const companion = resolve();
+      expect(String(companion)).toMatch(new RegExp(`^${variant}:${key}:r`));
+      expect(resolve()).toBe(companion);
+      expect(rec.ensureMeshCalls).toHaveLength(2);
+      const gpu = rec.meshes.get(companion);
+      if (!gpu?.ib) throw new Error('Missing companion buffers');
+      const vb = gpu.vb.byteLength;
+      const ib = gpu.ib.byteLength;
+      expect(vb).toBe(100 * (!color && split ? 56 : 48));
+      expect(rec.ensureMeshCalls).toEqual([
+        { key, vbBytes: baseBytes, ibBytes: indexBytes },
+        { key: companion, vbBytes: vb, ibBytes: indexBytes },
+      ]);
+      expect(sync.getMeshSyncStats()).toMatchObject({
+        fullUploads: 2,
+        packedVertexBytes: base.packedVertexBytes + vb,
+        uploadedVertexBytes: base.uploadedVertexBytes + vb,
+        uploadedIndexBytes: base.uploadedIndexBytes + ib,
+        companionFullUploads: 1,
+        companionPackedVertexBytes: vb,
+        companionUploadedVertexBytes: vb,
+        companionUploadedIndexBytes: ib,
+      });
+      sync.resetMeshSyncStats();
+      expect(resolve()).toBe(companion);
+      expect(sync.getMeshSyncStats()).toMatchObject({
+        fullUploads: 0,
+        companionFullUploads: 0,
+        companionPackedVertexBytes: 0,
+        companionUploadedVertexBytes: 0,
+        companionUploadedIndexBytes: 0,
+      });
+      assets
+        .writeRange(mesh, { attribute: 'position', first: 2, values: Float32Array.of(0.1, 0.1, 0) })
+        .unwrap();
+      sync.syncTrackedRevisions(world);
+      expect(rec.removeMeshCalls).toEqual([companion]);
+      expect(sync.getMeshSyncStats()).toMatchObject({
+        incrementalUpdates: 1,
+        fullUploads: 0,
+        companionFullUploads: 0,
+      });
+      const next = resolve();
+      expect(next).not.toBe(companion);
+      expect(rec.meshes.has(next)).toBe(true);
+      expect(sync.getMeshSyncStats()).toMatchObject({
+        fullUploads: 1,
+        companionFullUploads: 1,
+        incrementalUpdates: 1,
+      });
+      assets.release(mesh).unwrap();
+      sync.syncTrackedRevisions(world);
+      expect(rec.removeMeshCalls).toEqual([companion, key, next]);
+      expect(rec.meshes.size).toBe(0);
+    } finally {
+      assets.dispose();
+    }
+  });
+
+  it('keeps ordinary uncolored meshes on the original stream', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const mesh = assets.createOwned(buildGridMesh(3, 3)).unwrap();
+    sync.ensureMesh(world, mesh);
+    expect(sync.resolveSubmeshMeshKey(world, Number(mesh), Number(mesh), 0)).toBe(Number(mesh));
+    expect(rec.ensureMeshCalls).toHaveLength(1);
+    expect(sync.getMeshSyncStats()).toMatchObject({ fullUploads: 1, companionFullUploads: 0 });
+    assets.dispose();
+  });
+});
 
 describe('EcsAssetSync incremental mesh range propagation', () => {
   it('uploads only touched stream byte ranges on single and disjoint edits and stays bit-exact with full packing', () => {
@@ -347,11 +1132,10 @@ describe('EcsAssetSync incremental mesh range propagation', () => {
       const fresh = buildKernelVerticesFromMeshAsset(assets.read(meshHandle).unwrap(), 'uv', {
         includeSplitStreams: true,
       });
-      const expectedBytes = new Uint8Array(
-        (fresh.splitVertexData as Float32Array).buffer,
-        (fresh.splitVertexData as Float32Array).byteOffset,
-        (fresh.splitVertexData as Float32Array).byteLength,
-      );
+      if (!('splitVertexData' in fresh) || !fresh.splitVertexData)
+        throw new Error('Expected split vertex data for range comparison');
+      const split = fresh.splitVertexData;
+      const expectedBytes = new Uint8Array(split.buffer, split.byteOffset, split.byteLength);
       expect(rec.meshes.get(Number(meshHandle))?.vb).toEqual(expectedBytes);
 
       // Frame 5: index-only range edit uploads ONLY the 4-byte-aligned index slice and 0 vertex bytes.
@@ -424,6 +1208,7 @@ describe('EcsAssetSync incremental mesh range propagation', () => {
       sync.syncTrackedRevisions(world);
       expect(sync.getMeshSyncStats().fullUploads).toBe(1);
       expect(sync.getMeshSyncStats().lastFallbackReason).toBe('index-update-unsupported');
+      expect(sync.getMeshSyncStats().companionFullUploads).toBe(0);
       expect(rec.removeMeshCalls).toHaveLength(1);
     } finally {
       sync.clear();
@@ -554,11 +1339,93 @@ describe('EcsAssetSync incremental mesh range propagation', () => {
       expect(incStats.packedVertexBytes).toBe(12);
       expect(incStats.uploadedVertexBytes).toBe(12);
       expect(incStats.uploadedIndexBytes).toBe(0);
+      if (!('splitVertexData' in fullBuilt)) throw new Error('Expected split vertex data');
       expect(fullBuilt.splitVertexData?.byteLength).toBe(480_000);
       expect(incrementalMs).toBeGreaterThanOrEqual(0);
       expect(fullPackMs).toBeGreaterThanOrEqual(0);
     } finally {
       workerObserver.dispose();
+      sync.clear();
+      assets.dispose();
+    }
+  });
+
+  it('propagates vertexColors and interleavedVertexColors to custom-shader standard material variants', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const rec = createRecordingSceneSource();
+    const sync = new EcsAssetSync(rec.source);
+    const coloredMesh = assets.createOwned(buildGridMesh(3, 3, true)).unwrap();
+    const plainMesh = assets.createOwned(buildGridMesh(3, 3, false)).unwrap();
+    const flatNormalTex = assets
+      .createOwned({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array([128, 128, 255, 255]),
+      })
+      .unwrap();
+    const triplanarMat = assets
+      .createOwned(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          normalTexture: flatNormalTex,
+          triplanar: { space: 'world', scale: 0.35, sharpness: 4 },
+        }),
+      )
+      .unwrap();
+    const dtMat = assets
+      .createOwned(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          diffuseTransmission: 0.4,
+        }),
+      )
+      .unwrap();
+    try {
+      expect(sync.ensureMeshKey(world, coloredMesh)).toBe(Number(coloredMesh));
+      expect(sync.ensureMeshKey(world, plainMesh)).toBe(Number(plainMesh));
+      expect(sync.ensureMaterial(world, triplanarMat)).toBe(true);
+      expect(sync.ensureMaterial(world, dtMat)).toBe(true);
+
+      const put = vi.spyOn(rec.source, 'ensureMaterial');
+      const tpKey = Number(triplanarMat);
+      const dtKey = Number(dtMat);
+
+      // Plain mesh keeps base custom material without vertexColors.
+      expect(sync.ensureMeshCompatibleMaterial(tpKey, Number(plainMesh))).toBe(tpKey);
+
+      // Colored mesh specializes the custom-shader material with vertexColors: true.
+      const tpVcKey = sync.ensureMeshCompatibleMaterial(tpKey, Number(coloredMesh));
+      expect(tpVcKey).not.toBe(tpKey);
+      const tpVcCall = put.mock.calls.find(([m]) => m.key === tpVcKey)?.[0];
+      expect(tpVcCall?.customShaderKey).toBeDefined();
+      expect(tpVcCall?.vertexColors).toBe(true);
+      expect(tpVcCall?.interleavedVertexColors).toBeUndefined();
+
+      // Diffuse transmission (another runtime standard variant) also receives vertexColors: true.
+      const dtVcKey = sync.ensureMeshCompatibleMaterial(dtKey, Number(coloredMesh));
+      expect(dtVcKey).not.toBe(dtKey);
+      const dtVcCall = put.mock.calls.find(([m]) => m.key === dtVcKey)?.[0];
+      expect(dtVcCall?.customShaderKey).toBeDefined();
+      expect(dtVcCall?.vertexColors).toBe(true);
+
+      // Interleaved dynamic deformed mesh with forceVc gets both vertexColors and interleavedVertexColors.
+      const tpDynKey = sync.ensureMeshCompatibleMaterial(tpKey, 'deform:1', true, true, true);
+      expect(tpDynKey).not.toBe(tpKey);
+      expect(tpDynKey).not.toBe(tpVcKey);
+      const tpDynCall = put.mock.calls.find(([m]) => m.key === tpDynKey)?.[0];
+      expect(tpDynCall?.vertexColors).toBe(true);
+      expect(tpDynCall?.interleavedVertexColors).toBe(true);
+      expect(tpDynCall?.frontFace).toBe('cw');
+
+      // Caching: second call returns the same specialized key without re-upserting.
+      const callsBefore = put.mock.calls.length;
+      expect(sync.ensureMeshCompatibleMaterial(tpKey, Number(coloredMesh))).toBe(tpVcKey);
+      expect(put.mock.calls.length).toBe(callsBefore);
+    } finally {
       sync.clear();
       assets.dispose();
     }

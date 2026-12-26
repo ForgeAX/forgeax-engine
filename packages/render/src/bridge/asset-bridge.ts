@@ -65,6 +65,7 @@ export function buildKernelVerticesFromMeshAsset(
     },
     uvChannel,
     options?.preferTangentFrame32 === true,
+    options?.includeSplitStreams !== false,
   );
   if (options?.includeSplitStreams === false) {
     const { splitVertexData: _s, vertexStreams: _vs, ...rest } = res;
@@ -148,8 +149,11 @@ const ASSET_BRIDGE_HOOKS: K.KernelAssetBridgeHooks = {
       );
     },
   },
-  packMeshVertices: (mesh, tf32) =>
-    buildKernelVerticesFromMeshAsset(mesh, 'uv', { preferTangentFrame32: tf32 }),
+  packMeshVertices: (mesh, tf32, includeSplitStreams) =>
+    buildKernelVerticesFromMeshAsset(mesh, 'uv', {
+      preferTangentFrame32: tf32,
+      includeSplitStreams,
+    }),
   packMeshVerticesUv1: (mesh) =>
     buildKernelVerticesFromMeshAsset(mesh, 'uv1', { preferTangentFrame32: false }),
   isSingleLayerMedium: isSingleLayerMediumMaterialAsset,
@@ -290,6 +294,30 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
   ensureMeshKey(world: World, handle: T.AssetHandle): K.KernelResourceKey | undefined {
     return this.ensureCoreMeshKey(getReg(world), handle);
   }
+  syncMeshForDraw(world: World, handle: T.AssetHandle, drawMaterial?: T.AssetHandle) {
+    const material = drawMaterial
+      ? () => (this.ensureMaterial(world, drawMaterial) ? Number(drawMaterial) : undefined)
+      : undefined;
+    return this.syncCoreMesh(getReg(world), handle, material);
+  }
+  /**
+   * Prepare the drawn layout of one rigid mesh and one explicit surface in the active World.
+   * The caller retains both handles. This neither spawns an entity nor compiles a draw pipeline.
+   */
+  prepareMeshForMaterial(
+    world: World,
+    mesh: T.AssetHandle<'mesh'>,
+    material: T.AssetHandle<'material'>,
+  ): boolean {
+    const reg = getReg(world);
+    const key = Number(mesh);
+    const mat = Number(material);
+    if (!this.ensureMaterial(world, material) || this.isLightFunctionMaterial(mat)) return false;
+    if (!this.syncCoreMesh(reg, mesh, () => mat).ok || this.getMaterialSlotFailure(mat, key, false))
+      return false;
+    if (!this.ensureMeshCompatibleMaterial(mat, key)) return false;
+    return this.tryResolveCoreSubmeshMeshKey(reg, key, key, mat) !== undefined;
+  }
   resolveMaterialTexture(
     world: World,
     val: T.MaterialValue | null | undefined,
@@ -329,8 +357,12 @@ export class EcsAssetBridge extends K.KernelAssetBridgeCore {
     meshKey: number,
     effectiveMeshKey: K.KernelResourceKey,
     rawMatKey: number,
+    requireResident = false,
   ): K.KernelResourceKey {
-    return this.resolveCoreSubmeshMeshKey(getReg(world), meshKey, effectiveMeshKey, rawMatKey);
+    const key = this.resolveCoreSubmeshMeshKey(getReg(world), meshKey, effectiveMeshKey, rawMatKey);
+    // Explicit lookups historically fall back to the original key. A draw or
+    // preparation request requires the matching layout to be resident.
+    return requireResident || key !== 0 ? key : effectiveMeshKey;
   }
   ensureMeshLodChain(world: World, meshKey: number): void {
     const reg = getReg(world);

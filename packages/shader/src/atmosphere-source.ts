@@ -122,12 +122,15 @@ export const ATMOSPHERE_LUTS_FRAGMENT_WGSL = [
   preprocessWgsl(atmosphereLutsFragmentRaw, STANDARD_DEFINES),
 ].join('\n');
 
-function buildAtmosphereBackgroundSource(msaaDepth: boolean): string {
+function buildAtmosphereBackgroundSource(msaaDepth: boolean, lutOnly = false): string {
   const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
   const depthDims = msaaDepth
     ? 'vec2<i32>(textureDimensions(atmosphereDepth))'
     : 'vec2<i32>(textureDimensions(atmosphereDepth, 0))';
-  const base = preprocessWgsl(atmosphereBackgroundRaw, STANDARD_DEFINES);
+  const base = preprocessWgsl(atmosphereBackgroundRaw, {
+    ...STANDARD_DEFINES,
+    SKY_VIEW_LUT_ONLY: lutOnly,
+  });
   const anchor = 'fn atmosphere_background_fs(input: FullscreenOutput) -> @location(0) vec4<f32> {';
   const idx = base.indexOf(anchor);
   if (idx < 0) {
@@ -147,6 +150,11 @@ function buildAtmosphereBackgroundSource(msaaDepth: boolean): string {
 
 /** Single-authority physical sky background shader (`atmosphere-background.wgsl`) with 1x depth guard. */
 export const ATMOSPHERE_BACKGROUND_WGSL = buildAtmosphereBackgroundSource(false);
+
+/** Ordinary perspective views can omit the multiple-scattering input and ray march. */
+export function buildSkyViewLutBackgroundWgsl(msaaDepth = false): string {
+  return buildAtmosphereBackgroundSource(msaaDepth, true);
+}
 
 /** Single-authority physical sky background shader (`atmosphere-background.wgsl`) with 4x MSAA depth guard. */
 export const ATMOSPHERE_BACKGROUND_MSAA_WGSL = buildAtmosphereBackgroundSource(true);
@@ -175,10 +183,7 @@ export const ATMOSPHERE_COMPOSE_MSAA_OCCLUSION_WGSL = buildAtmosphereComposeSour
 
 /** Single-authority 6-face sky IBL cubemap capture shader (`atmosphere-cubemap.wgsl`). */
 export const ATMOSPHERE_CUBEMAP_WGSL = (() => {
-  const base = preprocessWgsl(atmosphereCubemapRaw, {
-    ...STANDARD_DEFINES,
-    SKY_IBL_CAPTURE_GAIN: true,
-  });
+  const base = preprocessWgsl(atmosphereCubemapRaw, STANDARD_DEFINES);
   const vsMarker = '@vertex\nfn atmosphere_cubemap_vs(';
   const idx = base.indexOf(vsMarker);
   if (idx < 0) {

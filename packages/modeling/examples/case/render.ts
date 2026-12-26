@@ -37,7 +37,7 @@ import {
   publishShaderManifest,
 } from '@forgeax/engine-vite-plugin-shader';
 import { PNG } from 'pngjs';
-import { drawSceneFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import type { RecordedStep } from './record';
 
 /**
@@ -323,11 +323,8 @@ export async function createCaseRenderer(options: {
   readonly materials?: Readonly<Record<string, (texture: TextureSink) => StandardMaterialOptions>>;
   /** Image-based lighting from an equirect (for example `studioEnvironment()`). */
   readonly environment?: EquirectAsset;
-  /**
-   * Constant diffuse irradiance (linear RGB) of one Skylight without an image: faces that no light reaches
-   * show albedo * irradiance / pi instead of exact black. Default none, so existing cases render as before.
-   */
-  readonly ambientIrradiance?: Rgb;
+  /** Linear radiance of a constant sky when there is no environment image. */
+  readonly skyColor?: Rgb;
   readonly view: View;
   /** Linear clear color of the camera (board spec: [0.1095, 0.1195, 0.1413, 1]). */
   readonly clearColor?: readonly [number, number, number, number];
@@ -495,17 +492,11 @@ export async function createCaseRenderer(options: {
       data: { direction: [0.6, -0.3, 0.55], color: [0.75, 0.82, 1], intensity: 0.9 },
     })
     .unwrap();
-  const ambient =
-    options.ambientIrradiance === undefined
-      ? {}
-      : { ambientIrradiance: [...options.ambientIrradiance] };
   if (options.environment !== undefined) {
     const equirect = assets.create(options.environment).unwrap() as AssetHandle<'equirect'>;
-    world
-      .spawn({ component: Skylight, data: { equirect, intensity: 1, ...ambient } as never })
-      .unwrap();
-  } else if (options.ambientIrradiance !== undefined) {
-    world.spawn({ component: Skylight, data: { intensity: 0, ...ambient } as never }).unwrap();
+    world.spawn({ component: Skylight, data: { equirect, intensity: 1 } }).unwrap();
+  } else if (options.skyColor !== undefined) {
+    world.spawn({ component: Skylight, data: { color: [...options.skyColor], intensity: 1 } }).unwrap();
   }
   const camera = world
     .spawn(
@@ -526,6 +517,7 @@ export async function createCaseRenderer(options: {
     )
     .unwrap();
   let shown: ReturnType<typeof world.spawn> | undefined;
+  let drewGeometry = false;
   const shownExtras: ReturnType<ReturnType<typeof world.spawn>['unwrap']>[] = [];
   const bytesPerRow = Math.ceil((WIDTH * 4) / 256) * 256;
   const draw = async (
@@ -567,9 +559,17 @@ export async function createCaseRenderer(options: {
       shown.unwrap();
     }
     world.update(1 / 60).unwrap();
+    const hasGeometry = mesh !== undefined || extras.length > 0;
     const lease = attached.value;
     for (let i = 0; i < frames; i++) {
-      await drawSceneFrame(renderer, lease);
+      // The empty background capture consumes the first frame(s) before any mesh exists, so the
+      // first frame carrying geometry is the first use of those pipelines on software GPUs.
+      if (hasGeometry && !drewGeometry) {
+        await drawReadyFrame(renderer, { source: lease }, undefined, { stageTimeoutMs: 45_000 });
+        drewGeometry = true;
+      } else {
+        await drawReadyFrame(renderer, { source: lease });
+      }
     }
     if (device === undefined || target === undefined) throw new Error('device not captured');
     const buffer = device.createBuffer({ size: bytesPerRow * HEIGHT, usage: 0x0001 | 0x0008 });

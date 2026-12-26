@@ -57,7 +57,7 @@ export async function dressWaterStage(
     world
       .spawn({
         component: Skylight,
-        data: { equirect: sky, intensity: 0.85, ambientIrradiance: [0.16, 0.19, 0.2] },
+        data: { equirect: sky, intensity: 0.85 },
       })
       .unwrap();
   else
@@ -66,7 +66,6 @@ export async function dressWaterStage(
         .set(row.entity, Skylight, {
           equirect: sky,
           intensity: 0.85,
-          ambientIrradiance: [0.16, 0.19, 0.2],
         })
         .unwrap();
   const placed: { entity: import('@forgeax/engine/ecs').EntityHandle; position: number[] }[] = [];

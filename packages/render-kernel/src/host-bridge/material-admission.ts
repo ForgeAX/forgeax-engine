@@ -439,7 +439,12 @@ function isOpaqueUndeformedStandardSurfaceShadow(
   const tags = shadowPass.renderState?.tags as Readonly<Record<string, unknown>> | undefined;
   if (tags?.SurfaceKind !== 'standard') return false;
   if (shadowPass.program?.module !== 'forgeax::default-shadow-caster') return false;
-  if (asset.staticSwitches?.alphaClipping === true || asset.staticSwitches?.alphaHash === true) {
+  if (
+    asset.staticSwitches?.alphaClipping === true ||
+    asset.staticSwitches?.alphaHash === true ||
+    Number(asset.values?.alphaHash ?? 0) > 0.5 ||
+    Number(asset.values?.alphaCutoff ?? 0) > 0
+  ) {
     return false;
   }
   if (asset.surface?.deformation !== undefined) return false;
@@ -980,6 +985,7 @@ export interface BridgeSubmeshMaterialResolveParams<TWorld> {
   readonly mirrored: boolean;
   readonly forceVc: boolean;
   readonly autoSyncAssets: boolean;
+  readonly meshPrepared?: boolean;
   readonly assetBridge:
     | (KernelAssetBridgeCore & {
         ensureMesh(world: TWorld, h: AssetHandle): boolean;
@@ -1115,7 +1121,8 @@ function ensureBridgeDefaultMaterial(
 export function resolveBridgeSubmeshMaterials<TWorld>(
   params: BridgeSubmeshMaterialResolveParams<TWorld>,
 ): { readonly matKeys: KernelResourceKey[]; readonly rawMatKeys: number[] } {
-  if (params.autoSyncAssets) params.assetBridge?.ensureMesh(params.world, params.meshHandle);
+  if (params.autoSyncAssets && !params.meshPrepared)
+    params.assetBridge?.ensureMesh(params.world, params.meshHandle);
   const subMeta: readonly KernelBridgeSubmeshMeta[] | undefined =
     params.assetBridge?.getMeshSubmeshMeta(params.meshKey);
   const defs = params.assetBridge?.getMeshDefaultMaterials(params.meshKey);
@@ -1169,9 +1176,6 @@ export interface TrackedCustomParamMaterialState {
   syncedRevision: number;
   syncedLiveParamGen: number;
   linearValues: Readonly<
-    Record<string, import('@forgeax/engine-types').MaterialValue | null | undefined>
-  >;
-  rawValues: Readonly<
     Record<string, import('@forgeax/engine-types').MaterialValue | null | undefined>
   >;
 }

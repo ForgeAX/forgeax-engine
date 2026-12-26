@@ -8,8 +8,9 @@ fn fs_main(input: CloudVertex) -> @location(0) vec4f {
   let origin = cloud.map_origin.xyz + cloud.map_origin.w *
     (uv.x * cloud.map_right.xyz + uv.y * cloud.map_up.xyz);
   let direction = -cloud.map_direction.xyz;
-  let planet_position = vec3f(0.0, CLOUD_PLANET_RADIUS_METERS, 0.0) + origin;
-  let interval = cloud_bsm_trace_interval(planet_position, direction, CLOUD_PLANET_RADIUS_METERS,
+  let planet_position = origin - cloud.atmosphere_origin_radius.xyz * 1000.0 +
+    vec3f(0.0, cloud_radius_meters(), 0.0);
+  let interval = cloud_bsm_trace_interval(planet_position, direction, cloud_radius_meters(),
     cloud.layer.x, cloud.layer.y);
   if interval.x < 0.0 { return vec4f(cloud_shadow_pack_column(cloud.map_right.w, 0.0, 0.0), 1.0); }
   if interval.y <= interval.x { return vec4f(0.0, 0.0, 0.0, 1.0); }
@@ -22,7 +23,7 @@ fn fs_main(input: CloudVertex) -> @location(0) vec4f {
     let t = interval.x + midpoint * step_meters;
     let position = origin + direction * t;
     let radial = length(planet_position + direction * t);
-    let height = eye_radial - CLOUD_PLANET_RADIUS_METERS +
+    let height = eye_radial - cloud_radius_meters() +
       t * (t + 2.0 * dot(planet_position, direction)) / (radial + eye_radial);
     let point = CloudDensityPoint(position, position - cloud.camera.xyz,
       cloud_height_fraction(height, cloud.layer.x, cloud.layer.y), cloud.wind_erosion.xyz);

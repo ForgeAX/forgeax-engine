@@ -11,7 +11,7 @@ import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { createOwnedHeadlessKernel } from '../../__tests__/owned-kernel.fixture';
 import { KernelRenderHost } from '../../bridge/kernel-render-host';
-import { Camera, perspective } from '../../components/camera';
+import { Camera, perspective, TONEMAP_NONE } from '../../components/camera';
 import { DirectionalLight, MeshFilter, MeshRenderer } from '../../components/index';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
@@ -104,6 +104,7 @@ async function createScene(view: View) {
         data: {
           ...perspective({ fov: Math.PI / 4, aspect: 1, near: 0.1, far: view.far }),
           clearColor: new Float32Array([0, 0, 0, 1]),
+          tonemap: TONEMAP_NONE,
         },
       },
     )

@@ -29,10 +29,14 @@ import type { RendererBackendKind } from './backend-selection';
 import { installAssetDecoderContributions } from './install-asset-decoders';
 import { createKernelRenderHostForCanvas, type OwnedKernelRenderHost } from './kernel-canvas-host';
 import {
+  isSoftwareAdapterInfo,
+  type KernelAdapterInfo,
+  type KernelBackendDecision,
   type KernelDeviceBackend,
   type KernelRequestedBackend,
   loadKernelWasmModule,
   mayRetryKernelOnWebGl2,
+  readWebGpuAdapterInfo,
   resolveKernelDeviceBackend,
   resolveWebGl2ObserverTwinAllowed,
 } from './kernel-device-backend';
@@ -199,6 +203,8 @@ export interface KernelRuntimeRenderer {
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
   /** True when the selected WebGPU adapter is a CPU software/fallback adapter (e.g. SwiftShader/llvmpipe). */
   readonly isSoftwareAdapter?: boolean | undefined;
+  /** Adapter identity reported by the selected WebGPU adapter, when available. */
+  readonly adapterInfo?: KernelAdapterInfo | undefined;
   readonly outputFormat: GPUTextureFormat;
   readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
@@ -303,6 +309,7 @@ function wrapKernelRuntimeRenderer(params: {
   readonly backendSelection?: KernelBackendSelectionReport | undefined;
   readonly kernelDeviceCaps?: KernelDeviceCaps | undefined;
   readonly isSoftwareAdapter?: boolean | undefined;
+  readonly adapterInfo?: KernelAdapterInfo | undefined;
   readonly outputFormat: GPUTextureFormat;
   readonly surfaceProfile?: 'dual-view' | 'raw-only' | undefined;
   readonly outputColorSpaceReport?: OutputColorSpaceReport | undefined;
@@ -336,6 +343,7 @@ function wrapKernelRuntimeRenderer(params: {
     ...(params.backendSelection === undefined ? {} : { backendSelection: params.backendSelection }),
     ...(params.kernelDeviceCaps === undefined ? {} : { kernelDeviceCaps: params.kernelDeviceCaps }),
     ...(params.isSoftwareAdapter === true ? { isSoftwareAdapter: true } : {}),
+    ...(params.adapterInfo === undefined ? {} : { adapterInfo: params.adapterInfo }),
     outputFormat: params.outputFormat,
     surfaceProfile: params.surfaceProfile,
     get outputColorSpaceReport() {
@@ -677,6 +685,26 @@ function buildKernelBackendSelectionReport(
   };
 }
 
+function resolveCanvasAdapterRuntimeInfo(
+  backend: KernelDeviceBackend,
+  decision: KernelBackendDecision,
+  capturedOwnedGpuDevice: GPUDevice | undefined,
+): {
+  readonly isSoftwareAdapter?: true;
+  readonly adapterInfo?: KernelAdapterInfo;
+} {
+  const adapterInfo =
+    backend === 'webgpu'
+      ? (decision.adapterInfo ?? readWebGpuAdapterInfo(capturedOwnedGpuDevice))
+      : undefined;
+  const isSoftwareAdapter =
+    decision.isSoftwareAdapter === true || isSoftwareAdapterInfo(adapterInfo);
+  return {
+    ...(isSoftwareAdapter ? { isSoftwareAdapter: true as const } : {}),
+    ...(adapterInfo === undefined ? {} : { adapterInfo }),
+  };
+}
+
 /**
  * Assembles a renderer whose in-WASM kernel creates the device for `canvas` and presents to it.
  * WebGPU is probed before it is chosen, because a canvas that has produced a WebGPU context
@@ -799,7 +827,7 @@ async function createCanvasKernelRenderer(
       kernelBackendKind: owned.kernel.backendKind,
       backendSelection,
       kernelDeviceCaps,
-      ...(decision.isSoftwareAdapter === true ? { isSoftwareAdapter: true } : {}),
+      ...resolveCanvasAdapterRuntimeInfo(backend, decision, capturedOwnedGpuDevice),
       ...(timingEnabled ? { consumeLastFrameTimingHandle: () => owned.takeFrameTiming?.() } : {}),
       ...(owned.captureKernelJournal === undefined
         ? {}

@@ -22,7 +22,9 @@ export interface KernelSurfaceSubsystemHost {
   readonly source: K.KernelSceneSource;
   readonly assets: K.KernelAssetApi & K.KernelOwnedAssetApi;
   readonly supportsScene4Bgl: boolean;
+  readonly supportsCubeArrayDepth?: boolean | undefined;
   readonly maxStorageBuffersPerShaderStage: number | undefined;
+  readonly maxSampledTexturesPerShaderStage?: number | undefined;
   capabilities(): HostFeatureCapabilityFlags;
   registerFeature<
     F extends {
@@ -127,17 +129,32 @@ export class SurfaceSubsystemHostDriver {
 
   constructor(init: SurfaceSubsystemHostDriverInit) {
     const rawSource = init.ecsSource.rawSource;
+    const readKernelDeviceLimits = (): Readonly<Record<string, number>> | undefined => {
+      const k = init.renderer.kernel as
+        | {
+            readonly deviceLimits?:
+              | Readonly<Record<string, number>>
+              | (() => Readonly<Record<string, number>> | undefined);
+          }
+        | undefined;
+      return (
+        (typeof k?.deviceLimits === 'function' ? k.deviceLimits() : k?.deviceLimits) ??
+        init.getCapabilities().deviceLimits
+      );
+    };
     this.instance =
       init.createWater && rawSource
         ? init.createWater({
             source: rawSource,
             assets: init.assets,
             supportsScene4Bgl: init.renderer.supportsScene4Bgl,
-            maxStorageBuffersPerShaderStage: (
-              init.renderer.kernel as
-                | { readonly deviceLimits?: { readonly maxStorageBuffersPerShaderStage?: number } }
-                | undefined
-            )?.deviceLimits?.maxStorageBuffersPerShaderStage,
+            supportsCubeArrayDepth: init.renderer.supportsCubeArrayDepth,
+            get maxStorageBuffersPerShaderStage() {
+              return readKernelDeviceLimits()?.maxStorageBuffersPerShaderStage;
+            },
+            get maxSampledTexturesPerShaderStage() {
+              return readKernelDeviceLimits()?.maxSampledTexturesPerShaderStage;
+            },
             capabilities: () => {
               const c = init.getCapabilities();
               const k = init.renderer.kernel as K.RenderKernelExecutionTarget | undefined;

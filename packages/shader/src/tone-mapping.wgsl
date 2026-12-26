@@ -1,6 +1,7 @@
 #define_import_path forgeax_view::tone_mapping
 
-// Shared Three r184 tone curves plus Unreal Filmic. Inputs are explicit; this module owns no GPU bindings.
+// Filmic and explicit compatibility curves share one linear scene input.
+// Mode IDs are serialized shader selectors, independent of scalability and output encoding.
 #import forgeax_view::output_encoding::{clampToOutputGamut}
 
 const TONEMAP_LUMINANCE_EPSILON : f32 = 1e-5;
@@ -46,10 +47,11 @@ fn acesOutput(color : vec3<f32>) -> vec3<f32> {
   );
 }
 
+// Three.js ACESFilmicToneMapping uses an RRT/ODT fit with a viewing adjustment.
 fn tonemapAcesFilmic(color : vec3<f32>) -> vec3<f32> {
   let input = acesInput(color / vec3<f32>(0.6));
   let a = input * (input + vec3<f32>(0.0245786)) - vec3<f32>(0.000090537);
-  let b = input * ((input + vec3<f32>(0.4329510)) * vec3<f32>(0.983729)) + vec3<f32>(0.238081);
+  let b = input * (vec3<f32>(0.983729) * input + vec3<f32>(0.4329510)) + vec3<f32>(0.238081);
   return saturate(acesOutput(a / b));
 }
 
@@ -127,15 +129,14 @@ fn tonemapNeutral(color : vec3<f32>) -> vec3<f32> {
   return mix(compressed, vec3<f32>(new_peak), g);
 }
 
-// Unreal Filmic with the engine's default post-process settings: slope 0.88, toe 0.55,
-// shoulder 0.26, black clip 0, white clip 0.04, blue correction 0.6, expand gamut 1.
-const UE_FILM_SLOPE : f32 = 0.88;
-const UE_FILM_TOE : f32 = 0.55;
-const UE_FILM_SHOULDER : f32 = 0.26;
-const UE_FILM_BLACK_CLIP : f32 = 0.0;
-const UE_FILM_WHITE_CLIP : f32 = 0.04;
-const UE_BLUE_CORRECTION : f32 = 0.6;
-const UE_EXPAND_GAMUT : f32 = 1.0;
+// Filmic defaults follow the reference slope, toe, shoulder, clipping and gamut settings.
+const FILM_SLOPE : f32 = 0.88;
+const FILM_TOE : f32 = 0.55;
+const FILM_SHOULDER : f32 = 0.26;
+const FILM_BLACK_CLIP : f32 = 0.0;
+const FILM_WHITE_CLIP : f32 = 0.04;
+const FILM_BLUE_CORRECTION : f32 = 0.6;
+const FILM_EXPAND_GAMUT : f32 = 1.0;
 const AP1_RGB2Y : vec3<f32> = vec3<f32>(0.2722287168, 0.6740817658, 0.0536895174);
 
 fn mul3(r0 : vec3<f32>, r1 : vec3<f32>, r2 : vec3<f32>, c : vec3<f32>) -> vec3<f32> {
@@ -179,11 +180,11 @@ fn ap1FromAp0(c : vec3<f32>) -> vec3<f32> {
 }
 
 // Pushes bright saturated colours from Rec.709 towards a gamut between P3 and AP1.
-fn ueExpandGamut(ap1 : vec3<f32>) -> vec3<f32> {
+fn expandGamut(ap1 : vec3<f32>) -> vec3<f32> {
   let luma = dot(ap1, AP1_RGB2Y);
   let chroma = select(vec3<f32>(1.0), ap1 / luma, luma > 0.0);
   let chromaDistSq = dot(chroma - vec3<f32>(1.0), chroma - vec3<f32>(1.0));
-  let amount = (1.0 - exp2(-4.0 * chromaDistSq)) * (1.0 - exp2(-4.0 * UE_EXPAND_GAMUT * luma * luma));
+  let amount = (1.0 - exp2(-4.0 * chromaDistSq)) * (1.0 - exp2(-4.0 * FILM_EXPAND_GAMUT * luma * luma));
   let expanded = mul3(
     vec3<f32>(1.3704123718, -0.3292921877, -0.0636831194),
     vec3<f32>(-0.0834334917, 1.0970927480, -0.0108613795),
@@ -232,7 +233,7 @@ fn log10v(x : vec3<f32>) -> vec3<f32> {
 }
 
 // Filmic curve on AP1 input; returns non-negative AP1.
-fn ueFilmToneMap(colorAp1 : vec3<f32>) -> vec3<f32> {
+fn filmToneMap(colorAp1 : vec3<f32>) -> vec3<f32> {
   var ap0 = ap0FromAp1(colorAp1);
 
   // ACES RRT glow module.
@@ -251,26 +252,26 @@ fn ueFilmToneMap(colorAp1 : vec3<f32>) -> vec3<f32> {
   var working = max(ap1FromAp0(ap0), vec3<f32>(0.0));
   working = mix(vec3<f32>(dot(working, AP1_RGB2Y)), working, 0.96);
 
-  let toeScale = 1.0 + UE_FILM_BLACK_CLIP - UE_FILM_TOE;
-  let shoulderScale = 1.0 + UE_FILM_WHITE_CLIP - UE_FILM_SHOULDER;
+  let toeScale = 1.0 + FILM_BLACK_CLIP - FILM_TOE;
+  let shoulderScale = 1.0 + FILM_WHITE_CLIP - FILM_SHOULDER;
   let inMatch = 0.18;
   let outMatch = 0.18;
   var toeMatch : f32;
-  if (UE_FILM_TOE > 0.8) {
-    toeMatch = (1.0 - UE_FILM_TOE - outMatch) / UE_FILM_SLOPE + log2(inMatch) * 0.30102999566;
+  if (FILM_TOE > 0.8) {
+    toeMatch = (1.0 - FILM_TOE - outMatch) / FILM_SLOPE + log2(inMatch) * 0.30102999566;
   } else {
-    let bt = (outMatch + UE_FILM_BLACK_CLIP) / toeScale - 1.0;
-    toeMatch = log2(inMatch) * 0.30102999566 - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toeScale / UE_FILM_SLOPE);
+    let bt = (outMatch + FILM_BLACK_CLIP) / toeScale - 1.0;
+    toeMatch = log2(inMatch) * 0.30102999566 - 0.5 * log((1.0 + bt) / (1.0 - bt)) * (toeScale / FILM_SLOPE);
   }
-  let straightMatch = (1.0 - UE_FILM_TOE) / UE_FILM_SLOPE - toeMatch;
-  let shoulderMatch = UE_FILM_SHOULDER / UE_FILM_SLOPE - straightMatch;
+  let straightMatch = (1.0 - FILM_TOE) / FILM_SLOPE - toeMatch;
+  let shoulderMatch = FILM_SHOULDER / FILM_SLOPE - straightMatch;
 
   let logColor = log10v(max(working, vec3<f32>(1e-10)));
-  let straightColor = UE_FILM_SLOPE * (logColor + vec3<f32>(straightMatch));
-  var toeColor = vec3<f32>(-UE_FILM_BLACK_CLIP)
-    + (2.0 * toeScale) / (vec3<f32>(1.0) + exp((-2.0 * UE_FILM_SLOPE / toeScale) * (logColor - vec3<f32>(toeMatch))));
-  var shoulderColor = vec3<f32>(1.0 + UE_FILM_WHITE_CLIP)
-    - (2.0 * shoulderScale) / (vec3<f32>(1.0) + exp((2.0 * UE_FILM_SLOPE / shoulderScale) * (logColor - vec3<f32>(shoulderMatch))));
+  let straightColor = FILM_SLOPE * (logColor + vec3<f32>(straightMatch));
+  var toeColor = vec3<f32>(-FILM_BLACK_CLIP)
+    + (2.0 * toeScale) / (vec3<f32>(1.0) + exp((-2.0 * FILM_SLOPE / toeScale) * (logColor - vec3<f32>(toeMatch))));
+  var shoulderColor = vec3<f32>(1.0 + FILM_WHITE_CLIP)
+    - (2.0 * shoulderScale) / (vec3<f32>(1.0) + exp((2.0 * FILM_SLOPE / shoulderScale) * (logColor - vec3<f32>(shoulderMatch))));
   toeColor = select(straightColor, toeColor, logColor < vec3<f32>(toeMatch));
   shoulderColor = select(straightColor, shoulderColor, logColor > vec3<f32>(shoulderMatch));
 
@@ -284,23 +285,23 @@ fn ueFilmToneMap(colorAp1 : vec3<f32>) -> vec3<f32> {
   return max(tone, vec3<f32>(0.0));
 }
 
-fn tonemapUeFilmic(color : vec3<f32>) -> vec3<f32> {
-  var ap1 = ueExpandGamut(ap1FromSrgb(color));
+fn tonemapFilmic(color : vec3<f32>) -> vec3<f32> {
+  var ap1 = expandGamut(ap1FromSrgb(color));
   let blue = mul3(
     vec3<f32>(0.9386393778, 0.0, 0.0613606221),
     vec3<f32>(0.0, 0.8307941330, 0.1692058671),
     vec3<f32>(0.0, 0.0, 1.0),
     ap1,
   );
-  ap1 = mix(ap1, blue, UE_BLUE_CORRECTION);
-  ap1 = ueFilmToneMap(ap1);
+  ap1 = mix(ap1, blue, FILM_BLUE_CORRECTION);
+  ap1 = filmToneMap(ap1);
   let unblue = mul3(
     vec3<f32>(1.0653748755, 0.0000014467, -0.0653710053),
     vec3<f32>(-0.0000003456, 1.2036635245, -0.2036677199),
     vec3<f32>(0.0000000198, 0.0000000212, 0.9999996001),
     ap1,
   );
-  ap1 = mix(ap1, unblue, UE_BLUE_CORRECTION);
+  ap1 = mix(ap1, unblue, FILM_BLUE_CORRECTION);
   return saturate(srgbFromAp1(ap1));
 }
 
@@ -315,7 +316,7 @@ fn mapTone(sample : vec3<f32>, exposure : f32, whitePoint : f32, mode : u32, out
     case 5u: { mapped = tonemapAgx(exposed); }
     case 6u: { mapped = tonemapNeutral(exposed); }
     case 7u: { mapped = tonemapReinhard(exposed); }
-    case 8u: { mapped = tonemapUeFilmic(exposed); }
+    case 8u: { mapped = tonemapFilmic(exposed); }
     // Mode 0 uses the explicit linear HDR to linear LDR identity/clamp.
     default: { mapped = toneMapLinearLdr(sample, outputGamut); }
   }

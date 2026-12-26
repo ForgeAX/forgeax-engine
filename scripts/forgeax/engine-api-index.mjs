@@ -121,11 +121,11 @@ const DOMAINS = [
           'PointLightShadow: *',
           'SpotLight: direction color useTemperature temperature intensity range innerConeDeg outerConeDeg castShadow mapSize depthBias normalBias shadowIntensity',
           'RectAreaLight: color useTemperature temperature intensity width height range',
-          'Skylight: color groundColor intensity equirect rotation',
+          'Skylight: color intensity equirect rotation',
           'Fog: color mode density heightFalloff maxOpacity near far skyOpacity sunScatter',
           'VolumetricFog: boundsMin boundsMax extinction albedo emission anisotropy maxDistance sampling',
           'Atmosphere: *',
-          'VolumetricCloudLayer: material enabled bottomMeters thicknessMeters extinctionOverridePerMeter coverageBias windOffsetMeters phaseG phaseG2 msContribution castCloudShadows',
+          'VolumetricCloudLayer: material materialInstance enabled bottomMeters thicknessMeters traceLimitMeters viewSampleCountScale viewMinSamples viewDistanceToMaxSamplesMeters viewTraceDownsample extinctionOverridePerMeter coverageBias windOffsetMeters phaseG phaseG2 msContribution selfShadow shadowSamples shadowDistanceMeters castCloudShadows',
           'PlanarReflection: normal distance clipBias distortion distanceFadeStartM distanceFadeEndM angleFadeStartDegrees angleFadeEndDegrees captureExtraFovDegrees resolutionScale generateMipmaps updateIntervalFrames',
           'ReflectionProbe: *',
           'ScreenSpaceReflection: *',
@@ -140,21 +140,24 @@ const DOMAINS = [
           'Lines: *',
           'Materials.standard(options): baseColor metallic roughness emissive emissiveIntensity baseColorTexture metallicRoughnessTexture metallicTexture roughnessTexture normalTexture normalScale normalMapSpace occlusionTexture occlusionStrength emissiveTexture alphaTexture alphaCutoff alphaHash alphaMode shadowAlphaMode clearcoat clearcoatRoughness transmission transmissionTexture ior thickness thicknessTexture attenuationColor attenuationDistance diffuseTransmission diffuseTransmissionColor sheenColor sheenRoughness anisotropyStrength iridescence triplanar planarReflection displacementTexture displacementScale displacementMode flatShading skinned renderState queue staticSwitches surfaceModule parameters values',
           'Materials.unlit(opts): baseColorTexture alphaTexture alphaCutoff alphaMode blendMode renderState queue',
-          '+setActiveCamera SkyboxBackground CAMERA_EXPOSURE_MODE_AUTO CAMERA_EXPOSURE_MODE_MANUAL TONEMAP_ACES_FILMIC ANTIALIAS_FXAA BLOOM_ENABLED FogModeValue VisibilityStateValue CanvasTexture',
+          'Materials.volume: cloud cloudInstance',
+          '+setActiveCamera SkyboxBackground CAMERA_EXPOSURE_MODE_AUTO CAMERA_EXPOSURE_MODE_MANUAL TONEMAP_FILMIC TONEMAP_NONE ANTIALIAS_INHERIT BLOOM_ENABLED FogModeValue VisibilityStateValue CanvasTexture',
         ],
       ],
+      ['render/authoring', ['+cloudMaterialKind cloudMaterialInstanceKind']],
     ],
     gotchas: [
-      'Camera data: `{ ...perspective({ fov: Math.PI / 4, aspect: 16 / 9 }), tonemap: TONEMAP_ACES_FILMIC }`; `fov` is radians. Sky: bind a generated HDR equirect asset to `SkyboxBackground` and `Skylight`; an opaque `clearColor` is tone-mapped. `DirectionalLight.direction` points from the light (opposite of Three.js).',
-      'Exposure is manual (keep it for a fixed sun). Auto (`CAMERA_EXPOSURE_MODE_AUTO`) meters within `rangeEv` (`[min, max]` EV) at `rates` (`[up, down]` EV/s), offset by `compensationEv`; `exposure` is then the fallback multiplier until the meter commits. It restarts on camera changes; judge a settled frame.',
-      'Light units: `PointLight` / `SpotLight` `intensity` is candela, `DirectionalLight` `intensity` is illuminance (lux-like). A point light of I cd lights a surface d m away with I/d^2. Bloom starts at `bloomThreshold` (after exposure); the default -1 blooms the whole frame, 1 keeps only above-white highlights.',
-      '`Atmosphere` draws the sky and a sun disc opposite `DirectionalLight.direction` and reddens a low sun itself. The first shadow-casting `DirectionalLight` (else the first) is both sky sun and key light. Under `Atmosphere`, `Fog` already scatters sky and sun light and adds `color` on top: leave its black default (as Unreal), or haze turns the horizon white.',
-      'Under `Atmosphere` a `Skylight` without `equirect` is the sky radiance times `intensity`, so the ambient follows the sun.',
-      "No `opacity` field: use `baseColor` alpha plus `renderState: { blend, depthWriteEnabled: false }` and `queue: RenderQueue.Transparent`; per entity: bind an `assets.copy`, `assets.update` its `baseColor`. Additive: `color: { srcFactor: 'src-alpha', dstFactor: 'one' }`.",
-      "`triplanar: { space: 'world' | 'object', scale, sharpness }` (`scale > 0`, `sharpness >= 1`) projects baseColor/metallicRoughness/alpha/normal/emissive/occlusion without UVs, but conflicts with `normalMapSpace: 'object'`, `alphaCutoff > 0`, `alphaHash`, `bumpTexture`, `displacementTexture`, and extension textures (`clearcoat*Texture`, `transmission*Texture`, `sheen*Texture`, `anisotropyTexture`, `specular*Texture`, `iridescence*Texture`).",
-      '`SpotLight` takes its position from `Transform` but aims by its world `direction` field (not Transform rotation); cone angles are half-angles in degrees. Beam: `createConeGeometry(r, h, 48, 1, true)` (open-ended). Blended-only meshes cast no shadow unless `ShadowParticipation { cast: true }`.',
-      '`Instances.transforms` is a flat `Float32Array` of `16 * count` floats (column-major 4x4 matrices per instance). Particles (rain, snow, sparks, fire, dust): `point-list` mesh + `color`/`uv1` streams + `Points { size, sizeUnits: world, shape: soft }` + blended unlit material; `writeRange` per frame. 10k+: VFX.',
-      'Custom lit shader: `Materials.standard({ surfaceModule, parameters, values })` names an `assets/` `.wgsl` module (`#define_import_path`) exporting `evaluate_surface(input: SurfaceInput) -> SurfaceData` from `forgeax_material::surface_v1`; read parameters as `material.<name>`, vertex color as `input.color`, world pos/normal as `input.worldPosition`/`input.worldNormal`, and seconds as `input.frameTime`. Feed a uniform per frame with `assets.update(handle, { values: { name } })`.',
+      '`perspective({ fov, aspect })` takes radians. `Camera.tonemap` defaults to `TONEMAP_FILMIC` (8) for scene + opaque `clearColor` (`TONEMAP_NONE` = 0 bypasses; independent of quality). `SkyboxBackground`/`Skylight` accept HDR equirects. `DirectionalLight.direction` points along incoming rays.',
+      'Manual exposure is linear; Auto (`CAMERA_EXPOSURE_MODE_AUTO`) meters `rangeEv` at `rates` EV/s + `compensationEv`, and `exposure` is then the fallback multiplier until metering commits (camera changes restart adaptation).',
+      'Light units: `PointLight` / `SpotLight` `intensity` is candela (`I/d^2` at `d` m); `DirectionalLight` is illuminance. Bloom starts at `bloomThreshold` (post-exposure; `-1` blooms all, `1` keeps >1 highlights).',
+      '`Atmosphere` draws sky + sun disc opposite `DirectionalLight.direction` (first shadow-casting else first). With `Atmosphere`, `Fog` already scatters sky/sun and adds `color`: keep black default or horizon turns white.',
+      'Under `Atmosphere`, a `Skylight` without `equirect` scales sky radiance by `intensity`.',
+      'No `opacity` field: use `baseColor` alpha + `renderState: { blend, depthWriteEnabled: false }` + `queue: RenderQueue.Transparent` (per-entity: `assets.copy` + `assets.update`). Additive: `src-alpha`/`one`.',
+      "`triplanar: { space: 'world' | 'object', scale, sharpness }` (`scale > 0`, `sharpness >= 1`) projects PBR maps without UVs; conflicts with `normalMapSpace: 'object'`, `alphaCutoff > 0`, `alphaHash`, `bumpTexture`, `displacementTexture`, and extension textures (`clearcoat*`/`transmission*`/`sheen*`/`anisotropy*`/`specular*`/`iridescence*Texture`).",
+      '`SpotLight` uses `Transform` pos + world `direction` (ignores rotation); cone angles are half-degrees. Beam: `createConeGeometry(r, h, 48, 1, true)`. Blended-only meshes need `ShadowParticipation { cast: true }` to cast shadows.',
+      '`Instances.transforms` is flat `Float32Array(16 * count)` column-major 4x4 matrices. Particles: `point-list` + `color`/`uv1` + `Points { size, sizeUnits: world, shape: soft }` + blended unlit + `writeRange`; 10k+: VFX.',
+      'Custom lit shader: `Materials.standard({ surfaceModule, parameters, values })` names an `assets/` `.wgsl` (`#define_import_path`) exporting `evaluate_surface(input: SurfaceInput) -> SurfaceData` (`forgeax_material::surface_v1`); read `material.<name>`, `input.color`/`worldPosition`/`worldNormal`/`frameTime`; update via `assets.update(h, { values })`.',
+      "Cloud program: `Materials.volume.cloud({ model: { kind: 'program', source: 'cloud.wgsl' }, parameters })` in `*.pack.ts` cooks `evaluateCloudMedium(ctx, params) -> CloudMediumSample`; load via `cloudMaterialKind` (`@forgeax/engine/render/authoring`); presets: `EngineContent.clouds`.",
     ],
   },
   {
@@ -615,7 +618,21 @@ class ApiIndexBuilder {
     return symbol.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(symbol) : symbol;
   }
 
-  members(symbol) {
+  members(target) {
+    if (!('escapedName' in target)) {
+      const value = ts.isPropertyAssignment(target) ? target.initializer : undefined;
+      const object = value && (ts.isAsExpression(value) ? value.expression : value);
+      if (
+        object &&
+        ts.isObjectLiteralExpression(object) &&
+        object.properties.every((property) => !ts.isSpreadAssignment(property))
+      ) {
+        return new Map(object.properties.map((property) => [property.name.getText(), property]));
+      }
+      const type = this.checker.getTypeAtLocation(target);
+      return new Map(type.getProperties().map((member) => [member.name, member]));
+    }
+    const symbol = target;
     const declaration = symbol.declarations?.[0];
     if (symbol.flags & ts.SymbolFlags.ValueModule && declaration && ts.isSourceFile(declaration)) {
       return new Map(
@@ -638,6 +655,20 @@ class ApiIndexBuilder {
         ? this.checker.getDeclaredTypeOfSymbol(symbol)
         : this.checker.getTypeOfSymbol(symbol);
     return new Map(type.getProperties().map((member) => [member.name, member]));
+  }
+
+  resolvePath(facade, path) {
+    const parts = path.split('.');
+    let current = this.resolve(facade, parts[0]);
+    for (let i = 1; i < parts.length; i++) {
+      const next = this.members(current).get(parts[i]);
+      if (next === undefined)
+        throw new Error(
+          `api-index: ${facade} ${parts.slice(0, i).join('.')} has no member ${parts[i]}`,
+        );
+      current = next;
+    }
+    return current;
   }
 
   memberDeclarations(member) {
@@ -706,8 +737,9 @@ class ApiIndexBuilder {
   // Selected members render as one TypeScript-like body; `...` marks an abridged list.
   renderMembers(facade, name, memberList) {
     const parameter = this.parameterMembers(facade, name);
-    const declarations = parameter ? [] : (this.resolve(facade, name).declarations ?? []);
-    const members = parameter?.members ?? this.members(this.resolve(facade, name));
+    const target = parameter ? undefined : this.resolvePath(facade, name);
+    const declarations = target && 'escapedName' in target ? (target.declarations ?? []) : [];
+    const members = parameter?.members ?? this.members(target);
     const fields = declarations.map(defineComponentFields).find((value) => value !== undefined);
     const available = fields ?? members;
     const wanted = memberList === '*' ? [...available.keys()] : memberList.split(' ');

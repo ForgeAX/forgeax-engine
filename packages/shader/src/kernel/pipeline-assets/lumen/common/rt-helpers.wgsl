@@ -1494,6 +1494,7 @@ struct ScFastResult {
   card_idx: u32,
   page_xy: vec2<u32>,
   card_max_ext: f32,
+  card_uv: vec2<f32>,
 };
 
 fn lumen_eval_surface_cache_fast_ex(
@@ -1503,7 +1504,7 @@ fn lumen_eval_surface_cache_fast_ex(
   hit_pos: vec3<f32>,
   rt_triangles_len: u32,
 ) -> ScFastResult {
-  var out = ScFastResult(vec3<f32>(0.0), 0.0, SC_INVALID_MESH_CARDS, vec2<u32>(0u), 0.0);
+  var out = ScFastResult(vec3<f32>(0.0), 0.0, SC_INVALID_MESH_CARDS, vec2<u32>(0u), 0.0, vec2<f32>(0.0));
   let mc_idx = inst.tex_slots.w;
   if (mc_idx == SC_INVALID_MESH_CARDS || mc_idx >= arrayLength(&s_mesh_cards)) {
     return out;
@@ -1541,6 +1542,7 @@ fn lumen_eval_surface_cache_fast_ex(
     out.card_idx = sc.best_card_idx;
     out.page_xy = sc.best_page_xy;
     out.card_max_ext = sc.best_card_max_ext;
+    out.card_uv = sc.card_uv;
   }
   return out;
 }
@@ -1558,7 +1560,7 @@ fn lumen_eval_surface_cache_fast_dist(
 ) -> ScFastResult {
   let r = lumen_eval_surface_cache_fast_ex(inst, prim_idx, ray_dir, hit_pos, rt_triangles_len);
   if (r.status > 0.5 && hit_t < RT_MIN_TRACE_DIST_SURFACE_CACHE) {
-    return ScFastResult(vec3<f32>(0.0), r.status, r.card_idx, r.page_xy, r.card_max_ext);
+    return ScFastResult(vec3<f32>(0.0), r.status, r.card_idx, r.page_xy, r.card_max_ext, r.card_uv);
   }
   return r;
 }

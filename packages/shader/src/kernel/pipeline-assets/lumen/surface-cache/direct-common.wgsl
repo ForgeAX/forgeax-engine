@@ -15,6 +15,8 @@ const SC_PI: f32 = 3.141592654;
 const SC_SHADOW_RAY_BIAS_M: f32 = 0.01;
 const SC_SHADOW_END_BIAS_M: f32 = 0.01;
 const SC_RAD_PLANE_WEIGHT_DEPTH_SCALE: f32 = -100.0;
+const SC_MAX_VIEWS: u32 = 4u;
+const SC_FRUSTUM_PLANES_PER_VIEW: u32 = 6u;
 
 struct GpuCardData {
   rot0_origin_x: vec4<f32>,
@@ -67,6 +69,13 @@ struct ScDirectUniforms {
   local_dirty_sphere: vec4<f32>,
   // x = far_field_enabled (0/1), y = far_field_max_trace_dist, z = far_field_bias, w = near_field_max_trace_dist
   far_field_params: vec4<f32>,
+  // UE 5.9.0 Radiosity scalability & multi-view frustum metadata:
+  // x = rad_probe_spacing (4 or 8), y = rad_hemi_res (3 or 4), z = num_views (1..4), w = 0
+  rad_params: vec4<u32>,
+  // x = max_distance_from_frustum_to_prioritize (UE 5.9.0 default 5.0m = 500cm, <0 disables), yzw = 0
+  frustum_padding: vec4<f32>,
+  // Views 1..3: up to 3 extra view frustums (3 * 6 = 18 world-space planes, SC_MAX_VIEWS = 4)
+  extra_frustum_planes: array<vec4<f32>, 18>,
 };
 
 struct ScUpdateContext {
@@ -430,13 +439,106 @@ fn sc_unpack_rgb9e5(p: u32) -> vec3<f32> {
   ) * scale;
 }
 
-// Persistent per-probe metadata word (4B/probe): bit 0 = valid, bits 1..2 = jx, bits 3..4 = jy, bits 5..31 = rad_frame_tag.
+// UE 5.9.0 Radiosity scalability getters (defaults: ProbeSpacing = 4, HemisphereProbeResolution = 4).
+fn sc_rad_probe_spacing(u: ScDirectUniforms) -> u32 {
+  return select(4u, 8u, u.rad_params.x >= 8u);
+}
+
+fn sc_rad_probe_shift(probe_spacing: u32) -> u32 {
+  return select(2u, 3u, probe_spacing >= 8u);
+}
+
+fn sc_rad_hemi_res(u: ScDirectUniforms) -> u32 {
+  return select(4u, 3u, u.rad_params.y == 3u);
+}
+
+// Deterministic per-page temporal sub-texel jitter in [0, probe_spacing - 1]^2 (matches radiosity-trace.wgsl).
+fn sc_rad_probe_jitter(frame_idx: u32, page_idx: u32, probe_spacing: u32) -> vec2<u32> {
+  if (probe_spacing >= 8u) {
+    let j_seq = ((frame_idx + page_idx) * 21u) & 63u;
+    return vec2<u32>(j_seq & 7u, (j_seq >> 3u) & 7u);
+  }
+  let j_seq = ((frame_idx + page_idx) * 5u) & 15u;
+  return vec2<u32>(j_seq & 3u, (j_seq >> 2u) & 3u);
+}
+
+// Persistent per-probe metadata word (4B/probe):
+//   bit 0     = valid
+//   bits 1..3 = chosen_dx (0..7, supports ProbeSpacing 4 and 8)
+//   bits 4..6 = chosen_dy (0..7, supports ProbeSpacing 4 and 8)
+//   bit 7     = spacing_is_8 (0 = spacing 4, 1 = spacing 8)
+//   bit 8     = hemi_is_3 (0 = hemi 4, 1 = hemi 3)
+//   bits 9..31 = rad_frame_tag (23 bits)
 fn sc_rad_probe_meta_valid(pmeta: u32, last_rad_frame: u32) -> bool {
-  return (last_rad_frame != 0u) && ((pmeta & 1u) != 0u) && ((pmeta >> 5u) == (last_rad_frame & 0x7ffffffu));
+  return (last_rad_frame != 0u) && ((pmeta & 1u) != 0u) && ((pmeta >> 9u) == (last_rad_frame & 0x7fffffu));
+}
+
+fn sc_rad_probe_meta_matches_spacing(pmeta: u32, probe_spacing: u32) -> bool {
+  let want_sp8 = select(0u, 1u, probe_spacing >= 8u);
+  return ((pmeta >> 7u) & 1u) == want_sp8;
+}
+
+fn sc_rad_probe_meta_matches_config(pmeta: u32, probe_spacing: u32, hemi_res: u32) -> bool {
+  let want_sp8 = select(0u, 1u, probe_spacing >= 8u);
+  let want_h3 = select(0u, 1u, hemi_res == 3u);
+  return (((pmeta >> 7u) & 1u) == want_sp8) && (((pmeta >> 8u) & 1u) == want_h3);
 }
 
 fn sc_rad_probe_meta_jitter(pmeta: u32) -> vec2<u32> {
-  return vec2<u32>((pmeta >> 1u) & 3u, (pmeta >> 3u) & 3u);
+  return vec2<u32>((pmeta >> 1u) & 7u, (pmeta >> 4u) & 7u);
+}
+
+fn sc_get_frustum_plane(u: ScDirectUniforms, view_idx: u32, plane_idx: u32) -> vec4<f32> {
+  if (view_idx == 0u) {
+    return u.frustum_planes[plane_idx];
+  }
+  return u.extra_frustum_planes[(view_idx - 1u) * SC_FRUSTUM_PLANES_PER_VIEW + plane_idx];
+}
+
+// UE 5.9.0 LumenSceneLighting.usf:122-151 multi-view frustum prioritization with 5.0m (500cm) padding.
+// Tests the card page's exact world OBB against up to SC_MAX_VIEWS (4) active view frustums.
+fn sc_card_page_in_any_frustum(
+  u: ScDirectUniforms,
+  card: GpuCardData,
+  page: GpuCardPageData,
+) -> bool {
+  let pad = u.frustum_padding.x;
+  if (pad < 0.0) {
+    return false;
+  }
+  let num_views = clamp(select(1u, u.rad_params.z, u.rad_params.z > 0u), 1u, SC_MAX_VIEWS);
+  let ext = sc_card_local_extent(card);
+  let uv_min = page.card_uv_rect.xy;
+  let uv_max = page.card_uv_rect.zw;
+  let uv_center = (uv_min + uv_max) * 0.5;
+  let uv_half = max((uv_max - uv_min) * 0.5, vec2<f32>(0.0));
+  let local_center = vec3<f32>(
+    (uv_center.x * 2.0 - 1.0) * ext.x,
+    (1.0 - uv_center.y * 2.0) * ext.y,
+    0.0,
+  );
+  let page_ext = vec3<f32>(uv_half.x * 2.0 * ext.x, uv_half.y * 2.0 * ext.y, ext.z);
+  let axes = sc_card_world_axes(card);
+  let center = sc_card_world_origin(card) + axes * local_center;
+
+  for (var v = 0u; v < num_views; v = v + 1u) {
+    var in_view = true;
+    for (var p = 0u; p < SC_FRUSTUM_PLANES_PER_VIEW; p = p + 1u) {
+      let pl = sc_get_frustum_plane(u, v, p);
+      let obb_r =
+        abs(dot(axes[0], pl.xyz)) * page_ext.x +
+        abs(dot(axes[1], pl.xyz)) * page_ext.y +
+        abs(dot(axes[2], pl.xyz)) * page_ext.z;
+      if (dot(pl.xyz, center) + pl.w < -(obb_r + pad)) {
+        in_view = false;
+        break;
+      }
+    }
+    if (in_view) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Resolves the card's page grid dimensions (pages_x, pages_y) for the res level owning `page`.

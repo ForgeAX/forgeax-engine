@@ -5,8 +5,7 @@ fn vello_tile_bindings_follow_sampler_and_texture_lifetimes() {
     let exec = crate::executor::WgpuKernelExecutor::new_headless().expect("headless GPU");
     let device = exec.device();
     let mut host = UiCompositorHost::default();
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    host.ensure_pipeline(device, format);
+    host.ensure_bindings(device);
     let mut tile = GpuCompositorTex::new(device, 8, 8, "test.ui-tile");
     let binding = |tile: &mut GpuCompositorTex, host: &UiCompositorHost, linear: bool| {
         let sampler = if linear {
@@ -27,7 +26,7 @@ fn vello_tile_bindings_follow_sampler_and_texture_lifetimes() {
     assert_ne!(nearest, linear);
     assert_eq!(linear, binding(&mut tile, &host, true));
     let _ = host.trim_transient();
-    host.ensure_pipeline(device, format);
+    host.ensure_bindings(device);
     assert_eq!(linear, binding(&mut tile, &host, true));
     let switched = binding(&mut tile, &host, false);
     assert_ne!(linear, switched);
@@ -127,6 +126,33 @@ fn vello_retained_overlay_preserves_z_order_and_refuses_read_dependencies() {
             }
         }
     }
+    // A clip outside the tile, but inside the target, forces the full path.
+    assert!(prepare(&mut host, 7).unwrap().plain);
+    let reference = draw(&mut host, false);
+    let mut clipped = plan.clone();
+    clipped.trees.clips.push(UiClipNode::root(6, 4));
+    let UiCompositorOp::DrawTileSlice { clip_id, .. } = &mut clipped.ops[0] else {
+        unreachable!()
+    };
+    *clip_id = 1;
+    clipped.compositor_epoch += 1;
+    host.queue_compositor_only_update(7, clipped.clone());
+    assert!(!prepare(&mut host, 7).unwrap().plain);
+    assert_eq!(draw(&mut host, false), reference);
+    clipped.trees.clips[1].local_rect[2] = 2.0;
+    clipped.compositor_epoch += 1;
+    host.queue_compositor_only_update(7, clipped);
+    for (i, pixel) in draw(&mut host, false).chunks_exact(4).enumerate() {
+        let expected = if i % 8 < 2 {
+            [128, 0, 127, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        assert_eq!(pixel, expected);
+    }
+    plan.compositor_epoch += 3;
+    host.queue_compositor_only_update(7, plan.clone());
+    assert!(prepare(&mut host, 7).unwrap().plain);
     // A fractional shift uses the linear sampler. Non-uniform texels catch a stretched
     // sub-rectangle, and the transparent border must contribute to both edge samples.
     plan.trees.transforms[0].local[4] = 0.375;

@@ -3,6 +3,23 @@
 #[allow(unused_imports)]
 use super::*;
 
+// Like UE 5.9's D3D12StateCache, compare the physical state at the last step.
+// The logical PSO, stream selection and validation state can change even
+// when wgpu resolves to the same pipeline. Only elide the final encoder call.
+// Keep the last physical binding local to one pass, including fullscreen and
+// split-stream switches. wgpu handle equality compares backend identities.
+#[inline]
+fn bind_pipeline<P: Clone + Eq>(last: &mut Option<P>, next: &P, set: impl FnOnce(&P)) {
+    if last.as_ref() != Some(next) {
+        set(next);
+        *last = Some(next.clone());
+    }
+}
+
+#[cfg(test)]
+#[path = "__tests__/pass_pipeline.rs"]
+mod pipeline_tests;
+
 /// Match only a single fullscreen draw followed directly by an in-place UI overlay.
 /// Additional viewport, scissor, copy, background or resolve commands are boundaries.
 #[cfg(feature = "vello-gpu")]
@@ -179,6 +196,7 @@ impl WgpuKernelExecutor {
         active_vb0_split_stream_sig: &mut u64,
         active_vb0_split_slots_mask: &mut u32,
         pipeline_bound: &mut bool,
+        last_pipeline: &mut Option<wgpu::RenderPipeline>,
         pass_sample_count: u32,
         pass_color_formats: &[wgpu::TextureFormat],
         pass_depth_format: Option<wgpu::TextureFormat>,
@@ -206,7 +224,9 @@ impl WgpuKernelExecutor {
                         pass_depth_format,
                         streams,
                     ) {
-                        rpass.set_pipeline(&variant.pipeline);
+                        bind_pipeline(last_pipeline, &variant.pipeline, |p| {
+                            rpass.set_pipeline(p);
+                        });
                         *pipeline_bound = true;
                         *active_pso_split_mesh = Some(split_mesh_id);
                         resolved_split = true;
@@ -289,7 +309,9 @@ impl WgpuKernelExecutor {
                             pass_depth_format,
                         ) {
                             if !*pipeline_bound || active_pso_split_mesh.is_some() {
-                                rpass.set_pipeline(&base.pipeline);
+                                bind_pipeline(last_pipeline, &base.pipeline, |p| {
+                                    rpass.set_pipeline(p);
+                                });
                             }
                             if bind_vb0 {
                                 if let (Some(mesh), Some(streams)) = (
@@ -330,7 +352,9 @@ impl WgpuKernelExecutor {
                     pass_color_formats,
                     pass_depth_format,
                 ) {
-                    rpass.set_pipeline(&base.pipeline);
+                    bind_pipeline(last_pipeline, &base.pipeline, |p| {
+                        rpass.set_pipeline(p);
+                    });
                     *pipeline_bound = true;
                     *active_pso_split_mesh = None;
                 } else {
@@ -422,6 +446,7 @@ impl WgpuKernelExecutor {
         if self.frame_batch.depth > 0 {
             return;
         }
+        self.flush_frame_binding_retirements();
         let compiled_psos = std::mem::take(&mut self.frame_batch.compiled_psos);
         let surface_unavailable = std::mem::take(&mut self.frame_batch.surface_unavailable_seen);
         let has_hzb_commit = std::mem::take(&mut self.frame_batch.has_hzb_commit);
@@ -568,6 +593,7 @@ impl WgpuKernelExecutor {
     }
 
     pub fn abort_frame_batch(&mut self) {
+        self.flush_frame_binding_retirements();
         let had_batch = self.frame_batch.depth > 0;
         self.frame_batch.depth = 0;
         if had_batch {
@@ -758,6 +784,8 @@ impl WgpuKernelExecutor {
         self.frame_binding_sets.clear();
         if self.frame_bg_cache.len() >= 4096 {
             self.invalidate_frame_bg_cache();
+        } else {
+            self.flush_frame_binding_retirements();
         }
         let in_batch = self.frame_batch.depth > 0;
         if let Some(timing) = self.pass_timing.as_mut() {
@@ -903,8 +931,14 @@ impl WgpuKernelExecutor {
                 ));
             }
         }
+        let indirect_first_instance = self.supports_indirect_first_instance();
         if let Some(scene) = &mut self.scene_4bgl {
-            scene.prepare_instance_frustum(&self.device, phys_cmds, &mut self.frame_uploads);
+            scene.prepare_instance_frustum(
+                &self.device,
+                indirect_first_instance,
+                phys_cmds,
+                &mut self.frame_uploads,
+            );
         }
         let upload_ring_slot = self.frame_uploads.encode_into_batched(
             &self.device,
@@ -939,6 +973,7 @@ impl WgpuKernelExecutor {
             let opcode = (hdr & 0xFFFF) as u16;
             let word_len = (hdr >> 16) as usize;
             if word_len == 0 || cursor + word_len > phys_cmds.len() {
+                self.flush_frame_binding_retirements();
                 return Err(NativeKernelError::MalformedPhysicalStream(
                     "command word length out of bounds".to_owned(),
                 ));
@@ -1056,7 +1091,7 @@ impl WgpuKernelExecutor {
                             deferred_destroy_textures.push(old.texture);
                             self.note_destroyed_gpu_bytes(bytes);
                         }
-                        self.invalidate_frame_bg_cache();
+                        self.retire_frame_texture_bindings(TEMP_TEXTURE_TAG_BIT | slot_id);
                         if let Some(ref mut s4) = self.scene_4bgl {
                             s4.clear_bound_texture(&self.device, TEMP_TEXTURE_TAG_BIT | slot_id);
                         }
@@ -1068,7 +1103,7 @@ impl WgpuKernelExecutor {
                         let bytes = Self::tex_bytes(&old);
                         deferred_destroy_textures.push(old.texture);
                         self.note_destroyed_gpu_bytes(bytes);
-                        self.invalidate_frame_bg_cache();
+                        self.retire_frame_texture_bindings(TEMP_TEXTURE_TAG_BIT | slot_id);
                         if let Some(ref mut s4) = self.scene_4bgl {
                             s4.clear_bound_texture(&self.device, TEMP_TEXTURE_TAG_BIT | slot_id);
                         }
@@ -1601,20 +1636,16 @@ impl WgpuKernelExecutor {
                         let mut active_pso_has_custom_mat_layout = false;
                         let mut active_pso_custom_mat_layout_idx: Option<usize> = None;
                         let mut pipeline_bound = false;
+                        let mut last_pipeline = None;
                         let mut bound_scene_groups = false;
                         let mut bound_view_offset: Option<u32> = None;
                         let mut bound_material: Option<(u32, Option<usize>, PsoLayoutKind)> = None;
                         let mut current_view_offset = 0u32;
                         let mut current_material_id = 0u32;
                         let mut active_rows_source = 0u32;
-                        // Only HZB passes emit indirect draws. WebGPU enumerates the
-                        // enabled device features through JS on each features() call.
-                        let indirect_first_instance = (active_pass_is_hzb_early
+                        let hzb_first_instance = (active_pass_is_hzb_early
                             || active_pass_is_hzb_late)
-                            && self
-                                .device
-                                .features()
-                                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
+                            && indirect_first_instance;
                         while cursor < phys_cmds.len() {
                             let chdr = phys_cmds[cursor];
                             let cop = (chdr & 0xFFFF) as u16;
@@ -1659,7 +1690,9 @@ impl WgpuKernelExecutor {
                                     });
                                     if let Some(entry) = meta_entry {
                                         if let Some(base) = base_entry {
-                                            rpass.set_pipeline(&base.pipeline);
+                                            bind_pipeline(&mut last_pipeline, &base.pipeline, |p| {
+                                                rpass.set_pipeline(p);
+                                            });
                                             pipeline_bound = true;
                                         } else {
                                             pipeline_bound = false;
@@ -2098,6 +2131,7 @@ impl WgpuKernelExecutor {
                                         &mut active_vb0_split_stream_sig,
                                         &mut active_vb0_split_slots_mask,
                                         &mut pipeline_bound,
+                                        &mut last_pipeline,
                                         pass_sample_count,
                                         &pass_color_formats,
                                         pass_depth_format,
@@ -2128,6 +2162,7 @@ impl WgpuKernelExecutor {
                                         &mut active_vb0_split_stream_sig,
                                         &mut active_vb0_split_slots_mask,
                                         &mut pipeline_bound,
+                                        &mut last_pipeline,
                                         pass_sample_count,
                                         &pass_color_formats,
                                         pass_depth_format,
@@ -2146,7 +2181,7 @@ impl WgpuKernelExecutor {
                                         } else {
                                             raw_finst
                                         };
-                                        let can_indirect = finst == 0 || indirect_first_instance;
+                                        let can_indirect = finst == 0 || hzb_first_instance;
                                         let mut handled_by_hzb = false;
                                         if active_pass_is_hzb_early
                                             && self
@@ -2234,6 +2269,7 @@ impl WgpuKernelExecutor {
                                         &mut active_vb0_split_stream_sig,
                                         &mut active_vb0_split_slots_mask,
                                         &mut pipeline_bound,
+                                        &mut last_pipeline,
                                         pass_sample_count,
                                         &pass_color_formats,
                                         pass_depth_format,
@@ -2300,6 +2336,7 @@ impl WgpuKernelExecutor {
                                             &mut active_vb0_split_stream_sig,
                                             &mut active_vb0_split_slots_mask,
                                             &mut pipeline_bound,
+                                            &mut last_pipeline,
                                             pass_sample_count,
                                             &pass_color_formats,
                                             pass_depth_format,
@@ -2327,7 +2364,9 @@ impl WgpuKernelExecutor {
                                         active_pso_has_custom_mat_layout = false;
                                         active_pso_custom_mat_layout_idx = None;
                                         bound_scene_groups = false;
-                                        rpass.set_pipeline(pso);
+                                        bind_pipeline(&mut last_pipeline, pso, |p| {
+                                            rpass.set_pipeline(p);
+                                        });
                                         if let Some(&(pos, bg_idx)) =
                                             self.pass_fullscreen_bgs.get(bg_cursor)
                                         {
@@ -2487,6 +2526,7 @@ impl WgpuKernelExecutor {
                             }),
                         });
                         let mut bg_cursor = 0usize;
+                        let mut last_pipeline = None;
                         while cursor < phys_cmds.len() {
                             let chdr = phys_cmds[cursor];
                             let cop = (chdr & 0xFFFF) as u16;
@@ -2508,7 +2548,9 @@ impl WgpuKernelExecutor {
                                         .get(&Self::shader_map_key(shader_id))
                                         .and_then(|s| s.compute_pipeline.as_ref())
                                     {
-                                        cpass.set_pipeline(pso);
+                                        bind_pipeline(&mut last_pipeline, pso, |p| {
+                                            cpass.set_pipeline(p);
+                                        });
                                         if let Some(&(pos, bg_idx)) =
                                             self.pass_compute_bgs.get(bg_cursor)
                                         {
@@ -2538,7 +2580,9 @@ impl WgpuKernelExecutor {
                                             .and_then(|s| s.compute_pipeline.as_ref()),
                                         self.buffers.get(&buf_id),
                                     ) {
-                                        cpass.set_pipeline(pso);
+                                        bind_pipeline(&mut last_pipeline, pso, |p| {
+                                            cpass.set_pipeline(p);
+                                        });
                                         if let Some(&(pos, bg_idx)) =
                                             self.pass_compute_bgs.get(bg_cursor)
                                         {
@@ -3294,6 +3338,16 @@ impl WgpuKernelExecutor {
             }
 
             cursor += word_len;
+            // The planner emits runs of pool allocations and retirements.
+            // Flush once at the end of a run, before any lookup or early exit.
+            if matches!(opcode, PHYS_ENSURE_POOL_TEX | PHYS_RETIRE_POOL_TEX)
+                && !matches!(
+                    phys_cmds.get(cursor).map(|header| *header as u16),
+                    Some(PHYS_ENSURE_POOL_TEX | PHYS_RETIRE_POOL_TEX)
+                )
+            {
+                self.flush_frame_binding_retirements();
+            }
         }
 
         if !scene_accel_flushed {

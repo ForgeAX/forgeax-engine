@@ -26,13 +26,14 @@ describe('Standard ambient occlusion consumer contract', () => {
   });
 });
 
-it('applies screen AO to indirect lighting and preserves direct radiance', () => {
+it('applies screen AO with UE5 AOMultiBounce to diffuse IBL while preserving specular AO and direct radiance', () => {
   const code = source('standard-deferred-lighting');
   expect(code).toContain('lanes : vec4<f32>');
   expect(code).toContain('occlusion : vec4<f32>');
-  expect(code).toContain('let ao = response.a * screenAo;');
+  expect(code).toContain('let ao = min(response.a, screenAo);');
   expect(code).toContain('let specularAo = standardSpecularOcclusion(nDotV, ao, roughness);');
-  expect(code).toContain('let diffuse = environment.diffuse * ao;');
+  expect(code).toContain('let diffuseAo = standardAoMultiBounce(ao, albedo.rgb);');
+  expect(code).toContain('let diffuse = environment.diffuse * diffuseAo;');
   expect(code).toContain(
     'let sceneDiffuse = select(diffuse, vec3<f32>(0.0), diffuseToSubsurface);',
   );
@@ -42,4 +43,40 @@ it('applies screen AO to indirect lighting and preserves direct radiance', () =>
   );
   expect(code).toContain('sceneDiffuse + bakedSpecular + direct.radiance');
   expect(code).toContain('diffuse + direct.diffuse, diffuseToSubsurface');
+
+  const fwd = source('default-standard-pbr');
+  expect(fwd).toContain('let combinedAo = min(ao, screenAo);');
+  expect(fwd).toContain('let diffuseAo = standardAoMultiBounce(combinedAo, diffuseAlbedo);');
+  expect(fwd).toContain('let envDiffuse = environment.diffuse * diffuseAo;');
+
+  const shared = source('ibl-shared');
+  expect(shared).toContain('fn standardAoMultiBounce(ao: f32, albedo: vec3<f32>) -> vec3<f32>');
+});
+
+it('keeps Deferred kernel subsurface direct transmission parity with Forward (material AO only, sunlit atten floor)', () => {
+  const deferredKernel = readFileSync(
+    new URL(
+      '../kernel/pipeline-assets/lighting/deferred/point-shadow-binding.wgsl',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  expect(deferredKernel).toContain(
+    'setSubsurfaceMaterial(colored_sss_color, colored_sss_opacity, mat_ao, colored_sss_preintegrated);',
+  );
+  expect(deferredKernel).toContain(
+    'let use_trans = !colored_sss_preintegrated && kind == 0u && sss_trans_vis > atten;',
+  );
+  expect(deferredKernel).toContain(
+    'subsurfaceTransmission(dot(n, l), dot(v, l), sss_optical) * unshadowed_radiance * sss_atten;',
+  );
+});
+
+it('combines Forward Route A screen-surface AO with material AO using min rather than multiplication', () => {
+  const perLight = readFileSync(
+    new URL('../kernel/pipeline-assets/material/standard/per-light.wgsl', import.meta.url),
+    'utf8',
+  );
+  expect(perLight).toContain('ao = min(ao, screen_vis.a);');
+  expect(perLight).not.toContain('ao = ao * screen_vis.a;');
 });

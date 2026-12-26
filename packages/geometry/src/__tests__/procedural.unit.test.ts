@@ -461,4 +461,57 @@ describe('reusable procedural geometry', () => {
       ]).ok,
     ).toBe(false);
   });
+
+  it('supports azimuthal modulation, creaseAngleRad, uvScale, and outwardWinding on createRevolutionGeometry', () => {
+    // Top-to-bottom profile normally inverts winding; outwardWinding: true auto-orients it outward.
+    const topDownProfile = [
+      { x: 0.6, y: 2 },
+      { x: 1.0, y: 1 },
+      { x: 0.8, y: 0 },
+    ];
+    const autoOutward = createRevolutionGeometry(topDownProfile, 24, {
+      outwardWinding: true,
+      uvScale: [2, 3],
+    }).unwrap();
+    expectTriangleWinding(autoOutward);
+    const outPos = autoOutward.attributes.position as Float32Array;
+    const outNorm = autoOutward.attributes.normal as Float32Array;
+    const outUv = autoOutward.attributes.uv as Float32Array;
+    for (let i = 0; i < outPos.length / 3; i++) {
+      const px = outPos[i * 3] as number;
+      const pz = outPos[i * 3 + 2] as number;
+      const nx = outNorm[i * 3] as number;
+      const nz = outNorm[i * 3 + 2] as number;
+      expect(px * nx + pz * nz).toBeGreaterThan(0);
+    }
+    expect(Math.max(...outUv.filter((_, idx) => idx % 2 === 0))).toBeCloseTo(2, 5);
+    expect(Math.max(...outUv.filter((_, idx) => idx % 2 === 1))).toBeCloseTo(3, 5);
+
+    // Azimuthally modulated ribbed revolution with creaseAngleRad.
+    const modulated = createRevolutionGeometry(
+      [
+        { x: 1, y: 0 },
+        { x: 1, y: 1 },
+        { x: 1, y: 2 },
+      ],
+      32,
+      {
+        modulate: (theta, v) => [
+          1 + 0.2 * Math.cos(theta * 6) * Math.sin(v * Math.PI),
+          0.05 * Math.sin(theta * 3),
+        ],
+        creaseAngleRad: Math.PI / 3,
+        outwardWinding: true,
+      },
+    ).unwrap();
+    expectTriangleWinding(modulated);
+    expect(modulated.aabb[3]).toBeGreaterThan(1.15);
+
+    // Rejects invalid revolution options.
+    expect(createRevolutionGeometry(topDownProfile, 12, { uvScale: [0, 1] }).ok).toBe(false);
+    expect(createRevolutionGeometry(topDownProfile, 12, { creaseAngleRad: 4 }).ok).toBe(false);
+    expect(createRevolutionGeometry(topDownProfile, 12, { modulate: () => [-1, 0] }).ok).toBe(
+      false,
+    );
+  });
 });

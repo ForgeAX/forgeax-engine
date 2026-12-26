@@ -62,7 +62,9 @@ fn refl_resolve_pixel(p: vec2<i32>) {
     clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0),
     has_mr,
   );
-  if (has_mr && u32(max(raw_n4.w, 0.0) + 0.5) == 4u) {
+  let shading_model = u32(max(raw_n4.w, 0.0) + 0.5);
+  let is_foliage = has_mr && (shading_model == LUMEN_SM_TWO_SIDED_FOLIAGE);
+  if (has_mr && shading_model == LUMEN_SM_CLEAR_COAT) {
     let aux_dims = vec2<i32>(textureDimensions(t_shading_aux, 0));
     if (aux_dims.x > 1 || aux_dims.y > 1) {
       let aux_p = clamp(vec2<i32>(uv * vec2<f32>(aux_dims)), vec2<i32>(0), aux_dims - vec2<i32>(1));
@@ -72,7 +74,13 @@ fn refl_resolve_pixel(p: vec2<i32>) {
       }
     }
   }
-  let max_rough = max(u_lumen.refl_params.y, 0.08);
+  let base_max_rough = max(u_lumen.refl_params.y, 0.08);
+  let refl_max_rough_foliage = select(
+    min(base_max_rough, max(u_lumen.refl_extra.z, 0.0)),
+    base_max_rough,
+    u_lumen.refl_extra.x < 0.5 && u_lumen.refl_extra.z <= 0.0,
+  );
+  let max_rough = select(base_max_rough, refl_max_rough_foliage, is_foliage);
   if (roughness >= max_rough || dot(raw_n, raw_n) < 1e-4) {
     textureStore(out_refl_resolved, p, vec4<f32>(-1.0, -1.0, -1.0, 0.0));
     return;
@@ -91,6 +99,7 @@ fn refl_resolve_pixel(p: vec2<i32>) {
   let frame_u = u32(u_lumen.screen_frame.z);
   let ds_cfg = select(u32(u_lumen.refl_extra.x + 0.5), 2u, u_lumen.refl_extra.x < 0.5);
   let is_full_res = (ds_cfg == 1u) && (trace_dims.x == dims.x && trace_dims.y == dims.y);
+  let skip_denoise = (u32(max(u_lumen.refl_extra.w, 0.0) + 0.5) & 4u) != 0u;
 
   var c_lit = vec3<f32>(0.0);
   var best_tc = select(clamp(p / 2, vec2<i32>(0), trace_dims - vec2<i32>(1)), p, is_full_res);
@@ -137,7 +146,8 @@ fn refl_resolve_pixel(p: vec2<i32>) {
         if (r_raw.r < 0.0) {
           continue;
         }
-        let sp = min(tc * 2 + refl_tile_jitter(tc, frame_u), d_dims - vec2<i32>(1));
+        let j_off = select(refl_tile_jitter(tc, frame_u), vec2<i32>(0, 0), skip_denoise);
+        let sp = min(tc * 2 + j_off, d_dims - vec2<i32>(1));
         let sd = textureLoad(t_depth, sp, 0);
         if (sd <= 0.0) {
           continue;
@@ -217,8 +227,9 @@ fn refl_resolve_pixel(p: vec2<i32>) {
       if (n_raw.r < 0.0) {
         continue;
       }
+      let n_joff = select(refl_tile_jitter(n_tc, frame_u), vec2<i32>(0, 0), skip_denoise);
       let n_sp = select(
-        min(n_tc * 2 + refl_tile_jitter(n_tc, frame_u), d_dims - vec2<i32>(1)),
+        min(n_tc * 2 + n_joff, d_dims - vec2<i32>(1)),
         min(n_tc, d_dims - vec2<i32>(1)),
         is_full_res,
       );

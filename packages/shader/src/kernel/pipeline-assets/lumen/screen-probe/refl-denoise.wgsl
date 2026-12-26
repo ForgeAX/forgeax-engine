@@ -313,12 +313,6 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
   // Support full hit distances including FarField & Sky (bounded to FP16 finite range).
   let hit_dist = clamp(center_raw.a, 0.0, 65000.0);
 
-  if (u_lumen.refl_params.w < 0.5 || u_lumen.refl_params.z < 1.5 || u_lumen.pre_exposure.w >= 0.99) {
-    textureStore(out_refl_hist, p, vec4<f32>(curr_rgb, curr_m2));
-    textureStore(out_refl_meta, p, vec4<f32>(0.0, hit_dist, 0.0, 1.0));
-    return;
-  }
-
   let uv = (vec2<f32>(p) + vec2<f32>(0.5)) / max(vec2<f32>(dims), vec2<f32>(1.0));
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
   let dp = clamp(vec2<i32>(uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
@@ -329,17 +323,24 @@ fn refl_denoise_tile(tile_coord: vec2<i32>, lid: vec2<u32>) {
     return;
   }
 
-  let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
-  let has_mr = mr_dims.x > 1 || mr_dims.y > 1;
-  let wn_rough = refl_sample_roughness_normal(uv, has_mr);
-  let wn = wn_rough.xyz;
-  let roughness = wn_rough.w;
-
   let depth_uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
   let wp = lumen_reconstruct_world(depth_uv, depth, u_lumen.inv_view_proj);
   let view_vec = wp - u_lumen.cam_pos_maxdist.xyz;
   let cam_dist = max(length(view_vec), 0.1);
   let view_out = view_vec / cam_dist;
+
+  let skip_denoise = (u32(max(u_lumen.refl_extra.w, 0.0) + 0.5) & 4u) != 0u;
+  if (skip_denoise || u_lumen.refl_params.w < 0.5 || u_lumen.refl_params.z < 1.5 || u_lumen.pre_exposure.w >= 0.99) {
+    textureStore(out_refl_hist, p, vec4<f32>(curr_rgb, curr_m2));
+    textureStore(out_refl_meta, p, vec4<f32>(0.0, hit_dist, cam_dist, 1.0));
+    return;
+  }
+
+  let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
+  let has_mr = mr_dims.x > 1 || mr_dims.y > 1;
+  let wn_rough = refl_sample_roughness_normal(uv, has_mr);
+  let wn = wn_rough.xyz;
+  let roughness = wn_rough.w;
 
   let moments = refl_compute_neighborhood_moments(lid.xy, center_ycc_w.xyz);
   let mean_ycc = moments[0];

@@ -27,14 +27,22 @@ describe('createInitPlan', () => {
         expect.objectContaining({ name: '@forgeax/engine-devkit', to: '0.0.0' }),
       ]),
     );
-    expect(result.value.scriptChanges).toHaveLength(8);
+    expect(result.value.scriptChanges).toHaveLength(9);
     expect(result.value.scriptChanges).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'preview', to: 'forgeax project preview' }),
         expect.objectContaining({ name: 'package', to: 'forgeax project package' }),
         expect.objectContaining({ name: 'typecheck', to: 'pnpm exec tsc --noEmit' }),
+        expect.objectContaining({ name: 'postinstall', to: 'forgeax project skill install' }),
       ]),
     );
+  });
+
+  it('preserves a custom consumer postinstall script without failing init', () => {
+    const result = createInitPlan(facts({ scripts: { postinstall: 'custom-postinstall' } }));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.scriptChanges.some((change) => change.name === 'postinstall')).toBe(false);
   });
 
   it('fails closed instead of overwriting a consumer script', () => {

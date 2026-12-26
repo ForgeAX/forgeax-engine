@@ -194,7 +194,6 @@ describe('UE 5.9 SMAA LUTs, presets, and enum alignment', () => {
       antialiasTsr: ANTIALIAS_TSR,
       antialiasSmaa: ANTIALIAS_SMAA,
       exposureAuto: 1,
-      exposureAutoUe: 2,
       aoInherit: -1,
       getActiveCameraEntity: () => 1,
       onLightShaftError: () => {},

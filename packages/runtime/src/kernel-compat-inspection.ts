@@ -10,7 +10,7 @@ import {
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
   Atmosphere,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
   CapsuleShadow,
   ClippingPlanes,
@@ -99,6 +99,7 @@ import {
   buildSsrCompatInspection,
   type CompatVolumetricFogInspection,
 } from './kernel-compat-volumetric';
+import type { KernelAdapterInfo } from './kernel-device-backend';
 
 interface ValidatedGpuPassTimingConfig {
   readonly retentionFrames: number;
@@ -1358,7 +1359,6 @@ function worldHasPhysicalAtmosphereIbl(world: World): boolean {
   const skylightSelection = selectKernelSkylight(world, { Skylight, Atmosphere });
   return (
     skylightSelection.diagnostics.source === 'physical-atmosphere' &&
-    !skylightSelection.diagnostics.conflict &&
     skylightSelection.intensity > 0
   );
 }
@@ -1599,10 +1599,10 @@ function resolveAoExecutionMode(
   rhiBackend: 'webgpu' | 'wgpu-webgl2',
   compute: boolean,
   gtaoState: CompatGtaoState | undefined,
-  isDeferredGtao: boolean,
+  isGtao: boolean,
 ): 'compute' | 'fragment' {
   const canCompute = compute && rhiBackend !== 'wgpu-webgl2';
-  if (isDeferredGtao) {
+  if (isGtao) {
     if (gtaoState?.executionOverride === 'fragment') return 'fragment';
     return canCompute ? 'compute' : 'fragment';
   }
@@ -1611,13 +1611,12 @@ function resolveAoExecutionMode(
 
 function resolveAoPasses(
   aoActive: boolean,
-  isDeferredGtao: boolean,
+  isGtao: boolean,
   aoExecution: 'compute' | 'fragment',
   aoResolved: ReturnType<typeof readEffectiveAmbientOcclusion>,
-  renderPath: RenderProfile['renderPath'],
 ): readonly string[] {
   if (!aoActive) return [];
-  if (isDeferredGtao) {
+  if (isGtao) {
     return [
       aoExecution === 'compute' ? 'gtao-calc-compute' : 'gtao-calc',
       ...(aoResolved.spatialFilter ? ['gtao-spatial'] : []),
@@ -1625,10 +1624,7 @@ function resolveAoPasses(
       'gtao-resolve',
     ];
   }
-  if (renderPath === 'forward') {
-    return [aoResolved.method === 'gtao' ? 'gtao-horizon' : 'ssao-raw'];
-  }
-  return ['ssao-raw', 'ssao-blur'];
+  return ['ssao-calc', 'ssao-smooth'];
 }
 
 function buildAmbientOcclusionInspection(params: {
@@ -1646,23 +1642,16 @@ function buildAmbientOcclusionInspection(params: {
   const aoUnavailableReason = resolveAoUnavailableReason(aoRequested, params.profile);
   const aoActive = aoRequested && aoUnavailableReason === undefined;
   const aoResolved = readEffectiveAmbientOcclusion(params.world, params.profile);
-  const isDeferredGtao = params.profile.renderPath === 'deferred' && aoResolved.method === 'gtao';
+  const isGtao = aoResolved.method === 'gtao';
   const aoExecution = resolveAoExecutionMode(
     params.profile,
     params.rhiBackend,
     params.compute,
     params.gtaoState,
-    isDeferredGtao,
+    isGtao,
   );
-  const aoPasses = resolveAoPasses(
-    aoActive,
-    isDeferredGtao,
-    aoExecution,
-    aoResolved,
-    params.profile.renderPath,
-  );
-  const effectiveMethod =
-    params.profile.renderPath === 'deferred' ? aoResolved.method : ('ssao' as const);
+  const aoPasses = resolveAoPasses(aoActive, isGtao, aoExecution, aoResolved);
+  const effectiveMethod = aoResolved.method;
   return Object.freeze({
     status: aoActive
       ? ('active' as const)
@@ -1675,7 +1664,7 @@ function buildAmbientOcclusionInspection(params: {
     execution: aoExecution,
     requestedMethod: aoResolved.method,
     effectiveMethod,
-    levels: 1,
+    levels: aoResolved.levels,
     input: Object.freeze({
       normalSchema:
         params.profile.renderPath === 'deferred'
@@ -2001,7 +1990,7 @@ function buildAutoExposureInspection(
         readonly requested: { readonly kind: 'auto'; readonly fallback: number };
         readonly actual: null;
         readonly actualState: 'gpu-resident';
-        readonly ueMode: boolean;
+        readonly histogramMode: boolean;
         readonly cost: {
           readonly histogramBytes: number;
           readonly passCount: number;
@@ -2018,7 +2007,7 @@ function buildAutoExposureInspection(
       requested: { kind: 'auto', fallback: cam.exposure },
       actual: null,
       actualState: 'gpu-resident',
-      ueMode: Math.round(cam.exposureMode) === CAMERA_EXPOSURE_MODE_AUTO_UE,
+      histogramMode: Math.round(cam.exposureMode) === CAMERA_EXPOSURE_MODE_AUTO,
       cost: {
         histogramBytes: 1024,
         passCount: aePassCount,
@@ -2294,6 +2283,27 @@ function resolveCompatEffectiveAntialias(
   };
 }
 
+function buildCompatDeviceInfoField(
+  deviceGeneration: number,
+  adapterInfo: KernelAdapterInfo | undefined,
+  isSoftwareAdapter: boolean | undefined,
+): Pick<RenderInspection, 'deviceInfo'> {
+  if (adapterInfo === undefined && isSoftwareAdapter !== true) return {};
+  return {
+    deviceInfo: Object.freeze({
+      deviceGeneration,
+      adapterInfo: Object.freeze({
+        vendor: adapterInfo?.vendor ?? '',
+        architecture: adapterInfo?.architecture ?? '',
+        device: adapterInfo?.device ?? '',
+        description: adapterInfo?.description ?? '',
+        isFallbackAdapter:
+          adapterInfo?.isFallbackAdapter ?? (isSoftwareAdapter === true ? true : null),
+      }),
+    }),
+  };
+}
+
 export function createCompatInspection(params: {
   readonly state: 'alive' | 'device-lost' | 'recovering' | 'disposed';
   readonly surfaceAvailable: boolean;
@@ -2307,6 +2317,8 @@ export function createCompatInspection(params: {
   readonly outputColorSpaceReport: OutputColorSpaceReport;
   readonly deviceCaps: KernelDeviceCaps | undefined;
   readonly deviceLimits?: Readonly<Record<string, number>> | undefined;
+  readonly adapterInfo?: KernelAdapterInfo | undefined;
+  readonly isSoftwareAdapter?: boolean | undefined;
   readonly viewportOutput: ViewportOutputInspection;
   readonly profile: RenderProfile;
   readonly features: readonly string[];
@@ -2483,6 +2495,11 @@ export function createCompatInspection(params: {
       height: params.height,
     },
     capabilities,
+    ...buildCompatDeviceInfoField(
+      params.deviceGeneration,
+      params.adapterInfo,
+      params.isSoftwareAdapter,
+    ),
     // The device's own limits when its owner reports them.
     limits: params.deviceLimits ?? { maxTextureDimension2D: 8192 },
     output,

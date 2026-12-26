@@ -60,6 +60,7 @@ export interface StandardMaterialProgramKey {
   readonly specularAa?: boolean | undefined;
   readonly mobileBrdf?: boolean | undefined;
   readonly flatShading?: boolean | undefined;
+  readonly twoSidedNormalFlip?: boolean | undefined;
   readonly pass?: string | undefined;
   readonly shadingModel: KernelShadingModel;
   readonly tier: StandardMaterialTier;
@@ -139,6 +140,7 @@ export function analyzeSurfaceV1Module(
   rawWgsl: string | undefined,
   shadingModel: KernelShadingModel,
   explicitSwitches?: SurfaceV1PreambleSwitches,
+  view: 'scene' | 'shadow' = 'scene',
 ): AnalyzedSurfaceV1Module {
   const switches: SurfaceV1PreambleSwitches = {
     eye: explicitSwitches?.eye ?? shadingModel === 'eye',
@@ -184,7 +186,7 @@ export function analyzeSurfaceV1Module(
     '__FX_TPL_0__',
     String(extraFieldsStr),
   );
-  const preambleWgsl = `${buildSurfaceV1PreambleWgsl(switches)}\n${defaultHelper}`;
+  const preambleWgsl = `${buildSurfaceV1PreambleWgsl(switches, view)}\n${defaultHelper}`;
   return {
     cleanedWgsl,
     preambleWgsl,

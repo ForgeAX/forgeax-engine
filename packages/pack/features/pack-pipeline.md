@@ -38,5 +38,6 @@ export default definePack({
 
 - Keep Pack builds deterministic: no `Date.now()`, `Math.random()`, or network fetches inside `build()`.
 - `MaterialAsset` cook contracts validate root `parameters`, `values`, and `passes[].program.module` before runtime load.
+- Derive any Pack asset or plugin GUID directly via `pnpm exec forgeax asset guid <packageId> <sourceKey> --json` and inspect authored plugin GUIDs and `forge.json#roots` bindings via `pnpm exec forgeax asset plugin inspect --json` (no ad-hoc `tsx -e` snippet needed).
 - Validate Pack closure and inspect GUIDs with `pnpm exec forgeax asset verify --json`, `asset list --json`, and `asset inspect <guid> --json`.
 - See `packages/pack/README.md` and `skills/forgeax-engine-authoring/references/api/core.md`.

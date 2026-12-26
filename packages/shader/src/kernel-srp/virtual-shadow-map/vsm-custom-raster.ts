@@ -11,6 +11,7 @@ import {
 import type { CachedCustomShaderRecord, CachedMeshRecord } from '../standard-renderer-resources.js';
 import type { KernelStandardMaterialInput } from '../types.js';
 import type { VsmRasterMeshLayoutSpec } from './vsm-controller.js';
+import { resolveOpaqueRasterLayout } from './vsm-opaque-layout.js';
 import {
   VSM_RASTER_DRAW_UNIFORM_BYTES,
   VSM_RASTER_SHARED_GROUP0_BGL,
@@ -58,37 +59,6 @@ export function canUseStandardVsmRasterForCustomShadow(
     return false;
   }
   return true;
-}
-
-function resolveOpaqueRasterLayout(
-  mesh: CachedMeshRecord | undefined,
-  fallbackStride: number,
-): VsmRasterMeshLayoutSpec {
-  const split = mesh?.hasSplitStreams === true;
-  const stride = split
-    ? (mesh?.vertexStreams?.[0]?.arrayStride ?? 12)
-    : Math.max(12, mesh?.vertexStrideBytes ?? fallbackStride);
-  const posAttr = split
-    ? (mesh?.vertexStreams?.[0]?.attributes.find((a) => a.shaderLocation === 0) ?? {
-        shaderLocation: 0,
-        offset: 0,
-        format: 'float32x3' as const,
-      })
-    : { shaderLocation: 0, offset: 0, format: 'float32x3' as const };
-  return {
-    key: `op:${stride}:${posAttr.offset}:${posAttr.format}`,
-    masked: false,
-    skinned: false,
-    vertexLayoutId: 0,
-    maxVertexStreamCount: 1,
-    layouts: [
-      {
-        arrayStride: stride,
-        stepMode: 'vertex',
-        attributes: [{ shaderLocation: 0, offset: posAttr.offset, format: posAttr.format }],
-      },
-    ],
-  };
 }
 
 function resolveMaskedSplitRasterLayout(
@@ -272,7 +242,7 @@ export function resolveVsmMeshRasterLayout(
     return resolveSkinnedRasterLayout(mesh, masked);
   }
   if (!masked) {
-    return resolveOpaqueRasterLayout(mesh, 48);
+    return resolveOpaqueRasterLayout(mesh);
   }
   const splitSpec = resolveMaskedSplitRasterLayout(mesh);
   if (splitSpec !== undefined) return splitSpec;

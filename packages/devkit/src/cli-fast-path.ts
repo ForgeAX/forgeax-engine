@@ -200,8 +200,8 @@ const STATIC_BUILTIN_HELP: Readonly<Record<string, ToolCommandHelp>> = {
         'Case-insensitive substring search across public @forgeax/engine exports, interface members, and module augmentations.',
       ),
       wgsl: descSchema(
-        strSchema,
-        'Inspect public Engine WGSL struct/function contracts (e.g. SurfaceInput,SurfaceData, SingleLayerWaterSurfaceInput, or list).',
+        { type: ['string', 'boolean'] },
+        'Inspect or search public Engine WGSL struct/function contracts (e.g. --wgsl SurfaceInput,SurfaceData, --wgsl list, or --search Surface --wgsl).',
       ),
       limit: descSchema(
         intSchema,

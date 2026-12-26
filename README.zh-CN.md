@@ -98,7 +98,7 @@ forgeax dev start
 
 如需体验最新开发进展，可安装开发版通道：`npm install -g @forgeax/engine@next`。
 
-需要可视化工作区时，在项目中执行 `forgeax project view --json` 并打开返回的网址。项目创建时会安装 Agent 指南和技能。
+需要可视化工作区时，在项目中执行 `forgeax project view --json` 并打开返回的网址。项目创建时会安装 `AGENTS.md`、`CLAUDE.md` 与本地技能——请务必**进入 `my-game/` 目录后再启动你的 AI 编程工具**（Claude Code / Codex / Antigravity 等），规则与技能才会自动加载。想让专业引擎代表帮你诊断项目、挑对能力并讲透优缺点时，直接喊 **「小天」**、**`Skye`** 或 **`/skye`**。
 
 要复现特定版本的环境，请安装发布说明里给出的准确版本。
 

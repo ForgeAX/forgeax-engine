@@ -288,20 +288,12 @@ impl ResourceTable {
     }
 
     pub fn update_as_build(&mut self, entry_id: EntryId, new_build: StoredAsBuild) {
-        // Release old build_deps refcounts first, then increment new build_deps.
-        let mut old_deps = Vec::new();
-        if let Some(entry) = self.entries.get_mut(&entry_id) {
-            if let Some(prev) = entry.last_as_build.take() {
-                old_deps = prev.build_deps;
-            }
-        }
-        for dep in old_deps {
-            if let Some(parent) = self.entries.get_mut(&dep) {
-                parent.dependents = parent.dependents.saturating_sub(1);
-            }
-            self.try_evict(dep);
-        }
-
+        // A dropped BLAS may still be held by this TLAS alone. Pin all
+        // dependencies of the new recipe before releasing the old ones.
+        let Some(entry) = self.entries.get_mut(&entry_id) else {
+            return;
+        };
+        let old = entry.last_as_build.take();
         let mut dedup_new = Vec::with_capacity(new_build.build_deps.len());
         for dep in new_build.build_deps {
             if !dedup_new.contains(&dep) && self.entries.contains_key(&dep) {
@@ -318,6 +310,14 @@ impl ResourceTable {
                 payload: new_build.payload,
                 build_deps: dedup_new,
             });
+        }
+        if let Some(previous) = old {
+            for dep in previous.build_deps {
+                if let Some(parent) = self.entries.get_mut(&dep) {
+                    parent.dependents = parent.dependents.saturating_sub(1);
+                }
+                self.try_evict(dep);
+            }
         }
     }
 

@@ -95,8 +95,12 @@ describe('engine startup configuration', () => {
       enabled: false,
       method: 'ssao',
     });
+    // On iOS, Mobile scalability enables single-level AO from High upward (IOSScalability.ini @2/@3).
     const enabled = resolveEngineStartup(
-      { settings: { rendering: { ambientOcclusion: { method: 'gtao' } } } },
+      {
+        quality: { base: { kind: 'preset', preset: 'high' } },
+        settings: { rendering: { ambientOcclusion: { method: 'gtao' } } },
+      },
       ios,
     ).unwrap();
     expect(enabled.rendering.profile.ambientOcclusion).toMatchObject({
@@ -151,7 +155,11 @@ describe('engine startup configuration', () => {
     const { ambientOcclusion: _ambientOcclusion, ...profile } = DEFAULT_STANDARD_PROFILE;
     const legacy = { ...profile, ssao: true };
     const startup = resolveEngineStartup(
-      { schemaVersion: 1, settings: { rendering: { profile: legacy } } },
+      {
+        schemaVersion: 1,
+        quality: { base: { kind: 'preset', preset: 'high' } },
+        settings: { rendering: { profile: legacy } },
+      },
       ios,
     ).unwrap();
     expect(startup.rendering.profile.ambientOcclusion).toMatchObject({
@@ -324,8 +332,15 @@ describe('engine startup configuration', () => {
   });
 
   it('toggles globalIllumination between lumen-hwrt and off without breaking QUALITY_LEVELS presets', async () => {
-    expect(QUALITY_LEVELS).toEqual(['low', 'medium', 'high']);
-    expect(GLOBAL_ILLUMINATION_QUALITY_LEVELS).toEqual(['off', 'low', 'medium', 'high']);
+    expect(QUALITY_LEVELS).toEqual(['low', 'medium', 'high', 'epic', 'cinematic']);
+    expect(GLOBAL_ILLUMINATION_QUALITY_LEVELS).toEqual([
+      'off',
+      'low',
+      'medium',
+      'high',
+      'epic',
+      'cinematic',
+    ]);
 
     const giConfig = {
       schemaVersion: 1 as const,

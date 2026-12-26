@@ -142,7 +142,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let flat_ray = ray.probe_info.y;
   let probe_speed = bitcast<f32>(ray.probe_info.z);
   let jit = unpack2x16unorm(ray.probe_info.w);
-  let ray_seed = probe_idx * 64u + flat_ray;
+  let oct_res = select(u32(u_lumen.sp_scalability.y + 0.5), 8u, u_lumen.sp_scalability.y < 1.0);
+  let rays_per_probe = oct_res * oct_res;
+  let ray_seed = probe_idx * rays_per_probe + flat_ray;
 
   let h0 = sp_probe_hdr0[probe_idx];
   let h1 = sp_probe_hdr1[probe_idx];

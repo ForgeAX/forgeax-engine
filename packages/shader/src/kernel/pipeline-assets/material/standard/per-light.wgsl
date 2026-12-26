@@ -3,7 +3,7 @@
   let _ss_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), _ss_dims - vec2<i32>(1));
   let screen_vis = textureLoad(forwardScreenSurface, _ss_px, 0);
   if (u_view_skylight.flags.y > 0.5 && (mat_flags & 1u) == 0u) {
-    ao = ao * screen_vis.a;
+    ao = min(ao, screen_vis.a);
   }
   let recv_shadow = in.obj_meta.x != 0u;
   var i_next: u32 = 0u;

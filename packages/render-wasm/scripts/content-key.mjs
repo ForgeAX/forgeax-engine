@@ -59,7 +59,7 @@ async function hashExpandedWgpuSource(root) {
   return hash.digest('hex');
 }
 
-function normalizeTextLineEndings(content) {
+export function normalizeTextLineEndings(content) {
   if (content.includes(0)) return content;
   const text = content.toString('utf8');
   if (!Buffer.from(text, 'utf8').equals(content)) return content;
@@ -119,7 +119,7 @@ export async function computeContentSha256() {
   const hash = createHash('sha256');
   for (const path of inputs) {
     const rel = relative(PKG_ROOT, path).split('\\').join('/');
-    const content = await readFile(path);
+    const content = normalizeTextLineEndings(await readFile(path));
     hash.update(rel);
     hash.update('\0');
     hash.update(content);

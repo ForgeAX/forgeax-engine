@@ -49,3 +49,34 @@ it('keeps a complete existing facade readable during rebuilds and removes retire
     await expect(readFile(retired)).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 30_000);
+
+it('emits SDK-owned src/content modules into dist/content across POSIX and Windows paths', async () => {
+  const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+  const root = await mkdtemp(join(tmpdir(), 'facade-content-emit-'));
+  try {
+    await mkdir(join(root, 'packages/engine/scripts'), { recursive: true });
+    await mkdir(join(root, 'packages/engine/src/content'), { recursive: true });
+    await mkdir(join(root, 'packages/ecs/dist'), { recursive: true });
+    for (const file of ['build.mjs', 'public-facades.mjs'])
+      await copyFile(join(repository, 'packages/engine/scripts', file), join(root, 'packages/engine/scripts', file));
+    await symlink(join(repository, 'node_modules'), join(root, 'node_modules'), 'dir');
+    await writeFile(join(root, 'packages/engine/package.json'), JSON.stringify({ dependencies: { '@forgeax/engine-ecs': '0.0.0' } }));
+    await writeFile(join(root, 'packages/engine/api-tiers.json'), JSON.stringify({ game: ['ecs'] }));
+    await writeFile(join(root, 'packages/ecs/package.json'), JSON.stringify({ name: '@forgeax/engine-ecs', exports: { '.': './dist/index.mjs' } }));
+    await writeFile(join(root, 'packages/ecs/dist/index.mjs'), 'export const proof = 1;');
+    await writeFile(join(root, 'packages/engine/src/content/index.ts'), 'export const contentProof = 42;\n');
+    await new Promise((done, reject) => {
+      const child = spawn(process.execPath, [join(root, 'packages/engine/scripts/build.mjs')]);
+      let error = '';
+      child.stderr.on('data', (chunk) => { error += chunk; });
+      child.on('error', reject);
+      child.on('exit', (code) => code === 0 ? done() : reject(new Error(error)));
+    });
+    const emittedJs = await readFile(join(root, 'packages/engine/dist/content/index.js'), 'utf8');
+    const emittedDts = await readFile(join(root, 'packages/engine/dist/content/index.d.ts'), 'utf8');
+    const facade = await readFile(join(root, 'packages/engine/dist/facades/content.mjs'), 'utf8');
+    expect(emittedJs).toContain('contentProof = 42');
+    expect(emittedDts).toContain('contentProof');
+    expect(facade).toContain('../content/index.js');
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);

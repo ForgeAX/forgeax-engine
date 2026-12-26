@@ -10,6 +10,7 @@ import {
   createMaterialError,
   err,
   LIGHT_FUNCTION_BAKE_PASS_PREFIX,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
   lightFunctionBakePassName,
   ok,
   stripWgslComments,
@@ -17,13 +18,19 @@ import {
 import { validateForbiddenInterfaces } from './surface-contract.js';
 import { tokenizeWgsl, type WgslToken } from './wgsl-tokens.js';
 
-export { LIGHT_FUNCTION_BAKE_PASS_PREFIX, lightFunctionBakePassName };
+export {
+  LIGHT_FUNCTION_BAKE_PASS_PREFIX,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
+  lightFunctionBakePassName,
+};
 
 export const LIGHT_FUNCTION_SLOT = 'light_function' as const;
 const LIGHT_FUNCTION_EXPORT = 'evaluate_light_function' as const;
 export const LIGHT_FUNCTION_ABI_MODULE = 'forgeax_material::light_function_v1' as const;
 export const LIGHT_FUNCTION_TEMPLATE_MODULE =
   'forgeax_material::light_function_atlas_bake' as const;
+export const LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE =
+  'forgeax_material::light_function_screen' as const;
 const LIGHT_FUNCTION_ABI =
   'fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32>' as const;
 export const LIGHT_FUNCTION_VERTEX_ENTRY = 'vs_main' as const;

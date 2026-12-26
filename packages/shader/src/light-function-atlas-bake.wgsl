@@ -22,6 +22,8 @@ struct LightFunctionBakeVertexOutput {
 
 const LF_BAKE_PI : f32 = 3.141592653589793;
 const LF_BAKE_TWO_PI : f32 = 6.283185307179586;
+// Bit 8 of texelSizeTimeFlags.w enables UE 5.9 4x bake supersampling (0.25 * texelSize).
+const LF_BAKE_FLAG_SUPERSAMPLE : u32 = 0x100u;
 
 // Fullscreen triangle without a vertex buffer (draw(3, 1, 0, 0)).
 // Viewport and scissor rect isolate each Atlas slot.
@@ -47,6 +49,17 @@ fn lightFunctionSphericalDirection(uv : vec2<f32>) -> vec3<f32> {
   return vec3<f32>(sinTheta * cos(phi), cos(theta), sinTheta * sin(phi));
 }
 
+fn evaluateLightFunctionSample(uv : vec2<f32>) -> vec3<f32> {
+  let clampedUv = saturate(uv);
+  let input = LightFunctionInput(
+    clampedUv,
+    lightFunctionSphericalDirection(clampedUv),
+    lightFunctionBake.texelSizeTimeFlags.z,
+    lightFunctionBake.texelSizeTimeFlags.xy,
+  );
+  return max(evaluate_light_function(input), vec3<f32>(0.0));
+}
+
 fn encodeLightFunctionOutput(linearColor : vec3<f32>) -> vec4<f32> {
   let safeColor = max(linearColor, vec3<f32>(0.0));
 #ifdef LIGHT_FUNCTION_FORMAT_R8
@@ -64,15 +77,23 @@ fn encodeLightFunctionOutput(linearColor : vec3<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(in : LightFunctionBakeVertexOutput) -> @location(0) vec4<f32> {
-  let uv = saturate(
+  let uv =
     in.position.xy * lightFunctionBake.svPositionToUvScaleBias.xy +
-      lightFunctionBake.svPositionToUvScaleBias.zw,
-  );
-  let input = LightFunctionInput(
-    uv,
-    lightFunctionSphericalDirection(uv),
-    lightFunctionBake.texelSizeTimeFlags.z,
-    lightFunctionBake.texelSizeTimeFlags.xy,
-  );
-  return encodeLightFunctionOutput(evaluate_light_function(input));
+      lightFunctionBake.svPositionToUvScaleBias.zw;
+  let flags = bitcast<u32>(lightFunctionBake.texelSizeTimeFlags.w);
+  var linearColor : vec3<f32>;
+  // Uniform branch on uniform buffer flag keeps textureSample derivative control flow valid.
+  if ((flags & LF_BAKE_FLAG_SUPERSAMPLE) != 0u) {
+    // UE 5.9 LightFunctionAtlasRender.usf 4x supersample pattern: +/-0.25 * texelSize.
+    let uvOffset = 0.25 * lightFunctionBake.texelSizeTimeFlags.xy;
+    linearColor = (
+      evaluateLightFunctionSample(uv + uvOffset * vec2<f32>(-1.0, -1.0)) +
+      evaluateLightFunctionSample(uv + uvOffset * vec2<f32>(-1.0, 1.0)) +
+      evaluateLightFunctionSample(uv + uvOffset * vec2<f32>(1.0, 1.0)) +
+      evaluateLightFunctionSample(uv + uvOffset * vec2<f32>(1.0, -1.0))
+    ) * 0.25;
+  } else {
+    linearColor = evaluateLightFunctionSample(uv);
+  }
+  return encodeLightFunctionOutput(linearColor);
 }

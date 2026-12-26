@@ -4,10 +4,7 @@
 // SH3 -> 6x6+2 Octahedral Irradiance, Mipmapped Rough Specular & GGX Reflections.
 
 import {
-  HZB_MIP_COUNT,
   SP_OCT_MIP_TILE,
-  SP_OCT_RES,
-  SP_TILE_SIZE,
   WGSL_LUMEN_COMPOSITE_V2,
   WGSL_LUMEN_DEFERRED_GBUF_UNPACK,
   WGSL_LUMEN_GI_RESOLVE,
@@ -54,7 +51,6 @@ import {
   type TextureFormatCode,
   type TextureId,
 } from '../kernel-primitives.js';
-import { kernelMat4Invert, kernelMat4Multiply, resolveRenderScaledExtent } from '../math.js';
 import {
   KERNEL_VERTEX_LAYOUT_SKINNED,
   KERNEL_VERTEX_LAYOUT_STANDARD,
@@ -62,8 +58,6 @@ import {
   WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS,
   WGSL_KERNEL_4BGL_FRONT_LAYER_PREPASS_SKINNED,
 } from '../shaders.js';
-import { unitWeight, writeFogUniform } from '../shared-shaders.js';
-import { packAtmosphereAerialUniform } from '../standard-renderer-helpers.js';
 import type { TemporalHistoryPool, TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 import {
@@ -80,22 +74,35 @@ import {
   type LumenCustomHitShaders,
   registerCustomHitShaders,
 } from './lumen-custom-hit.js';
-import type {
-  LumenGlobalLightingSnapshot,
-  LumenGlobalLightingTracker,
-} from './lumen-lighting-state.js';
+import {
+  LUMEN_HZB_PYRAMID_MIPS,
+  type LumenDeferredGbufLayout,
+  packLumenUniforms,
+  resolveRenderDims,
+  updateCachedPreExposure,
+} from './lumen-hwrt-uniforms.js';
+import type { LumenGlobalLightingTracker } from './lumen-lighting-state.js';
 import {
   addLumenTiledReflectionPasses,
   computeReflTraceExtent,
+  createLumenReflPbrHitBuffers,
   createLumenReflTileBuffers,
+  destroyLumenReflPbrHitBuffers,
+  destroyLumenReflPbrHitShaders,
   destroyLumenReflTileBuffers,
   destroyLumenReflTileShaders,
+  ensureLumenReflPbrHitBuffers,
   ensureLumenReflTileBuffers,
+  importLumenReflPbrHitHandles,
   importLumenReflTileHandles,
   type LumenReflectionDownsampleFactor,
+  type LumenReflPbrHitBuffers,
+  type LumenReflPbrHitGraphHandles,
+  type LumenReflPbrHitShaders,
   type LumenReflTileBuffers,
   type LumenReflTileGraphHandles,
   type LumenReflTileShaders,
+  registerLumenReflPbrHitShaders,
   registerLumenReflTileShaders,
 } from './lumen-reflection-passes.js';
 import {
@@ -113,6 +120,7 @@ import {
   beginSparseRcFrame,
   createSparseRcResources,
   destroySparseRcResources,
+  ensureSparseRcProbeResolution,
   getSparseRcCurrIndirId,
   importSparseRcHandles,
   packAndUploadSparseRcUniforms,
@@ -137,6 +145,7 @@ import {
   ensureTranslucencyVolumeResources,
   importTranslucencyVolumeHandles,
   invalidateTranslucencyVolumeHistory,
+  packAndUploadTranslucencyVolumeRcUniforms,
   packAndUploadTranslucencyVolumeUniforms,
   type TranslucencyVolumeGraphHandles,
   type TranslucencyVolumePassContext,
@@ -302,7 +311,13 @@ export const LUMEN_TRANSLUCENCY_VOL_EXTENT = 48.0;
 export const LUMEN_TRANSLUCENCY_VOL_VOXEL = 1.5;
 export const LUMEN_TRANSLUCENCY_VOL_INV_EXTENT = 1.0 / LUMEN_TRANSLUCENCY_VOL_EXTENT;
 
+const HZB_PYRAMID_MIPS = LUMEN_HZB_PYRAMID_MIPS;
+const SP_MAX_ADAPTIVE_SLOTS_PER_TILE = 4;
+const SP_SH3_TEXELS_PER_PROBE = 7;
+const SP_IRR_OCT_RES = 8;
+
 type LumenShaderSet = Readonly<Record<ComputeShaderKey, ShaderProgramId>> & {
+  readonly hzbUpper: ShaderProgramId;
   readonly composite: ShaderProgramId;
   readonly compositeSss: ShaderProgramId;
   readonly cardCapture: ShaderProgramId;
@@ -332,9 +347,13 @@ const ZERO_U32_4 = new Uint8Array(16);
 interface ProbeScratchAtlas {
   hzbW: number;
   hzbH: number;
+  shortAoW: number;
+  shortAoH: number;
   gridW: number;
   gridH: number;
   atlasH: number;
+  octRes: number;
+  irrFormat: number;
   maxAdaptive: number;
   maxHwrtRays: number;
   reflHzbW: number;
@@ -344,6 +363,7 @@ interface ProbeScratchAtlas {
   reflRaw: TextureId | 0;
   reflRay: TextureId | 0;
   hzb: TextureId | 0;
+  shortAoRaw: TextureId | 0;
   spOct: TextureId | 0;
   spOctFilt: TextureId | 0;
   spIrr: TextureId | 0;
@@ -479,6 +499,17 @@ function registerLumenShaders(
     created.push(r.value);
     out[key] = r.value;
   }
+  const hzbUpper = assets.registerShaderProgram({
+    code: WGSL_LUMEN_HZB_BUILD,
+    computeEntryPoint: 'cs_reduce_upper',
+    layoutFamilyId: 0,
+    label: `${name}.hzb-upper`,
+  });
+  if (!hzbUpper.ok) {
+    cleanup();
+    return hzbUpper;
+  }
+  created.push(hzbUpper.value);
   const comp = assets.registerShaderProgram({
     code: WGSL_LUMEN_COMPOSITE_V2,
     vertexEntryPoint: 'vs_main',
@@ -563,6 +594,7 @@ function registerLumenShaders(
   }
   return ok({
     ...out,
+    hzbUpper: hzbUpper.value,
     composite: comp.value,
     compositeSss: compSss.value,
     cardCapture: cardCap.value,
@@ -573,6 +605,7 @@ function registerLumenShaders(
 
 function destroyLumenShaders(assets: KernelAssetApi, s: LumenShaderSet): void {
   for (const [key] of COMPUTE_SPECS) assets.destroyShaderProgram(s[key]);
+  assets.destroyShaderProgram(s.hzbUpper);
   assets.destroyShaderProgram(s.composite);
   assets.destroyShaderProgram(s.compositeSss);
   assets.destroyShaderProgram(s.cardCapture);
@@ -643,6 +676,8 @@ function destroyScreenProbeScratch(assets: KernelAssetApi, a: ProbeScratchAtlas)
   a.gridW = 0;
   a.gridH = 0;
   a.atlasH = 0;
+  a.octRes = 0;
+  a.irrFormat = -1;
   a.maxAdaptive = 0;
 }
 
@@ -653,6 +688,10 @@ function destroyProbeScratch(assets: KernelAssetApi, a: ProbeScratchAtlas): void
   a.hzb = 0;
   a.hzbW = 0;
   a.hzbH = 0;
+  if (a.shortAoRaw !== 0) assets.destroyTexture(a.shortAoRaw);
+  a.shortAoRaw = 0;
+  a.shortAoW = 0;
+  a.shortAoH = 0;
 }
 
 function createRgba16ScratchTex(
@@ -685,7 +724,21 @@ function ensureHzbScratch(
   if (a.hzb !== 0) assets.destroyTexture(a.hzb);
   a.hzbW = hzbW;
   a.hzbH = hzbH;
-  a.hzb = createRgba16ScratchTex(assets, name, hzbW, hzbH, 'hzb', HZB_MIP_COUNT);
+  a.hzb = createRgba16ScratchTex(assets, name, hzbW, hzbH, 'hzb', HZB_PYRAMID_MIPS);
+}
+
+function ensureShortAoScratch(
+  assets: KernelAssetApi,
+  name: string,
+  a: ProbeScratchAtlas,
+  aoW: number,
+  aoH: number,
+): void {
+  if (a.shortAoW === aoW && a.shortAoH === aoH && a.shortAoRaw !== 0) return;
+  if (a.shortAoRaw !== 0) assets.destroyTexture(a.shortAoRaw);
+  a.shortAoW = aoW;
+  a.shortAoH = aoH;
+  a.shortAoRaw = createRgba16ScratchTex(assets, name, aoW, aoH, 'short-ao-raw');
 }
 
 function ensureScreenProbeScratch(
@@ -694,40 +747,41 @@ function ensureScreenProbeScratch(
   a: ProbeScratchAtlas,
   gridW: number,
   gridH: number,
+  octRes: 8 | 16,
+  irrFormat: 0 | 1,
 ): void {
   const adaptiveRows = Math.max(1, Math.ceil(gridH / 2));
   const atlasH = gridH + adaptiveRows;
   const uniformCount = gridW * gridH;
   const maxAdaptive = gridW * adaptiveRows;
   const totalProbes = gridW * atlasH;
-  const maxHwrtRays = totalProbes * 64;
-  if (a.gridW !== gridW || a.gridH !== gridH || a.spOct === 0) {
+  const raysPerProbe = octRes * octRes;
+  const maxHwrtRays = totalProbes * raysPerProbe;
+  if (
+    a.gridW !== gridW ||
+    a.gridH !== gridH ||
+    a.octRes !== octRes ||
+    a.irrFormat !== irrFormat ||
+    a.spOct === 0
+  ) {
     destroyScreenProbeScratch(assets, a);
     a.gridW = gridW;
     a.gridH = gridH;
     a.atlasH = atlasH;
+    a.octRes = octRes;
+    a.irrFormat = irrFormat;
     a.maxAdaptive = maxAdaptive;
-    a.spOct = createRgba16ScratchTex(
-      assets,
-      name,
-      gridW * SP_OCT_RES,
-      atlasH * SP_OCT_RES,
-      'sp-oct',
-    );
+    a.spOct = createRgba16ScratchTex(assets, name, gridW * octRes, atlasH * octRes, 'sp-oct');
     a.spOctFilt = createRgba16ScratchTex(
       assets,
       name,
-      gridW * SP_OCT_RES,
-      atlasH * SP_OCT_RES,
+      gridW * octRes,
+      atlasH * octRes,
       'sp-oct-filt',
     );
-    a.spIrr = createRgba16ScratchTex(
-      assets,
-      name,
-      gridW * SP_OCT_RES,
-      atlasH * SP_OCT_RES,
-      'sp-irr',
-    );
+    const irrW = irrFormat === 0 ? gridW * SP_SH3_TEXELS_PER_PROBE : gridW * SP_IRR_OCT_RES;
+    const irrH = irrFormat === 0 ? atlasH : atlasH * SP_IRR_OCT_RES;
+    a.spIrr = createRgba16ScratchTex(assets, name, irrW, irrH, 'sp-irr');
     const coreSpecs: readonly (readonly [SpBufferKey, number, number])[] = [
       ['spCtrl', 64, STORAGE_BUF_USAGE],
       ['spIndirectArgs', 64, INDIRECT_BUF_USAGE],
@@ -735,10 +789,10 @@ function ensureScreenProbeScratch(
       ['spProbeHdr1', totalProbes * 16, STORAGE_BUF_USAGE],
       ['spProbeSpeed', totalProbes * 4, STORAGE_BUF_USAGE],
       ['spAdaptiveHeader', uniformCount * 4, STORAGE_BUF_USAGE],
-      ['spAdaptiveIndices', uniformCount * 8, STORAGE_BUF_USAGE],
+      ['spAdaptiveIndices', uniformCount * SP_MAX_ADAPTIVE_SLOTS_PER_TILE * 4, STORAGE_BUF_USAGE],
       ['spAdaptiveTile', maxAdaptive * 4, STORAGE_BUF_USAGE],
-      ['spRayMeta', totalProbes * 64 * 4, STORAGE_BUF_USAGE],
-      ['spTraceRad', totalProbes * 64 * 16, STORAGE_BUF_USAGE],
+      ['spRayMeta', totalProbes * raysPerProbe * 4, STORAGE_BUF_USAGE],
+      ['spTraceRad', totalProbes * raysPerProbe * 16, STORAGE_BUF_USAGE],
     ];
     for (const [k, size, usage] of coreSpecs) {
       const r = assets.createBuffer({ size: Math.max(64, size), usage, label: `${name}.${k}` });
@@ -807,164 +861,7 @@ function ensureReflectionScratch(
   }
 }
 
-function resolveRenderDims(frame: KernelStandardPipelineFrame): { rw: number; rh: number } {
-  const ext = resolveRenderScaledExtent(frame.width, frame.height, frame.renderScale);
-  return { rw: ext.width, rh: ext.height };
-}
-
-function extractPrimarySun(frame: KernelStandardPipelineFrame) {
-  const lights = frame.lights;
-  if (lights !== undefined) {
-    for (let i = 0; i < lights.length; i++) {
-      const l = lights[i];
-      if (l !== undefined && l.kind === 'directional' && l.direction !== undefined) {
-        const [lx, ly, lz] = l.direction;
-        const len = Math.hypot(lx, ly, lz) || 1;
-        return {
-          dx: -lx / len,
-          dy: -ly / len,
-          dz: -lz / len,
-          intensity: l.intensity,
-          r: l.color[0],
-          g: l.color[1],
-          b: l.color[2],
-        };
-      }
-    }
-  }
-  const d = frame.fallbackLightDir;
-  const c = frame.fallbackLightColorIntensity;
-  const len = Math.hypot(d[0], d[1], d[2]) || 1;
-  return {
-    dx: d[0] / len,
-    dy: d[1] / len,
-    dz: d[2] / len,
-    intensity: c[3],
-    r: c[0],
-    g: c[1],
-    b: c[2],
-  };
-}
-
-function packLumenViewMatrices(
-  frame: KernelStandardPipelineFrame,
-  historyValid: boolean,
-  prevUnjitteredVp: Float32Array,
-  sc: readonly [Float32Array, Float32Array, Float32Array, Float32Array, Float32Array, Float32Array],
-  uboF32: Float32Array,
-): void {
-  const [invVp, invUnjit, clipToPrev, invView, identity, prevInvVp] = sc;
-  const currVp = frame.camera.viewProj;
-  const unjitVp = frame.camera.unjitteredViewProj ?? currVp;
-  const effPrevVp = historyValid ? prevUnjitteredVp : unjitVp;
-  kernelMat4Invert(currVp, invVp);
-  kernelMat4Invert(effPrevVp, prevInvVp);
-  if (historyValid) {
-    kernelMat4Invert(unjitVp, invUnjit);
-    kernelMat4Multiply(prevUnjitteredVp, invUnjit, clipToPrev);
-  } else {
-    clipToPrev.set(identity);
-  }
-  if (frame.camera.view !== undefined && frame.camera.view.length >= 16) {
-    kernelMat4Invert(frame.camera.view, invView);
-  } else {
-    invView.set(identity);
-  }
-  uboF32.set(currVp, 0);
-  uboF32.set(invVp, 16);
-  uboF32.set(effPrevVp, 32);
-  uboF32.set(invView, 48);
-  uboF32.set(clipToPrev, 116);
-  uboF32.set(prevInvVp, 152);
-}
-
-function packLumenEnvUniforms(
-  frame: KernelStandardPipelineFrame,
-  aoIntensity: number,
-  uboF32: Float32Array,
-): void {
-  const rot = frame.envCubeRotation;
-  if (rot !== undefined) {
-    const len = Math.hypot(rot[0] ?? 0, rot[1] ?? 0, rot[2] ?? 0, rot[3] ?? 1) || 1;
-    uboF32[104] = (rot[0] ?? 0) / len;
-    uboF32[105] = (rot[1] ?? 0) / len;
-    uboF32[106] = (rot[2] ?? 0) / len;
-    uboF32[107] = (rot[3] ?? 1) / len;
-  } else {
-    uboF32[104] = 0;
-    uboF32[105] = 0;
-    uboF32[106] = 0;
-    uboF32[107] = 1;
-  }
-  const hasRealCube = frame.envCubeTextureId !== undefined;
-  const rawIntensity = hasRealCube ? Math.max(0, frame.envCubeIntensity ?? 1.0) : 0.0;
-  const hasEnvCube = hasRealCube && rawIntensity > 1e-4;
-  const mipCount = Math.max(1, frame.envCubeMipCount ?? 1);
-  const isPmrem = frame.envCubePrefiltered === true;
-  const specMaxMip = isPmrem ? Math.max(0, mipCount - 2) : Math.max(0, mipCount - 1);
-  const envFlags =
-    (hasEnvCube ? 1 : 0) | (frame.envCubeYInverted === true ? 2 : 0) | (isPmrem ? 4 : 0);
-  uboF32[108] = hasEnvCube ? rawIntensity : 0.0;
-  uboF32[109] = specMaxMip;
-  uboF32[110] = envFlags;
-  uboF32[111] = aoIntensity;
-}
-
-function encodeLightingMode(mode: LumenHwrtLightingMode): number {
-  if (mode === 'hit-lighting') return 1;
-  if (mode === 'hit-lighting-for-reflections') return 2;
-  return 0;
-}
-
-function positiveFiniteOrOne(v: number | undefined): number {
-  return v !== undefined && Number.isFinite(v) && v > 0 ? v : 1.0;
-}
-
-const CACHED_PRE_EXP_MIN = 2 ** -16;
-const CACHED_PRE_EXP_MAX = 2 ** 16;
-
-function snapCachedPreExposure(raw: number): number {
-  const clamped = Math.min(CACHED_PRE_EXP_MAX, Math.max(CACHED_PRE_EXP_MIN, raw));
-  return 2 ** Math.round(Math.log2(clamped));
-}
-
-// UE 5.9.0 FLumenSceneData::CachedLightingPreExposure: scene-wide invariant pre-exposure scale
-// for the persistent Surface Cache atlases (direct/indirect/final + radiosity SH). Initialized
-// once from the scene's starting pre-exposure and held invariant across auto-exposure transitions
-// and across views so resident Surface Cache pages never suffer sudden 4x darkening cliffs when
-// auto-exposure drifts by >= 2 EV.
-function updateCachedPreExposure(
-  view: LumenViewState,
-  state: LumenMutableState,
-  framePreExposure: number | undefined,
-): number {
-  const cur = positiveFiniteOrOne(framePreExposure);
-  if (!state.cachedPreExposureInitialized) {
-    state.cachedPreExposure = snapCachedPreExposure(cur);
-    state.cachedPreExposureInitialized = true;
-  }
-  view.cachedPreExposure = state.cachedPreExposure;
-  view.cachedPreExposureInitialized = true;
-  return state.cachedPreExposure;
-}
-
-function packLumenPreExposure(
-  frame: KernelStandardPipelineFrame,
-  historyValid: boolean,
-  globalFastUpdateAmount: number,
-  uboF32: Float32Array,
-): void {
-  const preExp = positiveFiniteOrOne(frame.preExposure);
-  const prevCorr = historyValid
-    ? positiveFiniteOrOne(frame.prevSceneColorPreExposureCorrection)
-    : 1.0;
-  uboF32[132] = preExp;
-  uboF32[133] = 1.0 / preExp;
-  uboF32[134] = prevCorr;
-  uboF32[135] = globalFastUpdateAmount;
-}
-
-type DeferredGbufLayout = 'full' | 'compact';
+type DeferredGbufLayout = LumenDeferredGbufLayout;
 
 interface DeferredGbufSource {
   readonly layout: DeferredGbufLayout;
@@ -973,116 +870,6 @@ interface DeferredGbufSource {
   readonly albedo: KernelGraphTextureHandle;
   readonly context: KernelGraphTextureHandle | undefined;
   readonly subsurfaceDiffuse: KernelGraphTextureHandle | undefined;
-}
-
-function resolveLumenNormalMode(
-  frameNormalMode: KernelStandardPipelineFrame['gbufferNormalMode'],
-  deferredLayout: DeferredGbufLayout | undefined,
-): number {
-  if (deferredLayout === 'compact') return 3;
-  if (deferredLayout === 'full') return 2;
-  if (frameNormalMode === 'view-packed') return 1;
-  return frameNormalMode === 'world' ? 2 : 0;
-}
-
-function packLumenFogAndReflUniforms(
-  frame: KernelStandardPipelineFrame,
-  state: LumenMutableState,
-  view: LumenViewState,
-  lightingSnap: LumenGlobalLightingSnapshot,
-  rw: number,
-  rh: number,
-  uboF32: Float32Array,
-): void {
-  const [tr, tg, tb] = lightingSnap.solar.transmittance;
-  const sunIdxF = lightingSnap.solar.sunLightIndex >= 0 ? lightingSnap.solar.sunLightIndex : -1.0;
-  uboF32[136] = tr;
-  uboF32[137] = tg;
-  uboF32[138] = tb;
-  uboF32[139] = sunIdxF;
-  const ls = lightingSnap.localDirtySphere;
-  uboF32[140] = ls[0];
-  uboF32[141] = ls[1];
-  uboF32[142] = ls[2];
-  uboF32[143] = lightingSnap.localFastUpdateAmount > 0 ? ls[3] : 0.0;
-  uboF32[144] = state.farFieldEnabled ? 1.0 : 0.0;
-  uboF32[145] = state.farFieldOcclusionOnly ? 1.0 : 0.0;
-  uboF32[146] = Math.max(state.maxDistance, state.farFieldMaxTraceDistance);
-  uboF32[147] = Math.max(0.0, state.farFieldBias);
-  uboF32[148] = Math.max(1.0, state.nearFieldSceneRadius);
-  uboF32[149] = Math.max(0.0, state.farFieldDitherScale);
-  uboF32[150] = frame.lights?.length ?? 0;
-  uboF32[151] = 1.0 / positiveFiniteOrOne(view.cachedPreExposure);
-  // 152..167 (bytes 608..672): prev_inv_view_proj is written by packLumenViewMatrices.
-  // UE 5.9.0 LumenTracingUtils.cpp:31-36 (r.Lumen.HeightFog = 1, HeightFogOnGI = 0):
-  // Reuse authoritative scene height-fog & sky-atmosphere aerial perspective uniform packers.
-  writeFogUniform(uboF32, 168, frame.fog, frame.camera.preViewTranslation, frame.atmosphereAerial);
-  uboF32[177] = unitWeight(frame.fog?.skyOpacity ?? 1);
-  uboF32[178] = 1.0;
-  uboF32[179] = 0.0;
-  packAtmosphereAerialUniform(uboF32, 180, frame.atmosphereAerial, frame.lights);
-  // 208..211 (bytes 832..848): refl_extra (x = reflDownsampleFactor: 1=full, 2=half; y = maxReflRays).
-  const { maxReflRays } = computeReflTraceExtent(rw, rh, state.reflectionsDownsampleFactor);
-  uboF32[208] = state.reflectionsDownsampleFactor;
-  uboF32[209] = maxReflRays;
-  uboF32[210] = 0.0;
-  uboF32[211] = 0.0;
-}
-
-function packLumenUniforms(
-  frame: KernelStandardPipelineFrame,
-  state: LumenMutableState,
-  view: LumenViewState,
-  sc: readonly [Float32Array, Float32Array, Float32Array, Float32Array, Float32Array, Float32Array],
-  lightingSnap: LumenGlobalLightingSnapshot,
-  deferredLayout: DeferredGbufLayout | undefined,
-  uboF32: Float32Array,
-): void {
-  const skipView = shouldSkipLumenForView(frame);
-  const histOk = view.historyValid && !skipView;
-  packLumenViewMatrices(frame, histOk, view.prevUnjitteredVp, sc, uboF32);
-
-  const sun = extractPrimarySun(frame);
-  const { rw, rh } = resolveRenderDims(frame);
-  const nMode = resolveLumenNormalMode(frame.gbufferNormalMode, deferredLayout);
-  const effMode = skipView ? 'off' : state.mode;
-  const modeCode = effMode === 'off' ? 0 : effMode === 'irradiance-field' ? 1 : 2;
-  const v4 = (off: number, x: number, y: number, z: number, w: number) => {
-    uboF32[off] = x;
-    uboF32[off + 1] = y;
-    uboF32[off + 2] = z;
-    uboF32[off + 3] = w;
-  };
-  const p = frame.camera.position;
-  const pp = histOk ? view.prevCamPos : p;
-  v4(64, p[0], p[1], p[2], state.maxDistance);
-  v4(68, sun.dx, sun.dy, sun.dz, sun.intensity);
-  v4(72, sun.r, sun.g, sun.b, state.bounceFill);
-  const sky = lightingSnap.missSky;
-  v4(76, sky[0], sky[1], sky[2], sky[3]);
-  v4(80, rw, rh, view.frameIndex, nMode);
-  v4(84, state.giIntensity, state.raysPerProbe, modeCode, state.temporalAlpha);
-  v4(
-    88,
-    state.reflectionsIntensity,
-    state.maxReflectionRoughness,
-    effMode !== 'off' && state.reflectionsEnabled ? (view.reflHistoryValid ? 2 : 1) : 0,
-    histOk ? 1 : 0,
-  );
-  v4(92, state.probeGridW, state.probeGridH, 1, state.aoRadius);
-  v4(
-    96,
-    state.probeAtlasH,
-    state.maxAdaptiveProbes,
-    state.maxSpHwrtRays,
-    lightingSnap.localFastUpdateAmount,
-  );
-  const pvt = frame.camera.preViewTranslation;
-  v4(100, pvt?.[0] ?? 0, pvt?.[1] ?? 0, pvt?.[2] ?? 0, state.maxReflectionBounces);
-  packLumenEnvUniforms(frame, state.aoIntensity, uboF32);
-  v4(112, pp[0], pp[1], pp[2], encodeLightingMode(state.lightingMode));
-  packLumenPreExposure(frame, histOk, lightingSnap.globalFastUpdateAmount, uboF32);
-  packLumenFogAndReflUniforms(frame, state, view, lightingSnap, rw, rh, uboF32);
 }
 
 const RUNTIME_PARAM_KEYS = [
@@ -1184,9 +971,11 @@ interface LumenGraphHandles {
   readonly dummyReflRead: KernelGraphTextureHandle;
   readonly dummyU32: KernelGraphTextureHandle;
   readonly tv: TranslucencyVolumeGraphHandles;
+  readonly tvDedicatedRc: SparseRcGraphHandles | undefined;
   readonly wlgBuf: KernelGraphBufferHandle;
   readonly customHit: LumenCustomHitGraphHandles;
   readonly reflTiles: LumenReflTileGraphHandles;
+  readonly reflPbrHit: LumenReflPbrHitGraphHandles;
   readonly outColor: KernelGraphTextureHandle;
 }
 
@@ -1222,13 +1011,14 @@ function importLumenScratchAndHistory(
       },
     );
   const scSpecs: readonly (readonly [string, () => TextureId | 0, number?])[] = [
-    ['hzb', () => scratch.hzb, HZB_MIP_COUNT],
+    ['hzb', () => scratch.hzb, HZB_PYRAMID_MIPS],
     ['sp-oct', () => scratch.spOct || dummyReflReadTex],
     ['sp-oct-filt', () => scratch.spOctFilt || dummyReflReadTex],
     ['sp-irr', () => scratch.spIrr || dummyReflReadTex],
     ['sp-oct-mip', () => scratch.spOctMip || dummyReflReadTex, 3],
     ['refl-raw', () => scratch.reflRaw || dummyReflWriteTex],
     ['refl-ray', () => scratch.reflRay || dummyReflWriteTex],
+    ['short-ao-raw', () => scratch.shortAoRaw || dummyReflWriteTex],
   ];
   const sc: KernelGraphTextureHandle[] = [];
   for (const [tag, pick, mips] of scSpecs) {
@@ -1454,6 +1244,84 @@ function importLumenCustomHitHandles(
   });
 }
 
+function importLumenExtensionHandles(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  name: string,
+  ensureFrameResources: (frame: KernelStandardPipelineFrame) => void,
+  dummyReflBuf: BufferId,
+  tv: TranslucencyVolumeResources,
+  getActiveTv: () => TranslucencyVolumeResources,
+  getWlgBufferId: () => BufferId,
+  customHitBufs: LumenCustomHitBuffers,
+  reflTileBufs: LumenReflTileBuffers,
+  reflPbrHitBufs: LumenReflPbrHitBuffers,
+) {
+  const tvRes = importTranslucencyVolumeHandles(
+    builder,
+    name,
+    tv,
+    ensureFrameResources,
+    getActiveTv,
+  );
+  if (!tvRes.ok) return tvRes;
+
+  let tvDedicatedRc: SparseRcGraphHandles | undefined;
+  if (tv.dedicatedRc !== undefined) {
+    const baseTvRc = tv.dedicatedRc;
+    const tvRcRes = importSparseRcHandles(
+      builder,
+      `${name}.tv-rc`,
+      baseTvRc,
+      () => getActiveTv().dedicatedRc ?? baseTvRc,
+      ensureFrameResources,
+    );
+    if (!tvRcRes.ok) return tvRcRes;
+    tvDedicatedRc = tvRcRes.value;
+  }
+
+  const wlgRes = builder.importBuffer(`${name}.wlg`, (f) => {
+    ensureFrameResources(f);
+    return getWlgBufferId();
+  });
+  if (!wlgRes.ok) return wlgRes;
+
+  const customHitRes = importLumenCustomHitHandles(
+    builder,
+    name,
+    ensureFrameResources,
+    customHitBufs,
+    dummyReflBuf,
+  );
+  if (!customHitRes.ok) return customHitRes;
+
+  const reflTilesRes = importLumenReflTileHandles(
+    builder,
+    name,
+    ensureFrameResources,
+    reflTileBufs,
+    dummyReflBuf,
+  );
+  if (!reflTilesRes.ok) return reflTilesRes;
+
+  const reflPbrHitRes = importLumenReflPbrHitHandles(
+    builder,
+    name,
+    ensureFrameResources,
+    reflPbrHitBufs,
+    dummyReflBuf,
+  );
+  if (!reflPbrHitRes.ok) return reflPbrHitRes;
+
+  return ok({
+    tv: tvRes.value,
+    tvDedicatedRc,
+    wlgBuf: wlgRes.value,
+    customHit: customHitRes.value,
+    reflTiles: reflTilesRes.value,
+    reflPbrHit: reflPbrHitRes.value,
+  });
+}
+
 function importLumenHandles(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: KernelPipelineTargets,
@@ -1475,11 +1343,12 @@ function importLumenHandles(
   getWlgBufferId: () => BufferId,
   customHitBufs: LumenCustomHitBuffers,
   reflTileBufs: LumenReflTileBuffers,
+  reflPbrHitBufs: LumenReflPbrHitBuffers,
 ): Result<LumenGraphHandles | undefined, KernelError> {
   const depthSource = targets.extras?.gbufDepth ?? targets.sceneDepth;
   if (!depthSource) return ok(undefined);
 
-  const { fullSizeDesc, halfSizeDesc } = resolveLumenSizeDescs(targets);
+  const { fullSizeDesc } = resolveLumenSizeDescs(targets);
 
   const surfRes = resolveLumenSurfaceHandles(builder, targets, name, fullSizeDesc);
   if (!surfRes.ok) return surfRes;
@@ -1493,14 +1362,13 @@ function importLumenHandles(
   if (!velRes.ok) return velRes;
   const sceneVelocity = velRes.value;
 
-  const rcRes = importSparseRcHandles(builder, name, rc, getActiveRc);
+  const rcRes = importSparseRcHandles(builder, name, rc, getActiveRc, ensureFrameResources);
   if (!rcRes.ok) return rcRes;
 
   const scDirectRes = importScDirectHandles(builder, name, scDirect, ensureScAtlas);
   if (!scDirectRes.ok) return scDirectRes;
 
   const transSpecs: readonly (readonly [string, GPUTextureFormat, LumenTextureSizeDesc])[] = [
-    ['short-ao-raw', 'rgba16float', halfSizeDesc],
     ['refl-resolved', 'rgba16float', fullSizeDesc],
     ['refl-filt', 'rgba16float', fullSizeDesc],
   ];
@@ -1552,38 +1420,20 @@ function importLumenHandles(
   );
   if (!dummyU32Res.ok) return dummyU32Res;
 
-  const tvRes = importTranslucencyVolumeHandles(
+  const extRes = importLumenExtensionHandles(
     builder,
     name,
+    ensureFrameResources,
+    dummyReflBuf,
     tv,
-    ensureFrameResources,
     getActiveTv,
-  );
-  if (!tvRes.ok) return tvRes;
-
-  const wlgRes = builder.importBuffer(`${name}.wlg`, (f) => {
-    ensureFrameResources(f);
-    return getWlgBufferId();
-  });
-  if (!wlgRes.ok) return wlgRes;
-
-  const customHitRes = importLumenCustomHitHandles(
-    builder,
-    name,
-    ensureFrameResources,
+    getWlgBufferId,
     customHitBufs,
-    dummyReflBuf,
-  );
-  if (!customHitRes.ok) return customHitRes;
-
-  const reflTilesRes = importLumenReflTileHandles(
-    builder,
-    name,
-    ensureFrameResources,
     reflTileBufs,
-    dummyReflBuf,
+    reflPbrHitBufs,
   );
-  if (!reflTilesRes.ok) return reflTilesRes;
+  if (!extRes.ok) return extRes;
+  const ext = extRes.value;
 
   return ok({
     srcColor,
@@ -1595,7 +1445,7 @@ function importLumenHandles(
     deferredGbuf,
     sceneVelocity,
     hzb: sc[0] as KernelGraphTextureHandle,
-    shortAoRaw: tr[0] as KernelGraphTextureHandle,
+    shortAoRaw: sc[7] as KernelGraphTextureHandle,
     rc: rcRes.value,
     scDirect: scDirectRes.value,
     spBufs,
@@ -1606,14 +1456,16 @@ function importLumenHandles(
     spOctMip: sc[4] as KernelGraphTextureHandle,
     reflRaw: sc[5] as KernelGraphTextureHandle,
     reflRay: sc[6] as KernelGraphTextureHandle,
-    reflResolved: tr[1] as KernelGraphTextureHandle,
-    reflFilt: tr[2] as KernelGraphTextureHandle,
+    reflResolved: tr[0] as KernelGraphTextureHandle,
+    reflFilt: tr[1] as KernelGraphTextureHandle,
     dummyReflRead: dummyReflReadRes.value,
     dummyU32: dummyU32Res.value,
-    tv: tvRes.value,
-    wlgBuf: wlgRes.value,
-    customHit: customHitRes.value,
-    reflTiles: reflTilesRes.value,
+    tv: ext.tv,
+    tvDedicatedRc: ext.tvDedicatedRc,
+    wlgBuf: ext.wlgBuf,
+    customHit: ext.customHit,
+    reflTiles: ext.reflTiles,
+    reflPbrHit: ext.reflPbrHit,
     outColor: hist.prevSceneColor.write,
   });
 }
@@ -1624,6 +1476,8 @@ interface PassCtx {
   readonly shaders: LumenShaderSet;
   readonly reflTileShaders: LumenReflTileShaders;
   readonly reflTileBufs: LumenReflTileBuffers;
+  readonly reflPbrHitShaders: LumenReflPbrHitShaders;
+  readonly reflPbrHitBufs: LumenReflPbrHitBuffers;
   readonly getActiveRc: () => SparseRcResources;
   readonly scratch: ProbeScratchAtlas;
   readonly state: LumenMutableState;
@@ -1799,9 +1653,13 @@ function addHzbAndShortAoPasses(
   onPrepareUniforms: (frame: KernelStandardPipelineFrame, res: PassResources) => void,
 ): Result<void, KernelError> {
   const { h, shaders, scratch } = ctx;
-  const hzbMips = [0, 1, 2, 3].map((m) =>
+  const hzbMips = [0, 1, 2, 3, 4, 5].map((m) =>
     builder.view(h.hzb, { baseMipLevel: m, mipLevelCount: 1 }),
   );
+  const hzbBaseMips = hzbMips.slice(0, 4);
+  const hzbMip3 = hzbMips[3] as KernelGraphTextureViewHandle;
+  const hzbMip4 = hzbMips[4] as KernelGraphTextureViewHandle;
+  const hzbMip5 = hzbMips[5] as KernelGraphTextureViewHandle;
   const dg = h.deferredGbuf;
   const gbufAux = h.gbufShadingAux;
   const deferredUnpackPasses: readonly CompPassSpec[] =
@@ -1828,21 +1686,47 @@ function addHzbAndShortAoPasses(
           },
         ]
       : [];
-  return addCompPasses(builder, ctx, [
+  const pBase = addCompPasses(builder, ctx, [
     {
       tag: 'hzb',
       shader: shaders.hzb,
       texR: [h.depthView],
-      texW: hzbMips,
+      texW: hzbBaseMips,
       bufW: [h.spBufs.spCtrl],
       beforeBind: onPrepareUniforms,
       bind: () => [
         h.depthView,
-        ...hzbMips,
+        ...hzbBaseMips,
         bf((scratch.bufs.spCtrl || ctx.dummyReflBuf) as BufferId),
       ],
       groups: () => [Math.ceil(scratch.hzbW / 8), Math.ceil(scratch.hzbH / 8)],
     },
+  ]);
+  if (!pBase.ok) return pBase;
+
+  let hzbUpperBg: BindingSetId | 0 = 0;
+  const pUpper = builder.addComputePass(`${ctx.name}.hzb-upper`, {
+    textureReads: [hzbMip3],
+    textureWrites: [hzbMip4, hzbMip5],
+    prepare(_frame, res) {
+      const u = ctx.getUbo();
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindTexture(b, 7, hzbMip3);
+      res.bindTexture(b, 8, hzbMip4);
+      res.bindTexture(b, 9, hzbMip5);
+      hzbUpperBg = b.finish();
+    },
+    encode(pass) {
+      if (hzbUpperBg === 0) return;
+      const m4W = Math.max(1, scratch.hzbW >>> 4);
+      const m4H = Math.max(1, scratch.hzbH >>> 4);
+      pass.dispatch(shaders.hzbUpper, hzbUpperBg, 0, 0, Math.ceil(m4W / 4), Math.ceil(m4H / 4), 1);
+    },
+  });
+  if (!pUpper.ok) return pUpper;
+
+  return addCompPasses(builder, ctx, [
     ...deferredUnpackPasses,
     {
       tag: 'short-ao',
@@ -1851,7 +1735,8 @@ function addHzbAndShortAoPasses(
       texR: [h.depthView, h.hzb, h.gbufNormal],
       texW: [h.shortAoRaw],
       bind: () => [h.depthView, h.hzb, h.gbufNormal, h.shortAoRaw],
-      groups: halfGroups,
+      groups: (frame) =>
+        ctx.state.shortRangeAoDownsampleFactor === 1 ? fullGroups(frame) : halfGroups(frame),
     },
   ]);
 }
@@ -1895,18 +1780,17 @@ function makeCustomHitPassCtx(
   };
 }
 
-function addScreenProbeTracePasses(
+// UE 5.9.0 LumenScreenProbeGather.cpp:2280-2565: Uniform + Adaptive Screen Probe Placement runs
+// BEFORE Radiance Cache marking so placed probe buffers (spProbeHdr0/Hdr1/Ctrl) are ready for RC.
+function addScreenProbePlacementPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: PassCtx,
 ): Result<void, KernelError> {
-  const { h, shaders, getActiveRc, scratch, state, atmoIblCube } = ctx;
+  const { h, shaders, scratch, state } = ctx;
   const sb = h.spBufs;
-  const skyRead = atmoIblCube !== undefined ? [atmoIblCube] : [];
   const sp = (k: SpBufferKey) => bf((scratch.bufs[k] || ctx.dummyReflBuf) as BufferId);
   const isSp = (f?: KernelStandardPipelineFrame) => ctx.isSpActive(f);
-  const atlasG = () =>
-    state.mode === 'screen-probe' ? ([state.probeGridW, state.probeAtlasH] as const) : undefined;
-  const pPre = addCompPasses(builder, ctx, [
+  return addCompPasses(builder, ctx, [
     {
       tag: 'sp-place',
       shader: shaders.spPlace,
@@ -1932,7 +1816,7 @@ function addScreenProbeTracePasses(
       tag: 'sp-adaptive',
       shader: shaders.spAdaptive,
       when: isSp,
-      texR: [h.depthView, h.gbufNormal],
+      texR: [h.depthView, h.gbufNormal, h.hist.giGeom.read, h.sceneVelocity],
       bufW: [
         sb.spProbeHdr0,
         sb.spProbeHdr1,
@@ -1952,9 +1836,26 @@ function addScreenProbeTracePasses(
         sp('spAdaptiveHeader'),
         sp('spAdaptiveIndices'),
         sp('spAdaptiveTile'),
+        h.hist.giGeom.read,
+        h.sceneVelocity,
       ],
       groups: () => (isSp() ? [state.probeGridW, state.probeGridH] : undefined),
     },
+  ]);
+}
+
+function addScreenProbeTracePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: PassCtx,
+): Result<void, KernelError> {
+  const { h, shaders, getActiveRc, scratch, state, atmoIblCube } = ctx;
+  const sb = h.spBufs;
+  const skyRead = atmoIblCube !== undefined ? [atmoIblCube] : [];
+  const sp = (k: SpBufferKey) => bf((scratch.bufs[k] || ctx.dummyReflBuf) as BufferId);
+  const isSp = (f?: KernelStandardPipelineFrame) => ctx.isSpActive(f);
+  const atlasG = () =>
+    state.mode === 'screen-probe' ? ([state.probeGridW, state.probeAtlasH] as const) : undefined;
+  const pPre = addCompPasses(builder, ctx, [
     {
       tag: 'sp-gather',
       shader: shaders.spGather,
@@ -1963,14 +1864,11 @@ function addScreenProbeTracePasses(
         h.depthView,
         h.hzb,
         h.gbufNormal,
-        h.srcColor,
-        h.gbufDiffuse,
-        h.hist.gi.read,
+        h.hist.prevSceneColor.read,
         h.hist.giGeom.read,
         h.sceneVelocity,
         h.hist.spOctHist.read,
         h.hist.spHdr0.read,
-        h.rc.finalIrr,
         h.rc.finalRad,
         h.rc.occ,
       ],
@@ -1988,9 +1886,7 @@ function addScreenProbeTracePasses(
         h.depthView,
         h.hzb,
         h.gbufNormal,
-        h.srcColor,
-        h.gbufDiffuse,
-        h.hist.gi.read,
+        h.hist.prevSceneColor.read,
         h.hist.giGeom.read,
         h.sceneVelocity,
         h.hist.spOctHist.read,
@@ -2006,7 +1902,6 @@ function addScreenProbeTracePasses(
         bf(getActiveRc().buffers.ubo),
         bf(getSparseRcCurrIndirId(getActiveRc())),
         bf(getActiveRc().buffers.meta),
-        h.rc.finalIrr,
         h.rc.finalRad,
         h.rc.occ,
         sm(shaders.linearSampler),
@@ -2138,6 +2033,11 @@ function addScreenProbeFilterAndIntegratePasses(
     builder.view(h.spOctMip, { baseMipLevel: m, mipLevelCount: 1 }),
   );
   const spRad = h.hist.spOctHist.write;
+  const filtAtlasG = () => {
+    if (state.mode !== 'screen-probe') return undefined;
+    const sub = state.spTracingOctahedronResolution === 16 ? 2 : 1;
+    return [state.probeGridW * sub, state.probeAtlasH * sub] as const;
+  };
   const filtSpecs: CompPassSpec[] = (
     [
       [h.spOct, h.spOctFilt],
@@ -2168,7 +2068,7 @@ function addScreenProbeFilterAndIntegratePasses(
       sp('spAdaptiveHeader'),
       sp('spAdaptiveIndices'),
     ],
-    groups: atlasG,
+    groups: filtAtlasG,
   }));
   return addCompPasses(builder, ctx, [
     ...filtSpecs,
@@ -2350,6 +2250,12 @@ function addReflAndCompositePasses(
       };
     },
     customHitCtx: reflCustomCtx,
+    pbrHit: {
+      isHitLightingActive: () => state.lightingMode !== 'surface-cache',
+      shaders: ctx.reflPbrHitShaders,
+      bufs: ctx.reflPbrHitBufs,
+      graphBufs: h.reflPbrHit,
+    },
     bindLightMods: ctx.bindLightMods,
   });
   if (!reflRes.ok) return reflRes;
@@ -2436,7 +2342,8 @@ function createInitialSurfaceScalabilityConfig(options: LumenHwrtKernelFeatureOp
     tvGridPixelSize: options.tvGridPixelSize ?? 64,
     tvSpatialFilter: options.tvSpatialFilter ?? true,
     reflMaxRoughnessForFoliage: options.reflMaxRoughnessForFoliage ?? 0.4,
-    reflFrontLayerEnable: options.reflFrontLayerEnable ?? true,
+    // UE 5.9.0 BaseScalability.ini:569,581,593: r.Lumen.TranslucencyReflections.FrontLayer.Enable = 0 at @2/@3, 1 at @Cine.
+    reflFrontLayerEnable: options.reflFrontLayerEnable ?? false,
     tlasBuildMode: options.tlasBuildMode ?? 'fast-trace',
     skeletalMeshCards: options.skeletalMeshCards ?? true,
   } as const;
@@ -2701,26 +2608,30 @@ export function createLumenHwrtKernelFeature(
     b.bindSampler(startSlot + 5, mods?.sampler ?? shaders.linearSampler);
   };
   const state = createInitialLumenState(options);
-  const tvRes = createTranslucencyVolumeResources(assets, name, {
-    gridPixelSize: state.tvGridPixelSize,
-    spatialFilter: state.tvSpatialFilter,
-  });
-  if (!tvRes.ok) {
-    destroyDummies();
-    destroyLumenShaders(assets, shaders);
-    return tvRes;
-  }
-  const tv = tvRes.value;
   const rcRes = createSparseRcResources(assets, name, options.rcMaxProbes, options.rcTraceBudget, {
     probeResolution: state.rcProbeResolution,
   });
   if (!rcRes.ok) {
-    destroyTranslucencyVolumeResources(assets, historyPool, name, tv);
     destroyDummies();
     destroyLumenShaders(assets, shaders);
     return rcRes;
   }
   const rc = rcRes.value;
+  // UE 5.9.0 BaseScalability.ini:390,438,486,535: ShareRadianceCacheWithOpaque = 0 on High/Epic/Cine
+  // (dedicated lightweight 24^3 / 8x8 TV RC); share opaque RC with ClipmapBias = 3 on Low (@1).
+  const tvRes = createTranslucencyVolumeResources(assets, name, {
+    gridPixelSize: state.tvGridPixelSize,
+    spatialFilter: state.tvSpatialFilter,
+    shareRadianceCacheWithOpaque: false,
+    sharedRcShaders: rc.shaders,
+  });
+  if (!tvRes.ok) {
+    destroySparseRcResources(assets, rc);
+    destroyDummies();
+    destroyLumenShaders(assets, shaders);
+    return tvRes;
+  }
+  const tv = tvRes.value;
   const scDirectRes = createScDirectResources(
     assets,
     name,
@@ -2773,6 +2684,19 @@ export function createLumenHwrtKernelFeature(
   }
   const reflTileShaders = reflTileShadersRes.value;
   const reflTileBufs = createLumenReflTileBuffers();
+  const reflPbrHitShadersRes = registerLumenReflPbrHitShaders(assets, name);
+  if (!reflPbrHitShadersRes.ok) {
+    destroyLumenReflTileShaders(assets, reflTileShaders);
+    destroyCustomHitBuffers(assets, customHitBufs);
+    destroyScDirectResources(assets, scDirect);
+    destroySparseRcResources(assets, rc);
+    destroyTranslucencyVolumeResources(assets, historyPool, name, tv);
+    destroyDummies();
+    destroyLumenShaders(assets, shaders);
+    return reflPbrHitShadersRes;
+  }
+  const reflPbrHitShaders = reflPbrHitShadersRes.value;
+  const reflPbrHitBufs = createLumenReflPbrHitBuffers();
   let customHitShaders: LumenCustomHitShaders | undefined;
   const secondaryPrepassShaders = new Map<string, ShaderProgramId>();
   const secondaryHistoryKeys = new Set<string>();
@@ -2912,9 +2836,13 @@ export function createLumenHwrtKernelFeature(
   const scratch: ProbeScratchAtlas = {
     hzbW: 0,
     hzbH: 0,
+    shortAoW: 0,
+    shortAoH: 0,
     gridW: 0,
     gridH: 0,
     atlasH: 0,
+    octRes: 0,
+    irrFormat: -1,
     maxAdaptive: 0,
     maxHwrtRays: 0,
     reflHzbW: 0,
@@ -2924,6 +2852,7 @@ export function createLumenHwrtKernelFeature(
     reflRaw: 0,
     reflRay: 0,
     hzb: 0,
+    shortAoRaw: 0,
     spOct: 0,
     spOctFilt: 0,
     spIrr: 0,
@@ -3023,12 +2952,16 @@ export function createLumenHwrtKernelFeature(
     if (!isReflActive()) {
       destroyReflectionScratch(assets, scratch);
       destroyLumenReflTileBuffers(assets, reflTileBufs);
+      destroyLumenReflPbrHitBuffers(assets, reflPbrHitBufs);
       releaseHistoryGroup(REFL_HISTORY_NAMES);
       for (const key of secondaryHistoryKeys) historyPool.release(key);
       secondaryHistoryKeys.clear();
       state.reflHistoryValid = false;
     } else if (!isSpActive()) {
       destroySpOctMip(assets, scratch);
+    }
+    if (!isHitLightingActive()) {
+      destroyLumenReflPbrHitBuffers(assets, reflPbrHitBufs);
     }
     if (!isHitLightingActive() && wlgBuf !== 0) {
       assets.destroyBuffer(wlgBuf as BufferId);
@@ -3071,11 +3004,13 @@ export function createLumenHwrtKernelFeature(
         gridPixelSize: state.tvGridPixelSize,
         spatialFilter: state.tvSpatialFilter,
         sharedShaders: tv.shaders,
+        shareRadianceCacheWithOpaque: false,
+        sharedRcShaders: rc.shaders,
       });
       view.tvState = secTv.ok ? secTv.value : tv;
     }
   };
-  const uboF32 = new Float32Array(212);
+  const uboF32 = new Float32Array(220);
   const uboBytes = new Uint8Array(uboF32.buffer);
   const matScratch = [
     new Float32Array(16),
@@ -3086,6 +3021,58 @@ export function createLumenHwrtKernelFeature(
     new Float32Array(16),
   ] as const;
 
+  function ensureReflectionFrameResources(
+    viewKey: string,
+    view: LumenViewState,
+    rw: number,
+    rh: number,
+    gridW: number,
+    gridH: number,
+    maxReflRays: number,
+    spActive: boolean,
+    reflActive: boolean,
+    dims: Record<HistoryKey, readonly [number, number]>,
+    giValid: boolean,
+  ): void {
+    if (reflActive) {
+      ensureReflectionScratch(
+        assets,
+        name,
+        scratch,
+        rw,
+        rh,
+        state.reflectionsDownsampleFactor,
+        gridW,
+        gridH,
+        spActive,
+      );
+      ensureLumenReflTileBuffers(assets, name, reflTileBufs, rw, rh);
+      if (state.lightingMode !== 'surface-cache') {
+        ensureLumenReflPbrHitBuffers(assets, name, reflPbrHitBufs, maxReflRays);
+      } else if (reflPbrHitBufs.queue !== 0) {
+        pendingReclaim = true;
+      }
+      if (!spActive && scratch.spOctMip !== 0) {
+        pendingReclaim = true;
+      }
+      const reflValid = acquireHistoryGroup(viewKey, REFL_HISTORY_NAMES, dims, giValid);
+      view.reflHistoryValid = reflValid;
+      state.reflHistoryValid = reflValid;
+      return;
+    }
+    for (const [k] of REFL_HISTORY_NAMES) slots[k] = undefined;
+    view.reflHistoryValid = false;
+    state.reflHistoryValid = false;
+    if (
+      scratch.spOctMip !== 0 ||
+      scratch.bufs.reflHwrtRays !== 0 ||
+      reflTileBufs.activeTiles !== 0 ||
+      historyPool.peek(lumenViewHistoryKey(name, viewKey, 'refl-history')) !== undefined
+    ) {
+      pendingReclaim = true;
+    }
+  }
+
   function ensureFrameResources(frame: KernelStandardPipelineFrame): void {
     const viewKey = resolveLumenViewKey(frame);
     const view = viewRegistry.acquire(viewKey, viewFrameTick);
@@ -3093,18 +3080,28 @@ export function createLumenHwrtKernelFeature(
     ensureViewCaches(view);
     const viewRc = getActiveRc();
     const viewTv = getActiveTv();
+    ensureSparseRcProbeResolution(assets, name, viewRc, state.rcProbeResolution);
     beginSparseRcFrame(viewRc.state);
+    if (viewTv.dedicatedRc !== undefined) {
+      beginSparseRcFrame(viewTv.dedicatedRc.state);
+    }
     const { rw, rh } = resolveRenderDims(frame);
     const hw = Math.max(1, (rw + 1) >>> 1);
     const hh = Math.max(1, (rh + 1) >>> 1);
-    const hzbW = Math.max(8, hw);
-    const hzbH = Math.max(8, hh);
-    const gridW = Math.max(1, Math.ceil(rw / SP_TILE_SIZE));
-    const gridH = Math.max(1, Math.ceil(rh / SP_TILE_SIZE));
+    const hzbW = Math.max(32, hw);
+    const hzbH = Math.max(32, hh);
+    const aoW = state.shortRangeAoDownsampleFactor === 1 ? rw : hw;
+    const aoH = state.shortRangeAoDownsampleFactor === 1 ? rh : hh;
+    const spDs = state.spDownsampleFactor;
+    const octRes = state.spTracingOctahedronResolution;
+    const irrFormat: 0 | 1 = spDs <= 16 ? 0 : 1;
+    const gridW = Math.max(1, Math.ceil(rw / spDs));
+    const gridH = Math.max(1, Math.ceil(rh / spDs));
     const spActive = isSpActive(frame);
     const reflActive = isReflActive(frame);
 
     ensureHzbScratch(assets, name, scratch, hzbW, hzbH);
+    ensureShortAoScratch(assets, name, scratch, aoW, aoH);
     ensureWlgBuffer();
     ensureTranslucencyVolumeResources(
       assets,
@@ -3126,7 +3123,7 @@ export function createLumenHwrtKernelFeature(
     state.probeGridW = gridW;
     state.probeGridH = gridH;
     if (spActive) {
-      ensureScreenProbeScratch(assets, name, scratch, gridW, gridH);
+      ensureScreenProbeScratch(assets, name, scratch, gridW, gridH, octRes, irrFormat);
       state.probeAtlasH = scratch.atlasH;
       state.maxAdaptiveProbes = scratch.maxAdaptive;
       state.maxSpHwrtRays = scratch.maxHwrtRays;
@@ -3147,7 +3144,7 @@ export function createLumenHwrtKernelFeature(
       refl: [rw, rh],
       reflMeta: [rw, rh],
       prevSceneColor: [rw, rh],
-      spOctHist: [gridW * SP_OCT_RES, Math.max(1, scratch.atlasH) * SP_OCT_RES],
+      spOctHist: [gridW * octRes, Math.max(1, scratch.atlasH) * octRes],
       spHdr0: [gridW, gridH],
       shortAo: [rw, rh],
     };
@@ -3166,38 +3163,19 @@ export function createLumenHwrtKernelFeature(
     state.historyValid = giValid;
     state.frameIndex = view.frameIndex;
 
-    if (reflActive) {
-      ensureReflectionScratch(
-        assets,
-        name,
-        scratch,
-        rw,
-        rh,
-        state.reflectionsDownsampleFactor,
-        gridW,
-        gridH,
-        spActive,
-      );
-      ensureLumenReflTileBuffers(assets, name, reflTileBufs, rw, rh);
-      if (!spActive && scratch.spOctMip !== 0) {
-        pendingReclaim = true;
-      }
-      const reflValid = acquireHistoryGroup(viewKey, REFL_HISTORY_NAMES, dims, giValid);
-      view.reflHistoryValid = reflValid;
-      state.reflHistoryValid = reflValid;
-    } else {
-      for (const [k] of REFL_HISTORY_NAMES) slots[k] = undefined;
-      view.reflHistoryValid = false;
-      state.reflHistoryValid = false;
-      if (
-        scratch.spOctMip !== 0 ||
-        scratch.bufs.reflHwrtRays !== 0 ||
-        reflTileBufs.activeTiles !== 0 ||
-        historyPool.peek(lumenViewHistoryKey(name, viewKey, 'refl-history')) !== undefined
-      ) {
-        pendingReclaim = true;
-      }
-    }
+    ensureReflectionFrameResources(
+      viewKey,
+      view,
+      rw,
+      rh,
+      gridW,
+      gridH,
+      maxReflRays,
+      spActive,
+      reflActive,
+      dims,
+      giValid,
+    );
   }
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
@@ -3235,6 +3213,7 @@ export function createLumenHwrtKernelFeature(
         getWlgBufferId,
         customHitBufs,
         reflTileBufs,
+        reflPbrHitBufs,
       );
       if (!handlesRes.ok) return handlesRes;
       const h = handlesRes.value;
@@ -3255,6 +3234,15 @@ export function createLumenHwrtKernelFeature(
         rc,
         getActiveRc,
         rcHandles: h.rc,
+        dedicatedRc: tv.dedicatedRc,
+        getActiveDedicatedRc: () => getActiveTv().dedicatedRc,
+        dedicatedRcHandles: h.tvDedicatedRc,
+        isSharingOpaqueRc: () => state.mode === 'irradiance-field',
+        gbufNormal: h.gbufNormal,
+        getCustomHitBufs: () => ({
+          ctrl: customHitBufs.dummyCtrl as BufferId,
+          hits: customHitBufs.dummyHits as BufferId,
+        }),
         depthView: h.depthView,
         hzb: h.hzb,
         linearSampler: shaders.linearSampler,
@@ -3275,6 +3263,8 @@ export function createLumenHwrtKernelFeature(
         shaders,
         reflTileShaders,
         reflTileBufs,
+        reflPbrHitShaders,
+        reflPbrHitBufs,
         getActiveRc,
         scratch,
         state,
@@ -3340,6 +3330,7 @@ export function createLumenHwrtKernelFeature(
           assets.writeBuffer(scratch.bufs.reflCtrl as BufferId, 0, ZERO_U32_4);
         }
         translucencyVolMeta.giIntensity = isViewActive(frame) ? state.giIntensity : 0;
+        const tvSharesOpaque = state.mode === 'irradiance-field';
         packAndUploadTranslucencyVolumeUniforms(
           assets,
           viewTv,
@@ -3347,6 +3338,7 @@ export function createLumenHwrtKernelFeature(
           view.prevUnjitteredVp,
           view.frameIndex,
           shouldRunTranslucency(frame),
+          tvSharesOpaque,
         );
         const lightingSnap = lightingTracker.prepareFrame(
           frame,
@@ -3364,6 +3356,9 @@ export function createLumenHwrtKernelFeature(
           h.deferredGbuf?.layout,
           uboF32,
         );
+        const localJumpActive =
+          lightingSnap.localRadSweepScFrame >= lightingSnap.localChangeScFrame &&
+          lightingSnap.localRadSweepScFrame > 0;
         packAndUploadSparseRcUniforms(
           assets,
           viewRc,
@@ -3372,14 +3367,28 @@ export function createLumenHwrtKernelFeature(
           lightingSnap.rcLightingEpoch,
           lightingSnap.localChangeRcFrame,
           lightingSnap.localDirtySphere,
-          lightingSnap.localRadSweepScFrame >= lightingSnap.localChangeScFrame &&
-            lightingSnap.localRadSweepScFrame > 0,
+          localJumpActive,
+          view.cachedPreExposure,
+        );
+        packAndUploadTranslucencyVolumeRcUniforms(
+          assets,
+          viewTv,
+          frame.camera.position,
+          shouldRunTranslucency(frame),
+          lightingSnap.rcLightingEpoch,
+          lightingSnap.localChangeRcFrame,
+          lightingSnap.localDirtySphere,
+          localJumpActive,
+          view.cachedPreExposure,
         );
         const slice = res.writeUniform(uboBytes);
         uboOffset = slice.offset;
         uboLength = slice.length;
       });
       if (!p1.ok) return p1;
+
+      const pPlace = addScreenProbePlacementPasses(builder, ctx);
+      if (!pPlace.ok) return pPlace;
 
       const pScDir = addScDirectLightingGraphPasses(builder, {
         name,
@@ -3404,6 +3413,12 @@ export function createLumenHwrtKernelFeature(
         getCachedPreExposure: () => activeView.cachedPreExposure,
         getDirectUpdateFactor: () => state.directLightingUpdateFactor,
         getRadiosityUpdateFactor: () => state.radiosityUpdateFactor,
+        getRadiosityConfig: () => ({
+          probeSpacing: state.radiosityProbeSpacing,
+          hemisphereProbeResolution: state.radiosityHemisphereProbeResolution,
+        }),
+        getExtraViewFrustums: (frame) =>
+          viewRegistry.collectExtraViewFrustums(resolveLumenViewKey(frame)),
         getFarFieldParams: () => [
           state.farFieldEnabled ? 1.0 : 0.0,
           Math.max(state.maxDistance, state.farFieldMaxTraceDistance),
@@ -3460,7 +3475,21 @@ export function createLumenHwrtKernelFeature(
         wlgDep: h.wlgBuf,
         getWlgBufferId,
         getLumenUbo: ctx.getUbo,
-        getProbeGrid: () => ({ w: state.probeGridW, h: state.probeGridH }),
+        getProbeGrid: () => ({
+          w: state.probeGridW,
+          h: state.probeGridH,
+          atlasH: state.probeAtlasH,
+        }),
+        screenProbeHandles: {
+          hdr0: h.spBufs.spProbeHdr0,
+          hdr1: h.spBufs.spProbeHdr1,
+          ctrl: h.spBufs.spCtrl,
+        },
+        getScreenProbeBuffers: () => ({
+          hdr0: (scratch.bufs.spProbeHdr0 || dummyReflBuf) as BufferId,
+          hdr1: (scratch.bufs.spProbeHdr1 || dummyReflBuf) as BufferId,
+          ctrl: (scratch.bufs.spCtrl || dummyReflBuf) as BufferId,
+        }),
         isActive: (f) => isViewActive(f),
         markTranslucencyPass: (b, indirCurr) =>
           addTranslucencyVolumeMarkRcPass(b, tvPassCtx, indirCurr),
@@ -3549,8 +3578,13 @@ export function createLumenHwrtKernelFeature(
       };
       targets.setExtraMeta?.('lumenTranslucencyRcReflInstaller', installTranslucencyRcRefl);
       const secSizeDescs = resolveLumenSizeDescs(targets);
-      const isSecondaryReflActive = (f?: KernelStandardPipelineFrame) =>
-        isReflActive(f) && state.secondaryReflectionsAllowed;
+      const isSecondaryReflActive = (
+        kind: 'slw' | 'front-layer',
+        f?: KernelStandardPipelineFrame,
+      ) =>
+        isReflActive(f) &&
+        state.secondaryReflectionsAllowed &&
+        (kind !== 'front-layer' || state.reflFrontLayerEnable);
       const installSecondaryRefl: LumenSecondaryReflInstaller = (
         b,
         kind,
@@ -3564,10 +3598,24 @@ export function createLumenHwrtKernelFeature(
           {
             name,
             assets,
-            isReflActive: isSecondaryReflActive,
+            isReflActive: () => isSecondaryReflActive(kind),
             fullSizeDesc: secSizeDescs.fullSizeDesc,
             halfSizeDesc: secSizeDescs.halfSizeDesc,
             getUbo: ctx.getUbo,
+            getUboBytes: () => uboBytes,
+            getDownsampleFactor: (k) => (k === 'slw' ? state.reflectionsDownsampleFactor : 2),
+            getRenderDims: resolveRenderDims,
+            tiles: {
+              shaders: reflTileShaders,
+              bufs: reflTileBufs,
+              graphBufs: h.reflTiles,
+            },
+            pbrHit: {
+              isHitLightingActive: () => state.lightingMode !== 'surface-cache',
+              shaders: reflPbrHitShaders,
+              bufs: reflPbrHitBufs,
+              graphBufs: h.reflPbrHit,
+            },
             getHalfGroups: halfGroups,
             getFullGroups: (frame) => {
               const { rw, rh } = resolveRenderDims(frame);
@@ -3718,11 +3766,18 @@ export function createLumenHwrtKernelFeature(
       const prevRefl = state.reflectionsEnabled;
       const prevLighting = state.lightingMode;
       const prevReflDs = state.reflectionsDownsampleFactor;
+      const prevSpDs = state.spDownsampleFactor;
+      const prevSpOct = state.spTracingOctahedronResolution;
+      const prevAoDs = state.shortRangeAoDownsampleFactor;
       applyLumenRuntimeParams(state, params);
       const modeChanged = state.mode !== prevMode;
+      const gatherLayoutChanged =
+        state.spDownsampleFactor !== prevSpDs ||
+        state.spTracingOctahedronResolution !== prevSpOct ||
+        state.shortRangeAoDownsampleFactor !== prevAoDs;
       if (modeChanged && (prevMode === 'off' || state.mode === 'off')) {
         resetLumenHistory();
-      } else if (modeChanged) {
+      } else if (modeChanged || gatherLayoutChanged) {
         invalidateGatherHistory();
       } else if (
         state.reflectionsEnabled !== prevRefl ||
@@ -3768,6 +3823,8 @@ export function createLumenHwrtKernelFeature(
       }
       destroyLumenReflTileBuffers(assets, reflTileBufs);
       destroyLumenReflTileShaders(assets, reflTileShaders);
+      destroyLumenReflPbrHitBuffers(assets, reflPbrHitBufs);
+      destroyLumenReflPbrHitShaders(assets, reflPbrHitShaders);
       if (clearReflCtrlShader !== 0) {
         assets.destroyShaderProgram(clearReflCtrlShader);
         clearReflCtrlShader = 0;

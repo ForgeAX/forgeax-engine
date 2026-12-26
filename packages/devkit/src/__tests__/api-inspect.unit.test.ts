@@ -312,6 +312,87 @@ describe('forgeax api inspector', () => {
     const cliWgsl = await runUnifiedCli(['api', '--wgsl', 'SurfaceInput', '--root', REPO_ROOT]);
     expect(cliWgsl.ok).toBe(true);
     expect(cliWgsl.command).toBe('api');
+
+    // --search <pattern> --wgsl and --wgsl --search <pattern> treat --wgsl as WGSL search without parse errors.
+    expect(
+      parseApiFastPathArgs(['api', '--search', 'SurfaceInput', '--wgsl', '--root', REPO_ROOT]),
+    ).toMatchObject({
+      options: { search: 'SurfaceInput', wgsl: true, root: REPO_ROOT },
+    });
+    expect(
+      parseApiFastPathArgs(['api', '--wgsl', '--search', 'SurfaceInput', '--root', REPO_ROOT]),
+    ).toMatchObject({
+      options: { search: 'SurfaceInput', wgsl: true, root: REPO_ROOT },
+    });
+    expect(parseApiFastPathArgs(['api', '--wgsl', '--root', REPO_ROOT])).toMatchObject({
+      options: { wgsl: true, root: REPO_ROOT },
+    });
+    expect(
+      parseApiFastPathArgs([
+        'api',
+        '--wgsl=false',
+        '--search',
+        'PlanarReflection',
+        '--root',
+        REPO_ROOT,
+      ]),
+    ).toMatchObject({
+      options: { search: 'PlanarReflection', wgsl: false, root: REPO_ROOT },
+    });
+
+    const searchWgslExact = await apiInspectCommand({
+      root: REPO_ROOT,
+      search: 'SurfaceInput',
+      wgsl: true,
+    });
+    expect(searchWgslExact.ok).toBe(true);
+    if (searchWgslExact.ok) {
+      const text = formatApiInspectOutput(searchWgslExact.value);
+      expect(text).toContain('forgeax_material::surface_v1');
+      expect(text).toContain('struct SurfaceInput');
+    }
+
+    const searchWgslPartial = await apiInspectCommand({
+      root: REPO_ROOT,
+      search: 'Surface',
+      wgsl: true,
+    });
+    expect(searchWgslPartial.ok).toBe(true);
+    if (searchWgslPartial.ok) {
+      const text = formatApiInspectOutput(searchWgslPartial.value);
+      expect(text).toContain('struct SurfaceInput');
+      expect(text).toContain('struct SurfaceData');
+    }
+
+    const bareWgsl = await apiInspectCommand({ root: REPO_ROOT, wgsl: true });
+    expect(bareWgsl.ok).toBe(true);
+    if (bareWgsl.ok) {
+      expect(formatApiInspectOutput(bareWgsl.value)).toContain('forgeax_material::surface_v1');
+    }
+
+    const cliSearchWgsl = await runUnifiedCli([
+      'api',
+      '--search',
+      'SurfaceInput',
+      '--wgsl',
+      '--root',
+      REPO_ROOT,
+    ]);
+    expect(cliSearchWgsl.ok).toBe(true);
+    expect(cliSearchWgsl.command).toBe('api');
+    expect(formatApiInspectOutput(cliSearchWgsl.value)).toContain('struct SurfaceInput');
+
+    const cliWgslSearch = await runUnifiedCli([
+      'api',
+      '--wgsl',
+      '--search',
+      'SurfaceInput',
+      '--root',
+      REPO_ROOT,
+    ]);
+    expect(cliWgslSearch.ok).toBe(true);
+    expect(cliWgslSearch.command).toBe('api');
+    expect(formatApiInspectOutput(cliWgslSearch.value)).toContain('struct SurfaceInput');
   }, 30_000);
 
   it('persists and invalidates the disk index cache cleanly and supports the CLI fast path', async () => {
@@ -394,6 +475,24 @@ describe('forgeax api inspector', () => {
       const parsed = JSON.parse(out) as { ok: boolean; command: string };
       expect(parsed.ok).toBe(true);
       expect(parsed.command).toBe('api');
+
+      for (const wgslSearchArgs of [
+        ['api', '--search', 'SurfaceInput', '--wgsl', '--root', consumerRoot, '--json'],
+        ['api', '--wgsl', '--search', 'SurfaceInput', '--root', consumerRoot, '--json'],
+      ]) {
+        const searchOut = execFileSync(process.execPath, [cliDist, ...wgslSearchArgs], {
+          encoding: 'utf8',
+        });
+        const searchParsed = JSON.parse(searchOut) as {
+          ok: boolean;
+          command: string;
+          value?: { wgsl?: string; matchCount?: number };
+        };
+        expect(searchParsed.ok).toBe(true);
+        expect(searchParsed.command).toBe('api');
+        expect(searchParsed.value?.wgsl).toBe('SurfaceInput');
+        expect(searchParsed.value?.matchCount).toBeGreaterThanOrEqual(1);
+      }
     }
   }, 30_000);
 

@@ -7,7 +7,9 @@
 @group(0) @binding(1) var filtering: sampler;
 @group(0) @binding(2) var<uniform> view: View;
 @group(0) @binding(3) var transmittance: texture_2d<f32>;
+#ifndef SKY_VIEW_LUT_ONLY
 @group(0) @binding(4) var multiple: texture_2d<f32>;
+#endif
 
 // FP16 finite HDR safety ceiling for the physical solid-angle solar disc
 // (UE 5.8.1 SkyAtmosphereCommon.ush:270-287).
@@ -60,12 +62,14 @@ fn atmosphere_background_fs(input: FullscreenOutput) -> @location(0) vec4<f32> {
     let depression = smoothstep(0.0, 0.14, viewZenith - horizonAngle);
     radiance = mix(horizonRadiance, belowFloor, depression);
   }
+#ifndef SKY_VIEW_LUT_ONLY
   // Orthographic rays have distinct origins; orbit views avoid a ground-view LUT.
   if view.temporalProjection.z>0.5 || length(origin)>=view.atmosphere.originRadius.w+view.atmosphere.geometry.x || view.atmosphereControl.x>0.0 {
     var medium = view.atmosphere;
     if ue5 { medium.geometry.y = 1.0; }
     radiance=atmosphere_integrate(medium,origin,ray.direction,1e7,sun,select(skyLight, view.lightColor, ue5),transmittance,multiple,filtering,u32(max(64.0,view.atmosphereControl.x)),1.0).luminance;
   }
+#endif
   let radius=view.atmosphereControl.y;
   if radius>0.0 {
     // UE 5.8.1 SkyAtmosphereCommon.ush:270-287 solid-angle soft-edge solar disc:

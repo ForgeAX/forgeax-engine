@@ -251,6 +251,83 @@ describe('native raster batching', () => {
   });
 
   it.each([
+    'same',
+    'explicit-store',
+    'exported',
+    'later-read',
+    'changed',
+    'sampled',
+    'late',
+  ] as const)('preserves the sky resolve when an optional MSAA draw is %s', (mode) => {
+    const graph = new KernelRenderGraphBuilder<boolean>();
+    const size = { width: 32, height: 16 };
+    const format = 'rgba16float';
+    const target = graph.createTexture('msaa', { ...size, format, sampleCount: 4 }).unwrap();
+    const first =
+      mode === 'exported'
+        ? graph
+            .importTexture('resolved', { ...size, format }, () => 101 as TextureOrTempId)
+            .unwrap()
+        : graph.createTexture('resolved', { ...size, format }).unwrap();
+    const other = mode === 'changed' || mode === 'sampled';
+    const second = other ? graph.createTexture('copy', { ...size, format }).unwrap() : first;
+    graph
+      .addRasterPass('sky', {
+        colorAttachments: [
+          {
+            target,
+            resolveTarget: first,
+            loadOp: 'clear',
+            storeOp: mode === 'explicit-store' ? 'store' : 'auto',
+          },
+        ],
+        encode() {},
+      })
+      .unwrap();
+    const draw = vi.fn();
+    graph
+      .addRasterPass('air', {
+        colorAttachments: [{ target, resolveTarget: second, loadOp: 'load', storeOp: 'auto' }],
+        when: (active) => active,
+        allowEarlyWhen: mode !== 'late',
+        reads: mode === 'sampled' ? [first] : [],
+        encode: draw,
+      })
+      .unwrap();
+    if (mode === 'later-read') {
+      const out = graph.createTexture('out', { ...size, format }).unwrap();
+      graph
+        .addRasterPass('inspect', {
+          reads: [target],
+          colorAttachments: [{ target: out, loadOp: 'clear' }],
+          encode() {},
+        })
+        .unwrap();
+    }
+    const compiled = graph.compile({ surfaceSize: size }).unwrap();
+    for (const active of [true, false, true]) {
+      const recorder = new FrameRecorder();
+      const begin = vi.spyOn(recorder, 'beginRenderPass');
+      draw.mockClear();
+      compiled.record(recorder, active);
+      const merge = mode === 'same' || mode === 'later-read';
+      expect(begin).toHaveBeenCalledTimes(
+        1 + Number(active && !merge) + Number(mode === 'later-read'),
+      );
+      expect(draw).toHaveBeenCalledTimes(Number(active));
+      expect(begin.mock.calls[0]?.[0].colorAttachments[0]?.resolveTarget).toBeDefined();
+      expect(begin.mock.calls[0]?.[0].colorAttachments[0]?.storeOp).toBe(
+        mode === 'same' ? 'discard' : 'store',
+      );
+      expect(compiled.getExecutedPassNames()).toEqual([
+        'sky',
+        ...(active ? ['air'] : []),
+        ...(mode === 'later-read' ? ['inspect'] : []),
+      ]);
+    }
+  });
+
+  it.each([
     'late',
     'head',
     'clear',

@@ -15,6 +15,7 @@ import {
   isMaterialLightFunctionDeclaration,
   LIGHT_FUNCTION_ATLAS_FORMATS,
   LIGHT_FUNCTION_BAKE_PASS_PREFIX,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
   LIGHT_FUNCTION_UV_MODES,
   lightFunctionBakePassName,
 } from '../light-function-model.js';
@@ -97,6 +98,15 @@ describe('Light Function material model contracts', () => {
 
   it('validates MaterialLightFunctionDeclaration shape strictly', () => {
     expect(isMaterialLightFunctionDeclaration({ module: 'demo::lf_clouds' })).toBe(true);
+    expect(
+      isMaterialLightFunctionDeclaration({ module: 'demo::lf_clouds', atlasCompatible: false }),
+    ).toBe(true);
+    expect(
+      isMaterialLightFunctionDeclaration({ module: 'demo::lf_clouds', atlasCompatible: true }),
+    ).toBe(true);
+    expect(
+      isMaterialLightFunctionDeclaration({ module: 'demo::lf_clouds', atlasCompatible: 'no' }),
+    ).toBe(false);
     expect(isMaterialLightFunctionDeclaration({ module: '' })).toBe(false);
     expect(isMaterialLightFunctionDeclaration({ module: 'demo::lf_clouds', extra: true })).toBe(
       false,
@@ -265,6 +275,11 @@ describe('Light Function material model contracts', () => {
         makeCookedBakePass('rgba8unorm'),
         makeCookedBakePass('r8unorm'),
         makeCookedBakePass('rgba16float'),
+        {
+          name: LIGHT_FUNCTION_SCREEN_PASS_NAME,
+          program: { module: 'forgeax_material::light_function_screen' },
+          renderState: { tags: { LightMode: 'LightFunctionScreen' } },
+        },
       ],
     };
     expect(() => assertMaterialAsset(cookedRoot, 'cooked-lf')).not.toThrow();
@@ -272,7 +287,7 @@ describe('Light Function material model contracts', () => {
     expect(resolvedCooked.ok).toBe(true);
     if (resolvedCooked.ok) {
       expect(resolvedCooked.value.asset.domain).toBe('light-function');
-      expect(resolvedCooked.value.asset.passes).toHaveLength(3);
+      expect(resolvedCooked.value.asset.passes).toHaveLength(4);
     }
 
     const base = {

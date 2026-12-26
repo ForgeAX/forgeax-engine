@@ -264,7 +264,7 @@ it.each([
         surfaceAlphaMode: opaque ? 'opaque' : 'premultiplied',
         standardProfile: {
           ...DEFAULT_STANDARD_PROFILE,
-          ambientOcclusion: { enabled: false, method: 'gtao' },
+          ambientOcclusion: { enabled: false, method: 'ssao' },
         },
         // Fixture-local identity runs the real format/fallback admission.
         // Reports separately retain the tested checkout/build provenance.
@@ -381,7 +381,9 @@ it.each([
             expect(inspection.output.autoExposure?.actualState).toBe('gpu-resident');
             expect(inspection.output.autoExposure?.recentFailure).toBeUndefined();
             expect(entryPoints).toContain('auto_exposure_adapt_fragment');
-            expect(entryPoints).toContain('fs_grade');
+            // The compact FXAA input encodes neutral sRGB before the final filter.
+            const grade = effectCase === 'exposure-fxaa' ? 'fs_grade_srgb' : 'fs_grade';
+            expect(entryPoints.filter((entry) => entry.startsWith('fs_grade'))).toEqual([grade]);
             expect(passNames).not.toContain('standard-exposure-white-balance');
           }
           if (effectCase === 'exposure-fxaa') {
@@ -512,12 +514,13 @@ it.each([
         };
         await expectHistorySwap();
         if (effect === 'combined') {
-          expect(entryPoints).toContain('fs_ssao_full_depth');
+          expect(entryPoints).toContain('fs_ssao_full_depth_upsample');
+          expect(entryPoints).toContain('fs_ssao_smooth');
           expect(inspection.standardLighting?.ambientOcclusion).toMatchObject({
             status: 'active',
-            requestedMethod: 'gtao',
+            requestedMethod: 'ssao',
             effectiveMethod: 'ssao',
-            levels: 1,
+            levels: 2,
           });
           expect(inspection.standardLighting?.ambientOcclusion.output.clusterRegionBytes).toBe(0);
         }

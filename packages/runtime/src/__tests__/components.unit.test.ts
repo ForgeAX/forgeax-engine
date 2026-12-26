@@ -57,6 +57,7 @@ import {
   SkyboxBackground,
   type SkyboxMode,
   SortKey,
+  TONEMAP_FILMIC,
   TONEMAP_NONE,
   TONEMAP_REINHARD,
   TONEMAP_REINHARD_EXTENDED,
@@ -1304,7 +1305,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.bottom).toBe(-1);
       expect(pod.top).toBe(1);
       // Tonemap trio defaults
-      expect(pod.tonemap).toBe(TONEMAP_NONE);
+      expect(pod.tonemap).toBe(TONEMAP_FILMIC);
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
       // Post-processing defaults
@@ -1334,7 +1335,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.right).toBe(1);
       expect(pod.bottom).toBe(-1);
       expect(pod.top).toBe(1);
-      expect(pod.tonemap).toBe(TONEMAP_NONE);
+      expect(pod.tonemap).toBe(TONEMAP_FILMIC);
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
       expect(pod.antialias).toBe(ANTIALIAS_INHERIT);
@@ -1359,7 +1360,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.aspect).toBe(1);
       expect(pod.projection).toBe(CAMERA_PROJECTION_ORTHOGRAPHIC);
       // Tonemap trio defaults
-      expect(pod.tonemap).toBe(TONEMAP_NONE);
+      expect(pod.tonemap).toBe(TONEMAP_FILMIC);
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
       // Post-processing defaults
@@ -1388,7 +1389,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.projection).toBe(CAMERA_PROJECTION_ORTHOGRAPHIC);
       expect(pod.fov).toBe(0);
       expect(pod.aspect).toBe(1);
-      expect(pod.tonemap).toBe(TONEMAP_NONE);
+      expect(pod.tonemap).toBe(TONEMAP_FILMIC);
     });
 
     it('perspective and orthographic return 39 Camera values with the generated LUT unset', () => {
@@ -1503,7 +1504,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(d.right.default).toBe(1);
       expect(d.bottom.default).toBe(-1);
       expect(d.top.default).toBe(1);
-      expect(d.tonemap.default).toBe(0);
+      expect(d.tonemap.default).toBe(TONEMAP_FILMIC);
       expect(d.exposure.default).toBeCloseTo(1.0, 6);
       expect(d.whitePoint.default).toBeCloseTo(4.0, 6);
       expect(d.antialias.default).toBe(ANTIALIAS_INHERIT);
@@ -1551,7 +1552,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
         right: 1,
         bottom: -1,
         top: 1,
-        tonemap: 0,
+        tonemap: TONEMAP_FILMIC,
         exposure: 1.0,
         whitePoint: 4.0,
         antialias: ANTIALIAS_INHERIT,
@@ -1631,7 +1632,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(row.right).toBe(1);
       expect(row.bottom).toBe(-1);
       expect(row.top).toBe(1);
-      expect(row.tonemap).toBe(TONEMAP_NONE);
+      expect(row.tonemap).toBe(TONEMAP_FILMIC);
       expect(row.exposure).toBeCloseTo(1.0, 6);
       expect(row.whitePoint).toBeCloseTo(4.0, 6);
     });
@@ -1665,17 +1666,6 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
     });
   });
 
-  // feat-20260519-tonemap-reinhard-mvp / M1 / T-M1.1 + T-M1.2.
-  //
-  // Camera tonemap field surface (AC-01 + AC-04 + AC-05 + AC-06). Three
-  // schema columns (tonemap / exposure / whitePoint) plus a string-literal
-  // closed union map (TONEMAP_NONE / TONEMAP_REINHARD_EXTENDED +
-  // tonemapFromF32) following the same shape as projection +
-  // cameraProjectionFromF32. Defaults: { tonemap: 0, exposure: 1.0,
-  // whitePoint: 4.0 } belong to the layer-2 token defaults map (D-1 + D-7
-  // in plan-strategy section 2.3). Spawn-time numeric range fail-fast is
-  // out of scope per O1 (plan-decisions L-O1) — shader floor max(Y, 1e-5)
-  // guards exposure / whitePoint == 0 from NaN.
   describe('Camera tonemap mapping (AC-01)', () => {
     it('TONEMAP_NONE === 0 + TONEMAP_REINHARD_EXTENDED === 1 (numeric encoding)', () => {
       expect(TONEMAP_NONE).toBe(0);
@@ -1695,7 +1685,8 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(tonemapFromF32(6)).toBe('neutral');
       expect(TONEMAP_REINHARD).toBe(7);
       expect(tonemapFromF32(TONEMAP_REINHARD)).toBe('reinhard');
-      expect(tonemapFromF32(8)).toBe('ue-filmic');
+      expect(TONEMAP_FILMIC).toBe(8);
+      expect(tonemapFromF32(TONEMAP_FILMIC)).toBe('filmic');
     });
 
     it('tonemapFromF32 falls back to "none" for out-of-range numeric (defensive)', () => {
@@ -1770,7 +1761,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       expect(pod.right).toBe(1);
       expect(pod.bottom).toBe(-1);
       expect(pod.top).toBe(1);
-      expect(pod.tonemap).toBe(TONEMAP_NONE);
+      expect(pod.tonemap).toBe(TONEMAP_FILMIC);
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
     });
@@ -1785,7 +1776,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       // Ortho quartet + tonemap get defaults.
       expect(pod.left).toBe(-1);
       expect(pod.right).toBe(1);
-      expect(pod.tonemap).toBe(TONEMAP_NONE);
+      expect(pod.tonemap).toBe(TONEMAP_FILMIC);
       expect(pod.exposure).toBeCloseTo(1.0, 6);
     });
 
@@ -1849,7 +1840,7 @@ import { skyboxModeFromF32 } from '../../../render/src/components/skybox-backgro
       // Perspective fields get sensible defaults (fov=0, aspect=1 for ortho).
       expect(pod.fov).toBe(0);
       expect(pod.aspect).toBe(1);
-      expect(pod.tonemap).toBe(TONEMAP_NONE);
+      expect(pod.tonemap).toBe(TONEMAP_FILMIC);
       expect(pod.exposure).toBeCloseTo(1.0, 6);
       expect(pod.whitePoint).toBeCloseTo(4.0, 6);
     });

@@ -311,12 +311,48 @@ function extractMeshLinearVertexColors(
   return extractLinearColors(colorWin, srgb, n);
 }
 
+// Preserve all 12 source words, including NaN payloads. Only the legacy input
+// carries encoded color in place of the tangent. Leave appended streams alone.
+function writeStaticSplitStreams(base12: Float32Array, split: Float32Array, n: number): void {
+  const [ntB, uvB] = [n * 3, n * 10];
+  const src = new Uint32Array(base12.buffer, base12.byteOffset, base12.length);
+  const dst = new Uint32Array(split.buffer, split.byteOffset, n * 12);
+  const full = Math.min(n, Math.floor(src.length / 12));
+  for (let v = 0; v < full; v++) {
+    const s = v * 12;
+    const p = v * 3;
+    const nt = ntB + v * 7;
+    const uv = uvB + v * 2;
+    dst[p] = src[s] as number;
+    dst[p + 1] = src[s + 1] as number;
+    dst[p + 2] = src[s + 2] as number;
+    dst[nt] = src[s + 3] as number;
+    dst[nt + 1] = src[s + 4] as number;
+    dst[nt + 2] = src[s + 5] as number;
+    dst[nt + 3] = src[s + 8] as number;
+    dst[nt + 4] = src[s + 9] as number;
+    dst[nt + 5] = src[s + 10] as number;
+    dst[nt + 6] = src[s + 11] as number;
+    dst[uv] = src[s + 6] as number;
+    dst[uv + 1] = src[s + 7] as number;
+  }
+  // Match the old clamped copies for a truncated attribute window.
+  if (full < n && src.length % 12 !== 0) {
+    const s = full * 12;
+    dst.set(src.subarray(s, s + 3), full * 3);
+    dst.set(src.subarray(s + 3, s + 6), ntB + full * 7);
+    dst.set(src.subarray(s + 8, s + 12), ntB + full * 7 + 3);
+    dst.set(src.subarray(s + 6, s + 8), uvB + full * 2);
+  }
+}
+
 export function packKernelMeshFromAttributeWindows(
   mesh: MeshAsset,
   getWin: (k: string) => KernelMeshAttributeWindowLike | undefined,
   copyAttr: (k: 'normal' | 'tangent') => Float32Array | undefined,
   uvChannel: 'uv' | 'uv1' = 'uv',
   preferTangentFrame32 = false,
+  includeSplitStreams = true,
 ): {
   readonly vertices: Float32Array;
   readonly skinned: boolean;
@@ -428,30 +464,13 @@ export function packKernelMeshFromAttributeWindows(
       vertexStreams: five.streams,
     };
   }
+  if (!includeSplitStreams) {
+    return { vertices: legacy12, skinned: false, hasVertexColors: colors !== undefined };
+  }
   const [hc, bf] = [colors !== undefined, n * (colors !== undefined ? 16 : 12)];
   const uvs = packExtraUvStream(getWin, n, bf * 4);
   const split = new Float32Array(bf + (uvs ? uvs.bytes.byteLength >> 2 : 0));
-  const [ntB, uvB] = [n * 3, n * 10];
-  // A changing mesh may contain hundreds of thousands of vertices. Scatter
-  // the fixed layout directly instead of creating four typed views per vertex.
-  for (let v = 0; v < n; v++) {
-    const s = v * 12;
-    const pos = v * 3;
-    const frame = ntB + v * 7;
-    const uv = uvB + v * 2;
-    split[pos] = pure12[s] as number;
-    split[pos + 1] = pure12[s + 1] as number;
-    split[pos + 2] = pure12[s + 2] as number;
-    split[frame] = pure12[s + 3] as number;
-    split[frame + 1] = pure12[s + 4] as number;
-    split[frame + 2] = pure12[s + 5] as number;
-    split[frame + 3] = pure12[s + 8] as number;
-    split[frame + 4] = pure12[s + 9] as number;
-    split[frame + 5] = pure12[s + 10] as number;
-    split[frame + 6] = pure12[s + 11] as number;
-    split[uv] = pure12[s + 6] as number;
-    split[uv + 1] = pure12[s + 7] as number;
-  }
+  writeStaticSplitStreams(pure12, split, n);
   if (colors) split.set(colors, n * 12);
   if (uvs) new Uint8Array(split.buffer, bf * 4, uvs.bytes.byteLength).set(uvs.bytes);
   const streams: KernelMeshVertexStreamDesc[] = [
@@ -567,14 +586,7 @@ export function buildLegacyVertexColorCompanionMesh(
   const bf = n * 12;
   const uvs = getWin ? packExtraUvStream(getWin, n, bf * 4) : undefined;
   const split = new Float32Array(bf + (uvs ? uvs.bytes.byteLength >> 2 : 0));
-  const [ntB, uvB] = [n * 3, n * 10];
-  for (let v = 0; v < n; v++) {
-    const s = v * 12;
-    split.set(base12.subarray(s, s + 3), v * 3);
-    split.set(base12.subarray(s + 3, s + 6), ntB + v * 7);
-    split.set(base12.subarray(s + 8, s + 12), ntB + v * 7 + 3);
-    split.set(base12.subarray(s + 6, s + 8), uvB + v * 2);
-  }
+  writeStaticSplitStreams(base12, split, n);
   if (uvs) new Uint8Array(split.buffer, bf * 4, uvs.bytes.byteLength).set(uvs.bytes);
   const streams: KernelMeshVertexStreamDesc[] = [
     {

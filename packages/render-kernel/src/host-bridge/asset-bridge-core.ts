@@ -3,6 +3,7 @@ import type {
   KernelSceneSource,
   KernelStandardMaterialCustomBinding,
   KernelStandardMaterialInput,
+  KernelStandardMeshInput,
 } from '@forgeax/engine-shader/kernel-srp';
 import type * as T from '@forgeax/engine-types';
 import type { KernelMeshVertexStreamDesc, KernelSamplerDesc } from '../contract.js';
@@ -21,6 +22,8 @@ import {
   type ExternalTextureSyncHostAdapter,
   extractExternalTextureSource,
   type KernelExternalTextureResolver,
+  type MaterialImageDependencies,
+  trackImageConsumer,
 } from './external-texture-sync.js';
 import {
   EcsGpuTextureSync,
@@ -80,11 +83,7 @@ import {
   selectForwardMaterialPass,
   type TextureUvScrollSpec,
 } from './scene-helpers.js';
-import {
-  buildLegacyVertexColorCompanionMesh,
-  meshStreamUvMask,
-  patchLegacyVertexColorInterleavedAll,
-} from './vertex-streams.js';
+import { buildLegacyVertexColorCompanionMesh, meshStreamUvMask } from './vertex-streams.js';
 import { isLegacyFiveSlotMaterialInput } from './wave-e-material-extract.js';
 export type ActiveMediumSurfaceArtifactCore = Readonly<
   Record<'materialKey' | 'materialHandle', number>
@@ -113,8 +112,9 @@ interface TrackedCanvasTextureCore {
   version: number;
   width: number;
   height: number;
-  readonly publishedMode: boolean;
-  readonly materialKeys: Set<number>;
+  external: boolean;
+  materialKeys: Set<number>;
+  readonly retiredBindings: Set<Set<number>>;
   cleanupAbort?: (() => void) | undefined;
 }
 export interface StreamedMeshBridge {
@@ -167,6 +167,7 @@ export interface KernelAssetBridgeHooks {
   readonly packMeshVertices: (
     mesh: T.MeshAsset,
     preferTangentFrame32: boolean,
+    includeSplitStreams?: boolean,
   ) => PackedMeshVerticesInput;
   readonly packMeshVerticesUv1?: ((mesh: T.MeshAsset) => PackedMeshVerticesInput) | undefined;
   readonly isSingleLayerMedium: (asset: T.MaterialAsset) => boolean;
@@ -301,13 +302,15 @@ function readHtmlVideoPixelsSync(source: unknown): DecodedVideoPixelsCore | unde
     return undefined;
   }
 }
-interface LiveSlot {
-  readonly handle: number;
-  readonly paramNames?: readonly string[];
-  readonly customShaderKey?: KernelResourceKey;
-  readonly scratch: Float32Array;
-  readonly timeOnly: boolean;
-  lastRevision: number;
+// These dependencies describe the complete material, including every forward
+// pass. Nothing here is visible to the next live update before acceptance.
+interface MaterialAdmission extends MaterialImageDependencies {
+  textures?: Set<number>;
+  profile?: { readonly key: number; readonly slot: number };
+  medium?: ActiveMediumSurfaceArtifactCore;
+  model?: { name: string; own: readonly KernelStandardMaterialCustomBinding[] | undefined };
+  stencil?: number;
+  uv1?: boolean;
 }
 function readAssetOnce<V>(
   copyAsset: CopyBridgeAsset | undefined,
@@ -395,7 +398,12 @@ export class KernelAssetBridgeCore {
     {
       readonly rev: number;
       readonly asset: T.MeshAsset;
-      readonly meshInput: import('@forgeax/engine-shader/kernel-srp').KernelStandardMeshInput;
+      readonly tables?: ExpandedClusterLodMesh['tables'] | undefined;
+      // A range edit updates the resident split buffer, not the interleaved color copy.
+      // Recreate that copy only if this revision actually needs it.
+      readonly meshInput?: KernelStandardMeshInput;
+      readonly companionOnly?: boolean;
+      readonly positionKey?: string | undefined;
     }
   >();
   private readonly registeredLegacyVcMeshes = new Set<string>();
@@ -443,7 +451,10 @@ export class KernelAssetBridgeCore {
     }
   >();
   private readonly mediumArts = new Map<number, ActiveMediumSurfaceArtifactCore>();
-  private readonly liveSlots = new Map<number, LiveSlot>();
+  private canvasGeneration = 0;
+  private readonly retiredImages = new Map<Set<number>, () => void>();
+  private readonly materialImages = new Map<number, Set<Set<number>>>();
+  private readonly pendingMaterialAdmissions = new Set<number>();
   private readonly texMats = new Map<number, Set<number>>();
   private readonly matTexs = new Map<number, Set<number>>();
   private readonly prewarmedShadows = new Set<string>();
@@ -453,6 +464,7 @@ export class KernelAssetBridgeCore {
   private readonly materialBaseInputs = new Map<number, KernelStandardMaterialInput>();
   private readonly extraPassKeys = new Map<number, readonly KernelResourceKey[]>();
   private readonly stencilMaterialRefs = new Map<number, number>();
+  private readonly pendingParamVariants = new Set<number>();
   private readonly customMeshVariants = new Map<
     number,
     Map<number, Partial<KernelStandardMaterialInput> & { key: string }>
@@ -503,6 +515,7 @@ export class KernelAssetBridgeCore {
   private assetObserver: AssetObserverLike | undefined;
   private observedRegistry: KernelAssetBridgeRegistryLike | undefined;
   private readonly pendingMeshChanges = new Map<number, AssetChangeLike>();
+  private preparedMeshChanges: Set<number> | undefined;
   private readonly trackedMeshStates = new Map<number, TrackedMeshBufferState>();
   private readonly meshSyncCounters: {
     incrementalUpdates: number;
@@ -511,6 +524,10 @@ export class KernelAssetBridgeCore {
     packedVertexBytes: number;
     uploadedVertexBytes: number;
     uploadedIndexBytes: number;
+    companionFullUploads: number;
+    companionPackedVertexBytes: number;
+    companionUploadedVertexBytes: number;
+    companionUploadedIndexBytes: number;
     rangeWriteCount: number;
     lastFallbackReason: MeshSyncFallbackReason | undefined;
   } = {
@@ -520,6 +537,10 @@ export class KernelAssetBridgeCore {
     packedVertexBytes: 0,
     uploadedVertexBytes: 0,
     uploadedIndexBytes: 0,
+    companionFullUploads: 0,
+    companionPackedVertexBytes: 0,
+    companionUploadedVertexBytes: 0,
+    companionUploadedIndexBytes: 0,
     rangeWriteCount: 0,
     lastFallbackReason: undefined,
   };
@@ -528,7 +549,7 @@ export class KernelAssetBridgeCore {
     private readonly device: MaterialCookRasterContextLike,
     private readonly hooks: KernelAssetBridgeHooks,
   ) {
-    this.externalTextureSync = new EcsExternalTextureSync(source);
+    this.externalTextureSync = new EcsExternalTextureSync(source, undefined, this.retireImage);
   }
   getDeviceContext = (): MaterialCookRasterContextLike => this.device;
   setFallbackShaderRegistry = (reg: unknown) => {
@@ -569,6 +590,12 @@ export class KernelAssetBridgeCore {
     this.failedRoots?.clear();
   }
   getMeshLocalAabb = (k: number) => this.meshMeta.aabbs.get(k);
+  resolveResidentMeshKey(key: number, positionOnly: boolean): KernelResourceKey {
+    const color = this.meshLegacyVcSources.get(key);
+    // Both split layouts share the 12-byte position stream and index data.
+    // Instance velocity history is tied to the first mesh ID for this revision.
+    return color && (positionOnly || color.companionOnly) ? (color.positionKey ?? key) : key;
+  }
   getMeshSubmeshMeta = (k: number) =>
     this.streamed?.getActiveSubmeshMeta(k) ?? this.meshMeta.subs.get(k);
   getMeshDefaultMaterials = (k: number) => this.meshMeta.defs.get(k);
@@ -600,6 +627,7 @@ export class KernelAssetBridgeCore {
   }
   isLightFunctionMaterial = (k: number): boolean => this.flags.lightFn.has(k);
   materialHasShadowCasterPass = (k: number): boolean => !this.flags.noShadowCaster.has(k);
+  isPendingMaterialAdmission = (k: number): boolean => this.pendingMaterialAdmissions.has(k);
   isMissingMaterialAsset = (k: number): boolean => this.revs.mat.get(k) === -1;
   hasTransmissiveMaterials = () => this.flags.trans.size > 0;
   hasRoughTransmissiveMaterials = () => this.flags.roughTrans.size > 0;
@@ -674,6 +702,10 @@ export class KernelAssetBridgeCore {
     this.meshSyncCounters.packedVertexBytes = 0;
     this.meshSyncCounters.uploadedVertexBytes = 0;
     this.meshSyncCounters.uploadedIndexBytes = 0;
+    this.meshSyncCounters.companionFullUploads = 0;
+    this.meshSyncCounters.companionPackedVertexBytes = 0;
+    this.meshSyncCounters.companionUploadedVertexBytes = 0;
+    this.meshSyncCounters.companionUploadedIndexBytes = 0;
     this.meshSyncCounters.rangeWriteCount = 0;
     this.meshSyncCounters.lastFallbackReason = undefined;
   }
@@ -703,6 +735,7 @@ export class KernelAssetBridgeCore {
     this.assetObserver?.dispose();
     this.assetObserver = undefined;
     this.pendingMeshChanges.clear();
+    this.preparedMeshChanges = undefined;
     this.observedRegistry = reg;
     if (reg && typeof reg.observe === 'function') {
       const obs = reg.observe();
@@ -732,9 +765,10 @@ export class KernelAssetBridgeCore {
   }
   retireCoreMesh(key: number): void {
     if (!this.revs.mesh.has(key) || this.manual.meshes.has(key)) return;
-    (this.source as { removeMesh?: (k: KernelResourceKey) => void }).removeMesh?.(key);
+    if (!this.meshLegacyVcSources.get(key)?.companionOnly) this.source.removeMesh?.(key);
     if (this.meshMeta.clusterLod.delete(key)) this.streamed?.unloadMesh(key);
     this.revs.mesh.delete(key);
+    this.preparedMeshChanges?.delete(key);
     this.trackedMeshStates.delete(key);
     this.pendingMeshChanges.delete(key);
     this.meshMeta.aabbs.delete(key);
@@ -906,23 +940,7 @@ export class KernelAssetBridgeCore {
     this.revs.mesh.set(key, rev);
     tracked.localAabb.set(nextAabb);
     this.meshMeta.aabbs.set(key, nextAabb);
-    const vcSrc = this.meshLegacyVcSources.get(key);
-    if (vcSrc !== undefined) {
-      patchLegacyVertexColorInterleavedAll(
-        vcSrc.meshInput.vertices,
-        () => rangeHooks.getAttributeWindow(asset, 'color'),
-        (asset as { readonly colorColorSpace?: string }).colorColorSpace,
-      );
-      this.meshLegacyVcSources.set(key, {
-        rev,
-        asset,
-        meshInput: {
-          ...vcSrc.meshInput,
-          boundsMin: boundsArg.boundsMin,
-          boundsMax: boundsArg.boundsMax,
-        },
-      });
-    }
+    if (this.meshLegacyVcSources.has(key)) this.meshLegacyVcSources.set(key, { rev, asset });
     const companionRetired = this.retireMeshCompanions(key);
     this.meshSyncCounters.incrementalUpdates += 1;
     this.meshSyncCounters.packedVertexBytes += patched.packedBytes;
@@ -944,8 +962,16 @@ export class KernelAssetBridgeCore {
   syncCoreMesh(
     reg: KernelAssetBridgeRegistryLike | undefined,
     handle: T.AssetHandle,
-  ): { readonly ok: boolean; readonly needReupsert: boolean } {
-    return this.syncSingleMesh(reg, handle);
+    materialForDraw?: () => number | undefined,
+  ): { readonly ok: boolean; readonly needReupsert: boolean; readonly retry?: boolean } {
+    const result = this.syncSingleMesh(reg, handle, materialForDraw);
+    // A prewarm can observe a replacement before the next scene sync. Existing
+    // rows still reference the retired revision until the bridge republishes it.
+    if (result.retry || (result.ok && result.needReupsert)) {
+      this.preparedMeshChanges ??= new Set();
+      this.preparedMeshChanges.add(Number(handle));
+    }
+    return result;
   }
   ensureCoreMesh(reg: KernelAssetBridgeRegistryLike | undefined, handle: T.AssetHandle): boolean {
     return this.syncSingleMesh(reg, handle).ok;
@@ -961,7 +987,7 @@ export class KernelAssetBridgeCore {
   }
   private recordMeshStreams(
     key: number,
-    input: ReturnType<typeof buildAssetBridgeMeshInput>['meshInput'],
+    input: KernelStandardMeshInput,
     skinned: boolean,
     useSplit: boolean,
   ) {
@@ -981,7 +1007,7 @@ export class KernelAssetBridgeCore {
       vertexStreams: streamBacked ? input.vertexStreams : undefined,
     };
   }
-  private recordFullMeshUpload(
+  private recordMeshRevision(
     key: number,
     rev: number,
     asset: T.MeshAsset,
@@ -989,8 +1015,12 @@ export class KernelAssetBridgeCore {
     built: ReturnType<typeof buildAssetBridgeMeshInput>,
     useSplit: boolean,
     tf32: boolean,
+    tables?: ExpandedClusterLodMesh['tables'],
+    firstColor?: { key: string; input: KernelStandardMeshInput },
   ): void {
-    this.retireMeshCompanions(key);
+    const companionOnly = firstColor !== undefined;
+    const previous = this.revs.mesh.get(key);
+    if (previous !== undefined && previous !== rev) this.retireMeshCompanions(key);
     const hasVc = Boolean(asset.attributes?.color);
     this.revs.mesh.set(key, rev);
     this.meshMeta.aabbs.set(key, built.aabb);
@@ -999,7 +1029,15 @@ export class KernelAssetBridgeCore {
     if (asset.attributes?.uv1 !== undefined) this.meshHasUv1.add(key);
     else this.meshHasUv1.delete(key);
     if (hasVc && !packed.skinned) {
-      this.meshLegacyVcSources.set(key, { rev, asset, meshInput: built.meshInput });
+      this.meshLegacyVcSources.set(key, {
+        rev,
+        asset,
+        ...(companionOnly ? {} : { meshInput: built.meshInput }),
+        tables,
+        companionOnly,
+        positionKey:
+          previous === rev ? this.meshLegacyVcSources.get(key)?.positionKey : firstColor?.key,
+      });
     } else {
       this.meshLegacyVcSources.delete(key);
     }
@@ -1016,10 +1054,16 @@ export class KernelAssetBridgeCore {
     }
     const { splitActive, uploadVertices, vertexStreams } = this.recordMeshStreams(
       key,
-      built.meshInput,
+      firstColor?.input ?? built.meshInput,
       packed.skinned,
       useSplit,
     );
+    if (companionOnly) {
+      // No numeric GPU buffer exists to receive range writes. A later ordinary
+      // consumer installs the full layout and range tracking for this revision.
+      this.trackedMeshStates.delete(key);
+      return;
+    }
     const rangeHooks = this.hooks.meshRanges;
     if (rangeHooks) {
       const sig = buildTrackedMeshSignature(asset, rangeHooks, {
@@ -1042,16 +1086,61 @@ export class KernelAssetBridgeCore {
         this.trackedMeshStates.delete(key);
       }
     }
-    this.meshSyncCounters.fullUploads += 1;
-    this.meshSyncCounters.packedVertexBytes +=
-      uploadVertices === asset.vertices ? 0 : uploadVertices.byteLength;
-    this.meshSyncCounters.uploadedVertexBytes += uploadVertices.byteLength;
-    this.meshSyncCounters.uploadedIndexBytes += built.meshInput.indices?.byteLength ?? 0;
+    this.countFullMeshUpload(built.meshInput, asset, uploadVertices, false);
+  }
+  private countFullMeshUpload(
+    input: KernelStandardMeshInput,
+    asset: T.MeshAsset,
+    vertices: Float32Array,
+    companion: boolean,
+  ): void {
+    const stats = this.meshSyncCounters;
+    const packed = vertices === asset.vertices ? 0 : vertices.byteLength;
+    const indices = input.indices?.byteLength ?? 0;
+    stats.fullUploads += 1;
+    stats.packedVertexBytes += packed;
+    stats.uploadedVertexBytes += vertices.byteLength;
+    stats.uploadedIndexBytes += indices;
+    if (companion) {
+      stats.companionFullUploads += 1;
+      stats.companionPackedVertexBytes += packed;
+      stats.companionUploadedVertexBytes += vertices.byteLength;
+      stats.companionUploadedIndexBytes += indices;
+    }
+  }
+  private ensureCompanionMesh(input: KernelStandardMeshInput, asset: T.MeshAsset): boolean {
+    if (!this.source.ensureMesh(input).ok) return false;
+    // Both builders omit split streams when the source requires interleaved vertices.
+    const vertices =
+      input.vertexStreams?.length && input.splitVertexData ? input.splitVertexData : input.vertices;
+    this.countFullMeshUpload(input, asset, vertices, true);
+    return true;
+  }
+  private ensureResidentLayout(
+    key: number,
+    materialForDraw?: (() => number | undefined) | 'tracked',
+  ) {
+    const color = this.meshLegacyVcSources.get(key);
+    const companionOnly = color?.companionOnly === true;
+    this.pendingMeshChanges.delete(key);
+    this.meshSyncCounters.unchangedChecks += 1;
+    if (
+      companionOnly &&
+      (!materialForDraw || !this.prefersColorLayout(color.asset, materialForDraw))
+    ) {
+      const ok = this.ensureBaseLayout(key);
+      return { ok, needReupsert: false, retry: !ok };
+    }
+    return { ok: true, needReupsert: false };
+  }
+  private needsFullMeshLayout(key: number, asset: T.MeshAsset, companionOnly: boolean): boolean {
+    return companionOnly || asset.clusterLod !== undefined || this.meshMeta.clusterLod.has(key);
   }
   private syncSingleMesh(
     reg: KernelAssetBridgeRegistryLike | undefined,
     handle: T.AssetHandle,
-  ): { readonly ok: boolean; readonly needReupsert: boolean } {
+    materialForDraw?: (() => number | undefined) | 'tracked',
+  ): { readonly ok: boolean; readonly needReupsert: boolean; readonly retry?: boolean } {
     const key = Number(handle);
     if (!(key > 0) || !reg) {
       return { ok: key > 0 && this.manual.meshes.has(key), needReupsert: false };
@@ -1063,11 +1152,8 @@ export class KernelAssetBridgeCore {
     if (!rr?.ok) return { ok: false, needReupsert: false };
     const rev = rr.value;
     const prevRev = this.revs.mesh.get(key);
-    if (prevRev === rev) {
-      this.pendingMeshChanges.delete(key);
-      this.meshSyncCounters.unchangedChecks += 1;
-      return { ok: true, needReupsert: false };
-    }
+    if (prevRev === rev) return this.ensureResidentLayout(key, materialForDraw);
+    const companionOnly = this.meshLegacyVcSources.get(key)?.companionOnly === true;
     const change = this.pendingMeshChanges.get(key);
     this.pendingMeshChanges.delete(key);
     const asset = readAssetOnce<T.MeshAsset>(this.hooks.copyAsset, reg, handle);
@@ -1090,17 +1176,17 @@ export class KernelAssetBridgeCore {
       this.streamed.unloadMesh(key);
     }
     if (prevRev !== undefined) {
-      const inc =
-        asset.clusterLod !== undefined || this.meshMeta.clusterLod.has(key)
-          ? ({ applied: false, reason: 'topology-or-layout-change' } as const)
-          : this.tryUpdateCoreMeshInPlace(key, rev, asset, change);
+      const inc = this.needsFullMeshLayout(key, asset, companionOnly)
+        ? ({ applied: false, reason: 'topology-or-layout-change' } as const)
+        : this.tryUpdateCoreMeshInPlace(key, rev, asset, change);
       if (inc.applied) return { ok: true, needReupsert: inc.needReupsert };
       this.meshSyncCounters.lastFallbackReason = inc.reason;
-      (this.source as { removeMesh?: (k: KernelResourceKey) => void }).removeMesh?.(key);
+      if (!companionOnly) this.source.removeMesh?.(key);
     } else {
       this.meshSyncCounters.lastFallbackReason = 'initial';
     }
-    return this.uploadMeshRevision(key, rev, asset, prevRev !== undefined);
+    const result = this.uploadMeshRevision(key, rev, asset, prevRev !== undefined, materialForDraw);
+    return result.ok ? result : { ...result, retry: true };
   }
 
   private admitRootRevision(
@@ -1120,7 +1206,8 @@ export class KernelAssetBridgeCore {
       this.failedRoots.add(key);
       return { ok: false, needReupsert: false };
     }
-    if (needReupsert) this.source.removeMesh(key);
+    if (needReupsert && !this.meshLegacyVcSources.get(key)?.companionOnly)
+      this.source.removeMesh(key);
     const packed = this.hooks.packMeshVertices(root, false);
     const built = buildAssetBridgeMeshInput(
       key,
@@ -1129,15 +1216,100 @@ export class KernelAssetBridgeCore {
       split,
       this.source.supportsScene4Bgl === false,
     );
-    this.recordFullMeshUpload(key, rev, root, packed, built, split, false);
+    this.recordMeshRevision(key, rev, root, packed, built, split, false);
     this.meshMeta.clusterLod.add(key);
     return { ok: true, needReupsert };
   }
 
-  private uploadMeshRevision(key: number, rev: number, asset: T.MeshAsset, needReupsert: boolean) {
+  private canUseColorLayoutOnly(
+    asset: T.MeshAsset,
+    upload: T.MeshAsset,
+    materialForDraw: (() => number | undefined) | 'tracked',
+  ): boolean {
+    const a = upload.attributes;
+    if (
+      this.source.supportsSplitVertexStreams !== true ||
+      !a.color ||
+      a.tangentFrame ||
+      a.skinIndex ||
+      a.skinWeight ||
+      asset.morphTargets?.length ||
+      asset.lods?.length ||
+      asset.clusterLodRootPack ||
+      asset.submeshes.some((s) => s.topology !== 'triangle-list' || s.materialSlot !== 0)
+    )
+      return false;
+    return this.prefersColorLayout(upload, materialForDraw);
+  }
+  private prefersColorLayout(
+    upload: T.MeshAsset,
+    materialForDraw: (() => number | undefined) | 'tracked',
+  ): boolean {
+    if (materialForDraw === 'tracked') return true;
+    const key = materialForDraw();
+    if (!key || (upload.attributes.uv1 && this.uv1Materials.has(key))) return false;
+    const input = this.materialBaseInputs.get(key);
+    return input !== undefined && isLegacyFiveSlotMaterialInput(key, input);
+  }
+  private uploadColorLayout(
+    key: string,
+    asset: T.MeshAsset,
+    input: KernelStandardMeshInput,
+    tables?: ExpandedClusterLodMesh['tables'],
+  ): KernelStandardMeshInput | undefined {
+    const getWin = this.hooks.meshRanges
+      ? (k: string) =>
+          this.hooks.meshRanges?.getAttributeWindow(asset, k as keyof T.MeshAsset['attributes'])
+      : undefined;
+    const companion = buildLegacyVertexColorCompanionMesh(key, input, getWin);
+    if (!this.ensureCompanionMesh(companion, asset)) return undefined;
+    // A cluster controller is keyed by the drawn layout, not the asset handle.
+    if (tables && !this.source.registerMeshClusterLod?.(key, tables).ok) {
+      this.source.removeMesh?.(key);
+      return undefined;
+    }
+    return companion;
+  }
+  private uploadMeshRevision(
+    key: number,
+    rev: number,
+    asset: T.MeshAsset,
+    needReupsert: boolean,
+    materialForDraw?: (() => number | undefined) | 'tracked',
+  ) {
     const clExpanded =
       asset.clusterLod !== undefined ? this.hooks.expandClusterLodMesh?.(asset, rev) : undefined;
     const uploadAsset = clExpanded !== undefined ? clExpanded.expandedAsset : asset;
+    if (materialForDraw && this.canUseColorLayoutOnly(asset, uploadAsset, materialForDraw)) {
+      const packed = this.hooks.packMeshVertices(uploadAsset, false, false);
+      const built = buildAssetBridgeMeshInput(key, uploadAsset, packed, false);
+      const vcKey = `legacyvc:${key}:r${rev}`;
+      const tables = clExpanded?.tables;
+      const color = this.uploadColorLayout(vcKey, uploadAsset, built.meshInput, tables);
+      if (!color) {
+        return { ok: false, needReupsert: false };
+      }
+      this.recordMeshRevision(key, rev, uploadAsset, packed, built, false, false, tables, {
+        key: vcKey,
+        input: color,
+      });
+      this.registeredLegacyVcMeshes.add(vcKey);
+      if (tables) this.meshMeta.clusterLod.add(key);
+      else this.meshMeta.clusterLod.delete(key);
+      return { ok: true, needReupsert };
+    }
+    return { ok: this.uploadBaseLayout(key, rev, uploadAsset, clExpanded?.tables), needReupsert };
+  }
+  private ensureBaseLayout(key: number): boolean {
+    const src = this.meshLegacyVcSources.get(key);
+    return !src?.companionOnly || this.uploadBaseLayout(key, src.rev, src.asset, src.tables);
+  }
+  private uploadBaseLayout(
+    key: number,
+    rev: number,
+    uploadAsset: T.MeshAsset,
+    tables?: ExpandedClusterLodMesh['tables'],
+  ): boolean {
     const useSplit =
       (this.source as { readonly supportsSplitVertexStreams?: boolean })
         .supportsSplitVertexStreams !== false;
@@ -1153,10 +1325,39 @@ export class KernelAssetBridgeCore {
       useSplit,
       this.source.supportsScene4Bgl === false,
     );
-    if (!this.source.ensureMesh(built.meshInput).ok) return { ok: false, needReupsert: false };
-    this.syncUploadedClusterLod(key, clExpanded?.tables);
-    this.recordFullMeshUpload(key, rev, uploadAsset, packed, built, useSplit, tf32);
-    return { ok: true, needReupsert };
+    if (!this.source.ensureMesh(built.meshInput).ok) return false;
+    if (
+      tables &&
+      this.revs.mesh.get(key) === rev &&
+      this.meshLegacyVcSources.get(key)?.companionOnly
+    ) {
+      // The companion already owns this hierarchy. A failed second registration
+      // must leave its cluster routing and the ability to retry intact.
+      if (!this.source.registerMeshClusterLod?.(key, tables).ok) {
+        const input = built.meshInput;
+        this.countFullMeshUpload(
+          input,
+          uploadAsset,
+          input.splitVertexData ?? input.vertices,
+          false,
+        );
+        this.source.removeMesh(key);
+        return false;
+      }
+    } else {
+      this.syncUploadedClusterLod(key, tables);
+    }
+    this.recordMeshRevision(
+      key,
+      rev,
+      uploadAsset,
+      packed,
+      built,
+      useSplit,
+      tf32,
+      this.meshMeta.clusterLod.has(key) ? tables : undefined,
+    );
+    return true;
   }
   private syncUploadedClusterLod(
     key: number,
@@ -1461,12 +1662,16 @@ export class KernelAssetBridgeCore {
   resolveTex(
     reg: KernelAssetBridgeRegistryLike | undefined,
     v: T.MaterialValue | null | undefined,
-    matKey: number,
+    matKey: number | MaterialAdmission,
   ): KernelResourceKey | undefined {
     const h = extractTexHandle(v);
     if (h !== undefined) {
       const tk = this.ensureCoreTexture(reg, h);
-      this.linkMatTex(matKey, Number(h));
+      if (typeof matKey === 'number') this.linkMatTex(matKey, Number(h));
+      else {
+        matKey.textures ??= new Set();
+        matKey.textures.add(Number(h));
+      }
       return tk;
     }
     if (!v || typeof v !== 'object') return undefined;
@@ -1499,7 +1704,8 @@ export class KernelAssetBridgeCore {
     this.retireMeshFormatVariants(key);
     this.mediumArts.delete(key);
     if (this.mediumArt?.materialKey === key) this.mediumArt = undefined;
-    this.liveSlots.delete(key);
+    this.pendingMaterialAdmissions.delete(key);
+    this.publishImageSubscriptions(key);
     this.customParamMaterials.delete(key);
     this.customParamLiveGenerations.delete(key);
     this.scrollingMaterials.delete(key);
@@ -1510,12 +1716,12 @@ export class KernelAssetBridgeCore {
   }
   private resolveLegacyOrMediumShader(
     key: number,
-    rev: number,
     asset: T.MaterialAsset,
     vals: Record<string, T.MaterialValue>,
     isMed: boolean,
     reg: KernelAssetBridgeRegistryLike | undefined,
   ): {
+    readonly registrationRejected?: true;
     readonly customShaderKey?: KernelResourceKey;
     readonly extraParams?: Float32Array;
   } {
@@ -1528,7 +1734,8 @@ export class KernelAssetBridgeCore {
     if (typeof artSrc === 'string') {
       const sKey = isMed ? `medium:${lookupMod}:${key}` : `custom:${lookupMod}`;
       const wgsl = isMed ? this.hooks.compileSingleLayerMedium(asset, artSrc) : artSrc;
-      if (this.source.registerCustomShader(sKey, wgsl).ok) customShaderKey = sKey;
+      if (!this.source.registerCustomShader(sKey, wgsl).ok) return { registrationRejected: true };
+      customShaderKey = sKey;
     }
     const scNames = customShaderKey
       ? (asset.parameters ?? [])
@@ -1541,13 +1748,6 @@ export class KernelAssetBridgeCore {
     if (!scNames.length) return { customShaderKey };
     const extraParams = new Float32Array(Math.ceil((scNames.length * 4) / 4) * 4);
     packMaterialScalarParams(vals, scNames, extraParams);
-    this.liveSlots.set(key, {
-      handle: key,
-      paramNames: scNames,
-      scratch: extraParams,
-      timeOnly: scNames.every((n) => n === 'time' || n === 'elapsedSeconds'),
-      lastRevision: rev,
-    });
     return { customShaderKey, extraParams };
   }
   private mergeModelCustomBindings(
@@ -1601,14 +1801,14 @@ export class KernelAssetBridgeCore {
   }
   private resolveCustomSurfaceBindings(
     reg: KernelAssetBridgeRegistryLike | undefined,
-    key: number,
+    draft: MaterialAdmission,
     vals: Record<string, T.MaterialValue>,
     surf: import('./custom-surface-sync.js').CustomSurfaceResolution,
     trackPrimary = true,
   ): KernelStandardMaterialCustomBinding[] | undefined {
     let out: KernelStandardMaterialCustomBinding[] | undefined;
     for (const p of surf.customTextureParams ?? []) {
-      const textureKey = this.resolveTex(reg, vals[p.name], key);
+      const textureKey = this.resolveTex(reg, vals[p.name], draft);
       out ??= [];
       out.push({
         binding: p.binding,
@@ -1629,7 +1829,8 @@ export class KernelAssetBridgeCore {
         ...(samplerKey === undefined ? {} : { samplerKey }),
       });
     }
-    if (trackPrimary) this.trackSurfaceModelMaterial(key, surf.surfaceModel, out);
+    if (trackPrimary && surf.surfaceModel !== undefined)
+      draft.model = { name: surf.surfaceModel, own: out };
     const modelBindings =
       surf.surfaceModel === undefined
         ? undefined
@@ -1637,16 +1838,15 @@ export class KernelAssetBridgeCore {
     return this.mergeModelCustomBindings(out, modelBindings);
   }
   private applyMaterialStencilOverlay(
-    key: number,
+    draft: MaterialAdmission,
     asset: T.MaterialAsset,
     input: KernelStandardMaterialInput,
   ): KernelStandardMaterialInput {
     const meta = extractMaterialStencilMeta(asset);
     if (meta === undefined) {
-      this.stencilMaterialRefs.delete(key);
       return input;
     }
-    this.stencilMaterialRefs.set(key, meta.stencilRef);
+    draft.stencil = meta.stencilRef;
     if (!meta.isTestOverlay) return { ...input, stencilRef: meta.stencilRef };
     return {
       ...input,
@@ -1691,6 +1891,7 @@ export class KernelAssetBridgeCore {
         ? {}
         : { customRtWpoDeformShaderKey: surf.customRtWpoDeformShaderKey }),
       ...(surf.skinned === true ? { skinned: true } : {}),
+      ...(surf.rigidOpaqueSurface ? { rigidOpaqueSurface: true } : {}),
       ...(surf.forwardOnlyInDeferred === true ? { forwardOnlyInDeferred: true } : {}),
       ...(surf.visibilitySurfaceSpec === undefined
         ? {}
@@ -1740,13 +1941,11 @@ export class KernelAssetBridgeCore {
   }
   private buildResolvedCustomSurfaceResult(
     reg: KernelAssetBridgeRegistryLike | undefined,
-    key: number,
-    rev: number,
+    draft: MaterialAdmission,
     asset: T.MaterialAsset,
     vals: Record<string, T.MaterialValue>,
     surf: import('./custom-surface-sync.js').CustomSurfaceResolution,
     passIdx = 0,
-    recordLive = true,
   ): {
     readonly customShaderKey: KernelResourceKey;
     readonly extraParams: Float32Array;
@@ -1754,15 +1953,7 @@ export class KernelAssetBridgeCore {
     readonly companionFields: Partial<KernelStandardMaterialInput>;
     readonly preserveAuthoredAlpha?: boolean;
   } {
-    const customBindings = this.resolveCustomSurfaceBindings(reg, key, vals, surf, passIdx === 0);
-    if (recordLive)
-      this.liveSlots.set(key, {
-        handle: key,
-        customShaderKey: surf.customShaderKey,
-        scratch: surf.extraParams,
-        timeOnly: false,
-        lastRevision: rev,
-      });
+    const customBindings = this.resolveCustomSurfaceBindings(reg, draft, vals, surf, passIdx === 0);
     const pass0 =
       passIdx > 0 && 'passes' in asset ? asset.passes?.[passIdx] : selectForwardMaterialPass(asset);
     const q0 = (pass0 as { readonly queue?: number } | undefined)?.queue ?? 0;
@@ -1770,6 +1961,8 @@ export class KernelAssetBridgeCore {
     const needBackdrop = isMedium || surf.requiresSceneBackdrop === true;
     const backdropFields = this.buildBackdropCompanionFields(needBackdrop, isMedium, q0);
     const companionFields: Partial<KernelStandardMaterialInput> = {
+      // The uniform's mask bit also gates authored thresholds in the G-buffer.
+      ...(surf.rigidAlphaClip ? { alphaMode: 'mask' as const } : {}),
       ...this.buildCustomSurfaceShaderCompanionFields(surf),
       ...this.buildCustomSurfaceRtFields(surf),
       ...(surf.materialOverrides !== undefined
@@ -1788,14 +1981,14 @@ export class KernelAssetBridgeCore {
     reg: KernelAssetBridgeRegistryLike | undefined,
     elapsedSeconds: number,
     key: number,
-    rev: number,
+    draft: MaterialAdmission,
     asset: T.MaterialAsset,
     vals: Record<string, T.MaterialValue>,
     isMed: boolean,
     proj: MaterialProjectionLike | undefined,
     passIdx = 0,
-    recordLive = true,
   ): {
+    readonly registrationRejected?: true;
     readonly customShaderKey?: KernelResourceKey;
     readonly extraParams?: Float32Array;
     readonly customBindings?: readonly KernelStandardMaterialCustomBinding[];
@@ -1816,16 +2009,7 @@ export class KernelAssetBridgeCore {
           )
         : undefined;
     if (variantSurf !== undefined)
-      return this.buildResolvedCustomSurfaceResult(
-        reg,
-        key,
-        rev,
-        asset,
-        vals,
-        variantSurf,
-        passIdx,
-        recordLive,
-      );
+      return this.buildResolvedCustomSurfaceResult(reg, draft, asset, vals, variantSurf, passIdx);
     if (this.customSurface.hasCustomPass(asset, passIdx, this.hooks)) {
       const templateSources = proj?.sourceTemplate?.sources;
       const eagerKey =
@@ -1874,9 +2058,10 @@ export class KernelAssetBridgeCore {
             this.hooks,
           );
       }
+      if (surf === null) return { registrationRejected: true };
       if (surf !== undefined) {
         if (
-          recordLive &&
+          passIdx === 0 &&
           surf.compiledWgsl !== undefined &&
           proj?.specializationKey !== undefined
         ) {
@@ -1889,25 +2074,15 @@ export class KernelAssetBridgeCore {
             surf.isSingleLayerMedium === true,
           );
           if (surf.isSingleLayerMedium === true && art !== undefined) {
-            this.mediumArt = art;
-            this.mediumArts.set(key, art);
+            draft.medium = art;
           }
         }
-        return this.buildResolvedCustomSurfaceResult(
-          reg,
-          key,
-          rev,
-          asset,
-          vals,
-          surf,
-          passIdx,
-          recordLive,
-        );
+        return this.buildResolvedCustomSurfaceResult(reg, draft, asset, vals, surf, passIdx);
       }
     }
-    return this.resolveLegacyOrMediumShader(key, rev, asset, vals, isMed, reg);
+    return this.resolveLegacyOrMediumShader(key, asset, vals, isMed, reg);
   }
-  private recordCookedProjection(
+  private readCookedProjection(
     reg: KernelAssetBridgeRegistryLike | undefined,
     key: number,
     asset: T.MaterialAsset,
@@ -1918,6 +2093,65 @@ export class KernelAssetBridgeCore {
     } catch {
       proj = undefined;
     }
+    return proj;
+  }
+  // Each set belongs to one concrete binding. A rejected replacement keeps the
+  // previous draw alive, even if another consumer has advanced several versions.
+  private readonly retireImage = (users: Set<number>, release: () => void): void => {
+    for (const key of users) {
+      if (this.revs.mat.has(key)) this.pendingMaterialAdmissions.add(key);
+      // Direct numeric lookups do not own a retained material binding.
+      if (!this.materialImages.get(key)?.has(users)) users.delete(key);
+    }
+    if (users.size) this.retiredImages.set(users, release);
+    else release();
+  };
+  private publishImageSubscriptions(key: number, next?: Set<Set<number>>) {
+    for (const current of this.materialImages.get(key) ?? []) {
+      if (next?.has(current)) continue;
+      current.delete(key);
+      if (current.size === 0) {
+        this.retiredImages.get(current)?.();
+        this.retiredImages.delete(current);
+      }
+    }
+    if (next) {
+      for (const keys of next) keys.add(key);
+      this.materialImages.set(key, next);
+    } else this.materialImages.delete(key);
+  }
+  private publishMaterialDependencies(
+    key: number,
+    draft: MaterialAdmission,
+    scroll: TextureUvScrollSpec | undefined,
+  ) {
+    this.pendingMaterialAdmissions.delete(key);
+    this.publishImageSubscriptions(key, draft.consumers);
+    this.unlinkMatTexs(key);
+    for (const texture of draft.textures ?? []) this.linkMatTex(key, texture);
+    if (draft.uv1) this.uv1Materials.add(key);
+    else this.uv1Materials.delete(key);
+    if (scroll) this.scrollingMaterials.set(key, scroll);
+    else this.scrollingMaterials.delete(key);
+    if (draft.stencil !== undefined) this.stencilMaterialRefs.set(key, draft.stencil);
+    else this.stencilMaterialRefs.delete(key);
+    if (draft.profile) this.materialSubsurfaceSlots.set(key, draft.profile);
+    else this.materialSubsurfaceSlots.delete(key);
+    this.trackSurfaceModelMaterial(key, draft.model?.name, draft.model?.own);
+    if (draft.medium) {
+      this.mediumArts.set(key, draft.medium);
+      this.mediumArt = draft.medium;
+    } else {
+      this.mediumArts.delete(key);
+      if (this.mediumArt?.materialKey === key) this.mediumArt = undefined;
+    }
+  }
+  private recordCookedProjection(
+    reg: KernelAssetBridgeRegistryLike | undefined,
+    key: number,
+    asset: T.MaterialAsset,
+    proj: MaterialProjectionLike | undefined,
+  ) {
     if (proj !== undefined && typeof proj.materialGuid === 'string') {
       const guid =
         proj.materialGuid.length > 0 ? proj.materialGuid : reg?.guidOf?.(key as T.AssetHandle);
@@ -1925,7 +2159,6 @@ export class KernelAssetBridgeCore {
     } else {
       this.cookedProjections.delete(key);
     }
-    return proj;
   }
   private ensureSamplerHandle(
     reg: KernelAssetBridgeRegistryLike | undefined,
@@ -2024,11 +2257,11 @@ export class KernelAssetBridgeCore {
     reg: KernelAssetBridgeRegistryLike | undefined,
     elapsedSeconds: number,
     key: number,
-    revision: number,
+    draft: MaterialAdmission,
     asset: T.MaterialAsset,
     vals: Record<string, T.MaterialValue>,
     isMed: boolean,
-    proj: ReturnType<KernelAssetBridgeCore['recordCookedProjection']>,
+    proj: ReturnType<KernelAssetBridgeCore['readCookedProjection']>,
   ) {
     const primaryUv =
       asset.values !== undefined ? primaryUvTextureCandidate(asset.values) : undefined;
@@ -2036,9 +2269,14 @@ export class KernelAssetBridgeCore {
       primaryUv && typeof primaryUv === 'object' && 'coordinates' in primaryUv
         ? (primaryUv as { readonly coordinates?: { readonly set?: number } }).coordinates?.set
         : undefined;
-    if (primaryUvSet === 1) this.uv1Materials.add(key);
-    else this.uv1Materials.delete(key);
-    const extOverride = this.externalTextureSync.resolveExternalSlotOverride(asset, key);
+    draft.uv1 = primaryUvSet === 1;
+    const extOverride = this.externalTextureSync.resolveExternalSlotOverride(asset, draft);
+    if (extOverride === null) {
+      const custom: ReturnType<KernelAssetBridgeCore['resolveCustomMaterialShader']> = {
+        registrationRejected: true,
+      };
+      return { extOverride: undefined, custom };
+    }
     const custom: ReturnType<KernelAssetBridgeCore['resolveCustomMaterialShader']> = extOverride
       ? {
           ...(extOverride.customShaderKey !== undefined
@@ -2048,22 +2286,13 @@ export class KernelAssetBridgeCore {
             ? { customBindings: extOverride.customBindings }
             : {}),
         }
-      : this.resolveCustomMaterialShader(
-          reg,
-          elapsedSeconds,
-          key,
-          revision,
-          asset,
-          vals,
-          isMed,
-          proj,
-        );
+      : this.resolveCustomMaterialShader(reg, elapsedSeconds, key, draft, asset, vals, isMed, proj);
     return { extOverride, custom };
   }
   private syncExtraForwardPasses(
     reg: KernelAssetBridgeRegistryLike | undefined,
     key: number,
-    revision: number,
+    draft: MaterialAdmission,
     asset: T.MaterialAsset,
     vals: Record<string, T.MaterialValue>,
     elapsedSeconds: number,
@@ -2071,20 +2300,25 @@ export class KernelAssetBridgeCore {
     extOverride: ReturnType<EcsExternalTextureSync['resolveExternalSlotOverride']>,
     custom: ReturnType<KernelAssetBridgeCore['resolveCustomMaterialShader']>,
     finalInput: KernelStandardMaterialInput,
-  ): void {
+  ): boolean {
+    if (custom.registrationRejected) return false;
     const fwdPasses = selectForwardPassIndices(asset);
-    if (fwdPasses.length <= 1) return;
+    if (fwdPasses.length <= 1) return this.source.ensureMaterial(finalInput).ok;
+    const previous = this.extraPassKeys.get(key);
+    // Stage the complete set under inactive keys. Never replace the live pass
+    // of a shared surface until the primary and all its passes are accepted.
     const extraKeys: KernelResourceKey[] = [];
     const pQueue = finalInput.queue ?? (finalInput.transparent ? 3000 : 2000);
     const smpKey = this.resolveMaterialSamplerKey(reg, vals);
     for (let i = 1; i < fwdPasses.length; i++) {
       const pIdx = fwdPasses[i];
       if (pIdx !== undefined) {
-        const pKey = `matpass:${key}:${i}`;
+        const slot = `matpass:${key}:${i}`;
+        const pKey = previous?.includes(slot) ? `${slot}:next` : slot;
         const pIn = this.buildSingleExtraForwardPassInput(
           reg,
           key,
-          revision,
+          draft,
           asset,
           vals,
           elapsedSeconds,
@@ -2097,15 +2331,31 @@ export class KernelAssetBridgeCore {
           pIdx,
           pKey,
         );
-        if (this.source.ensureMaterial(pIn).ok) extraKeys.push(pKey);
+        if (!pIn || !this.source.ensureMaterial(pIn).ok) return this.discardStagedPasses(extraKeys);
+        extraKeys.push(pKey);
       }
     }
-    if (extraKeys.length > 0) this.extraPassKeys.set(key, extraKeys);
+    if (!this.source.ensureMaterial(finalInput).ok) return this.discardStagedPasses(extraKeys);
+    this.extraPassKeys.set(key, extraKeys);
+    return true;
+  }
+  private releasePreviousPasses(
+    key: number,
+    previousPasses: readonly KernelResourceKey[] | undefined,
+  ) {
+    if (previousPasses) {
+      if (this.extraPassKeys.get(key) === previousPasses) this.extraPassKeys.delete(key);
+      for (const extra of previousPasses) this.source.removeMaterial?.(extra);
+    }
+  }
+  private discardStagedPasses(keys: readonly KernelResourceKey[]): false {
+    for (const staged of keys) this.source.removeMaterial?.(staged);
+    return false;
   }
   private buildSingleExtraForwardPassInput(
     reg: KernelAssetBridgeRegistryLike | undefined,
     key: number,
-    revision: number,
+    draft: MaterialAdmission,
     asset: T.MaterialAsset,
     vals: Record<string, T.MaterialValue>,
     elapsedSeconds: number,
@@ -2117,28 +2367,28 @@ export class KernelAssetBridgeCore {
     passOrder: number,
     pIdx: number,
     pKey: string,
-  ): KernelStandardMaterialInput {
+  ): KernelStandardMaterialInput | undefined {
     const pCust = extOverride
       ? custom
       : this.resolveCustomMaterialShader(
           reg,
           elapsedSeconds,
           key,
-          revision,
+          draft,
           asset,
           vals,
           false,
           proj,
           pIdx,
-          false,
         );
+    if (pCust.registrationRejected) return undefined;
     const pDec = decodeKernelMaterialInput({
       key: pKey,
       passIndex: pIdx,
       asset,
       vals,
       isMed: false,
-      resolveTex: (v) => this.resolveTex(reg, v, key),
+      resolveTex: (v) => this.resolveTex(reg, v, draft),
       resolveSmp: (sh, tk) =>
         sh !== undefined
           ? this.ensureSamplerHandle(reg, sh)
@@ -2150,7 +2400,7 @@ export class KernelAssetBridgeCore {
       customShaderKey: pCust.customShaderKey,
       extraParams: pCust.extraParams,
       customBindings: pCust.customBindings,
-      resolveCompactSubsurfaceProfileId: (sk) => this.resolveSubsurfaceProfileSlot(key, sk),
+      resolveCompactSubsurfaceProfileId: (sk) => this.resolveSubsurfaceProfileSlot(draft, sk),
     });
     const rawIn = this.assembleFinalMaterialInput(pDec.input, false, extOverride, pCust);
     const rq = rawIn.queue ?? (rawIn.transparent ? 3000 : 2000);
@@ -2182,7 +2432,8 @@ export class KernelAssetBridgeCore {
       if (reg) this.revs.mat.set(key, -1);
       return false;
     }
-    if (prevRev === facts.revision) return !this.uncookedFailures.has(key);
+    if (prevRev === facts.revision && !this.pendingMaterialAdmissions.has(key))
+      return !this.uncookedFailures.has(key);
     const asset = facts.asset;
     if (asset.domain === 'light-function') {
       this.clearMaterialState(key, prevRev !== undefined);
@@ -2208,18 +2459,14 @@ export class KernelAssetBridgeCore {
     }
     this.uncookedFailures.delete(key);
     const [vals, isMed] = [linearizeMaterialValues(asset), this.hooks.isSingleLayerMedium(asset)];
-    if (isMed) {
-      const a = { materialKey: key, materialHandle: key };
-      this.mediumArt = a;
-      this.mediumArts.set(key, a);
-    } else this.mediumArts.delete(key);
-    const proj = this.recordCookedProjection(reg, key, asset);
-    this.unlinkMatTexs(key);
+    const draft: MaterialAdmission = {};
+    if (isMed) draft.medium = { materialKey: key, materialHandle: key };
+    const proj = this.readCookedProjection(reg, key, asset);
     const { extOverride, custom } = this.resolveCoreMaterialCustomAndUv1(
       reg,
       elapsedSeconds,
       key,
-      facts.revision,
+      draft,
       asset,
       vals,
       isMed,
@@ -2230,7 +2477,7 @@ export class KernelAssetBridgeCore {
       asset,
       vals,
       isMed,
-      resolveTex: (v) => this.resolveTex(reg, v, key),
+      resolveTex: (v) => this.resolveTex(reg, v, draft),
       resolveSmp: (sh, texKey) =>
         sh !== undefined
           ? this.ensureSamplerHandle(reg, sh)
@@ -2242,36 +2489,42 @@ export class KernelAssetBridgeCore {
       customShaderKey: custom.customShaderKey,
       extraParams: custom.extraParams,
       customBindings: custom.customBindings,
-      resolveCompactSubsurfaceProfileId: (sssKey) => this.resolveSubsurfaceProfileSlot(key, sssKey),
+      resolveCompactSubsurfaceProfileId: (sssKey) =>
+        this.resolveSubsurfaceProfileSlot(draft, sssKey),
     });
-    if (dec.scrollSpec !== undefined) this.scrollingMaterials.set(key, dec.scrollSpec);
-    else this.scrollingMaterials.delete(key);
-    const baseWithStencil = this.applyMaterialStencilOverlay(key, asset, dec.input);
+    const baseWithStencil = this.applyMaterialStencilOverlay(draft, asset, dec.input);
     const finalInput = this.assembleFinalMaterialInput(baseWithStencil, isMed, extOverride, custom);
     if (finalInput.compactSubsurfaceProfileId === undefined) {
-      this.materialSubsurfaceSlots.delete(key);
+      delete draft.profile;
     }
+    const previousPasses = this.extraPassKeys.get(key);
+    if (
+      !this.syncExtraForwardPasses(
+        reg,
+        key,
+        draft,
+        asset,
+        vals,
+        elapsedSeconds,
+        proj,
+        extOverride,
+        custom,
+        finalInput,
+      )
+    ) {
+      this.pendingMaterialAdmissions.add(key);
+      if (prevRev === undefined) this.revs.mat.set(key, -1);
+      return false;
+    }
+    this.releasePreviousPasses(key, previousPasses);
+    this.publishMaterialDependencies(key, draft, dec.scrollSpec);
+    this.recordCookedProjection(reg, key, asset, proj);
+    this.materialBaseInputs.set(key, finalInput);
     this.slotValidationCache.invalidateMaterial(key);
     this.retireMeshFormatVariants(key);
     this.updateShadowCasterFlag(key, asset);
     this.updateMaterialClassificationFlags(key, dec, isMed, custom.companionFields);
     this.prewarmShadowCaster(reg, key, asset);
-    for (const ek of this.extraPassKeys.get(key) ?? []) this.source.removeMaterial?.(ek);
-    this.extraPassKeys.delete(key);
-    if (!this.source.ensureMaterial(finalInput).ok) return false;
-    this.materialBaseInputs.set(key, finalInput);
-    this.syncExtraForwardPasses(
-      reg,
-      key,
-      facts.revision,
-      asset,
-      vals,
-      elapsedSeconds,
-      proj,
-      extOverride,
-      custom,
-      finalInput,
-    );
     if (finalInput.customShaderKey !== undefined && (finalInput.extraParams?.length ?? 0) > 0) {
       this.customParamMaterials.set(key, {
         shaderKey: finalInput.customShaderKey,
@@ -2279,7 +2532,6 @@ export class KernelAssetBridgeCore {
         syncedRevision: facts.revision,
         syncedLiveParamGen: this.readMaterialLiveParamGen(reg, key),
         linearValues: vals,
-        rawValues: asset.values ?? {},
       });
     } else {
       this.customParamMaterials.delete(key);
@@ -2358,76 +2610,18 @@ export class KernelAssetBridgeCore {
     for (const tk of replacedTexs) for (const mk of this.texMats.get(tk) ?? []) samplers.add(mk);
     for (const mk of samplers) {
       if (!this.revs.mat.has(mk)) continue;
-      this.revs.mat.delete(mk);
-      this.source.removeMaterial?.(mk);
+      this.pendingMaterialAdmissions.add(mk);
       const h = mk as unknown as T.AssetHandle;
       this.ensureCoreMaterial(reg, h, readFacts(h), elapsedSeconds);
-      this.flags.replaced.add(mk);
     }
-  }
-  private refreshLiveSlotTime(mk: number, elapsedSeconds: number): void {
-    const slot = this.liveSlots.get(mk);
-    const ts =
-      slot?.customShaderKey !== undefined
-        ? this.customSurface.getTimeSlot(slot.customShaderKey)
-        : undefined;
-    if (
-      ts !== undefined &&
-      slot &&
-      ts * 4 < slot.scratch.length &&
-      slot.scratch[ts * 4] !== elapsedSeconds
-    ) {
-      slot.scratch[ts * 4] = elapsedSeconds;
-      this.source.updateMaterialExtraParams(mk, slot.scratch);
-      this.timeAnimatedUpdated = true;
-    }
-  }
-  private tryFastUpdateLiveSlot(
-    mk: number,
-    nextRev: number,
-    readFacts: (h: T.AssetHandle) => CachedMaterialFacts | undefined,
-    elapsedSeconds: number,
-  ): boolean {
-    const slot = this.liveSlots.get(mk);
-    if (!slot) return false;
-    if (slot.timeOnly) {
-      slot.lastRevision = nextRev;
-      this.revs.mat.set(mk, nextRev);
-      return true;
-    }
-    const facts = readFacts(mk as unknown as T.AssetHandle);
-    if (!facts) return false;
-    const vals = linearizeMaterialValues(facts.asset);
-    if (slot.customShaderKey !== undefined) {
-      const repacked = this.customSurface.repackExtraParams(
-        slot.customShaderKey,
-        vals,
-        elapsedSeconds,
-      );
-      if (repacked && this.source.updateMaterialExtraParams(mk, repacked)) {
-        slot.lastRevision = nextRev;
-        this.revs.mat.set(mk, nextRev);
-        return true;
-      }
-      return false;
-    }
-    if (slot.paramNames) {
-      packMaterialScalarParams(vals, slot.paramNames, slot.scratch);
-      if (this.source.updateMaterialExtraParams(mk, slot.scratch)) {
-        slot.lastRevision = nextRev;
-        this.revs.mat.set(mk, nextRev);
-        return true;
-      }
-    }
-    return false;
   }
   private refreshCustomVariants(
     mk: number,
     input: KernelStandardMaterialInput,
     paramsOnly: boolean,
-  ): void {
+  ): boolean {
     const variants = this.customMeshVariants.get(mk);
-    if (!variants) return;
+    if (!variants) return true;
     for (const fields of variants.values()) {
       if (
         paramsOnly &&
@@ -2435,60 +2629,33 @@ export class KernelAssetBridgeCore {
         this.source.updateMaterialExtraParams(fields.key, input.extraParams)
       )
         continue;
-      this.source.ensureMaterial({ ...input, ...fields });
+      if (!this.source.ensureMaterial({ ...input, ...fields }).ok) return false;
     }
+    return true;
   }
   private applyCustomMaterialRepackedParams(mk: number, nextExtra: Float32Array): boolean {
-    const baseInput = this.materialBaseInputs.get(mk);
-    if (!baseInput) return false;
-    const prevExtra = baseInput.extraParams;
-    if (prevExtra !== undefined && float32Equal(prevExtra, nextExtra)) return true;
+    const base = this.materialBaseInputs.get(mk);
+    if (!base) return false;
+    const prevExtra = base.extraParams;
     if (
       prevExtra !== undefined &&
-      prevExtra.length === nextExtra.length &&
-      this.source.updateMaterialExtraParams(mk, nextExtra)
-    ) {
-      const updated = { ...baseInput, extraParams: nextExtra };
-      this.materialBaseInputs.set(mk, updated);
-      this.refreshCustomVariants(mk, updated, true);
+      !this.pendingParamVariants.has(mk) &&
+      float32Equal(prevExtra, nextExtra)
+    )
       return true;
+    const next = { ...base, extraParams: nextExtra };
+    const inPlace =
+      prevExtra?.length === nextExtra.length &&
+      this.source.updateMaterialExtraParams(mk, nextExtra);
+    if (!inPlace && !this.source.ensureMaterial(next).ok) return false;
+    // A partially accepted update also invalidates the equality shortcut
+    // when a live parameter is restored to its old value before the retry.
+    this.materialBaseInputs.set(mk, next);
+    if (!this.refreshCustomVariants(mk, next, inPlace)) {
+      this.pendingParamVariants.add(mk);
+      return false;
     }
-    const updatedInput: KernelStandardMaterialInput = { ...baseInput, extraParams: nextExtra };
-    if (this.source.ensureMaterial(updatedInput).ok) {
-      this.materialBaseInputs.set(mk, updatedInput);
-      this.refreshCustomVariants(mk, updatedInput, false);
-      return true;
-    }
-    return false;
-  }
-  private tryFastUpdateCustomParamState(
-    reg: KernelAssetBridgeRegistryLike,
-    mk: number,
-    nextRev: number,
-    elapsedSeconds: number,
-  ): boolean {
-    const state = this.customParamMaterials.get(mk);
-    if (!state) return false;
-    const asset = readAssetOnce<T.MaterialAsset>(
-      this.hooks.copyAsset,
-      reg,
-      mk as unknown as T.AssetHandle,
-    );
-    if (!asset || asset.kind !== 'material') return false;
-    state.syncedRevision = nextRev;
-    state.syncedLiveParamGen = this.readMaterialLiveParamGen(reg, mk);
-    state.linearValues = linearizeMaterialValues(asset);
-    state.rawValues = asset.values ?? {};
-    this.revs.mat.set(mk, nextRev);
-    const nextExtra = this.customSurface.repackExtraParams(
-      state.shaderKey,
-      state.linearValues,
-      elapsedSeconds,
-    );
-    if (nextExtra !== undefined) {
-      this.applyCustomMaterialRepackedParams(mk, nextExtra);
-      if (state.usesTime) this.timeAnimatedUpdated = true;
-    }
+    this.pendingParamVariants.delete(mk);
     return true;
   }
   private syncCustomMaterialLiveParams(
@@ -2498,11 +2665,13 @@ export class KernelAssetBridgeCore {
     if (this.customParamMaterials.size === 0) return;
     const untracked = hasUntrackedSnapshotOverride(reg as { readonly snapshot: unknown });
     for (const [mk, state] of this.customParamMaterials) {
-      if (!this.materialBaseInputs.has(mk)) continue;
+      if (!this.materialBaseInputs.has(mk) || this.pendingMaterialAdmissions.has(mk)) continue;
       const curRev = this.revs.mat.get(mk) ?? state.syncedRevision;
       const curGen = this.readMaterialLiveParamGen(reg, mk);
       const dirty =
         curRev !== state.syncedRevision || curGen !== state.syncedLiveParamGen || untracked;
+      if (!dirty && !state.usesTime) continue;
+      let values = state.linearValues;
       if (dirty) {
         const asset = readAssetOnce<T.MaterialAsset>(
           this.hooks.copyAsset,
@@ -2510,22 +2679,16 @@ export class KernelAssetBridgeCore {
           mk as unknown as T.AssetHandle,
         );
         if (!asset || asset.kind !== 'material') continue;
-        state.syncedRevision = curRev;
-        state.syncedLiveParamGen = curGen;
-        state.linearValues = linearizeMaterialValues(asset);
-        state.rawValues = asset.values ?? {};
-      } else if (!state.usesTime) {
-        continue;
+        values = linearizeMaterialValues(asset);
       }
-      const nextExtra = this.customSurface.repackExtraParams(
-        state.shaderKey,
-        state.linearValues,
-        elapsedSeconds,
-      );
-      if (nextExtra === undefined) continue;
-      if (this.applyCustomMaterialRepackedParams(mk, nextExtra) && state.usesTime) {
-        this.timeAnimatedUpdated = true;
-      }
+      const next = this.customSurface.repackExtraParams(state.shaderKey, values, elapsedSeconds);
+      if (!next || !this.applyCustomMaterialRepackedParams(mk, next)) continue;
+      // Keep the previous generation on rejection, including variant writes.
+      // The next sync will retry even if no component or asset is edited.
+      state.syncedRevision = curRev;
+      state.syncedLiveParamGen = curGen;
+      state.linearValues = values;
+      if (state.usesTime) this.timeAnimatedUpdated = true;
     }
   }
   private syncScrollingMaterialsCore(elapsedSeconds: number): void {
@@ -2564,7 +2727,7 @@ export class KernelAssetBridgeCore {
       this.hooks.packMeshVerticesUv1(meshAsset),
       useSplit,
     );
-    if (!this.source.ensureMesh(builtUv1.meshInput).ok) return undefined;
+    if (!this.ensureCompanionMesh(builtUv1.meshInput, meshAsset)) return undefined;
     this.uv1MeshVariants.add(uv1Key);
     return uv1Key;
   }
@@ -2574,12 +2737,26 @@ export class KernelAssetBridgeCore {
     effectiveMeshKey: KernelResourceKey,
     rawMatKey: number,
   ): KernelResourceKey {
+    const resolved = this.tryResolveCoreSubmeshMeshKey(reg, meshKey, effectiveMeshKey, rawMatKey);
+    if (resolved !== undefined) return resolved;
+    // A busy device can refuse a companion even though the base mesh is
+    // resident. Revisit its consumers without waiting for another asset edit.
+    this.preparedMeshChanges ??= new Set();
+    this.preparedMeshChanges.add(meshKey);
+    return 0;
+  }
+  protected tryResolveCoreSubmeshMeshKey(
+    reg: KernelAssetBridgeRegistryLike | undefined,
+    meshKey: number,
+    effectiveMeshKey: KernelResourceKey,
+    rawMatKey: number,
+  ): KernelResourceKey | undefined {
     if (effectiveMeshKey !== meshKey || meshKey <= 0) return effectiveMeshKey;
     const published = this.streamed?.resolveActiveMeshKey(meshKey);
     if (published !== undefined) return published;
     if (rawMatKey > 0 && this.uv1Materials.has(rawMatKey) && this.meshHasUv1.has(meshKey)) {
       const uv1 = this.tryEnsureUv1SubmeshVariant(reg, meshKey);
-      if (uv1 !== undefined) return uv1;
+      return uv1;
     }
     const splitSupported =
       (this.source as { readonly supportsSplitVertexStreams?: boolean })
@@ -2594,43 +2771,32 @@ export class KernelAssetBridgeCore {
       if (src !== undefined) {
         const vcKey = `legacyvc:${meshKey}:r${src.rev}`;
         if (this.registeredLegacyVcMeshes.has(vcKey)) return vcKey;
-        const getWin = this.hooks.meshRanges
-          ? (k: string) =>
-              this.hooks.meshRanges?.getAttributeWindow(
-                src.asset,
-                k as keyof T.MeshAsset['attributes'],
-              )
-          : undefined;
-        if (
-          this.source.ensureMesh(buildLegacyVertexColorCompanionMesh(vcKey, src.meshInput, getWin))
-            .ok
-        ) {
-          this.registeredLegacyVcMeshes.add(vcKey);
-          return vcKey;
-        }
+        const input =
+          src.meshInput ??
+          buildAssetBridgeMeshInput(
+            meshKey,
+            src.asset,
+            this.hooks.packMeshVertices(src.asset, false, false),
+            false,
+          ).meshInput;
+        if (!this.uploadColorLayout(vcKey, src.asset, input, src.tables)) return undefined;
+        this.registeredLegacyVcMeshes.add(vcKey);
+        return vcKey;
       }
     }
-    return effectiveMeshKey;
+    return this.ensureBaseLayout(meshKey) ? effectiveMeshKey : undefined;
   }
   syncCoreTrackedRevisions(
     reg: KernelAssetBridgeRegistryLike | undefined,
     readFacts: (h: T.AssetHandle) => CachedMaterialFacts | undefined,
     elapsedSeconds: number,
   ): ReadonlySet<number> | undefined {
-    this.externalTextureSync.syncOrdinaryTextures((mk) => {
-      if (!this.revs.mat.has(mk)) return;
-      this.revs.mat.delete(mk);
-      this.source.removeMaterial?.(mk);
-      if (reg) {
-        const h = mk as unknown as T.AssetHandle;
-        this.ensureCoreMaterial(reg, h, readFacts(h), elapsedSeconds);
-      }
-      this.flags.replaced.add(mk);
-    });
+    this.externalTextureSync.syncOrdinaryTextures();
     if (!reg) return undefined;
     this.gpuTextureSync?.syncRevisions(reg as unknown as GpuTextureBakeRegistryLike);
-    let changed: Set<number> | undefined;
     this.drainMeshObserver(reg);
+    let changed = this.preparedMeshChanges;
+    this.preparedMeshChanges = undefined;
     for (const [mk, prev] of [...this.revs.mesh]) {
       const h = mk as unknown as T.AssetHandle;
       const rr = reg.revision?.(h);
@@ -2643,12 +2809,17 @@ export class KernelAssetBridgeCore {
         this.meshSyncCounters.unchangedChecks += 1;
         continue;
       }
-      const synced = this.syncSingleMesh(reg, h);
+      const synced = this.syncSingleMesh(
+        reg,
+        h,
+        this.meshLegacyVcSources.get(mk)?.companionOnly ? 'tracked' : undefined,
+      );
       if (synced.ok && synced.needReupsert) {
         changed ??= new Set();
         changed.add(mk);
       }
     }
+    for (const tr of this.canvasTextures.values()) this.refreshSingleCanvasCore(tr);
     const replacedTexs = this.syncTextureRevisions(reg);
     for (const [mk, prev] of [...this.revs.mat]) {
       const h = mk as unknown as T.AssetHandle;
@@ -2660,8 +2831,7 @@ export class KernelAssetBridgeCore {
         this.revs.mat.delete(mk);
         continue;
       }
-      if (rr.value === prev) {
-        if (!this.customParamMaterials.has(mk)) this.refreshLiveSlotTime(mk, elapsedSeconds);
+      if (rr.value === prev && !this.pendingMaterialAdmissions.has(mk)) {
         if (this.uncookedFailures.has(mk)) {
           const facts = readFacts(h);
           if (
@@ -2682,25 +2852,16 @@ export class KernelAssetBridgeCore {
         }
         continue;
       }
-      if (
-        this.customParamMaterials.has(mk) &&
-        this.tryFastUpdateCustomParamState(reg, mk, rr.value, elapsedSeconds)
-      ) {
-        continue;
-      }
-      if (
-        !this.customParamMaterials.has(mk) &&
-        this.tryFastUpdateLiveSlot(mk, rr.value, readFacts, elapsedSeconds)
-      ) {
-        continue;
-      }
-      this.revs.mat.delete(mk);
+      // A new asset revision may replace the pass set, defines, resource
+      // layout or raster state while retaining the same surface module.
+      // Only an explicit live-parameter generation can skip admission.
+      // ensureCoreMaterial records the revision and schedules affected rows
+      // only after the device accepts the replacement. Keep the old revision
+      // tracked so a rejected upload is retried on the next frame.
       this.ensureCoreMaterial(reg, h, readFacts(h), elapsedSeconds);
-      this.flags.replaced.add(mk);
     }
     this.syncCustomMaterialLiveParams(reg, elapsedSeconds);
     this.syncScrollingMaterialsCore(elapsedSeconds);
-    this.refreshCanvasTexturesCore(reg, readFacts, elapsedSeconds);
     const updatedVids = this.refreshVideoTexturesCore();
     const allReplacedTexs = updatedVids.length ? [...replacedTexs, ...updatedVids] : replacedTexs;
     this.rebuildSamplingMaterials(reg, allReplacedTexs, readFacts, elapsedSeconds);
@@ -2715,6 +2876,40 @@ export class KernelAssetBridgeCore {
         (typeof ImageBitmap !== 'undefined' && s instanceof ImageBitmap))
     );
   }
+  private replaceCanvasBinding(
+    tracked: TrackedCanvasTextureCore,
+    key: KernelResourceKey,
+    external: boolean,
+  ): void {
+    const old = tracked.key;
+    if (old !== key) {
+      const users = tracked.materialKeys;
+      tracked.retiredBindings.add(users);
+      this.retireImage(users, () => {
+        tracked.retiredBindings.delete(users);
+        if (old !== '') this.source.removeTexture?.(old);
+      });
+      tracked.materialKeys = new Set();
+    }
+    tracked.key = key;
+    tracked.external = external;
+  }
+  private releaseCanvas(tracked: TrackedCanvasTextureCore): void {
+    tracked.cleanupAbort?.();
+    this.canvasTextures.delete(tracked.sourceKey);
+    // A resize may keep the last accepted binding alive. Disposal ends ownership
+    // of every generation, including those still bound after a rejected resize.
+    for (const users of [...tracked.retiredBindings, tracked.materialKeys]) {
+      for (const key of users) {
+        if (!this.revs.mat.has(key) || !this.materialImages.get(key)?.has(users)) continue;
+        this.clearMaterialState(key, true);
+        // No usable binding remains if the device rejects the fallback.
+        this.revs.mat.set(key, -1);
+        this.pendingMaterialAdmissions.add(key);
+      }
+    }
+    this.replaceCanvasBinding(tracked, '', false);
+  }
   private uploadCanvasSourceCore(
     tracked: TrackedCanvasTextureCore,
     extSrc: unknown,
@@ -2723,8 +2918,9 @@ export class KernelAssetBridgeCore {
     flipY: boolean,
     version: number,
     fallbackCanvas?: HTMLCanvasElement | OffscreenCanvas,
-  ): { readonly key: KernelResourceKey; readonly recreated: boolean } | undefined {
-    const texKey = `canvas:${tracked.sourceKey}`;
+  ): void {
+    const sameExtent = tracked.width === width && tracked.height === height;
+    const prefix = `canvas:${tracked.sourceKey}`;
     const ensureExt = (
       this.source as unknown as {
         ensureExternalImageTexture?: (i: Record<string, unknown>) => {
@@ -2734,6 +2930,9 @@ export class KernelAssetBridgeCore {
       }
     ).ensureExternalImageTexture;
     if (this.isExtImgSrc(extSrc) && typeof ensureExt === 'function') {
+      // The renderer replaces an existing key destructively on resize.
+      const texKey =
+        tracked.external && sameExtent ? tracked.key : `${prefix}:g${++this.canvasGeneration}`;
       const r = ensureExt.call(this.source, {
         key: texKey,
         source: extSrc,
@@ -2745,13 +2944,12 @@ export class KernelAssetBridgeCore {
         label: 'dynamic-texture',
       });
       if (r.ok) {
-        [tracked.key, tracked.version, tracked.width, tracked.height] = [
-          texKey,
-          version,
-          width,
-          height,
-        ];
-        return { key: texKey, recreated: Boolean(r.value?.recreated) };
+        if (tracked.key === texKey && r.value?.recreated) {
+          for (const key of tracked.materialKeys) this.pendingMaterialAdmissions.add(key);
+        }
+        this.replaceCanvasBinding(tracked, texKey, true);
+        [tracked.version, tracked.width, tracked.height] = [version, width, height];
+        return;
       }
     }
     const ctx2d = fallbackCanvas?.getContext?.('2d') as
@@ -2760,9 +2958,8 @@ export class KernelAssetBridgeCore {
       | null
       | undefined;
     const img = ctx2d?.getImageData?.(0, 0, width, height);
-    if (!img) return undefined;
-    if (String(tracked.key).length > 0) this.source.removeTexture?.(tracked.key);
-    const nextKey = `${texKey}:v${version}`;
+    if (!img) return;
+    const nextKey = `${prefix}:g${++this.canvasGeneration}`;
     const srcBytes = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength);
     let data = srcBytes;
     if (flipY && height > 1) {
@@ -2781,59 +2978,21 @@ export class KernelAssetBridgeCore {
         srgb: true,
       }).ok
     )
-      return undefined;
-    [tracked.key, tracked.version, tracked.width, tracked.height] = [
-      nextKey,
-      version,
-      width,
-      height,
-    ];
-    return { key: nextKey, recreated: true };
-  }
-  private ensurePublishedCanvasCore(
-    canvasSource: CanvasTextureSource,
-    sourceKey: string,
-    pub: PublishedCanvasFrameCore,
-    matKey: number,
-  ): KernelResourceKey | undefined {
-    if (pub.disposed) return undefined;
-    let tr = this.canvasTextures.get(sourceKey);
-    if (!tr) {
-      tr = {
-        key: '',
-        source: canvasSource,
-        sourceKey,
-        version: -1,
-        width: 0,
-        height: 0,
-        publishedMode: true,
-        materialKeys: new Set(),
-      };
-      this.canvasTextures.set(sourceKey, tr);
-    }
-    tr.materialKeys.add(matKey);
-    if (tr.version === pub.version && String(tr.key).length > 0) return tr.key;
-    if (!pub.frame) return String(tr.key).length > 0 ? tr.key : undefined;
-    const [w, h] = [
-      pub.frame.displayWidth || pub.frame.codedWidth,
-      pub.frame.displayHeight || pub.frame.codedHeight,
-    ];
-    return w > 0 && h > 0
-      ? this.uploadCanvasSourceCore(tr, pub.frame, w, h, Boolean(pub.flipY), pub.version)?.key
-      : undefined;
+      return;
+    this.replaceCanvasBinding(tracked, nextKey, false);
+    [tracked.version, tracked.width, tracked.height] = [version, width, height];
   }
   private ensureCanvasTextureCore(
     canvasSource: CanvasTextureSource,
-    matKey: number,
+    matKey: number | MaterialImageDependencies,
   ): KernelResourceKey | undefined {
     const sourceKey = renderTextureSourceKey(canvasSource);
     const pub = this.publishedCanvasFrames.get(sourceKey);
-    if (pub !== undefined)
-      return this.ensurePublishedCanvasCore(canvasSource, sourceKey, pub, matKey);
-    const st = readCanvasTextureState(canvasSource);
-    if (!st) return undefined;
+    if (pub?.disposed) return undefined;
     let tr = this.canvasTextures.get(sourceKey);
     if (!tr) {
+      const st = pub ? undefined : readCanvasTextureState(canvasSource);
+      if (!pub && (!st || st.lifetime.signal.aborted)) return undefined;
       const created: TrackedCanvasTextureCore = {
         key: '',
         source: canvasSource,
@@ -2841,100 +3000,54 @@ export class KernelAssetBridgeCore {
         version: -1,
         width: 0,
         height: 0,
-        publishedMode: false,
+        external: false,
         materialKeys: new Set(),
+        retiredBindings: new Set(),
       };
-      const onAbort = () => {
-        if (String(created.key).length > 0) this.source.removeTexture?.(created.key);
-        created.key = '';
-        this.canvasTextures.delete(sourceKey);
-      };
-      st.lifetime.signal.addEventListener('abort', onAbort, { once: true });
-      created.cleanupAbort = () => st.lifetime.signal.removeEventListener('abort', onAbort);
+      if (st) {
+        const onAbort = () => this.releaseCanvas(created);
+        st.lifetime.signal.addEventListener('abort', onAbort, { once: true });
+        created.cleanupAbort = () => st.lifetime.signal.removeEventListener('abort', onAbort);
+      }
       this.canvasTextures.set(sourceKey, created);
       tr = created;
     }
-    tr.materialKeys.add(matKey);
-    if (tr.version === st.version && String(tr.key).length > 0) return tr.key;
-    const [w, h] = [st.snapshot?.width ?? st.canvas.width, st.snapshot?.height ?? st.canvas.height];
-    return w > 0 && h > 0
-      ? this.uploadCanvasSourceCore(
-          tr,
-          st.snapshot?.frame ?? st.canvas,
-          w,
-          h,
-          st.flipY,
-          st.version,
-          st.canvas,
-        )?.key
-      : undefined;
+    this.refreshSingleCanvasCore(tr);
+    trackImageConsumer(tr.materialKeys, matKey);
+    return tr.key === '' ? undefined : tr.key;
   }
-  private refreshSingleCanvasCore(sourceKey: string, tr: TrackedCanvasTextureCore): boolean {
-    if (tr.publishedMode) {
-      const pub = this.publishedCanvasFrames.get(sourceKey);
-      if (!pub || pub.disposed) {
-        if (String(tr.key).length > 0) this.source.removeTexture?.(tr.key);
-        this.canvasTextures.delete(sourceKey);
-        return true;
+  private refreshSingleCanvasCore(tr: TrackedCanvasTextureCore): void {
+    const pub = this.publishedCanvasFrames.get(tr.sourceKey);
+    if (pub) {
+      if (pub.disposed) {
+        this.releaseCanvas(tr);
+        return;
       }
-      if (pub.version !== tr.version && pub.frame) {
-        const [w, h] = [
-          pub.frame.displayWidth || pub.frame.codedWidth,
-          pub.frame.displayHeight || pub.frame.codedHeight,
-        ];
-        return (
-          w > 0 &&
-          h > 0 &&
-          this.uploadCanvasSourceCore(tr, pub.frame, w, h, Boolean(pub.flipY), pub.version)
-            ?.recreated === true
-        );
-      }
-      return false;
+      if (pub.version === tr.version || !pub.frame) return;
+      const w = pub.frame.displayWidth || pub.frame.codedWidth;
+      const h = pub.frame.displayHeight || pub.frame.codedHeight;
+      if (w > 0 && h > 0)
+        this.uploadCanvasSourceCore(tr, pub.frame, w, h, Boolean(pub.flipY), pub.version);
+      return;
     }
     const st = readCanvasTextureState(tr.source);
     if (!st) {
-      tr.cleanupAbort?.();
-      if (String(tr.key).length > 0) this.source.removeTexture?.(tr.key);
-      this.canvasTextures.delete(sourceKey);
-      return true;
+      this.releaseCanvas(tr);
+      return;
     }
-    if (st.version !== tr.version) {
-      const [w, h] = [
-        st.snapshot?.width ?? st.canvas.width,
-        st.snapshot?.height ?? st.canvas.height,
-      ];
-      return (
-        w > 0 &&
-        h > 0 &&
-        this.uploadCanvasSourceCore(
-          tr,
-          st.snapshot?.frame ?? st.canvas,
-          w,
-          h,
-          st.flipY,
-          st.version,
-          st.canvas,
-        )?.recreated === true
+    if (st.version === tr.version) return;
+    const w = st.snapshot?.width ?? st.canvas.width;
+    const h = st.snapshot?.height ?? st.canvas.height;
+    if (w > 0 && h > 0)
+      this.uploadCanvasSourceCore(
+        tr,
+        st.snapshot?.frame ?? st.canvas,
+        w,
+        h,
+        st.flipY,
+        st.version,
+        st.canvas,
       );
-    }
-    return false;
-  }
-  private refreshCanvasTexturesCore(
-    reg: KernelAssetBridgeRegistryLike | undefined,
-    readFacts: (handle: T.AssetHandle) => CachedMaterialFacts | undefined,
-    elapsedSeconds = 0,
-  ): void {
-    if (this.canvasTextures.size === 0) return;
-    for (const [sourceKey, tr] of [...this.canvasTextures.entries()]) {
-      if (!this.refreshSingleCanvasCore(sourceKey, tr)) continue;
-      for (const mk of tr.materialKeys) {
-        const h = mk as unknown as T.AssetHandle;
-        this.source.removeMaterial?.(mk);
-        this.revs.mat.delete(mk);
-        this.ensureCoreMaterial(reg, h, readFacts(h), elapsedSeconds);
-        this.flags.replaced.add(mk);
-      }
-    }
   }
   syncPublishedCanvasFrames(frames: readonly PublishedCanvasFrameCore[] | undefined): void {
     for (const row of frames ?? []) {
@@ -2960,10 +3073,7 @@ export class KernelAssetBridgeCore {
           disposed: true,
         });
         const tr = this.canvasTextures.get(id);
-        if (tr) {
-          if (String(tr.key).length > 0) this.source.removeTexture?.(tr.key);
-          this.canvasTextures.delete(id);
-        }
+        if (tr) this.releaseCanvas(tr);
       } else if (row.frame) {
         if (prev?.frame && prev.frame !== row.frame) prev.frame.close();
         this.publishedCanvasFrames.set(id, row);
@@ -3022,6 +3132,7 @@ export class KernelAssetBridgeCore {
     }
   }
   private retireMeshFormatVariants(matKey: number): void {
+    this.pendingParamVariants.delete(matKey);
     const custom = this.customMeshVariants.get(matKey);
     if (custom) {
       for (const fields of custom.values()) this.source.removeMaterial?.(fields.key);
@@ -3035,9 +3146,9 @@ export class KernelAssetBridgeCore {
       }
     }
   }
-  private resolveSubsurfaceProfileSlot(matKey: number, profileKey: number): number {
+  private resolveSubsurfaceProfileSlot(draft: MaterialAdmission, profileKey: number): number {
     const slot = this.subsurfaceProfileSlots.get(profileKey) ?? 1;
-    this.materialSubsurfaceSlots.set(matKey, { key: profileKey, slot });
+    draft.profile = { key: profileKey, slot };
     return slot;
   }
   syncCoreSubsurfaceProfileSlots(
@@ -3054,12 +3165,9 @@ export class KernelAssetBridgeCore {
     for (const [mk, tracked] of [...this.materialSubsurfaceSlots]) {
       const nextSlot = this.subsurfaceProfileSlots.get(tracked.key) ?? 1;
       if (nextSlot !== tracked.slot && this.revs.mat.has(mk)) {
-        this.revs.mat.delete(mk);
-        this.source.removeMaterial?.(mk);
+        this.pendingMaterialAdmissions.add(mk);
         const h = mk as unknown as T.AssetHandle;
-        this.ensureCoreMaterial(reg, h, readFacts(h), elapsedSeconds);
-        this.flags.replaced.add(mk);
-        changed = true;
+        if (this.ensureCoreMaterial(reg, h, readFacts(h), elapsedSeconds)) changed = true;
       }
     }
     return changed;
@@ -3075,31 +3183,46 @@ export class KernelAssetBridgeCore {
     if (doubleSided === true || cull === 'none') return 'none';
     return cull === 'front' ? 'back' : 'front';
   }
+  private retryMaterialVariant(key: number): 0 {
+    // The mesh/material index wakes every affected row on the next sync.
+    // Zero is the existing no-draw sentinel used by material admission.
+    this.flags.replaced.add(key);
+    return 0;
+  }
   private ensureCustomVariant(
     baseInput: KernelStandardMaterialInput,
     baseMatKey: number,
     rev: number,
     mirrored: boolean,
     mask: number,
+    wantVc: boolean,
+    wantInterleavedVc: boolean,
   ): KernelResourceKey {
     // Live parameter revisions reuse these entries. Full material publication
     // retires every variant together with its base shader and texture bindings.
-    const format = mask | Number(mirrored);
+    const format = mask | Number(mirrored) | (wantVc ? 256 : 0) | (wantInterleavedVc ? 512 : 0);
     const variants = this.customMeshVariants.get(baseMatKey);
     const hit = variants?.get(format);
     if (hit) return hit.key;
-    const vk = `meshfmt:${baseMatKey}:r${rev}${mask ? `:uv${mask}` : ''}${mirrored ? ':mr1' : ''}`;
+    const vcChanged = wantVc !== Boolean(baseInput.vertexColors);
+    const ivcChanged = wantInterleavedVc !== Boolean(baseInput.interleavedVertexColors);
+    const vcSuffix = vcChanged ? `:vc${Number(wantVc)}` : '';
+    const ivcSuffix = ivcChanged ? `:ivc${Number(wantInterleavedVc)}` : '';
+    const vk = `meshfmt:${baseMatKey}:r${rev}${mask ? `:uv${mask}` : ''}${vcSuffix}${ivcSuffix}${mirrored ? ':mr1' : ''}`;
     const fields =
       mask && baseInput.customShaderKey !== undefined
         ? this.customSurface.resolveMeshUvs(this.source, baseInput.customShaderKey, mask)
         : undefined;
-    if (mask && !fields) return baseMatKey;
+    if (mask && !fields) return this.retryMaterialVariant(baseMatKey);
     const overrides: Partial<KernelStandardMaterialInput> & { key: string } = {
       key: vk,
       ...fields,
+      ...(vcChanged ? { vertexColors: wantVc } : {}),
+      ...(ivcChanged ? { interleavedVertexColors: wantInterleavedVc } : {}),
       ...(mirrored ? { frontFace: baseInput.frontFace === 'cw' ? 'ccw' : 'cw' } : {}),
     };
-    if (!this.source.ensureMaterial({ ...baseInput, ...overrides }).ok) return baseMatKey;
+    if (!this.source.ensureMaterial({ ...baseInput, ...overrides }).ok)
+      return this.retryMaterialVariant(baseMatKey);
     if (variants) variants.set(format, overrides);
     else this.customMeshVariants.set(baseMatKey, new Map([[format, overrides]]));
     return vk;
@@ -3177,13 +3300,27 @@ export class KernelAssetBridgeCore {
     if (!baseInput) return baseMatKey;
     const rev = this.revs.mat.get(baseMatKey) ?? 0;
     if (baseInput.customShaderKey !== undefined) {
+      const numKey = typeof meshKey === 'number' ? meshKey : 0;
       const mask =
-        !isInterleavedDynamic && typeof meshKey === 'number'
-          ? (this.meshUvMasks.get(meshKey) ?? 0) &
+        !isInterleavedDynamic && numKey > 0
+          ? (this.meshUvMasks.get(numKey) ?? 0) &
             this.customSurface.meshUvMask(baseInput.customShaderKey)
           : 0;
-      return mask || mirrored
-        ? this.ensureCustomVariant(baseInput, baseMatKey, rev, mirrored, mask)
+      const wantVc = forceVc || (numKey > 0 && this.meshMeta.vcols.get(numKey) === true);
+      const wantInterleavedVc = isInterleavedDynamic && wantVc;
+      const vcChanged =
+        Boolean(baseInput.vertexColors) !== wantVc ||
+        Boolean(baseInput.interleavedVertexColors) !== wantInterleavedVc;
+      return mask || mirrored || vcChanged
+        ? this.ensureCustomVariant(
+            baseInput,
+            baseMatKey,
+            rev,
+            mirrored,
+            mask,
+            wantVc,
+            wantInterleavedVc,
+          )
         : baseMatKey;
     }
     const spec = this.resolveMeshVariantSpec(baseInput, meshKey, isInterleavedDynamic, forceVc);
@@ -3194,7 +3331,7 @@ export class KernelAssetBridgeCore {
     const res = this.source.ensureMaterial(
       this.buildMeshVariantInput(baseInput, vk, spec, mirrored),
     );
-    if (!res.ok) return baseMatKey;
+    if (!res.ok) return this.retryMaterialVariant(baseMatKey);
     this.meshFormatVariants.set(vk, vk);
     return vk;
   }
@@ -3209,6 +3346,7 @@ export class KernelAssetBridgeCore {
     this.gpuTextureSync?.dispose();
     this.externalTextureSync.clear();
     this.revs.mesh.clear();
+    this.preparedMeshChanges = undefined;
     this.revs.mat.clear();
     this.stencilMaterialRefs.clear();
     this.revs.tex.clear();
@@ -3234,6 +3372,7 @@ export class KernelAssetBridgeCore {
     this.materialBaseInputs.clear();
     this.extraPassKeys.clear();
     this.meshFormatVariants.clear();
+    this.pendingParamVariants.clear();
     this.customMeshVariants.clear();
     this.subsurfaceProfileSlots.clear();
     this.materialSubsurfaceSlots.clear();
@@ -3244,7 +3383,7 @@ export class KernelAssetBridgeCore {
     this.resetEncodedTextures();
     this.videoTextures.clear();
     this.unresolvedVideoErrorCount = 0;
-    for (const tr of this.canvasTextures.values()) tr.cleanupAbort?.();
+    for (const tr of this.canvasTextures.values()) this.releaseCanvas(tr);
     this.canvasTextures.clear();
     for (const pub of this.publishedCanvasFrames.values()) pub.frame?.close();
     this.publishedCanvasFrames.clear();
@@ -3253,7 +3392,10 @@ export class KernelAssetBridgeCore {
     this.mediumArts.clear();
     this.mediumArt = undefined;
     this.prewarmedShadows.clear();
-    this.liveSlots.clear();
+    this.pendingMaterialAdmissions.clear();
+    for (const release of this.retiredImages.values()) release();
+    this.retiredImages.clear();
+    this.materialImages.clear();
     this.materialVariantsSync.clear();
     this.slotValidationCache.clear();
     this.customParamMaterials.clear();

@@ -4,6 +4,7 @@ import {
   type DerivedMaterialInterface,
   derive,
   LIGHT_FUNCTION_ATLAS_FORMATS,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
   type LightFunctionAtlasFormat,
   lightFunctionBakePassName,
   type MaterialAsset,
@@ -55,6 +56,8 @@ import {
   type LightFunctionAtlasCandidate,
   type LightFunctionAtlasFramePlan,
   LightFunctionAtlasLightType,
+  type LightFunctionScreenSpaceLightRecord,
+  type LightFunctionScreenViewInput,
   type LightFunctionSnapshot,
   lightFunctionAtlasFormatFlags,
   lightFunctionInfoBufferLightCapacity,
@@ -62,6 +65,11 @@ import {
   packLightFunctionInfoBuffer,
   sanitizeLightFunctionFields,
 } from './light-function-atlas-allocator.js';
+import {
+  createDeferredLightFunctionScreenFeature,
+  LIGHT_FUNCTION_SCREEN_FEATURE,
+  type ScreenLightFunctionDraw,
+} from './light-function-screen.js';
 
 const GPU_BUFFER_USAGE_COPY_DST = 0x0008;
 const GPU_BUFFER_USAGE_STORAGE = 0x0080;
@@ -210,6 +218,19 @@ export function resolveBakeShaderKey(
   if (explicitKey !== undefined) return explicitKey;
   const passName = lightFunctionBakePassName(format);
   const pass = material.passes?.find((p) => p.name === passName);
+  if (pass !== undefined) {
+    return resolveRuntimeShaderId(pass.program.module, pass.name);
+  }
+  return undefined;
+}
+
+export function resolveScreenShaderKey(
+  material: MaterialAsset,
+  explicitKey: string | undefined,
+  resolveRuntimeShaderId: (moduleId: string, passName?: string) => string | undefined = (m) => m,
+): string | undefined {
+  if (explicitKey !== undefined) return explicitKey;
+  const pass = material.passes?.find((p) => p.name === LIGHT_FUNCTION_SCREEN_PASS_NAME);
   if (pass !== undefined) {
     return resolveRuntimeShaderId(pass.program.module, pass.name);
   }
@@ -476,6 +497,12 @@ function isLightFunctionPlanRenderable(
   return plan.enabled && !plan.degraded && plan.slotsToBake.length > 0 && hasAssets;
 }
 
+export interface LightFunctionPrepareOptions {
+  readonly deferredScreenSpaceAvailable?: boolean | undefined;
+  readonly screenView?: LightFunctionScreenViewInput | undefined;
+  readonly maxTextureDimension2D?: number | undefined;
+}
+
 export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
   private atlas:
     | { readonly id: TextureId; readonly format: LightFunctionAtlasFormat; readonly size: number }
@@ -486,13 +513,29 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
   private bakeStaging = new Float32Array(0);
   private readonly draws: BakeDraw[] = [];
   private drawCount = 0;
-  private activeBake: { readonly frame: number; readonly time: number } | undefined;
+  private activeBake:
+    | {
+        readonly frame: number;
+        readonly time: number;
+        readonly supersample: boolean;
+        readonly slotResolution: number;
+      }
+    | undefined;
   private bakedFrame = -1;
   private bakedTime = Number.NaN;
+  private bakedSupersample = false;
+  private bakedSlotResolution = 0;
   private readonly bakedSlots: number[] = [];
   private featureInstalled = false;
   private readonly programs = new Map<string, BakeProgram>();
   private readonly programsByShader = new Map<string, BakeProgram>();
+  private readonly screenPrograms = new Map<string, BakeProgram>();
+  private readonly screenProgramsByShader = new Map<string, BakeProgram>();
+  private readonly screenDraws: ScreenLightFunctionDraw[] = [];
+  private screenDrawCount = 0;
+  private screenFrameTime = 0;
+  private readonly activeScreenEntityKeys = new Set<number>();
+  private installedScreenCapacity = 0;
   private readonly uniforms = new Map<string, MaterialUniform>();
   private readonly samplers = new WeakMap<SamplerAsset, SamplerId>();
   private readonly ownedSamplers: SamplerId[] = [];
@@ -559,6 +602,65 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
     this.volumeLfRevision += 1;
   }
 
+  private abortFramePrepare(
+    lights: readonly KernelStandardLightInput[],
+  ): Result<readonly KernelStandardLightInput[], KernelError> {
+    this.screenDrawCount = 0;
+    this.activeScreenEntityKeys.clear();
+    this.lighting.setLightFunctionAtlas(undefined);
+    this.clearVolumeLightFunctionState();
+    return ok(this.applyDisabledBrightness(lights));
+  }
+
+  private prepareAtlasForFrame(
+    hooks: LightFunctionPrepareHooks,
+    plan: LightFunctionAtlasFramePlan,
+    frame: number,
+    time: number,
+    resolveTexture: LightFunctionTextureIdResolver,
+  ): Result<TextureId | undefined, KernelError> {
+    const atlas = this.ensureAtlas(plan);
+    if (atlas === undefined) return ok(undefined);
+    // A later view of the same frame reuses the bake when it plans the same slots & quality.
+    if (!this.bakedFor(frame, time, plan.slotsToBake, plan.supersample, plan.slotResolution)) {
+      this.prepareDraws(hooks, plan, time, resolveTexture);
+      if (this.drawCount !== plan.slotsToBake.length) return ok(undefined);
+      this.activeBake = {
+        frame,
+        time,
+        supersample: plan.supersample,
+        slotResolution: plan.slotResolution,
+      };
+    }
+    if (this.installedAtlas !== atlas) {
+      const installed = this.installBake(atlas, plan);
+      if (!installed.ok) return installed;
+    }
+    return ok(atlas);
+  }
+
+  private publishPreparedOutputs(
+    plan: LightFunctionAtlasFramePlan,
+    atlas: TextureId,
+    info: BufferId,
+    atlasRenderable: boolean,
+    settings: LightFunctionAtlasSettingsData,
+    display: LightFunctionAtlasDisplay | undefined,
+  ): Result<void, KernelError> {
+    this.lighting.setLightFunctionAtlas({ atlas, info });
+    if (atlasRenderable) {
+      this.recordVolumeLightFunctionPlan(plan);
+    } else {
+      this.clearVolumeLightFunctionState();
+    }
+    if (atlasRenderable && settings.debugPreview && display !== undefined) {
+      const installed = this.enablePreview(display.format);
+      if (!installed.ok) return installed;
+      this.preview = { ...display, settings };
+    }
+    return ok(undefined);
+  }
+
   prepare(
     hooks: LightFunctionPrepareHooks,
     lights: readonly KernelStandardLightInput[],
@@ -569,10 +671,19 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
     cameraPositions: readonly (readonly [number, number, number])[] | undefined,
     resolveTexture: LightFunctionTextureIdResolver,
     display?: LightFunctionAtlasDisplay,
+    options?: LightFunctionPrepareOptions,
   ): Result<readonly KernelStandardLightInput[], KernelError> {
     this.activeBake = undefined;
     this.preview = undefined;
-    if (candidates === undefined && this.atlas === undefined) return ok(lights);
+    this.screenDrawCount = 0;
+    this.activeScreenEntityKeys.clear();
+    if (
+      candidates === undefined &&
+      this.atlas === undefined &&
+      this.installedScreenCapacity === 0
+    ) {
+      return ok(lights);
+    }
 
     const settings = hooks.settings;
     const lightCount = this.selectEligibleLights(lights, candidates);
@@ -582,42 +693,55 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
       cameraPositions,
       candidates: this.selected,
       extendedLightingAvailable: true,
+      deferredScreenSpaceAvailable: options?.deferredScreenSpaceAvailable,
+      screenView: options?.screenView,
+      maxTextureDimension2D: options?.maxTextureDimension2D,
     });
-    hooks.publishStats(plan.stats);
 
-    if (!isLightFunctionPlanRenderable(plan, hooks.hasAssets)) {
+    const atlasRenderable = isLightFunctionPlanRenderable(plan, hooks.hasAssets);
+    if (plan.enabled && !plan.degraded && hooks.hasAssets && plan.screenSpaceLights.length > 0) {
+      this.prepareScreenDraws(hooks, plan, time, resolveTexture);
+    }
+    const screenRenderable = this.screenDrawCount > 0;
+
+    hooks.publishStats(
+      this.screenDrawCount === plan.stats.screenSpaceCount
+        ? plan.stats
+        : { ...plan.stats, screenSpaceCount: this.screenDrawCount },
+    );
+
+    if (!atlasRenderable && !screenRenderable) {
       this.lighting.setLightFunctionAtlas(undefined);
       this.clearVolumeLightFunctionState();
       return ok(this.applyFallback(lights, plan.fallbackBrightnessByEntity));
     }
-    const atlas = this.ensureAtlas(plan);
+
+    let atlas: TextureId | undefined;
+    if (atlasRenderable) {
+      const preparedAtlas = this.prepareAtlasForFrame(hooks, plan, frame, time, resolveTexture);
+      if (!preparedAtlas.ok) return preparedAtlas;
+      atlas = preparedAtlas.value;
+    } else {
+      atlas = this.whiteTexture('2d');
+    }
+    if (atlas === undefined) return this.abortFramePrepare(lights);
+
+    if (screenRenderable) {
+      const installedScreen = this.ensureScreenFeature(this.screenDrawCount);
+      if (!installedScreen.ok) return installedScreen;
+    }
+
     const info = this.uploadInfo(plan, lightCount);
-    if (atlas === undefined || info === undefined) {
-      this.lighting.setLightFunctionAtlas(undefined);
-      this.clearVolumeLightFunctionState();
-      return ok(this.applyDisabledBrightness(lights));
-    }
-    // A later view of the same frame reuses the bake when it plans the same slots.
-    if (!this.bakedFor(frame, time, plan.slotsToBake)) {
-      this.prepareDraws(hooks, plan, time, resolveTexture);
-      if (this.drawCount !== plan.slotsToBake.length) {
-        this.lighting.setLightFunctionAtlas(undefined);
-        this.clearVolumeLightFunctionState();
-        return ok(this.applyDisabledBrightness(lights));
-      }
-      this.activeBake = { frame, time };
-    }
-    if (this.installedAtlas !== atlas) {
-      const installed = this.installBake(atlas, plan);
-      if (!installed.ok) return installed;
-    }
-    this.lighting.setLightFunctionAtlas({ atlas, info });
-    this.recordVolumeLightFunctionPlan(plan);
-    if (settings.debugPreview && display !== undefined) {
-      const installed = this.enablePreview(display.format);
-      if (!installed.ok) return installed;
-      this.preview = { ...display, settings };
-    }
+    if (info === undefined) return this.abortFramePrepare(lights);
+    const published = this.publishPreparedOutputs(
+      plan,
+      atlas,
+      info,
+      atlasRenderable,
+      settings,
+      display,
+    );
+    if (!published.ok) return published;
     return ok(this.applyFallback(lights, plan.fallbackBrightnessByEntity));
   }
 
@@ -626,6 +750,8 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
     if (active === undefined) return;
     this.bakedFrame = active.frame;
     this.bakedTime = active.time;
+    this.bakedSupersample = active.supersample;
+    this.bakedSlotResolution = active.slotResolution;
     this.bakedSlots.length = 0;
     for (let i = 0; i < this.drawCount; i++) {
       const slot = this.draws[i]?.slot;
@@ -638,6 +764,8 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
     this.activeBake = undefined;
     this.bakedFrame = -1;
     this.bakedTime = Number.NaN;
+    this.bakedSupersample = false;
+    this.bakedSlotResolution = 0;
     this.bakedSlots.length = 0;
   }
 
@@ -669,10 +797,16 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
   dispose(): void {
     this.lighting.setLightFunctionAtlas(undefined);
     if (this.featureInstalled) this.renderer.unregisterFeature(BAKE_FEATURE);
+    if (this.installedScreenCapacity > 0) {
+      this.renderer.unregisterFeature(LIGHT_FUNCTION_SCREEN_FEATURE);
+    }
     this.disposePreview();
     if (this.atlas !== undefined) this.assets.destroyTexture(this.atlas.id);
     if (this.info !== undefined) this.assets.destroyBuffer(this.info.id);
     for (const { program } of this.programs.values()) this.assets.destroyShaderProgram(program);
+    for (const { program } of this.screenPrograms.values()) {
+      this.assets.destroyShaderProgram(program);
+    }
     for (const sampler of this.ownedSamplers) this.assets.destroySampler(sampler);
     for (const texture of this.white.values()) this.assets.destroyTexture(texture);
   }
@@ -681,8 +815,17 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
     frame: number,
     time: number,
     slots: readonly LightFunctionAtlasBakeSlot[],
+    supersample: boolean,
+    slotResolution: number,
   ): boolean {
-    if (this.bakedFrame !== frame || !Object.is(this.bakedTime, time)) return false;
+    if (
+      this.bakedFrame !== frame ||
+      !Object.is(this.bakedTime, time) ||
+      this.bakedSupersample !== supersample ||
+      this.bakedSlotResolution !== slotResolution
+    ) {
+      return false;
+    }
     if (this.bakedSlots.length !== slots.length * 2) return false;
     for (const [i, slot] of slots.entries()) {
       if (this.bakedSlots[i * 2] !== slot.slotIndex) return false;
@@ -737,11 +880,238 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
       lightCount,
       uvScale: plan.uvScale,
       formatFlags: plan.formatFlags,
+      screenSpaceEntityKeys:
+        this.activeScreenEntityKeys.size > 0 ? this.activeScreenEntityKeys : undefined,
     });
     const bytes = new Uint8Array(packed.floats.buffer, packed.floats.byteOffset, packed.byteLength);
     if (!this.assets.writeBuffer(this.info.id, 0, bytes).ok) return undefined;
     this.lastInfoBytes = bytes;
     return this.info.id;
+  }
+
+  private ensureScreenFeature(requiredDraws: number): Result<void, KernelError> {
+    if (requiredDraws <= this.installedScreenCapacity) return ok(undefined);
+    const nextCapacity = Math.max(8, Math.ceil(requiredDraws / 8) * 8);
+    if (this.installedScreenCapacity > 0) {
+      this.renderer.unregisterFeature(LIGHT_FUNCTION_SCREEN_FEATURE);
+    }
+    const feature = createDeferredLightFunctionScreenFeature(nextCapacity, {
+      getDrawCount: () => this.screenDrawCount,
+      getDraw: (slot) => this.screenDraws[slot],
+      getFrameTime: () => this.screenFrameTime,
+    });
+    const res = this.renderer.registerFeature(feature);
+    if (res.ok) this.installedScreenCapacity = nextCapacity;
+    return res;
+  }
+
+  private prepareScreenDraws(
+    hooks: LightFunctionPrepareHooks,
+    plan: LightFunctionAtlasFramePlan,
+    time: number,
+    resolveTexture: LightFunctionTextureIdResolver,
+  ): void {
+    this.screenDrawCount = 0;
+    this.screenFrameTime = time;
+    this.activeScreenEntityKeys.clear();
+    for (const rec of plan.screenSpaceLights) {
+      const slotOneBased = this.slotByLight.get(rec.entityKey);
+      if (slotOneBased === undefined || slotOneBased <= 0) continue;
+      const material = hooks.resolveMaterial(rec.materialHandle);
+      if (material === undefined || material.kind !== 'material') continue;
+      const key = resolveScreenShaderKey(
+        material,
+        rec.screenShaderKey,
+        hooks.resolveRuntimeShaderId,
+      );
+      if (key === undefined) continue;
+      const found = hooks.findMaterialArtifact(key);
+      if (found === undefined || !found.ok) continue;
+      const program = this.screenProgram(key, found.value, material);
+      if (program === undefined) continue;
+
+      const draw: ScreenLightFunctionDraw = this.screenDraws[this.screenDrawCount] ?? {
+        lightIndex: slotOneBased - 1,
+        lightType: rec.lightType,
+        uvMode: rec.uvMode,
+        formatFlags: plan.formatFlags,
+        fadeDistance: rec.fadeDistance,
+        disabledBrightness: rec.disabledBrightness,
+        fadeFraction: rec.fadeFraction,
+        tanOuter: rec.tanOuter,
+        boundsCenterX: rec.boundsCenter[0],
+        boundsCenterY: rec.boundsCenter[1],
+        boundsCenterZ: rec.boundsCenter[2],
+        boundsRadius: rec.boundsRadius,
+        worldToLight: new Float32Array(16),
+        program: program.program,
+        uniformBytes: undefined,
+        textureBindings: [],
+        textureIds: [],
+        textureCube: [],
+        samplerBindings: [],
+        samplerIds: [],
+        viewSet: undefined,
+        materialSet: undefined,
+        gbufSet: undefined,
+        scissorX: 0,
+        scissorY: 0,
+        scissorW: 0,
+        scissorH: 0,
+      };
+      draw.lightIndex = slotOneBased - 1;
+      draw.lightType = rec.lightType;
+      draw.uvMode = rec.uvMode;
+      draw.formatFlags = plan.formatFlags;
+      draw.fadeDistance = rec.fadeDistance;
+      draw.disabledBrightness = rec.disabledBrightness;
+      draw.fadeFraction = rec.fadeFraction;
+      draw.tanOuter = rec.tanOuter;
+      draw.boundsCenterX = rec.boundsCenter[0];
+      draw.boundsCenterY = rec.boundsCenter[1];
+      draw.boundsCenterZ = rec.boundsCenter[2];
+      draw.boundsRadius = rec.boundsRadius;
+      draw.worldToLight.set(rec.worldToLight);
+      draw.program = program.program;
+
+      if (!this.bindScreenMaterial(hooks, draw, program.derived, material, rec, resolveTexture)) {
+        continue;
+      }
+      this.screenDraws[this.screenDrawCount] = draw;
+      this.screenDrawCount += 1;
+      this.activeScreenEntityKeys.add(rec.entityKey);
+    }
+  }
+
+  private screenProgram(
+    shaderKey: string,
+    artifact: {
+      readonly source: string;
+      readonly paramSchema?: Parameters<typeof bakeParameterSchema>[1];
+    },
+    material: MaterialAsset,
+  ): BakeProgram | undefined {
+    const fast = this.screenProgramsByShader.get(shaderKey);
+    if (
+      fast !== undefined &&
+      fast.artifactRef === artifact &&
+      ((artifact.paramSchema?.length ?? 0) > 0 ||
+        (fast.parametersRef === material.parameters &&
+          fast.staticSwitchesRef === material.staticSwitches))
+    ) {
+      return fast;
+    }
+    const derived = derive(bakeParameterSchema(material, artifact.paramSchema, shaderKey));
+    const cacheKey = `${shaderKey}|${derived.layoutIdentity}`;
+    const existing = this.screenPrograms.get(cacheKey);
+    if (existing !== undefined) {
+      if (existing.artifactRef === artifact) this.screenProgramsByShader.set(shaderKey, existing);
+      return existing;
+    }
+    const program = this.assets.registerShaderProgram({
+      label: `light-function-screen-${shaderKey}`,
+      code: artifact.source,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      bindGroupLayouts: [
+        [
+          { binding: 0, buffer: { type: 'uniform' } },
+          { binding: 1, texture: { sampleType: 'depth' } },
+        ],
+        ...(derived.bglEntries.length > 0
+          ? [kernelBindGroupLayout(derived.bglEntries, 'declared')]
+          : []),
+      ],
+      colorFormats: ['rgba16float'],
+      cullMode: 'none',
+    });
+    if (!program.ok) return undefined;
+    const created: BakeProgram = {
+      program: program.value,
+      derived,
+      artifactRef: artifact,
+      parametersRef: material.parameters,
+      staticSwitchesRef: material.staticSwitches,
+    };
+    this.screenPrograms.set(cacheKey, created);
+    this.screenProgramsByShader.set(shaderKey, created);
+    return created;
+  }
+
+  private bindScreenMaterial(
+    hooks: LightFunctionPrepareHooks,
+    draw: ScreenLightFunctionDraw,
+    derived: DerivedMaterialInterface,
+    material: MaterialAsset,
+    rec: LightFunctionScreenSpaceLightRecord,
+    resolveTexture: LightFunctionTextureIdResolver,
+  ): boolean {
+    const values = (material.values ?? {}) as Readonly<Record<string, MaterialValue | null>>;
+    const defaults = getParamDefaults(material.parameters);
+    const value = (name: string): MaterialValue | undefined => values[name] ?? defaults.get(name);
+
+    draw.uniformBytes = undefined;
+    const totalBytes = derived.uboLayout.totalBytes;
+    if (totalBytes > 0) {
+      const key = `${rec.materialHandle}:${derived.layoutIdentity}:${totalBytes}`;
+      let uniform = this.uniforms.get(key);
+      if (uniform === undefined) {
+        const bytes = new Uint8Array(totalBytes);
+        uniform = {
+          bytes,
+          floats: new Float32Array(bytes.buffer),
+          ints: new Int32Array(bytes.buffer),
+          uints: new Uint32Array(bytes.buffer),
+        };
+        this.uniforms.set(key, uniform);
+      }
+      uniform.bytes.fill(0);
+      for (const member of derived.numericMembers) {
+        writeNumericValue(uniform, member.offset, member.type, value(member.name));
+      }
+      for (const coord of derived.coordinateRecords) {
+        const raw = value(coord.parameter);
+        writeMaterialTextureCoordinateRecord(
+          uniform.floats,
+          coord.offset >>> 2,
+          isTextureValueRecord(raw) ? raw.coordinates : undefined,
+        );
+      }
+      draw.uniformBytes = uniform.bytes;
+    }
+
+    draw.textureBindings.length = 0;
+    draw.textureIds.length = 0;
+    draw.textureCube.length = 0;
+    draw.samplerBindings.length = 0;
+    draw.samplerIds.length = 0;
+    for (const binding of derived.resourceBindings) {
+      if (binding.kind === 'sampler') {
+        const raw = value(binding.parameter ?? binding.name);
+        const sampler = this.materialSampler(
+          hooks,
+          isTextureValueRecord(raw) ? raw.sampler : undefined,
+        );
+        if (sampler === undefined) return false;
+        draw.samplerBindings.push(binding.binding);
+        draw.samplerIds.push(sampler);
+      } else if (binding.kind === 'texture') {
+        const type = derived.parameterTypes.get(binding.name) ?? 'texture2d';
+        if (type === 'texture_external') return false;
+        const raw = value(binding.name);
+        const dimension = fallbackDimension(type);
+        const texture =
+          (isTextureValueRecord(raw)
+            ? resolveTexture(raw, type, rec.sourceEntity, rec.materialHandle)
+            : undefined) ?? this.whiteTexture(dimension);
+        if (texture === undefined) return false;
+        draw.textureBindings.push(binding.binding);
+        draw.textureIds.push(texture);
+        draw.textureCube.push(dimension === 'cube');
+      }
+    }
+    return true;
   }
 
   private prepareDraws(
@@ -754,7 +1124,13 @@ export class KernelIdLightFunctionAtlas extends LightFunctionAtlasFrame {
     if (!hooks.hasAssets) return;
     const required = plan.slotsToBake.length * LIGHT_FUNCTION_BAKE_UBO_STRIDE_FLOATS;
     if (this.bakeStaging.length < required) this.bakeStaging = new Float32Array(required);
-    packLightFunctionBakeUniforms(plan.slotsToBake, time, plan.formatFlags, this.bakeStaging);
+    packLightFunctionBakeUniforms(
+      plan.slotsToBake,
+      time,
+      plan.formatFlags,
+      this.bakeStaging,
+      plan.supersample,
+    );
     for (const [index, slot] of plan.slotsToBake.entries()) {
       const material = hooks.resolveMaterial(slot.materialHandle);
       if (material === undefined || material.kind !== 'material') continue;
@@ -1067,6 +1443,9 @@ export class KernelLightFunctionAtlas extends LightFunctionAtlasFrame {
     _frame: number,
     _time: number,
     cameraPositions: readonly (readonly [number, number, number])[] | undefined,
+    _resolveTexture?: LightFunctionTextureIdResolver,
+    _display?: LightFunctionAtlasDisplay,
+    _options?: LightFunctionPrepareOptions,
   ): Result<readonly KernelStandardLightInput[], KernelError> {
     if (candidates === undefined) return ok(lights);
     this.selectEligibleLights(lights, candidates);
@@ -1105,6 +1484,18 @@ function extractLightFnBakeShaderKeys(
     }
   }
   return out;
+}
+
+function extractLightFnScreenShaderKey(
+  passes:
+    | readonly {
+        readonly name: string;
+        readonly programs: readonly { readonly specializationKey?: string }[];
+      }[]
+    | undefined,
+): string | undefined {
+  return passes?.find((p) => p.name === LIGHT_FUNCTION_SCREEN_PASS_NAME)?.programs[0]
+    ?.specializationKey;
 }
 
 function checkMaterialUsesVideo(
@@ -1176,14 +1567,18 @@ export function resolveKernelDirectLightFunctionSnapshot(params: {
     return undefined;
   }
   const fields = sanitizeLightFunctionFields(params.rawFields);
-  const bakeShaderKeys = extractLightFnBakeShaderKeys(params.getProjectionPasses(mat));
+  const projectionPasses = params.getProjectionPasses(mat);
+  const bakeShaderKeys = extractLightFnBakeShaderKeys(projectionPasses);
+  const screenShaderKey = extractLightFnScreenShaderKey(projectionPasses);
   const usesVid = checkMaterialUsesVideo(mat, params.isVideoHandle);
   return {
     materialHandle: matH,
     materialInstanceId: matH,
+    ...(mat.lightFunction.atlasCompatible === false ? { atlasCompatible: false } : {}),
     ...(usesVid ? { usesEntityVideo: true } : {}),
     materialGuid: params.guidOf(matH),
     ...(bakeShaderKeys ? { bakeShaderKeys } : {}),
+    ...(screenShaderKey ? { screenShaderKey } : {}),
     ...fields,
   };
 }

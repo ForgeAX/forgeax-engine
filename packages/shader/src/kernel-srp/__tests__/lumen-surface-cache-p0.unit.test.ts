@@ -130,13 +130,13 @@ describe('Lumen Surface Cache P0-A & P0-B shader & UBO contracts', () => {
   });
 
   it('holds scene-wide CachedLightingPreExposure invariant across auto-exposure transitions', () => {
-    const featureSrc = readFileSync(
-      resolve(fileURLToPath(new URL('../features/lumen-hwrt-feature.ts', import.meta.url))),
+    const uniformsSrc = readFileSync(
+      resolve(fileURLToPath(new URL('../features/lumen-hwrt-uniforms.ts', import.meta.url))),
       'utf8',
     );
-    const fnStart = featureSrc.indexOf('function updateCachedPreExposure(');
+    const fnStart = uniformsSrc.indexOf('function updateCachedPreExposure(');
     expect(fnStart).toBeGreaterThan(-1);
-    const fnBody = featureSrc.slice(fnStart, fnStart + 600);
+    const fnBody = uniformsSrc.slice(fnStart, fnStart + 600);
     expect(fnBody).toContain('if (!state.cachedPreExposureInitialized)');
     expect(fnBody).not.toContain('evDelta >= 2.0');
   });

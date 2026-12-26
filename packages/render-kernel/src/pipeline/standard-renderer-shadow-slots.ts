@@ -338,7 +338,7 @@ function writeShadowSlotClipUniforms(
   const shadowElapsed = Number.isFinite(elapsedSeconds) ? (elapsedSeconds as number) : 0;
   for (let s = 0; s < slotCount; s++) {
     const cUbo = cascadeViewUboF32[s];
-    if (cUbo === undefined || cUbo.length < 52) continue;
+    if (cUbo === undefined || cUbo.length < 56) continue;
     cUbo[39] = shadowElapsed;
     if (cp0 !== undefined) {
       cUbo[40] = cp0[0];
@@ -360,6 +360,11 @@ function writeShadowSlotClipUniforms(
     cUbo[49] = camera.clipIntersection === true ? 1.0 : 0.0;
     cUbo[50] = 0.0;
     cUbo[51] = 0.0;
+    // Shadow projections consume the same translated scene rows as the primary view.
+    cUbo[52] = camera.preViewTranslation?.[0] ?? 0;
+    cUbo[53] = camera.preViewTranslation?.[1] ?? 0;
+    cUbo[54] = camera.preViewTranslation?.[2] ?? 0;
+    cUbo[55] = 0;
   }
   return clipSig;
 }

@@ -610,9 +610,12 @@
                   "ownerPackage": "render",
                   "audience": "consumer",
                   "status": "stable",
-                  "summary": "Ray-marched volumetric cloud layers with EngineContent.clouds presets, wind animation, night SH skylight, and cloud shadows.",
+                  "summary": "VolumetricCloudLayer with Materials.volume.cloud WGSL density and emission fields, EngineContent.clouds weather presets, view sampling, wind and shadows.",
                   "doc": "packages/render/features/volumetric-clouds.md",
-                  "exports": ["@forgeax/engine/render#VolumetricCloudLayer"]
+                  "exports": [
+                    "@forgeax/engine/render#VolumetricCloudLayer",
+                    "@forgeax/engine/render#Materials"
+                  ]
                 },
                 {
                   "id": "rendering.render.lighting.fog",

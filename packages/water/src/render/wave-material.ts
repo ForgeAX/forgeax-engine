@@ -191,11 +191,45 @@ export const WATER_MATERIAL_FRAME_LAYOUT: readonly KernelCustomMaterialLayoutEnt
     },
   ]);
 
+export interface WaterSlwOptionalTextureOptions {
+  readonly includeFluidTexture?: boolean | undefined;
+  readonly includeOceanTexture?: boolean | undefined;
+  readonly includeOceanFoamTexture?: boolean | undefined;
+}
+
+/**
+ * Single-source-of-truth host capability predicate for GPU Single-Layer Water rendering.
+ * SLW requires 4-BGL and at least 4 storage buffers per shader stage (WebGPU / native wgpu).
+ */
+export function hasSlwStorageSupport(host: {
+  readonly supportsScene4Bgl: boolean;
+  readonly maxStorageBuffersPerShaderStage?: number | undefined;
+}): boolean {
+  return (
+    host.supportsScene4Bgl !== false &&
+    (host.maxStorageBuffersPerShaderStage === undefined ||
+      host.maxStorageBuffersPerShaderStage >= 4)
+  );
+}
+
 export function buildWaterSlwMaterialLayout(
   extraEntries: readonly KernelCustomMaterialLayoutEntry[] = [],
+  options?: WaterSlwOptionalTextureOptions,
 ): readonly KernelCustomMaterialLayoutEntry[] {
-  if (extraEntries.length === 0) return WATER_MATERIAL_FRAME_LAYOUT;
-  return [...WATER_MATERIAL_FRAME_LAYOUT, ...extraEntries];
+  const omitFluid = options?.includeFluidTexture === false;
+  const omitOcean = options?.includeOceanTexture === false;
+  const omitOceanFoam = options?.includeOceanFoamTexture === false;
+  const baseLayout =
+    omitFluid || omitOcean || omitOceanFoam
+      ? WATER_MATERIAL_FRAME_LAYOUT.filter(
+          (entry) =>
+            !(omitFluid && entry.binding === WATER_MATERIAL_GROUP1_SLOTS.fluidTexture) &&
+            !(omitOcean && entry.binding === WATER_MATERIAL_GROUP1_SLOTS.oceanTexture) &&
+            !(omitOceanFoam && entry.binding === WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture),
+        )
+      : WATER_MATERIAL_FRAME_LAYOUT;
+  if (extraEntries.length === 0) return baseLayout;
+  return [...baseLayout, ...extraEntries];
 }
 
 export interface WaterInfoDescriptorInput {
@@ -805,6 +839,7 @@ export class WaterKernelMaterialFramePool {
     zoneSliceIndex: number,
     textures: WaterDrawSurfaceTextures,
     extraBindings: readonly KernelStandardMaterialCustomBinding[] = [],
+    layoutOptions?: WaterSlwOptionalTextureOptions,
   ): readonly KernelStandardMaterialCustomBinding[] {
     if (
       this.bodyBuffer.id === undefined ||
@@ -917,37 +952,7 @@ export class WaterKernelMaterialFramePool {
 
     pushTextureBinding(bindings, WATER_MATERIAL_GROUP1_SLOTS.foamTexture, textures.foamTexture);
     pushTextureBinding(bindings, WATER_MATERIAL_GROUP1_SLOTS.normalTexture, textures.normalTexture);
-    pushTextureBinding(
-      bindings,
-      WATER_MATERIAL_GROUP1_SLOTS.fluidTexture,
-      textures.fluidTexture ?? textures.waterInfoTexture,
-    );
-    if (
-      textures.fluidVelocityTexture?.textureId !== undefined ||
-      textures.fluidVelocityTexture?.textureKey !== undefined
-    ) {
-      pushTextureBinding(
-        bindings,
-        WATER_MATERIAL_GROUP1_SLOTS.fluidVelocityTexture,
-        textures.fluidVelocityTexture,
-      );
-      pushSamplerBinding(
-        bindings,
-        WATER_MATERIAL_GROUP1_SLOTS.fluidVelocitySampler,
-        textures.fluidVelocitySampler,
-        this.waterInfoSamplerId,
-      );
-    }
-    pushTextureBinding(
-      bindings,
-      WATER_MATERIAL_GROUP1_SLOTS.oceanTexture,
-      textures.oceanTexture ?? textures.normalTexture,
-    );
-    pushTextureBinding(
-      bindings,
-      WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture,
-      textures.oceanFoamTexture ?? textures.foamTexture,
-    );
+    this.pushOptionalSurfaceTextureBindings(bindings, textures, layoutOptions);
     pushSamplerBinding(
       bindings,
       WATER_MATERIAL_GROUP1_SLOTS.normalSampler,
@@ -965,6 +970,50 @@ export class WaterKernelMaterialFramePool {
       bindings.push(extra);
     }
     return bindings;
+  }
+
+  private pushOptionalSurfaceTextureBindings(
+    bindings: KernelStandardMaterialCustomBinding[],
+    textures: WaterDrawSurfaceTextures,
+    layoutOptions?: WaterSlwOptionalTextureOptions,
+  ): void {
+    if (layoutOptions?.includeFluidTexture !== false) {
+      pushTextureBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.fluidTexture,
+        textures.fluidTexture ?? textures.waterInfoTexture,
+      );
+    }
+    if (
+      textures.fluidVelocityTexture?.textureId !== undefined ||
+      textures.fluidVelocityTexture?.textureKey !== undefined
+    ) {
+      pushTextureBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.fluidVelocityTexture,
+        textures.fluidVelocityTexture,
+      );
+      pushSamplerBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.fluidVelocitySampler,
+        textures.fluidVelocitySampler,
+        this.waterInfoSamplerId,
+      );
+    }
+    if (layoutOptions?.includeOceanTexture !== false) {
+      pushTextureBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.oceanTexture,
+        textures.oceanTexture ?? textures.normalTexture,
+      );
+    }
+    if (layoutOptions?.includeOceanFoamTexture !== false) {
+      pushTextureBinding(
+        bindings,
+        WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture,
+        textures.oceanFoamTexture ?? textures.foamTexture,
+      );
+    }
   }
 
   clear(): void {

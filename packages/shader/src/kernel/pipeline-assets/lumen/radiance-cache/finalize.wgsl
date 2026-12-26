@@ -1,7 +1,7 @@
 
-// Pass RC-10: Fused Indirect Finalize for ONLY traced probes:
-//   1. FixupBorders (16x16+2) -> out_rc_final_rad (hardware bilinear radiance + depth)
-//   2. PrepareProbeOcclusion (16x16+2) -> out_rc_occ (hardware bilinear Chebyshev moments) + ProbeValid
+// Pass RC-10: Fused Indirect Finalize for ONLY traced probes (parameterized for 8x8 / 16x16 / 32x32):
+//   1. FixupBorders (octRes+2) -> out_rc_final_rad (hardware bilinear radiance + depth)
+//   2. PrepareProbeOcclusion (octRes+2) -> out_rc_occ (Chebyshev moments + .w SkyVisibility) + ProbeValid
 //   3. CalculateProbeIrradiance (6x6+2) -> out_rc_final_irr (hardware bilinear Clarberg cosine irradiance)
 
 __FX_TPL_0__
@@ -35,10 +35,13 @@ fn cs_main(
   }
 
   let spacing = entry.world_center_spacing.w;
-  let oct_res = i32(u_rc.params0.w); // 16
-  let final_oct_res = i32(round(u_rc.params3.y)); // 18
+  let oct_res_u = max(u_rc.params0.w, 8u);
+  let oct_res = i32(oct_res_u); // 8, 16, or 32
+  let final_oct_res = i32(round(u_rc.params3.y)); // 10, 18, or 34
   let irr_border_res = i32(round(u_rc.params3.x)); // 8
   let irr_int_res = i32(round(u_rc.params3.w)); // 6
+  let downsample_factor = max(oct_res / 8, 1); // 1 (8x8), 2 (16x16), or 4 (32x32)
+  let inv_ds2 = 1.0 / f32(downsample_factor * downsample_factor);
 
   let pool_coord = rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w);
   let temp_base = rc_pool_coord(temp_slot, u_rc.params4.y, u_rc.params4.z) * oct_res;
@@ -52,23 +55,23 @@ fn cs_main(
   }
   workgroupBarrier();
 
-  // 1. Downsample 16x16 -> 8x8 shared memory & tally backfaces / closest frontface distance.
-  var rad_2x2 = vec3<f32>(0.0);
+  // 1. Downsample octRes x octRes -> 8x8 shared memory & tally backfaces / closest frontface distance.
+  var rad_block = vec3<f32>(0.0);
   var local_back: u32 = 0u;
   var local_min_front: f32 = 100000.0;
-  for (var oy = 0; oy < 2; oy = oy + 1) {
-    for (var ox = 0; ox < 2; ox = ox + 1) {
-      let sc = vec2<i32>(i32(lid.x) * 2 + ox, i32(lid.y) * 2 + oy);
+  for (var oy = 0; oy < downsample_factor; oy = oy + 1) {
+    for (var ox = 0; ox < downsample_factor; ox = ox + 1) {
+      let sc = vec2<i32>(i32(lid.x) * downsample_factor + ox, i32(lid.y) * downsample_factor + oy);
       let s = textureLoad(t_rc_temp_rad, temp_base + sc, 0);
       if (s.a > 0.0005) {
-        rad_2x2 += max(s.rgb, vec3<f32>(0.0));
+        rad_block += max(s.rgb, vec3<f32>(0.0));
         local_min_front = min(local_min_front, s.a);
       } else {
         local_back += 1u;
       }
     }
   }
-  wg_rad8[flat] = rad_2x2 * 0.25;
+  wg_rad8[flat] = rad_block * inv_ds2;
   if (local_back > 0u) {
     atomicAdd(&wg_num_backfaces, local_back);
   }
@@ -77,7 +80,8 @@ fn cs_main(
     atomicMin(&wg_closest_front_mm, mm);
   }
 
-  // 2. Write 18x18 (16x16 + 1px octahedral wrap border) final radiance & Chebyshev occlusion moments.
+  // 2. Write (octRes+2)x(octRes+2) final radiance & Chebyshev occlusion moments (+ SkyVisibility in .w).
+  let enable_sky_vis = (u_rc.params4.w & 2u) != 0u;
   for (var y = i32(lid.y); y < final_oct_res; y = y + 8) {
     for (var x = i32(lid.x); x < final_oct_res; x = x + 8) {
       let src_oc = oct_wrap_n(vec2<i32>(x - 1, y - 1), oct_res);
@@ -85,9 +89,10 @@ fn cs_main(
       let dst_px = final_rad_base + vec2<i32>(x, y);
       if (s.a > 0.0005) {
         let q_rad = lumen_quantize_fp16(max(s.rgb, vec3<f32>(0.0)), lumen_ign(vec2<f32>(dst_px), f32(u_rc.params1.x & 63u)));
-        textureStore(out_rc_final_rad, dst_px, vec4<f32>(q_rad, s.a));
+        textureStore(out_rc_final_rad, dst_px, vec4<f32>(q_rad, min(s.a, 65000.0)));
         let cd = min(s.a, spacing * 1.5);
-        textureStore(out_rc_occ, dst_px, vec4<f32>(cd, cd * cd, 1.0, 0.0));
+        let sky_vis = select(0.0, saturate((s.a - 15000.0) / 45000.0), enable_sky_vis);
+        textureStore(out_rc_occ, dst_px, vec4<f32>(cd, cd * cd, 1.0, sky_vis));
       } else {
         textureStore(out_rc_final_rad, dst_px, vec4<f32>(0.0));
         textureStore(out_rc_occ, dst_px, vec4<f32>(0.0));
@@ -97,21 +102,26 @@ fn cs_main(
 
   workgroupBarrier();
 
-  // UE 5.9.0 PrepareProbeOcclusionCS: smooth probe_valid temporally across MaxFramesAccumulated = 4.
+  // UE 5.9.0 PrepareProbeOcclusionCS: backface ratio < 10% across octRes^2 texels,
+  // smoothed temporally across MaxFramesAccumulated (4 opaque, 1 dedicated TV RC).
+  let total_texels = oct_res_u * oct_res_u;
   let num_back = atomicLoad(&wg_num_backfaces);
   let closest_front = f32(atomicLoad(&wg_closest_front_mm)) * 0.001;
-  let probe_valid = (num_back < 26u) && (closest_front > 0.01 * spacing);
+  let probe_valid = (num_back * 10u < total_texels) && (closest_front > 0.01 * spacing);
   let raw_valid_f = select(0.0, 1.0, probe_valid);
   let rc_epoch = u_rc.params5.x;
   let stale_epoch = (rc_epoch != 0u) && (rc_meta[probe_idx].reserved.y != rc_epoch);
   let accum_cnt = select(rc_meta[probe_idx].reserved.x, 0u, stale_epoch);
+  let raw_max_frames = (u_rc.params4.w >> 8u) & 0xffu;
+  let is_tv_rc = (u_rc.params4.w & 4u) != 0u;
+  let max_frames_u = select(raw_max_frames, select(4u, 1u, is_tv_rc), raw_max_frames == 0u);
   let prev_valid_f = clamp(rc_meta[probe_idx].world_offset_valid.w, 0.0, 1.0);
-  let valid_alpha = 1.0 / min(f32(accum_cnt) + 1.0, 4.0);
-  let valid_f = select(raw_valid_f, mix(prev_valid_f, raw_valid_f, valid_alpha), accum_cnt > 0u);
+  let valid_alpha = 1.0 / min(f32(accum_cnt) + 1.0, max(f32(max_frames_u), 1.0));
+  let valid_f = select(raw_valid_f, mix(prev_valid_f, raw_valid_f, valid_alpha), accum_cnt > 0u && max_frames_u > 1u);
 
   if (flat == 0u) {
     rc_meta[probe_idx].world_offset_valid.w = valid_f;
-    rc_meta[probe_idx].reserved.x = min(accum_cnt + 1u, 4u);
+    rc_meta[probe_idx].reserved.x = min(accum_cnt + 1u, max_frames_u);
     rc_meta[probe_idx].reserved.y = rc_epoch;
   }
 

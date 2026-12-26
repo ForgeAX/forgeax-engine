@@ -503,30 +503,25 @@ function createCloudMaterialCacheIdentity(
 ): (() => Promise<string>) | undefined {
   const sourceIdentity = options.sourceIdentity;
   if (sourceIdentity === undefined) return undefined;
-  let cached: Promise<string> | undefined;
-  return () => {
-    cached ??= (async () => {
-      const [compiler, source, modules] = await Promise.all([
-        options.compilerIdentity(),
-        sourceIdentity(),
-        options.loadRendererModules?.(),
-      ]);
-      const imports = modules?.imports ?? {};
-      const sortedImports = Object.keys(imports)
-        .sort()
-        .map((key) => [key, imports[key]] as const);
-      return cloudIdentity({
-        cooker: MATERIAL,
-        version: 2,
-        compiler,
-        source,
-        imports: sortedImports,
-      });
-    })().catch((error) => {
-      cached = undefined;
-      throw error;
+  // Pack publication snapshots the identity once per build. A live cooker spans
+  // many builds, including edits where the Pack stays unchanged and only WGSL moves.
+  return async () => {
+    const [compiler, source, modules] = await Promise.all([
+      options.compilerIdentity(),
+      sourceIdentity(),
+      options.loadRendererModules?.(),
+    ]);
+    const imports = modules?.imports ?? {};
+    const sortedImports = Object.keys(imports)
+      .sort()
+      .map((key) => [key, imports[key]] as const);
+    return cloudIdentity({
+      cooker: MATERIAL,
+      version: 2,
+      compiler,
+      source,
+      imports: sortedImports,
     });
-    return cached;
   };
 }
 

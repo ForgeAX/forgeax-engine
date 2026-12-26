@@ -171,6 +171,8 @@ export { createEngineWorkspaceResolverForProject, DEFAULT_IMPORTERS, devKitHostB
 const hostRequire = createRequire(import.meta.url);
 const activeDevKitHosts = new Set<HostStartup>();
 const projectRebuilds = new WeakMap<ViteDevServer, { tail: Promise<void>; generation: number }>();
+const BROWSER_RANDOM_UUID_EXPR =
+  "(globalThis.crypto?.randomUUID?.() ?? Array.from(globalThis.crypto?.getRandomValues?.(new Uint8Array(16)) ?? Array.from({ length: 16 }, () => Math.floor(Math.random() * 256)), (b, i) => (i === 6 ? (b & 15) | 64 : i === 8 ? (b & 63) | 128 : b).toString(16).padStart(2, '0')).join('').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5'))";
 
 /** Prepare only verified BIN representations; the dist files remain the authority. */
 export async function preparePreviewHttpArtifacts(
@@ -459,7 +461,7 @@ export default async function executionBootstrap(data) {
     },
   };
   const runtimePacks = ${storage.options(`await createRuntimePackOptions(runtimeBinding.scopeId${staticPrograms ? '' : ', () => prepareDelivery()'})`)};
-  const pluginPrograms = createPrograms(crypto.randomUUID(), 'engine-worker', ${sessionGeneration}, runtimePacks.programHost);
+  const pluginPrograms = createPrograms(${BROWSER_RANDOM_UUID_EXPR}, 'engine-worker', ${sessionGeneration}, runtimePacks.programHost);
   return {
     ${appWaterOption(appOptions)}ssrIdentity: ${JSON.stringify(ssrIdentity)},
     runtimePacks: { ...runtimePacks, programHost: pluginPrograms.programHost ?? runtimePacks.programHost }, features: [vfx.feature, ...gameFeatures.features], plugins: [audioPlugin(), skinningPlugin(), vfx.plugin, ...gameFeatures.plugins, bridge], pluginPrograms, ...(root === null || ${JSON.stringify(bootstrapRoot === 'resource-bootstrap')} ? {} : { root: { guid: root } }),
@@ -700,7 +702,7 @@ function hostSource(input: HostSourceInput): string {
   );
   const deliveryChannelSetup = staticPrograms
     ? ''
-    : `const programDeliveryChannel = workerExecution ? crypto.randomUUID() : undefined; if (programDeliveryChannel !== undefined) ctx.effect(() => serveRuntimePackDelivery(programDeliveryChannel), 'devkit/runtime-pack-delivery');`;
+    : `const programDeliveryChannel = workerExecution ? ${BROWSER_RANDOM_UUID_EXPR} : undefined; if (programDeliveryChannel !== undefined) ctx.effect(() => serveRuntimePackDelivery(programDeliveryChannel), 'devkit/runtime-pack-delivery');`;
   const disposePreparedFrontend = binding?.frontendModule?.prepare
     ? 'await preparedFrontend.value.dispose();'
     : '';
@@ -897,7 +899,7 @@ const appBootstrapPlugin = {
     const gameChannel = workerExecution || (bootstrapRoot === 'project-bootstrap' && !workspaceMode) ? new MessageChannel() : undefined;
     if (gameChannel !== undefined) ctx.effect(() => () => { gameChannel.port1.close(); gameChannel.port2.close(); }, 'devkit/game-channel');
     const runtimePacks = workerExecution ? undefined : ${runtimePackOptions};
-    const pluginPrograms = workerExecution ? undefined : enginePrograms(crypto.randomUUID(), 'engine-main', initialAssembly.sessionGeneration, runtimePacks.programHost);
+    const pluginPrograms = workerExecution ? undefined : enginePrograms(${BROWSER_RANDOM_UUID_EXPR}, 'engine-main', initialAssembly.sessionGeneration, runtimePacks.programHost);
     const hasGameFeatures = !workerExecution && bootstrapRoot === 'project-bootstrap' && !workspaceMode && resource === undefined && recipeValue === null;
     const localGameModules = hasGameFeatures ? await Promise.all([import('./game-render-features'), import('./game-vfx')]) : undefined;
     const gameFeatures = localGameModules?.[0].createGameRenderFeatures() ?? { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
@@ -1061,7 +1063,7 @@ const frontendHost = await createFrontendHost({
       const assembly = assembleAssetRuntime(new AssetRegistry({ shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }) }), [], { catalogSource: assetCatalog, ownsRegistry: true }).unwrap();
       ctx.effect(() => () => assembly.dispose());
       const options = ${runtimePackOptions};
-      const pluginPrograms = hostPrograms(crypto.randomUUID(), 'frontend', initialAssembly.sessionGeneration, options.programHost);
+      const pluginPrograms = hostPrograms(${BROWSER_RANDOM_UUID_EXPR}, 'frontend', initialAssembly.sessionGeneration, options.programHost);
       ctx.provide('pluginPrograms', pluginPrograms);
       const runtimePacks = assembleRuntimePacks(ctx, assembly, { ...options, programHost: pluginPrograms.programHost ?? options.programHost });
       ctx.provide('runtimePacks', runtimePacks);

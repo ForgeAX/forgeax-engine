@@ -51,9 +51,9 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 /**
- * Reports the innermost authored-source diagnostic of a failed scan. A Pack
- * source failure is wrapped as malformed metadata by the scanner; the wrapped
- * code (for example `pack-source-mutation-unsupported`) names the actual rule.
+ * Reports the innermost authored-source diagnostic of a failed scan. When the
+ * scanner wraps a Pack source failure in an outer code, preserve the innermost
+ * authoring code and retain the outer code in `detail.via`.
  */
 export function projectSourceFailure(cause: unknown): CommandError {
   const outer = record(cause);
@@ -64,10 +64,19 @@ export function projectSourceFailure(cause: unknown): CommandError {
     typeof inner.hint === 'string'
       ? inner
       : outer;
+  const code = typeof owner?.code === 'string' ? owner.code : 'project-source-invalid';
   const detail = record(owner?.detail) ?? {};
   const outerDetail = record(outer?.detail);
+  const path =
+    typeof detail.path === 'string'
+      ? detail.path
+      : typeof outerDetail?.path === 'string'
+        ? outerDetail.path
+        : typeof detail.sourcePath === 'string'
+          ? detail.sourcePath
+          : undefined;
   return {
-    code: typeof owner?.code === 'string' ? owner.code : 'project-source-invalid',
+    code,
     expected:
       typeof owner?.expected === 'string' ? owner.expected : 'every authored Pack source to load',
     hint:
@@ -76,10 +85,10 @@ export function projectSourceFailure(cause: unknown): CommandError {
         : 'Repair the reported Pack source and run project check again.',
     detail: {
       ...detail,
-      ...(owner !== outer && typeof outer?.code === 'string' ? { via: outer.code } : {}),
-      ...(owner !== outer && typeof outerDetail?.path === 'string'
-        ? { path: outerDetail.path }
+      ...(owner !== outer && typeof outer?.code === 'string' && outer.code !== code
+        ? { via: outer.code }
         : {}),
+      ...(path === undefined ? {} : { path }),
     },
   };
 }

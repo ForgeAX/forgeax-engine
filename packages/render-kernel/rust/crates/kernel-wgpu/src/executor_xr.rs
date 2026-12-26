@@ -55,6 +55,7 @@ impl WgpuKernelExecutor {
         let xr_color_format = xr_presentation.as_ref().map(|x| x.color_format);
         Ok(Self {
             adapter,
+            device_features: device.features(),
             device,
             queue,
             adapter_name,
@@ -62,6 +63,7 @@ impl WgpuKernelExecutor {
             adapter_driver,
             adapter_driver_info,
             pass_timing: None,
+            next_pass_timing_ticket: 1,
             pass_labels: std::sync::Arc::default(),
             scene_4bgl,
             hzb_occlusion: None,
@@ -291,7 +293,7 @@ impl WgpuKernelExecutor {
         should_render: bool,
         multiview_stream: (&[u32], &[u8]),
     ) -> Result<crate::xr_presentation::OpenXrExecutedFrame, NativeKernelError> {
-        if should_render && !self.device.features().contains(wgpu::Features::MULTIVIEW) {
+        if should_render && !self.device_features.contains(wgpu::Features::MULTIVIEW) {
             return Err(NativeKernelError::SurfaceError(
                 "xr-feature-not-enabled: wgpu::Features::MULTIVIEW is not enabled on this device"
                     .to_owned(),

@@ -9,7 +9,7 @@ import {
   BLOOM_ENABLED,
   BLOOM_QUALITY_LOW,
   BLOOM_QUALITY_MEDIUM,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera,
   CameraView,
@@ -638,7 +638,7 @@ it('runs TSR and mixed TAA views through real WebGL2, sixty-frame histories and 
         .set(camera, Camera, {
           bloom: BLOOM_ENABLED,
           bloomIntensity: 0.5,
-          exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
+          exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
         })
         .unwrap();
       for (let frame = 0; frame < 4; frame++) await scene.drawReady();

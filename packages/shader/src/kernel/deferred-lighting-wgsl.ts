@@ -56,6 +56,12 @@ export interface KernelDeferredLightingOptions {
   readonly directDfgLut?: boolean | undefined;
   /** Bind `@group(1) @binding(13..14)` capsule storage buffers for direct capsule shadow evaluation. */
   readonly deferredCapsuleShadows?: boolean | undefined;
+  /**
+   * UE 5.9 Path A unbatched single-light mode: reads `light_index` from `@builtin(instance_index)`,
+   * multiplies light modulation by the full-resolution screen-space Light Function mask bound at
+   * `@group(1) @binding(6)` (`t_screen_ao`), skips IBL/indirect lighting, and outputs direct light additively.
+   */
+  readonly singleLightScreenMask?: boolean | undefined;
   /** Optional custom fragment entry point override. */
   readonly fragmentEntryPoint?: string | undefined;
 }
@@ -199,6 +205,7 @@ export function buildKernelDeferredLightingWgsl(
   const unfoggedOpaque = options.unfoggedOpaque === true;
   const directDfgLut = options.directDfgLut === true;
   const deferredCapsuleShadows = options.deferredCapsuleShadows === true;
+  const singleLightScreenMask = options.singleLightScreenMask === true;
 
   const sig = buildDeferredOutputSignature(
     withReflections,
@@ -220,6 +227,89 @@ export function buildKernelDeferredLightingWgsl(
   const pointShadowBinding = pointShadow
     ? '\n@group(2) @binding(23) var t_shadow_point: texture_depth_cube_array;'
     : '';
+  const vertexBlock = singleLightScreenMask
+    ? `struct DeferredSingleLightVsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) light_index: u32,
+};
+
+@vertex
+fn vs_standard_deferred_single(@builtin(vertex_index) idx: u32, @builtin(instance_index) inst: u32) -> DeferredSingleLightVsOut {
+  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  var uv = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+  var o: DeferredSingleLightVsOut;
+  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
+  o.uv = uv[idx];
+  o.light_index = inst;
+  return o;
+}`
+    : `${KERNEL_FULLSCREEN_OUTPUT}
+
+@vertex
+fn vs_standard_deferred(@builtin(vertex_index) idx: u32) -> VsOut {
+  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  var uv = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
+  var o: VsOut;
+  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
+  o.uv = uv[idx];
+  return o;
+}`;
+  const lightLoopHeader = singleLightScreenMask
+    ? `  let lf_screen_mask = textureLoad(t_screen_ao, clamp(px, vec2<i32>(0), vec2<i32>(ao_dims) - vec2<i32>(1)), 0).rgb;
+  if (!any(lf_screen_mask > vec3<f32>(0.0))) {
+    return ${sig.zeroReturn};
+  }
+  for (var _single_iter: u32 = 0u; _single_iter < 1u; _single_iter = 1u) {
+    let i = in.light_index;
+    if (i >= arrayLength(&s_lights)) {
+      break;
+    }
+    let light = s_lights[i];`
+    : `  let _cl_active = s_cluster_data[0u] > 0u;
+  var _cl_dir_count: u32 = 0u;
+  var _cl_dir_offset: u32 = 16u;
+  var _cl_idx_offset: u32 = 16u;
+  var _cl_range = vec2<u32>(0u, 0u);
+  if (_cl_active) {
+    _cl_dir_count = s_cluster_data[10u];
+    _cl_dir_offset = s_cluster_data[9u];
+    _cl_idx_offset = s_cluster_data[8u];
+    _cl_range = kernel_cluster_cell_range(in.pos.xy, world_pos);
+  }
+  let _cl_total = _cl_dir_count + _cl_range.y;
+  var i_at: u32 = 0u;
+  loop {
+    var i: u32 = 0u;
+    if (_cl_active) {
+      if (i_at >= _cl_total) { break; }
+      if (i_at < _cl_dir_count) {
+        i = s_cluster_data[_cl_dir_offset + i_at];
+      } else {
+        i = s_cluster_data[_cl_idx_offset + _cl_range.x + (i_at - _cl_dir_count)];
+      }
+      i_at = i_at + 1u;
+    } else {
+      if (i_at == 0xffffffffu) { break; }
+      let i_node = s_light_tree[i_at];
+      let i_node_in = all(world_pos >= i_node.box_min) && all(world_pos <= i_node.box_max);
+      var i_next = select(i_node.skip, i_at + 1u, i_node_in && i_node.light == 0xffffffffu);
+      if (i_next <= i_at) {
+        i_next = 0xffffffffu;
+      }
+      i_at = i_next;
+      if (!i_node_in || i_node.light == 0xffffffffu) {
+        continue;
+      }
+      i = i_node.light;
+    }
+    if (kernel_light_is_deferred_screen_space(i)) {
+      continue;
+    }
+    let light = s_lights[i];`;
+  const lightModExpr = singleLightScreenMask
+    ? '(lf_screen_mask * kernel_light_modifiers_only(i, light, world_pos))'
+    : 'kernel_light_modulation(i, light, world_pos)';
 
   return PIPELINE_WGSL_ASSETS['lighting/deferred/point-shadow-binding']
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
@@ -227,7 +317,6 @@ export function buildKernelDeferredLightingWgsl(
     .replaceAll('__FX_TPL_2__', String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL))
     .replaceAll('__FX_TPL_3__', String(optG1.bindingsWgsl))
     .replaceAll('__FX_TPL_4__', String(pointShadowBinding))
-    .replaceAll('__FX_TPL_5__', String(KERNEL_FULLSCREEN_OUTPUT))
     .replaceAll('__FX_TPL_6__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
     .replaceAll('__FX_TPL_7__', String(pbrLighting))
     .replaceAll('__FX_TPL_8__', String(KERNEL_PLANAR_REFLECTION_FUNCS_WGSL))
@@ -260,7 +349,12 @@ export function buildKernelDeferredLightingWgsl(
       options.directionalShadow === 'virtual'
         ? PIPELINE_WGSL_ASSETS['lighting/deferred/directional-vsm']
         : PIPELINE_WGSL_ASSETS['lighting/deferred/directional-csm'],
-    );
+    )
+    .replaceAll('__FX_TPL_29__', vertexBlock)
+    .replaceAll('__FX_TPL_30__', lightLoopHeader)
+    .replaceAll('__FX_TPL_31__', lightModExpr)
+    .replaceAll('__FX_TPL_32__', singleLightScreenMask ? 'false' : 'true')
+    .replaceAll('__FX_TPL_33__', singleLightScreenMask ? 'DeferredSingleLightVsOut' : 'VsOut');
 }
 
 export const WGSL_KERNEL_DEFERRED_LIGHTING = buildKernelDeferredLightingWgsl({

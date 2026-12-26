@@ -177,7 +177,7 @@ function makeCamera(
     unjitteredViewProj: viewProj,
     near: 0.1,
     far: 60.0,
-    tonemap: 'ue-filmic' as const,
+    tonemap: 'filmic' as const,
     exposure: 1.0,
   };
 }

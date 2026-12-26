@@ -37,4 +37,4 @@ render targets remain usable on the next draw.
 
 - `pnpm --filter @forgeax/engine-three test`
 
-See [ambient lighting](features/three-compatibility.md#ambient-lighting) for the mapping of `AmbientLight` to the native Skylight.
+See [ambient lighting](features/three-compatibility.md#ambient-lighting) for the conversion of `AmbientLight` and `HemisphereLight` in the adapter.

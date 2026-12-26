@@ -1,0 +1,41 @@
+{
+  "default": {
+    "id": "default",
+    "width": 1024.0,
+    "height": 512.0,
+    "cloud_frequency": 5.0,
+    "cloud_threshold": 0.52,
+    "cloud_softness": 0.22,
+    "cloud_opacity": 0.8,
+    "cloud_horizon_fade": 0.18,
+    "cloud_color": [
+      0.88,
+      0.91,
+      0.96
+    ],
+    "horizon_color": [
+      0.53,
+      0.7,
+      0.82
+    ],
+    "ground_color": [
+      0.15,
+      0.23,
+      0.27
+    ],
+    "sun_color": [
+      1,
+      0.87,
+      0.63
+    ],
+    "sun_radius_rad": 0.012,
+    "sun_energy": 2.0,
+    "sun_halo_power": 96.0,
+    "sun_halo_energy": 0.3,
+    "sky_energy": 0.65,
+    "ambient_energy": 0.5,
+    "fog_scale": 0.085,
+    "seed": 37.0,
+    "octaves": 4.0
+  }
+}

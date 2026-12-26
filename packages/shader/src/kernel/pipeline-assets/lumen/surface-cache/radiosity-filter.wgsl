@@ -35,6 +35,9 @@ fn rad_resolve_neighbor_probe(
   res_size_in_probes: vec2<u32>,
   nb_probe_in_card: vec2<i32>,
   probe_atlas_w: u32,
+  probe_spacing: u32,
+  probe_shift: u32,
+  hemi_res: u32,
   depth_dims: vec2<u32>,
 ) -> RadNeighborSample {
   let zero = RadNeighborSample(false, 0u, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0));
@@ -69,7 +72,7 @@ fn rad_resolve_neighbor_probe(
       let uv_span = max(nb_page.card_uv_rect.zw - nb_page.card_uv_rect.xy, vec2<f32>(1e-5));
       let parent_uv = saturate((card_uv - nb_page.card_uv_rect.xy) / uv_span);
       let parent_probes = max(
-        vec2<u32>((nb_page.card_meta.z & 0xffffu) >> 2u, (nb_page.card_meta.z >> 16u) >> 2u),
+        vec2<u32>((nb_page.card_meta.z & 0xffffu) >> probe_shift, (nb_page.card_meta.z >> 16u) >> probe_shift),
         vec2<u32>(1u),
       );
       nb_probe_in_page = min(
@@ -93,19 +96,22 @@ fn rad_resolve_neighbor_probe(
 
   let nb_phys_x = nb_page.temporal.y & 0xffffu;
   let nb_phys_y = nb_page.temporal.y >> 16u;
-  let nb_probe_ax = (nb_phys_x >> 2u) + nb_probe_in_page.x;
-  let nb_probe_ay = (nb_phys_y >> 2u) + nb_probe_in_page.y;
+  let nb_probe_ax = (nb_phys_x >> probe_shift) + nb_probe_in_page.x;
+  let nb_probe_ay = (nb_phys_y >> probe_shift) + nb_probe_in_page.y;
   let nb_probe_atlas_idx = nb_probe_ay * probe_atlas_w + nb_probe_ax;
   if (nb_probe_atlas_idx >= arrayLength(&s_rad_probe_meta)) {
     return zero;
   }
   let nb_meta = s_rad_probe_meta[nb_probe_atlas_idx];
-  if (!sc_rad_probe_meta_valid(nb_meta, nb_last_rad_frame)) {
+  if (
+    !sc_rad_probe_meta_valid(nb_meta, nb_last_rad_frame) ||
+    !sc_rad_probe_meta_matches_config(nb_meta, probe_spacing, hemi_res)
+  ) {
     return zero;
   }
 
   let j = sc_rad_probe_meta_jitter(nb_meta);
-  let nb_texel_in_page = vec2<u32>((nb_probe_in_page.x << 2u) + j.x, (nb_probe_in_page.y << 2u) + j.y);
+  let nb_texel_in_page = vec2<u32>((nb_probe_in_page.x << probe_shift) + j.x, (nb_probe_in_page.y << probe_shift) + j.y);
   let nb_phys_coord = vec2<u32>(nb_phys_x + nb_texel_in_page.x, nb_phys_y + nb_texel_in_page.y);
   if (nb_phys_coord.x >= depth_dims.x || nb_phys_coord.y >= depth_dims.y) {
     return zero;
@@ -129,23 +135,34 @@ fn cs_main(
   if (tid >= arrayLength(&s_card_tiles)) {
     return;
   }
-  let trace_slot = tid * 64u + lidx;
+  let probe_spacing = sc_rad_probe_spacing(u_sc_dir);
+  let probe_shift = sc_rad_probe_shift(probe_spacing);
+  let probes_per_tile_axis = 8u >> probe_shift;
+  let probes_per_tile = probes_per_tile_axis * probes_per_tile_axis;
+  let hemi_res = sc_rad_hemi_res(u_sc_dir);
+  let rays_per_probe = hemi_res * hemi_res;
+  let total_rays = probes_per_tile * rays_per_probe;
+  if (lidx >= total_rays) {
+    return;
+  }
+
+  let probe_idx = lidx / rays_per_probe;
+  let ray_idx = lidx % rays_per_probe;
+  let trace_slot = tid * 64u + probe_idx * 16u + ray_idx;
   if (trace_slot >= arrayLength(&s_rad_trace_filt)) {
     return;
   }
 
   let tile = s_card_tiles[tid];
-  let probe_idx = lidx >> 4u;
-  let ray_idx = lidx & 15u;
-  let px = probe_idx & 1u;
-  let py = probe_idx >> 1u;
+  let px = select(probe_idx & 1u, 0u, probe_spacing >= 8u);
+  let py = select(probe_idx >> 1u, 0u, probe_spacing >= 8u);
   let ptx = tile.phys_tile_xy & 0xffffu;
   let pty = tile.phys_tile_xy >> 16u;
   let ltx = tile.page_tile_xy & 0xffffu;
   let lty = tile.page_tile_xy >> 16u;
 
-  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
-  let probe_atlas_idx = ((pty << 1u) + py) * probe_atlas_w + ((ptx << 1u) + px);
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * probes_per_tile_axis;
+  let probe_atlas_idx = (pty * probes_per_tile_axis + py) * probe_atlas_w + (ptx * probes_per_tile_axis + px);
   let center_ray_idx = (probe_atlas_idx << 4u) | ray_idx;
   if (probe_atlas_idx >= arrayLength(&s_rad_probe_meta) || center_ray_idx >= arrayLength(&s_rad_trace_rad)) {
     s_rad_trace_filt[trace_slot] = 0u;
@@ -153,7 +170,7 @@ fn cs_main(
   }
 
   let center_meta = s_rad_probe_meta[probe_atlas_idx];
-  if ((center_meta & 1u) == 0u) {
+  if ((center_meta & 1u) == 0u || !sc_rad_probe_meta_matches_config(center_meta, probe_spacing, hemi_res)) {
     s_rad_trace_filt[trace_slot] = 0u;
     return;
   }
@@ -162,8 +179,8 @@ fn cs_main(
   let card = s_cards[page.card_meta.x];
   let depth_dims = textureDimensions(t_sc_depth, 0);
   let cj = sc_rad_probe_meta_jitter(center_meta);
-  let center_lx = (px << 2u) + cj.x;
-  let center_ly = (py << 2u) + cj.y;
+  let center_lx = (px << probe_shift) + cj.x;
+  let center_ly = (py << probe_shift) + cj.y;
   let center_phys = vec2<i32>(i32((ptx << 3u) + center_lx), i32((pty << 3u) + center_ly));
   if (center_phys.x >= i32(depth_dims.x) || center_phys.y >= i32(depth_dims.y)) {
     s_rad_trace_filt[trace_slot] = 0u;
@@ -187,11 +204,11 @@ fn cs_main(
   let res_pages = sc_rad_card_res_pages(card, page);
   let cur_page_coord = sc_rad_page_coord_in_card(page, res_pages);
   let page_probes = max(
-    vec2<u32>((page.card_meta.z & 0xffffu) >> 2u, (page.card_meta.z >> 16u) >> 2u),
+    vec2<u32>((page.card_meta.z & 0xffffu) >> probe_shift, (page.card_meta.z >> 16u) >> probe_shift),
     vec2<u32>(1u),
   );
   let res_size_in_probes = res_pages * page_probes;
-  let probe_in_card = cur_page_coord * page_probes + vec2<u32>((ltx << 1u) + px, (lty << 1u) + py);
+  let probe_in_card = cur_page_coord * page_probes + vec2<u32>(ltx * probes_per_tile_axis + px, lty * probes_per_tile_axis + py);
   let trace_rad_len = arrayLength(&s_rad_trace_rad);
 
   var offs = array<vec2<i32>, 4>(
@@ -210,6 +227,9 @@ fn cs_main(
       res_size_in_probes,
       vec2<i32>(i32(probe_in_card.x), i32(probe_in_card.y)) + offs[k],
       probe_atlas_w,
+      probe_spacing,
+      probe_shift,
+      hemi_res,
       depth_dims,
     );
     if (!nb.valid) {

@@ -771,6 +771,72 @@ describe('createShapeGeometry', () => {
 
     expect(createShapeGeometry(arch, { uvScale: 0 }).ok).toBe(false);
     expect(createShapeGeometry(arch, { uvScale: -1 }).ok).toBe(false);
+    expect(createShapeGeometry(arch, { maxEdgeLength: 0 }).ok).toBe(false);
+    expect(createShapeGeometry(arch, { maxEdgeLength: -0.2 }).ok).toBe(false);
+  });
+
+  it('refines contours and holes watertight via maxEdgeLength and supports normalizeUvs for 3D bending', () => {
+    const leaf = createShape2D()
+      .moveTo(0, 0)
+      .lineTo(0.5, 0.3)
+      .lineTo(0.4, 1.0)
+      .lineTo(0, 1.2)
+      .lineTo(-0.4, 1.0)
+      .lineTo(-0.5, 0.3)
+      .closePath()
+      .getPoints();
+    const hole = createShape2D()
+      .absarc(0, 0.65, 0.12, 0, Math.PI * 2)
+      .getPoints(10);
+
+    const coarse = createShapeGeometry(leaf, { holes: [hole] }).unwrap();
+    const refined = createShapeGeometry(leaf, {
+      holes: [hole],
+      maxEdgeLength: 0.25,
+      normalizeUvs: true,
+    }).unwrap();
+    expectOutwardWinding(refined);
+    expect(refined.indices?.length ?? 0).toBeGreaterThan((coarse.indices?.length ?? 0) * 2);
+
+    // Every triangle edge in the refined mesh is <= maxEdgeLength + epsilon.
+    const pos = refined.attributes.position as Float32Array;
+    const idx = refined.indices as Uint32Array;
+    for (let t = 0; t < idx.length; t += 3) {
+      const tri = [idx[t] as number, idx[t + 1] as number, idx[t + 2] as number] as const;
+      for (let e = 0; e < 3; e++) {
+        const a = tri[e] as number;
+        const b = tri[(e + 1) % 3] as number;
+        const len = Math.hypot(
+          (pos[a * 3] as number) - (pos[b * 3] as number),
+          (pos[a * 3 + 1] as number) - (pos[b * 3 + 1] as number),
+        );
+        expect(len).toBeLessThanOrEqual(0.2501);
+      }
+    }
+
+    // Normalized UVs stay strictly inside [0, 1]^2.
+    const uv = refined.attributes.uv as Float32Array;
+    for (let i = 0; i < uv.length; i++) {
+      expect(uv[i]).toBeGreaterThanOrEqual(-1e-6);
+      expect(uv[i]).toBeLessThanOrEqual(1 + 1e-6);
+    }
+
+    // Smoothly bendable into 3D via displaceGeometry and accepts { position, rotation, scale } TRS directly.
+    const bent = displaceGeometry(refined, (p) => [
+      p[0],
+      p[1],
+      0.15 * Math.sin((p[1] / 1.2) * Math.PI) - 0.08 * Math.abs(p[0]),
+    ]).unwrap();
+    const placed = transformGeometry(bent, {
+      position: [1, 2, 3],
+      rotation: [0, 0, 0, 1],
+      scale: 0.5,
+    }).unwrap();
+    expect(placed.aabb[0]).toBeGreaterThan(0.7);
+    expect(placed.aabb[1]).toBeCloseTo(2, 4);
+    expect(placed.aabb[5]).toBeGreaterThan(3.02);
+    expect(transformGeometry(bent, { pos: [0, 0, 0], position: [1, 0, 0] }).ok).toBe(false);
+    expect(transformGeometry(bent, { quat: [0, 0, 0, 1], rotation: [0, 0, 0, 1] }).ok).toBe(false);
   });
 });
 

@@ -350,6 +350,7 @@ import W_pbr_shared_contact_shadow_route_b from './pipeline-assets/pbr/shared/co
 import W_pbr_shared_debug_view_uniform from './pipeline-assets/pbr/shared/debug-view-uniform.wgsl?raw';
 import W_pbr_shared_decay_block from './pipeline-assets/pbr/shared/decay-block.wgsl?raw';
 import W_pbr_shared_deform_block from './pipeline-assets/pbr/shared/deform-block.wgsl?raw';
+import W_pbr_shared_depth_material_alpha from './pipeline-assets/pbr/shared/depth-material-alpha.wgsl?raw';
 import W_pbr_shared_dir_shadow_setup from './pipeline-assets/pbr/shared/dir-shadow-setup.wgsl?raw';
 import W_pbr_shared_direct_output_encode from './pipeline-assets/pbr/shared/direct-output-encode.wgsl?raw';
 import W_pbr_shared_direct_radiance from './pipeline-assets/pbr/shared/direct-radiance.wgsl?raw';
@@ -385,6 +386,7 @@ import W_pbr_shared_pvt_expr from './pipeline-assets/pbr/shared/pvt-expr.wgsl?ra
 import W_pbr_shared_rect_call from './pipeline-assets/pbr/shared/rect-call.wgsl?raw';
 import W_pbr_shared_reflection_probe_array from './pipeline-assets/pbr/shared/reflection-probe-array.wgsl?raw';
 import W_pbr_shared_reflection_probe_array_disabled from './pipeline-assets/pbr/shared/reflection-probe-array-disabled.wgsl?raw';
+import W_pbr_shared_rigid_surface_alpha from './pipeline-assets/pbr/shared/rigid-surface-alpha.wgsl?raw';
 import W_pbr_shared_sample from './pipeline-assets/pbr/shared/sample.wgsl?raw';
 import W_pbr_shared_scene_object from './pipeline-assets/pbr/shared/scene-object.wgsl?raw';
 import W_pbr_shared_shadow_caster_project from './pipeline-assets/pbr/shared/shadow-caster-project.wgsl?raw';
@@ -910,6 +912,8 @@ export const PIPELINE_WGSL_ASSETS = {
   'pbr/shared/debug-view-uniform': W_pbr_shared_debug_view_uniform,
   'pbr/shared/decay-block': W_pbr_shared_decay_block,
   'pbr/shared/deform-block': W_pbr_shared_deform_block,
+  'pbr/shared/rigid-surface-alpha': W_pbr_shared_rigid_surface_alpha,
+  'pbr/shared/depth-material-alpha': W_pbr_shared_depth_material_alpha,
   'pbr/shared/dir-shadow-setup': forwardViewTemplate(W_pbr_shared_dir_shadow_setup),
   'pbr/shared/direct-output-encode': forwardViewTemplate(W_pbr_shared_direct_output_encode),
   'pbr/shared/dist': W_pbr_shared_dist,

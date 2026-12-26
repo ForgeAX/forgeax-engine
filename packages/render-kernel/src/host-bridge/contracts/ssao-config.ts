@@ -3,7 +3,74 @@ import { PostProcessError } from './post-process-errors.js';
 export const SSAO_DEFAULT_RADIUS = 2;
 export const SSAO_DEFAULT_BIAS = 3;
 export const SSAO_DEFAULT_INTENSITY = 0.5;
+export const SSAO_DEFAULT_QUALITY = 50;
+export const SSAO_DEFAULT_MIP_LEVEL_FACTOR = 0.5;
 export const DEFAULT_AMBIENT_OCCLUSION_METHOD = 'ssao';
+
+/** Clamps authored AO intensity to the physically valid `[0, 1]` range. */
+export function clampAmbientOcclusionIntensity(intensity: number): number {
+  if (!Number.isFinite(intensity)) return SSAO_DEFAULT_INTENSITY;
+  return Math.max(0, Math.min(1, intensity));
+}
+
+/**
+ * Resolves effective AO quality percentage (`0..100`) from authored quality and scalability ceiling
+ * (aligned with UE 5.9.0 `FSSAOHelper::GetAmbientOcclusionQualityRT`).
+ * Negative `maxQuality` enforces `clamp(-maxQuality, 0, 100)`; non-negative caps `quality`.
+ */
+export function resolveAmbientOcclusionEffectiveQuality(
+  quality: number | 'low' | 'medium' | 'high' | undefined,
+  maxQuality = 100,
+): number {
+  const numericQuality =
+    typeof quality === 'number' && Number.isFinite(quality)
+      ? Math.max(0, Math.min(100, quality))
+      : quality === 'low'
+        ? 25
+        : quality === 'high'
+          ? 100
+          : SSAO_DEFAULT_QUALITY;
+  const ceiling = Number.isFinite(maxQuality) ? maxQuality : 100;
+  if (ceiling < 0) return Math.max(0, Math.min(100, -ceiling));
+  return Math.max(0, Math.min(100, Math.min(ceiling, numericQuality)));
+}
+
+/**
+ * Maps effective AO quality (`0..100`) to shader quality permutation `0..4`
+ * (aligned with UE 5.9.0 `FSSAOHelper::GetAmbientOcclusionShaderLevel`).
+ * Default `50` maps to level `2` (2 steps + normal-aware quad blur).
+ */
+export function resolveAmbientOcclusionShaderLevel(effectiveQuality: number): 0 | 1 | 2 | 3 | 4 {
+  const q = Number.isFinite(effectiveQuality) ? effectiveQuality : SSAO_DEFAULT_QUALITY;
+  return ((q > 75 ? 1 : 0) + (q > 55 ? 1 : 0) + (q > 25 ? 1 : 0) + (q > 5 ? 1 : 0)) as
+    | 0
+    | 1
+    | 2
+    | 3
+    | 4;
+}
+
+/**
+ * Computes multi-mip SSAO pass count `0..3` from effective quality and optional level override
+ * (aligned with UE 5.9.0 `FSSAOHelper::ComputeAmbientOcclusionPassCount`).
+ */
+export function resolveAmbientOcclusionPassCount(
+  effectiveQuality: number,
+  levelsOverride?: number,
+  singlePassOnly = false,
+): 0 | 1 | 2 | 3 {
+  if (!Number.isFinite(effectiveQuality) || effectiveQuality <= 0 || levelsOverride === 0) return 0;
+  if (singlePassOnly) {
+    if (levelsOverride !== undefined && levelsOverride >= 0) {
+      return Math.min(1, Math.floor(levelsOverride)) as 0 | 1;
+    }
+    return 1;
+  }
+  if (levelsOverride !== undefined && levelsOverride >= 0) {
+    return Math.min(3, Math.floor(levelsOverride)) as 0 | 1 | 2 | 3;
+  }
+  return (1 + (effectiveQuality > 70 ? 1 : 0) + (effectiveQuality > 35 ? 1 : 0)) as 1 | 2 | 3;
+}
 export type AmbientOcclusionSettings = NonNullable<
   NonNullable<RenderPipelineAsset['config']>['ambientOcclusion']
 >;

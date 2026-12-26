@@ -2,6 +2,7 @@ import { World } from '@forgeax/engine-ecs';
 import { getWorldNativeSlabs } from '@forgeax/engine-ecs/externalization';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Skin } from '@forgeax/engine-geometry/skinning';
+import { mat4 } from '@forgeax/engine-math';
 import type {
   BufferId,
   KernelSceneSource,
@@ -11,8 +12,8 @@ import type {
   SkinVelBufferApi,
   UpsertObjectInput,
 } from '@forgeax/engine-render-kernel';
-import { kernelErr, ok } from '@forgeax/engine-render-kernel';
-import { ChildOf, Transform } from '@forgeax/engine-scene';
+import { kernelErr, OBJ_FLAG_FRUSTUM_CULLED, ok } from '@forgeax/engine-render-kernel';
+import { ChildOf, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
 import { EcsAssetBridge, MaterialRevisionCache } from '../bridge/asset-bridge.js';
 import { EcsSceneBridge } from '../bridge/ecs-scene-bridge.js';
@@ -24,6 +25,7 @@ import {
   MeshRenderer,
   ShadowParticipation,
 } from '../components/index.js';
+import { VisibilityStateValue as V, Visibility } from '../components/visibility.js';
 import { Materials } from '../index.js';
 import { createBuiltinWaterFeatureSyncer } from '../kernel/kernel-surface-subsystem.js';
 import { testAssets } from './helpers/runtime-assets.js';
@@ -357,9 +359,11 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     expect([wx, wy, wz]).toEqual([10, 7, -3]);
   });
 
-  function instanceRing(clusterMesh = true) {
+  function instanceRing(clusterMesh = true, supportsScene4Bgl = true) {
+    let reject = false;
     const world = new World();
     const updates: KernelStandardRenderObjectInput[] = [];
+    const published = new Map<number, KernelStandardRenderObjectInput>();
     const records = new Map<
       number,
       UpsertObjectInput & {
@@ -370,15 +374,20 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     >();
     const idByEntity = new Map<number, number>();
     const batches = new Map<number, SceneInstancedBatchInput>();
+    const rows = new Map<
+      number,
+      { objFlags: number; localBoundsMin: number[]; localBoundsMax: number[] }
+    >();
     let nextId = 500;
     const worlds = new Map<number, Float32Array>();
 
     const mockSource = {
       namespace: 'ecs',
+      internalObjects: { rows },
       hasMeshClusterLod: (key: number) => clusterMesh && key === meshHandle,
       scopeKey: (key: number) => key,
       getObjectCullMode: () => 'back',
-      supportsScene4Bgl: true,
+      supportsScene4Bgl,
       hasTransparent: false,
       skinnedObjectCount: 0,
       getObjectId: (eid: number) => idByEntity.get(eid),
@@ -391,11 +400,14 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
         upserts?: readonly KernelStandardRenderObjectInput[];
         removedEntityIds?: readonly number[];
       }) => {
+        if (reject) return kernelErr('kernel-pass-resource-conflict', 'test', 'scene', 'retry');
         for (const rid of input.removedEntityIds ?? []) {
           const oid = idByEntity.get(rid);
           if (oid !== undefined) {
             records.delete(oid);
             worlds.delete(oid);
+            rows.delete(rid);
+            published.delete(oid);
             batches.delete(oid);
             idByEntity.delete(rid);
           }
@@ -408,6 +420,12 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
             idByEntity.set(u.entityId, oid);
           }
           worlds.set(oid, new Float32Array(u.worldMatrix));
+          published.set(oid, u);
+          rows.set(u.entityId, {
+            objFlags: u.frustumCulled === false ? 0 : OBJ_FLAG_FRUSTUM_CULLED,
+            localBoundsMin: [-0.5, -0.5, -0.5],
+            localBoundsMax: [0.5, 0.5, 0.5],
+          });
           records.set(oid, {
             objectId: oid as never,
             meshId: 1 as never,
@@ -470,8 +488,13 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
       world,
       records,
       updates,
+      rows,
       worlds,
+      published,
       batches,
+      setRejected: (value: boolean) => {
+        reject = value;
+      },
       count,
       ringEntity,
       transforms,
@@ -607,6 +630,416 @@ describe('Stage 4 EcsSceneBridge and opt-in FeatureSyncer architecture', () => {
     } finally {
       bridge.dispose();
     }
+  });
+
+  it('publishes only changed membership for 1000 instances across hierarchy edits and handle reuse', () => {
+    const { bridge, world, records, worlds, ringEntity, meshHandle, matHandle, transforms } =
+      instanceRing();
+    const four = transforms.slice(0, 4 * 16);
+    world.set(ringEntity, Instances, { transforms: four }).unwrap();
+    world.addComponent(ringEntity, { component: Visibility, data: {} }).unwrap();
+    const root = world.spawn({ component: Visibility, data: {} }).unwrap();
+    const branch = world.spawn({ component: ChildOf, data: { parent: root } }).unwrap();
+    const add = (x: number) =>
+      world
+        .spawn(
+          { component: Transform, data: { pos: [x, 0, 0] } },
+          { component: MeshFilter, data: { assetHandle: meshHandle } },
+          { component: MeshRenderer, data: { materials: [matHandle] } },
+          { component: Instances, data: { transforms: four } },
+        )
+        .unwrap();
+    const inherited = add(1);
+    const pinned = add(2);
+    for (const e of [inherited, pinned])
+      world.addComponent(e, { component: ChildOf, data: { parent: branch } }).unwrap();
+    world.addComponent(pinned, { component: Visibility, data: { state: V.visible } }).unwrap();
+    for (let i = 3; i < 250; i++) add(i);
+    const sync = (upserts: number, removed: number, total: number) => {
+      bridge.sync(world, { clusterLodEnabled: true }).unwrap();
+      expect(bridge.lastSyncStats).toMatchObject({ upserts, removed });
+      expect(records.size).toBe(total);
+    };
+    sync(1000, 0, 1000);
+    const fixed = bridge.resolveMemberObjectSlot(pinned);
+    expect(fixed).toBeDefined();
+    world.set(ringEntity, Visibility, { state: V.hidden }).unwrap();
+    sync(0, 4, 996);
+    expect(bridge.resolveMemberObjectSlot(ringEntity)).toBeUndefined();
+    world.set(ringEntity, Visibility, { state: V.visible }).unwrap();
+    sync(4, 0, 1000);
+    world.set(ringEntity, Visibility, { state: V.hidden }).unwrap();
+    world.set(ringEntity, Visibility, { state: V.visible }).unwrap();
+    sync(0, 0, 1000);
+    world.set(root, Visibility, { state: V.hidden }).unwrap();
+    sync(0, 4, 996);
+    expect(bridge.resolveMemberObjectSlot(inherited)).toBeUndefined();
+    expect(bridge.resolveMemberObjectSlot(pinned)).toBe(fixed);
+    world.removeComponent(root, Visibility).unwrap();
+    sync(4, 0, 1000);
+    const plain = add(250);
+    sync(4, 0, 1004);
+    const explicit = add(251);
+    world.addComponent(explicit, { component: Visibility, data: {} }).unwrap();
+    world.set(ringEntity, Transform, { pos: [10, 0, 0] }).unwrap();
+    sync(8, 0, 1008);
+    const x = (e: typeof ringEntity) => worlds.get(Number(bridge.resolveMemberObjectSlot(e)))?.[12];
+    expect(x(ringEntity)).toBe(33);
+    world.despawn(explicit).unwrap();
+    const replacement = add(252);
+    world.addComponent(replacement, { component: Visibility, data: {} }).unwrap();
+    sync(4, 4, 1008);
+    expect(bridge.resolveMemberObjectSlot(explicit)).toBeUndefined();
+    expect(x(replacement)).toBe(275);
+    expect(x(plain)).toBe(273);
+    bridge.dispose();
+  });
+
+  it('checks winding only for moved primitives and descendants whose world transforms changed', () => {
+    const { world, bridge, ringEntity, meshHandle, matHandle, worlds } = instanceRing(false);
+    world.removeComponent(ringEntity, Instances).unwrap();
+    const parent = world.spawn({ component: Transform, data: {} }).unwrap();
+    const other = world.spawn({ component: Transform, data: {} }).unwrap();
+    const leaf = world
+      .spawn(
+        { component: Transform, data: { pos: [3, 0, 0] } },
+        { component: ChildOf, data: { parent } },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
+      )
+      .unwrap();
+    const check = (sign: number, expected: number) => {
+      bridge.sync(world).unwrap();
+      expect(bridge.lastSyncStats.upserts).toBe(expected);
+      expect(worlds.get(Number(bridge.resolveMemberObjectSlot(leaf)))?.[0]).toBe(sign);
+    };
+    check(1, 2);
+    const read = vi.spyOn(world, 'get');
+    try {
+      world.set(other, Transform, { pos: [4, 2, 0] }).unwrap();
+      check(1, 0);
+      expect(
+        read.mock.calls.some(([id, component]) => id === ringEntity && component === Transform),
+      ).toBe(false);
+      world.set(parent, Transform, { scale: [-1, 1, 1] }).unwrap();
+      check(-1, 1);
+      world.set(parent, Transform, { pos: [12, 2, 0] }).unwrap();
+      check(-1, 0);
+      world.set(leaf, ChildOf, { parent: other }).unwrap();
+      check(1, 1);
+      world.set(leaf, Transform, { scale: [1, 1, -1] }).unwrap();
+      check(1, 1);
+      check(1, 0);
+    } finally {
+      read.mockRestore();
+      bridge.dispose();
+    }
+  });
+
+  it('keeps parent motion and reparenting aligned with depth at a fixed translated origin', () => {
+    const { world, bridge, ringEntity, worlds } = instanceRing(false);
+    world.removeComponent(ringEntity, Instances).unwrap();
+    const makeRoot = (x: number) =>
+      world.spawn({ component: Transform, data: { pos: [x, 0, 0] } }).unwrap();
+    const a = makeRoot(18000);
+    const b = makeRoot(18010);
+    const mid = world
+      .spawn(
+        { component: Transform, data: { pos: [3, 0, 0] } },
+        { component: ChildOf, data: { parent: a } },
+      )
+      .unwrap();
+    world.addComponent(ringEntity, { component: ChildOf, data: { parent: mid } }).unwrap();
+    world.set(ringEntity, Transform, { pos: [2, 0, 0] }).unwrap();
+    const check = (x: number, previous: number) => {
+      propagateTransforms(world).unwrap();
+      bridge.sync(world, { preViewTranslation: [-18000, 0, 0] }).unwrap();
+      const slot = bridge.resolveMemberObjectSlot(ringEntity);
+      const row = worlds.get(Number(slot));
+      expect(row?.[12]).toBe(x);
+      const draws = bridge.collectVelocityDraws(() => ({
+        meshId: 1,
+        vertexCount: 24,
+        indexCount: 36,
+        isUint32Index: false,
+      }));
+      expect(draws).toHaveLength(1);
+      expect(draws[0]?.currModel).toEqual(row);
+      expect(draws[0]?.prevModel[12]).toBe(previous);
+      bridge.notifyFrameReceipt('ready');
+    };
+    try {
+      check(5, 5);
+      world.set(a, Transform, { pos: [18004, 0, 0] }).unwrap();
+      check(9, 5);
+      world.set(mid, ChildOf, { parent: b }).unwrap();
+      check(15, 9);
+      check(15, 15);
+      expect(bridge.lastSyncStats.upserts).toBe(0);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it.each([
+    false,
+    true,
+  ])('retains deletions across rejected origin changes, rollback=%s', (rollback) => {
+    const { world, bridge, ringEntity, records, worlds, rows, batches, setRejected } =
+      instanceRing();
+    const sync = (x: number) =>
+      bridge.sync(world, { clusterLodEnabled: true, preViewTranslation: [x, 0, 0] });
+    try {
+      sync(-17024).unwrap();
+      expect(records.size).toBe(128);
+      world.despawn(ringEntity).unwrap();
+      setRejected(true);
+      expect(sync(-17408).ok).toBe(false);
+      expect(sync(-17408).ok).toBe(false);
+      expect(records.size).toBe(128);
+      setRejected(false);
+      const x = rollback ? -17024 : -17408;
+      sync(x).unwrap();
+      expect([records.size, worlds.size, rows.size, batches.size]).toEqual([0, 0, 0, 0]);
+      expect(bridge.lastSyncStats.removed).toBe(128);
+      sync(x).unwrap();
+      expect(bridge.lastSyncStats.removed).toBe(0);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('replays refused out-of-band submissions in the active translated view', () => {
+    const { world, bridge, ringEntity, worlds, setRejected } = instanceRing();
+    const sync = () =>
+      bridge.sync(world, { preViewTranslation: [-17024, 0, 0], clusterLodEnabled: true }).unwrap();
+    const offset = () => worlds.get(Number(bridge.resolveMemberObjectSlot(ringEntity)))?.[12];
+    try {
+      sync();
+      setRejected(true);
+      bridge.reupsertEntities(world, [Number(ringEntity)]);
+      setRejected(false);
+      sync();
+      expect(bridge.lastSyncStats.upserts).toBe(128);
+      expect(offset()).toBe(-17024 + 23);
+      bridge.reupsertEntities(world, [Number(ringEntity)]);
+      expect(offset()).toBe(-17024 + 23);
+      sync();
+      expect(bridge.lastSyncStats.upserts).toBe(0);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it('replays rejected origin changes once, including the return to absolute rows', () => {
+    const { world, bridge, ringEntity, worlds, setRejected } = instanceRing();
+    const sync = (x: number) =>
+      bridge.sync(world, {
+        preViewTranslation: x ? [x, 0, 0] : undefined,
+        clusterLodEnabled: true,
+      });
+    const offset = () => worlds.get(Number(bridge.resolveMemberObjectSlot(ringEntity)))?.[12];
+    sync(0).unwrap();
+    for (const [from, to] of [
+      [0, -17024],
+      [-17024, -17408],
+      [-17408, 0],
+    ] as const) {
+      setRejected(true);
+      expect(sync(to).ok).toBe(false);
+      expect(offset()).toBe(from + 23);
+      setRejected(false);
+      sync(to).unwrap();
+      expect(bridge.lastSyncStats.upserts).toBe(128);
+      expect(offset()).toBe(to + 23);
+      sync(to).unwrap();
+      expect(bridge.lastSyncStats.upserts).toBe(0);
+    }
+    bridge.dispose();
+  });
+
+  it('keeps concurrent renderer removals, instance writes and global invalidations', () => {
+    const { bridge, world, ringEntity, meshHandle, matHandle, transforms, worlds, published } =
+      instanceRing();
+    const other = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
+        { component: Layer, data: { value: 14 } },
+        { component: ShadowParticipation, data: { cast: false } },
+      )
+      .unwrap();
+    const control = world.spawn({ component: Visibility, data: {} }).unwrap();
+    const sync = (x = 0) => {
+      bridge.sync(world, { clusterLodEnabled: true, preViewTranslation: [x, 0, 0] }).unwrap();
+      return bridge.lastSyncStats.upserts;
+    };
+    expect(sync()).toBe(129);
+    const row = () => published.get(Number(bridge.resolveMemberObjectSlot(other)));
+    expect(row()).toMatchObject({ castShadow: false, renderOrder: 32782 });
+    world.set(control, Visibility, { state: V.hidden }).unwrap();
+    world.removeComponent(other, ShadowParticipation).unwrap();
+    world.removeComponent(other, Layer).unwrap();
+    const next = transforms.slice(0, 4 * 16);
+    next[12] = 88;
+    world.set(ringEntity, Instances, { transforms: next }).unwrap();
+    expect(sync()).toBe(5);
+    expect(row()).toMatchObject({ castShadow: true, renderOrder: 32768 });
+    expect(worlds.get(Number(bridge.resolveMemberObjectSlot(ringEntity)))?.[12]).toBe(88);
+    world.set(control, Visibility, { state: V.visible }).unwrap();
+    expect(sync()).toBe(0);
+    expect(sync(8)).toBe(5);
+    expect(sync(8)).toBe(0);
+    expect(sync()).toBe(5);
+    bridge.dispose();
+  });
+
+  it('only culls proven offscreen rigid depth and retains motion for re-entry', () => {
+    // The fixture has no compute dispatch. Use the CPU transform reader for moving rows.
+    const { bridge, world, ringEntity, rows } = instanceRing(false, false);
+    world.removeComponent(ringEntity, Instances).unwrap();
+    const camera = {
+      viewProj: Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
+      width: 800,
+      height: 450,
+    };
+    const rec = () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false });
+    const sample = (x: number, scale = 1, status = 'ready') => {
+      world.set(ringEntity, Transform, { pos: [x, 0, 0.5], scale: [scale, 1, 1] }).unwrap();
+      propagateTransforms(world);
+      bridge.sync(world).unwrap();
+      const draws = bridge.collectVelocityDraws(
+        rec,
+        undefined,
+        true,
+        false,
+        false,
+        false,
+        undefined,
+        false,
+        camera,
+      );
+      bridge.notifyFrameReceipt(status);
+      return draws;
+    };
+    expect(sample(0)).toHaveLength(1);
+    expect(sample(4, 1, 'pending-pipelines')).toHaveLength(0);
+    expect(sample(0.25)[0]?.prevModel[12]).toBe(0);
+    // A one-pixel overlap with the jitter guard must survive.
+    expect(sample(1.502)).toHaveLength(1);
+    expect(sample(2, -3)).toHaveLength(1);
+    expect(sample(4)).toHaveLength(0);
+    expect(sample(5)).toHaveLength(0);
+    const reentered = sample(0);
+    expect(reentered).toHaveLength(1);
+    const [moved] = reentered;
+    expect(moved?.prevModel[12]).toBe(5);
+    expect(moved?.currModel[12]).toBe(0);
+    expect(moved?.writeVelocity).toBe(true);
+    expect(sample(8)).toHaveLength(0);
+    expect(bridge.collectVelocityDraws(rec)).toHaveLength(1);
+    world.set(ringEntity, MeshRenderer, { frustumCulled: false }).unwrap();
+    expect(sample(8)).toHaveLength(1);
+    world.set(ringEntity, MeshRenderer, { frustumCulled: true }).unwrap();
+    expect(sample(8)).toHaveLength(0);
+    for (const row of rows.values()) row.localBoundsMin[0] = Number.NaN;
+    expect(
+      bridge.collectVelocityDraws(
+        rec,
+        undefined,
+        true,
+        false,
+        false,
+        false,
+        undefined,
+        false,
+        camera,
+      ),
+    ).toHaveLength(1);
+    rows.clear();
+    expect(
+      bridge.collectVelocityDraws(
+        rec,
+        undefined,
+        true,
+        false,
+        false,
+        false,
+        undefined,
+        false,
+        camera,
+      ),
+    ).toHaveLength(1);
+    bridge.dispose();
+  });
+
+  it('retains intersecting rigid velocity bounds with reverse depth and a resized jitter guard', () => {
+    const { bridge, world, ringEntity } = instanceRing(false, false);
+    world.removeComponent(ringEntity, Instances).unwrap();
+    const rec = () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false });
+    const camera = { viewProj: mat4.create(), width: 800, height: 800 };
+    // Right-handed view looking down -Z. Half-extents of the test cube are 0.5.
+    const sample = (x: number, z: number) => {
+      world.set(ringEntity, Transform, { pos: [x, 0, z] }).unwrap();
+      propagateTransforms(world);
+      bridge.sync(world).unwrap();
+      const draws = bridge.collectVelocityDraws(
+        rec,
+        undefined,
+        true,
+        false,
+        false,
+        false,
+        undefined,
+        false,
+        camera,
+      );
+      bridge.notifyFrameReceipt('ready');
+      return draws.length;
+    };
+    mat4.perspectiveReverseZ(camera.viewProj, Math.PI / 2, 1, 1, 100);
+    expect(sample(0, 3)).toBe(0);
+    expect(sample(0, -0.49)).toBe(0);
+    expect(sample(0, -0.51)).toBe(1);
+    expect(sample(0, -100.49)).toBe(1);
+    expect(sample(0, -100.51)).toBe(0);
+    // At depth 10, the conservative two-pixel guard spans 0.05 or 0.1 world units.
+    expect(sample(10.08 + 0.5, -9.5)).toBe(0);
+    camera.width = camera.height = 400;
+    expect(sample(10.08 + 0.5, -9.5)).toBe(1);
+    expect(sample(-10.08 - 0.5, -9.5)).toBe(1);
+    expect(sample(-10.12 - 0.5, -9.5)).toBe(0);
+    mat4.perspectiveReverseZ(camera.viewProj, Math.PI / 2, 1, 1, Infinity);
+    expect(sample(0, -120000)).toBe(1);
+    expect(sample(0, -0.49)).toBe(0);
+    bridge.dispose();
+  });
+
+  it('keeps instance members when the holder alone is outside the velocity frustum', () => {
+    const { bridge, world, ringEntity, count } = instanceRing(false);
+    world.set(ringEntity, Transform, { pos: [-23, -2, 0] }).unwrap();
+    propagateTransforms(world);
+    bridge.sync(world).unwrap();
+    const camera = {
+      viewProj: Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
+      width: 800,
+      height: 450,
+    };
+    const rec = () => ({ meshId: 1, vertexCount: 24, indexCount: 36, isUint32Index: false });
+    const draws = bridge.collectVelocityDraws(
+      rec,
+      undefined,
+      true,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      camera,
+    );
+    expect(draws.reduce((n, d) => n + (d.instanceCount ?? 1), 0)).toBe(count);
+    bridge.dispose();
   });
 
   it('keeps ordinary instance depth and velocity aligned with all submitted color members', () => {

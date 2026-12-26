@@ -901,7 +901,7 @@ function collectAssetTransfers(
   const buffers = new Set<ArrayBuffer>(includeRecord ? collectRecordOwnedTransfers(message) : []);
   for (const row of side.assets ?? EMPTY) collectPublicationBuffers(row.value, buffers);
   for (const row of side.assetVersions ?? EMPTY) {
-    if (row.value?.kind === 'mesh') collectPublicationBuffers(row.value, buffers);
+    if (row.value !== undefined) collectPublicationBuffers(row.value, buffers);
   }
   for (const patch of side.assetPatches ?? EMPTY) {
     collectPublicationBuffers(patch.fields, buffers);

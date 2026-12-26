@@ -1,5 +1,6 @@
 import type { Renderer } from '@forgeax/engine-render';
 import { renderAblation } from '@forgeax/engine-render/internal/host-data';
+import { isMobileBrowserHost } from './browser-platform';
 
 type CanvasSurface = Pick<
   HTMLCanvasElement,
@@ -211,7 +212,7 @@ function drawingBufferPixelRatio(
   if (intrinsic) return 1;
   return typeof pixelRatio === 'number' && Number.isFinite(pixelRatio) && pixelRatio > 0
     ? pixelRatio
-    : /Android|iPhone|iPad|iPod/.test(globalThis.navigator?.userAgent ?? '')
+    : isMobileBrowserHost()
       ? 720 / shortSide
       : 1;
 }

@@ -3,7 +3,7 @@
 
 # ForgeAX 空游戏模板
 
-Engine 和创作工具随项目固定的 `@forgeax/engine` 提供。快速参考与常用命令见 [AGENTS.zh-CN.md](AGENTS.zh-CN.md)。
+Engine 和创作工具随项目固定的 `@forgeax/engine` 提供。快速参考与常用命令见 [AGENTS.zh-CN.md](AGENTS.zh-CN.md)。请在本游戏根目录启动你的 AI 编程工具以自动加载 `AGENTS.md`、`CLAUDE.md` 与项目技能；需要专业引擎代表把关或诊断项目时，直接喊「小天 / Skye / `/skye`」。
 
 这是 Engine 的最小创作起点：一个资产目录、一份零实体的原生场景包，以及一个可按需扩展的插件组合入口，适合 2D 或从零搭建的各类游戏。
 添加功能时，将行为写成 `assets/` 下的原生 Cordis Plugin，并在 `forge.json#roots` 中声明入口即可。

@@ -177,6 +177,7 @@ export function resolveBridgeEntityCustomVelocity(params: {
   readonly buildVb: typeof import('./custom-surface-sync.js').buildKernelCustomVelocityVb;
 }): import('./skin-palette-manager.js').VelocityCustomSurfaceResolution | undefined {
   const { customVel, reg, prog, matHandle, meshHandle, mode } = params;
+  if (prog === undefined) return customVel.clearEntityProgram(params.eNum);
   return customVel.resolveEntity({
     eNum: params.eNum,
     matHandle,

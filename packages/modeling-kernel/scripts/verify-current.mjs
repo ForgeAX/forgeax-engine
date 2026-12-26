@@ -34,6 +34,13 @@ function sha256Hex(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
+export function normalizeTextLineEndings(bytes) {
+  if (bytes.includes(0)) return bytes;
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(bytes)) return bytes;
+  return Buffer.from(text.replace(/\r\n/g, '\n'), 'utf8');
+}
+
 function deterministicGzip(bytes) {
   const gz = Buffer.from(gzipSync(bytes, { level: 9 }));
   // Zero MTIME (bytes 4..7) and set OS byte (byte 9) to 0xff (unknown/portable) for bit-identical archives.
@@ -70,13 +77,14 @@ export function computeSourceSha256() {
   collectRustSources(resolve(PKG_ROOT, 'rust/crates/kernel-core/src'), files);
   collectRustSources(resolve(PKG_ROOT, 'rust/crates/kernel-protocol/src'), files);
   collectRustSources(resolve(PKG_ROOT, 'rust/crates/kernel-wasm/src'), files);
-  files.sort((a, b) => relative(REPO_ROOT, a).localeCompare(relative(REPO_ROOT, b)));
+  const entries = files
+    .map((file) => ({ file, rel: relative(REPO_ROOT, file).replaceAll('\\', '/') }))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
 
   const hash = createHash('sha256');
-  for (const file of files) {
-    const rel = relative(REPO_ROOT, file).replaceAll('\\', '/');
+  for (const { file, rel } of entries) {
     hash.update(`${rel}\0`);
-    hash.update(readFileSync(file));
+    hash.update(normalizeTextLineEndings(readFileSync(file)));
     hash.update('\0');
   }
   return hash.digest('hex');
@@ -177,13 +185,21 @@ export function verifyCurrent(dirName = 'pkg') {
   }
   verifySingleArtifact(dir, ARTIFACT_SPECS.full, provenance.artifacts.full);
   verifySingleArtifact(dir, ARTIFACT_SPECS.poly, provenance.artifacts.poly);
-  const expectedAbi = abiDeclaration();
-  if (readFileSync(resolve(PKG_ROOT, 'src/generated/modeling-kernel-abi.d.ts'), 'utf8') !== expectedAbi) {
+  const expectedAbi = abiDeclaration().replaceAll('\r\n', '\n');
+  if (
+    readFileSync(resolve(PKG_ROOT, 'src/generated/modeling-kernel-abi.d.ts'), 'utf8').replaceAll(
+      '\r\n',
+      '\n',
+    ) !== expectedAbi
+  ) {
     throw new Error('Modeling kernel ABI declaration is stale. Run pnpm build:wasm.');
   }
   if (dir === resolve(PKG_ROOT, 'dist')) {
     const distAbiPath = resolve(PKG_ROOT, 'dist/generated/modeling-kernel-abi.d.ts');
-    if (!existsSync(distAbiPath) || readFileSync(distAbiPath, 'utf8') !== expectedAbi) {
+    if (
+      !existsSync(distAbiPath) ||
+      readFileSync(distAbiPath, 'utf8').replaceAll('\r\n', '\n') !== expectedAbi
+    ) {
       throw new Error(
         'Modeling kernel dist ABI declaration is missing or stale. Run pnpm --filter @forgeax/modeling-kernel build.',
       );

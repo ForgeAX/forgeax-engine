@@ -64,7 +64,10 @@ export async function prepareEyeStudy(
   app.world
     .spawn({
       component: Skylight,
-      data: { intensity: grazing ? 0.28 : 0.58, ambientIrradiance: [0.32, 0.31, 0.3] },
+      data: {
+        color: grazing ? [0.38186, 0.37868, 0.37549] : [0.68186, 0.67868, 0.67549],
+        intensity: 1,
+      },
     })
     .unwrap();
   app.world

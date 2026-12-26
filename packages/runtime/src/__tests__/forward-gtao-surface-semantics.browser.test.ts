@@ -276,7 +276,7 @@ it('samples admitted SceneData depth for Alpha Mask holes and posed Skin AO', {
       standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,
         renderPath: 'forward',
-        ambientOcclusion: { enabled: false, method: 'gtao' },
+        ambientOcclusion: { enabled: false, method: 'ssao' },
       },
       rhi: recorder.backend.rhi,
       profiler,
@@ -1008,7 +1008,7 @@ it('samples admitted SceneData depth for Alpha Mask holes and posed Skin AO', {
         cameraConfig: {
           width,
           height,
-          algorithm: 'gtao',
+          algorithm: 'ssao',
           quality: AMBIENT_OCCLUSION_QUALITY_HIGH,
         },
         operation: failureOperation,

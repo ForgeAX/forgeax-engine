@@ -4,6 +4,7 @@ import {
   AmbientOcclusion,
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
+  ANTIALIAS_NONE,
   BLOOM_ENABLED,
   Camera,
   DEFAULT_STANDARD_PROFILE,
@@ -14,11 +15,12 @@ import {
   ScreenSpaceReflection,
   Skylight,
   TONEMAP_ACES_FILMIC,
+  TONEMAP_FILMIC,
   TONEMAP_NONE,
   TRANSPARENCY_WEIGHTED_BLENDED,
 } from '@forgeax/engine-render';
 import { renderGraphCompileCount } from '@forgeax/engine-render/internal';
-import { decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
+import { buildFrameModel, decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { describe, expect, it } from 'vitest';
@@ -183,6 +185,7 @@ function summarizeTapeBandwidth(tape: Tape) {
   const passDetails: {
     label: string;
     colorStoreOps: string[];
+    colorTarget: TapeTextureInfo | undefined;
     hasResolve: boolean;
     depthFormat: string | undefined;
     depthStoreOp: string | undefined;
@@ -212,6 +215,9 @@ function summarizeTapeBandwidth(tape: Tape) {
     logicalAttachmentBytes +=
       color.bytes + measureDepthAttachment(desc.depthStencilAttachment, depthTexture);
     passDetails.push({
+      colorTarget: resolveTexture(
+        (event.colorAttachmentViewHandleIds as readonly string[] | undefined)?.[0],
+      ),
       label: desc.label ?? '',
       colorStoreOps: color.colorStoreOps,
       hasResolve: color.hasResolve,
@@ -465,8 +471,9 @@ async function runBackendModes<
     readonly directOutput: boolean;
     readonly forwardPrepass: boolean;
     readonly antialias: number;
+    readonly tone?: { tonemap: number; exposure: number };
   }[],
->(backend: 'webgl2' | 'webgpu', modes: TModes) {
+>(backend: 'webgl2' | 'webgpu', modes: TModes, maxRenderShortSide?: number) {
   const canvas = document.createElement('canvas');
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
@@ -478,6 +485,7 @@ async function runBackendModes<
     if (first === undefined) throw new Error('Expected at least one mode');
     host = await createKernelCompatRenderer(canvas, {
       ...recording.options,
+      ...(maxRenderShortSide !== undefined ? { maxRenderShortSide } : {}),
       surfaceAlphaMode: 'opaque',
       standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,
@@ -506,6 +514,7 @@ async function runBackendModes<
     const results: {
       bandwidth: ReturnType<typeof summarizeTapeBandwidth>;
       rgba: Uint8Array;
+      gradeEntries: string[];
     }[] = [];
     try {
       for (const mode of modes) {
@@ -518,7 +527,7 @@ async function runBackendModes<
             ambientOcclusion: { enabled: false },
           })
           .unwrap();
-        world.set(camera, Camera, { antialias: mode.antialias }).unwrap();
+        world.set(camera, Camera, { antialias: mode.antialias, ...mode.tone }).unwrap();
         await draw();
         // Topology/bandwidth proof only reads texture descriptors and render-pass storeOps; omit seeds.
         const capture = recording.recorder.captureFrame({ seed: { maxResourceBytes: 0 } });
@@ -534,7 +543,12 @@ async function runBackendModes<
         );
         const display = observed.observations?.find((entry) => entry.domain === 'final-display');
         if (display === undefined) throw new Error('Missing final-display observation');
-        results.push({ bandwidth, rgba: unpackPixels(display) });
+        const gradeEntries = mode.tone
+          ? buildFrameModel(tape)
+              .works.flatMap((work) => work.pipeline.shaders.map((shader) => shader.entryPoint))
+              .filter((entry): entry is string => entry?.startsWith('fs_grade') === true)
+          : [];
+        results.push({ bandwidth, rgba: unpackPixels(display), gradeEntries });
       }
       expect(errors).toEqual([]);
       return results;
@@ -550,6 +564,35 @@ async function runBackendModes<
 }
 
 describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () => {
+  it('keeps spatial Filmic grading within the recorded WebGL2 scene domain across camera edits', async () => {
+    const base = { directOutput: false, forwardPrepass: false, antialias: ANTIALIAS_NONE };
+    const neutral = { ...base, tone: { tonemap: TONEMAP_FILMIC, exposure: 1 } };
+    const frames = await runBackendModes(
+      'webgl2',
+      [
+        neutral,
+        { ...base, tone: { tonemap: TONEMAP_FILMIC, exposure: 1.35 } },
+        { ...base, tone: { tonemap: TONEMAP_ACES_FILMIC, exposure: 1 } },
+        neutral,
+      ],
+      HEIGHT / 2,
+    );
+    const target = frames[0]?.bandwidth.passDetails[0]?.colorTarget;
+    expect(target).toMatchObject({ width: WIDTH / 2, height: HEIGHT / 2 });
+    expect(target?.format).toMatch(/^(rgba8unorm|bgra8unorm|rgba16float|rg11b10ufloat)$/);
+    const bounded = target?.format === 'rgba8unorm' || target?.format === 'bgra8unorm';
+    const neutralGrade = bounded ? 'fs_grade_filmic_lut' : 'fs_grade_srgb';
+    expect(frames.map((frame) => frame.gradeEntries)).toEqual([
+      [neutralGrade],
+      ['fs_grade_srgb'],
+      ['fs_grade_srgb'],
+      [neutralGrade],
+    ]);
+    expect(frames[0]?.rgba).toEqual(frames[3]?.rgba);
+    expect(frames[0]?.rgba).not.toEqual(frames[1]?.rgba);
+    expect(frames[0]?.rgba).not.toEqual(frames[2]?.rgba);
+  }, 60_000);
+
   it.each([
     'webgl2',
     'webgpu',

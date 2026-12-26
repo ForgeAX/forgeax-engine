@@ -10,7 +10,11 @@ import { animationPlayback } from './animation-playback.js';
 import { processAlive } from './backend-lifetime.js';
 import type { LatchedShaderError } from './capture-render-failure.js';
 import { backendHeapEnv } from './child-process.js';
-import { extractRootCause, formatRootCauseSummary } from './failure-summary.js';
+import {
+  compactLiveFailureErrorDetail,
+  extractRootCause,
+  formatLiveNotReadyHint,
+} from './failure-summary.js';
 import type { ProjectChildStructuredError } from './live-dev-guards.js';
 import {
   acquireStartLock,
@@ -152,17 +156,27 @@ export function readyResult(result: unknown): unknown {
   const rootCause = extractRootCause(response.value?.errorDetail ?? response.value?.error);
   const baseHint =
     response.value?.error ?? 'The owner is not ready; inspect dev status before retrying.';
-  const hoistedLead = rootCause === undefined ? undefined : formatRootCauseSummary(rootCause);
-  const hint =
-    hoistedLead !== undefined && hoistedLead.length > 0 && !baseHint.includes(hoistedLead)
-      ? `${hoistedLead}; ${baseHint}`
-      : baseHint;
+  const hint = formatLiveNotReadyHint(rootCause, baseHint, response.value?.phase);
+  const compactErrorDetail =
+    response.value?.errorDetail === undefined
+      ? undefined
+      : compactLiveFailureErrorDetail(response.value.errorDetail, rootCause);
+  const statusSummary = (() => {
+    if (response.value === undefined) return undefined;
+    const { errorDetail: _deduped, ...rest } = response.value;
+    if (
+      rootCause !== undefined &&
+      typeof rest.error === 'string' &&
+      (rest.error.length > 512 || rest.error.includes('\n'))
+    ) {
+      return { ...rest, error: hint };
+    }
+    return rest;
+  })();
   return rejectCommand(
     commandError('live-not-ready', hint, {
-      status: response.value,
-      ...(response.value?.errorDetail === undefined
-        ? {}
-        : { errorDetail: response.value.errorDetail }),
+      status: statusSummary,
+      ...(compactErrorDetail === undefined ? {} : { errorDetail: compactErrorDetail }),
       ...(rootCause === undefined ? {} : { rootCause }),
     }),
   );

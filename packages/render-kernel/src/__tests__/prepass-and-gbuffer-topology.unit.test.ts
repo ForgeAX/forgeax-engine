@@ -5,10 +5,12 @@ import type {
 import {
   addGBufferPass,
   buildStandardTopologyKey,
+  createAtmosphereSkyKernelFeature,
   createForwardDirectionalShadowRouteAShaders,
   createForwardScreenDataShaders,
   createKernelDepthPyramidShaders,
   createKernelHdrpAoShaders,
+  createOpaqueFogShaderCache,
   type KernelStandardGraphTopology,
 } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
@@ -344,6 +346,19 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
         [],
       ).topology.prepassMode,
     ).toBe('none');
+  });
+
+  it('uses explicit 4x depth requirements independently of feature names', () => {
+    const frame = makeFrameInput({ forwardPrepass: 'auto' });
+    const msaa = { ...frame, camera: { ...frame.camera, sampleCount: 4 as const } };
+    const base = makeKeyBase({ supportsCompute: true, supportsScene4Bgl: true });
+    const feature = { ...makeDecalStubFeature(), name: 'custom.reader', needsResolvedDepth: true };
+    const bypass = { ...feature, name: 'custom.atmosphere', needsResolvedDepth: false };
+    const needs = (features: KernelRenderFeature<KernelStandardPipelineFrame>[]) =>
+      buildStandardTopologyKey(msaa, base, features).topology.needsMsaaDepthResolve;
+    expect(needs([bypass])).toBe(false);
+    expect(needs([feature, bypass])).toBe(true);
+    expect(needs([{ ...feature, enabled: false }, bypass])).toBe(false);
   });
 
   it('Mode 0 (none / forwardPrepass: false): omits prepass & depth consumers across 1x/4x/FXAA while keeping main depth clear', () => {
@@ -1249,4 +1264,235 @@ it('keys planar prefilter independently of the native UI overlay route', () => {
     }
   }
   expect(keys.size).toBe(6);
+});
+
+describe('WebGL2 4x MSAA 1x-depth routing (no multisampled texture binding or orphan textures)', () => {
+  const GPU_TEX_TEXTURE_BINDING = 0x04;
+
+  function assertNoSampledMsaaTextures(info: CompiledKernelGraphInfo): void {
+    const offending = info.resources.filter(
+      (r) => r.sampleCount > 1 && (r.derivedUsage & GPU_TEX_TEXTURE_BINDING) !== 0,
+    );
+    expect(offending).toEqual([]);
+  }
+
+  function assertNoOrphanTransientTextures(info: CompiledKernelGraphInfo): void {
+    const orphans = info.resources.filter(
+      (r) => r.origin === 'transient' && (r.firstPass < 0 || r.lastPass < r.firstPass),
+    );
+    expect(orphans).toEqual([]);
+  }
+
+  it('routes atmosphere, opaque fog, medium snapshot, and debug lines through 1x center depth on WebGL2 4x MSAA', () => {
+    const assets = createMockAssets();
+    const atmo = createAtmosphereSkyKernelFeature(assets, { supportsCompute: false }).unwrap();
+    const opaqueFogShaders = createOpaqueFogShaderCache(assets);
+    try {
+      const features = [atmo.feature, ...(atmo.aerialFeature ? [atmo.aerialFeature] : [])];
+      const built = buildStandardTopologyKey(
+        makeFrameInput({
+          camera: {
+            view: IDENT_MAT4,
+            proj: IDENT_MAT4,
+            viewProj: IDENT_MAT4,
+            position: [0, 1, 5] as const,
+            sampleCount: 4,
+          },
+          fog: { mode: 'exp2', color: [0.6, 0.7, 0.8], density: 0.01 },
+          needOpaqueDepthSnapshot: true,
+        }),
+        makeKeyBase({
+          supportsScene4Bgl: false,
+          supportsCompute: false,
+          hasSingleLayerMedium: true,
+          hasOpaqueDepthSnapshot: true,
+          hasDebugLines: true,
+        }),
+        features,
+      );
+      expect(built.topology.prepassMode).toBe('msaa-center-only');
+      const info = compileKernelRenderPipeline(
+        createKernelStandardPipeline(built.topology, { opaqueFogShaders }),
+        features,
+        { surfaceSize: { width: 256, height: 144 } },
+      )
+        .unwrap()
+        .inspect();
+      const passNames = info.passes.map((p) => p.name);
+      expect(passNames).toContain('standard-scene-surface-center');
+      expect(passNames).toContain('atmosphere-background');
+      expect(passNames).toContain('atmosphere-opaque-composition');
+      expect(passNames).toContain('standard-opaque-depth-snapshot');
+      expect(passNames).not.toContain('single-layer-medium-opaque-resolve');
+      assertNoSampledMsaaTextures(info);
+      assertNoOrphanTransientTextures(info);
+    } finally {
+      opaqueFogShaders.dispose();
+      atmo.dispose();
+    }
+  });
+
+  it('schedules msaa-center-only prepass for standalone analytic fog on WebGL2 4x MSAA', () => {
+    const assets = createMockAssets();
+    const opaqueFogShaders = createOpaqueFogShaderCache(assets);
+    try {
+      const built = buildStandardTopologyKey(
+        makeFrameInput({
+          camera: {
+            view: IDENT_MAT4,
+            proj: IDENT_MAT4,
+            viewProj: IDENT_MAT4,
+            position: [0, 1, 5] as const,
+            sampleCount: 4,
+          },
+          fog: { mode: 'linear', color: [0.5, 0.6, 0.7], near: 10, far: 100 },
+          hasWaterSlw: true,
+        }),
+        makeKeyBase({
+          supportsScene4Bgl: false,
+          supportsCompute: false,
+        }),
+        [],
+      );
+      expect(built.topology.hasOpaqueFog).toBe(true);
+      expect(built.topology.prepassMode).toBe('msaa-center-only');
+      const info = compileKernelRenderPipeline(
+        createKernelStandardPipeline(built.topology, { opaqueFogShaders }),
+        [],
+        { surfaceSize: { width: 256, height: 144 } },
+      )
+        .unwrap()
+        .inspect();
+      const passNames = info.passes.map((p) => p.name);
+      expect(passNames).toContain('standard-scene-surface-center');
+      expect(passNames).toContain('analytic-fog');
+      assertNoSampledMsaaTextures(info);
+      assertNoOrphanTransientTextures(info);
+    } finally {
+      opaqueFogShaders.dispose();
+    }
+  });
+
+  it('avoids orphan debug-depth texture when WebGL2 4x MSAA disables forwardPrepass under renderScale < 1', () => {
+    const built = buildStandardTopologyKey(
+      makeFrameInput({
+        forwardPrepass: false,
+        renderScale: 0.5,
+        camera: {
+          view: IDENT_MAT4,
+          proj: IDENT_MAT4,
+          viewProj: IDENT_MAT4,
+          position: [0, 1, 5] as const,
+          sampleCount: 4,
+        },
+      }),
+      makeKeyBase({
+        supportsScene4Bgl: false,
+        supportsCompute: false,
+        hasDebugLines: true,
+      }),
+      [],
+    );
+    expect(built.topology.prepassMode).toBe('none');
+    const info = compileKernelRenderPipeline(createKernelStandardPipeline(built.topology), [], {
+      surfaceSize: { width: 256, height: 144 },
+    })
+      .unwrap()
+      .inspect();
+    expect(info.resources.find((r) => r.name === 'standard-debug-lines-depth')).toBeUndefined();
+    assertNoSampledMsaaTextures(info);
+    assertNoOrphanTransientTextures(info);
+  });
+
+  it('derives automatic 4x depth work from atmosphere inputs and independent readers', () => {
+    const assets = createMockAssets();
+    const frame = makeFrameInput({ forwardPrepass: 'auto' });
+    const msaa = { ...frame, camera: { ...frame.camera, sampleCount: 4 as const } };
+    for (const native of [true, false]) {
+      const atmo = createAtmosphereSkyKernelFeature(assets, { supportsCompute: native }).unwrap();
+      try {
+        const features = [atmo.feature, ...(atmo.aerialFeature ? [atmo.aerialFeature] : [])];
+        const base = makeKeyBase({ supportsScene4Bgl: native, supportsCompute: native });
+        const { topology } = buildStandardTopologyKey(msaa, base, features);
+        expect(topology.prepassMode).toBe(native ? 'none' : 'msaa-center-only');
+        expect(topology.needsMsaaDepthResolve).toBe(false);
+        const info = compileKernelRenderPipeline(createKernelStandardPipeline(topology), features, {
+          surfaceSize: { width: 256, height: 144 },
+        })
+          .unwrap()
+          .inspect();
+        const names = info.passes.map((pass) => pass.name);
+        expect(names).toContain('atmosphere-background');
+        expect(names).toContain('atmosphere-opaque-composition');
+        expect(names).not.toContain('forward-screen-depth-resolve');
+        const opaque = info.passes.find((pass) => pass.name === 'standard-forward-opaque');
+        expect(opaque?.depthAttachment?.loadOp).toBe('clear');
+        if (native) {
+          expect(names).not.toContain('standard-scene-surface-data');
+          expect(info.resources.some((r) => r.name === 'forward-screen-depth-resolve-depth')).toBe(
+            false,
+          );
+          const forced = buildStandardTopologyKey(
+            { ...msaa, forwardPrepass: true },
+            base,
+            features,
+          );
+          expect(forced.topology.prepassMode).toBe('msaa-native');
+          expect(forced.topology.needsMsaaDepthResolve).toBe(false);
+          const decal = makeDecalStubFeature();
+          const mixed = buildStandardTopologyKey(msaa, base, [...features, decal]);
+          expect(mixed.topology.needsMsaaDepthResolve).toBe(true);
+          expect(mixed.topoKey).not.toBe(forced.topoKey);
+        } else {
+          expect(names).toContain('standard-scene-surface-center');
+        }
+      } finally {
+        atmo.dispose();
+      }
+    }
+  });
+
+  it('keeps native 4x MSAA depth sampling intact on WebGPU with atmosphere and opaque fog', () => {
+    const assets = createMockAssets();
+    const atmo = createAtmosphereSkyKernelFeature(assets, { supportsCompute: true }).unwrap();
+    const opaqueFogShaders = createOpaqueFogShaderCache(assets);
+    try {
+      const features = [atmo.feature, ...(atmo.aerialFeature ? [atmo.aerialFeature] : [])];
+      const built = buildStandardTopologyKey(
+        makeFrameInput({
+          camera: {
+            view: IDENT_MAT4,
+            proj: IDENT_MAT4,
+            viewProj: IDENT_MAT4,
+            position: [0, 1, 5] as const,
+            sampleCount: 4,
+          },
+          fog: { mode: 'exp2', color: [0.6, 0.7, 0.8], density: 0.01 },
+        }),
+        makeKeyBase({
+          supportsScene4Bgl: true,
+          supportsCompute: true,
+        }),
+        features,
+      );
+      expect(built.topology.prepassMode).toBe('msaa-native');
+      const info = compileKernelRenderPipeline(
+        createKernelStandardPipeline(built.topology, { opaqueFogShaders }),
+        features,
+        { surfaceSize: { width: 256, height: 144 } },
+      )
+        .unwrap()
+        .inspect();
+      const passNames = info.passes.map((p) => p.name);
+      expect(passNames).toContain('atmosphere-background');
+      expect(passNames).toContain('atmosphere-opaque-composition');
+      const sceneDepth = info.resources.find((r) => r.name === 'standard-scene-depth');
+      expect(sceneDepth?.sampleCount).toBe(4);
+      expect(((sceneDepth?.derivedUsage ?? 0) & GPU_TEX_TEXTURE_BINDING) !== 0).toBe(true);
+      assertNoOrphanTransientTextures(info);
+    } finally {
+      opaqueFogShaders.dispose();
+      atmo.dispose();
+    }
+  });
 });

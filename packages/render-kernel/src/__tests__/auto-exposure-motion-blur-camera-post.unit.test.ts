@@ -148,7 +148,7 @@ function makeStandardFrame(
     near: 0.1,
     far: 100,
     autoExposure: {
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
       compensationEv: 0,
       rangeEv: [-8, 8],
       rates: [3, 1],
@@ -284,7 +284,7 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
     const aeRes = createAutoExposureKernelFeature(harness.assets, {
       supportsCompute: true,
       storageBuffersPerShaderStage: 8,
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
     });
     expect(aeRes.ok).toBe(true);
     if (!aeRes.ok) return;
@@ -360,7 +360,7 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
     const harness = createMockAssets();
     const aeRes = createAutoExposureKernelFeature(harness.assets, {
       supportsCompute: true,
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
     });
     expect(aeRes.ok).toBe(true);
     if (!aeRes.ok) return;
@@ -411,7 +411,7 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
     const aeRes = createAutoExposureKernelFeature(harness.assets, {
       supportsCompute: false,
       rgba32floatRenderable: true,
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
     });
     expect(aeRes.ok).toBe(true);
     if (!aeRes.ok) return;
@@ -569,6 +569,24 @@ describe('Stream C2: Auto-Exposure (1-Pass Compute & WebGL2 UBO-Persistent Raste
     expect(compiled.inspect().resources.some((r) => r.format === 'rgba32float')).toBe(false);
 
     ae.dispose();
+  });
+
+  it('defaults auto compensationEv to +1.0 EV when omitted and honors explicit 0 EV', () => {
+    const harness = createMockAssets();
+    const autoDefault = createAutoExposureKernelFeature(harness.assets, {
+      supportsCompute: true,
+      mode: 'auto',
+    }).unwrap();
+    expect(autoDefault.inspect().compensationEv).toBe(1.0);
+    autoDefault.dispose();
+
+    const autoExplicitZero = createAutoExposureKernelFeature(harness.assets, {
+      supportsCompute: true,
+      mode: 'auto',
+      compensationEv: 0,
+    }).unwrap();
+    expect(autoExplicitZero.inspect().compensationEv).toBe(0);
+    autoExplicitZero.dispose();
   });
 });
 
@@ -756,7 +774,7 @@ describe('Stream C2: Camera Post Effects Stage Alignment & Active State', () => 
 
     const aeRes = createAutoExposureKernelFeature(harness.assets, {
       supportsCompute: true,
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
     });
     expect(aeRes.ok).toBe(true);
     if (!aeRes.ok) return;
@@ -969,7 +987,7 @@ describe('Bilateral local exposure', () => {
       extras: { 'post-scene-color-half': half },
     });
     const ae = createAutoExposureKernelFeature(harness.assets, {
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
     }).unwrap();
     ae.feature.install(builder, targets).unwrap();
     const result = addLocalExposurePasses(

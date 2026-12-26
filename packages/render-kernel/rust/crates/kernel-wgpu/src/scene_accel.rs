@@ -52,12 +52,13 @@ pub use crate::scene_accel_cull::{
     DEFAULT_RT_FAR_FIELD_MAX_DISTANCE, DYNAMIC_BLAS_LAST_UPDATE_WEIGHT,
     DYNAMIC_BLAS_MAX_FRAMES_SINCE_LAST_UPDATE, RT_CULL_MODE_BEHIND_CAMERA, RT_CULL_MODE_DISABLED,
     RT_CULL_MODE_DISTANCE_AND_SOLID_ANGLE, RT_CULL_MODE_DISTANCE_OR_SOLID_ANGLE,
-    TLAS_BUILD_MODE_FAST_BUILD, TLAS_BUILD_MODE_FAST_TRACE,
+    RT_MAX_EXTRA_VIEWS, TLAS_BUILD_MODE_FAST_BUILD, TLAS_BUILD_MODE_FAST_TRACE,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use crate::scene_accel_cull::{
     batch_member_local_aabb, count_passing_batch_members, is_tlas_cull_active,
-    member_passes_tlas_cull, passes_far_field_tlas_cull, passes_tlas_cull, tlas_build_flags,
+    member_passes_tlas_cull, min_point_dist_sq_views, passes_far_field_tlas_cull,
+    passes_tlas_cull, tlas_build_flags,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use crate::scene_accel_cull::{passes_aabb_tlas_cull, passes_far_field_aabb_cull};
@@ -1069,23 +1070,22 @@ fn next_skin_base(sorted_bases: &[u32], base_joint: u32) -> u32 {
 fn row_camera_dist_sq_and_radius(
     scene: &RetainedRenderScene,
     row: usize,
-    cam: [f32; 3],
+    cfg: &SceneRtCullConfig,
 ) -> (f32, f32) {
     if row >= scene.world_aabb_min.len() || row >= scene.world_aabb_max.len() {
         return (0.0, 1.0);
     }
     let mn = scene.world_aabb_min[row];
     let mx = scene.world_aabb_max[row];
-    let cx = 0.5 * (mn[0] + mx[0]);
-    let cy = 0.5 * (mn[1] + mx[1]);
-    let cz = 0.5 * (mn[2] + mx[2]);
+    let c = [
+        0.5 * (mn[0] + mx[0]),
+        0.5 * (mn[1] + mx[1]),
+        0.5 * (mn[2] + mx[2]),
+    ];
     let hx = 0.5 * (mx[0] - mn[0]).abs();
     let hy = 0.5 * (mx[1] - mn[1]).abs();
     let hz = 0.5 * (mx[2] - mn[2]).abs();
-    let dx = cx - cam[0];
-    let dy = cy - cam[1];
-    let dz = cz - cam[2];
-    (dx * dx + dy * dy + dz * dz, (hx * hx + hy * hy + hz * hz).sqrt())
+    (min_point_dist_sq_views(c, cfg), (hx * hx + hy * hy + hz * hz).sqrt())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1822,7 +1822,7 @@ impl SceneAccelerationState {
         let mut skinned_poses_added_or_resized = false;
         let mut raw_tri_refresh_meshes: Vec<(u32, Option<u32>)> = Vec::new();
         let mut pending_raw_dyn_refits: Vec<PendingRawDynamicRefit> = Vec::new();
-        let cull_cam = self.cull_config.camera_pos;
+        let cull_cfg = self.cull_config;
         for row in 0..obj_count {
             let obj_flags = scene.obj_flags[row];
             if !obj_flags_participate_in_rt(obj_flags) || (scene.layer_masks[row] & cull_mask) == 0 {
@@ -2078,7 +2078,7 @@ impl SceneAccelerationState {
                                 );
                             }
                             let (row_dist_sq, row_radius) =
-                                row_camera_dist_sq_and_radius(scene, row, cull_cam);
+                                row_camera_dist_sq_and_radius(scene, row, &cull_cfg);
                             self.scratch_pose_frame_info.entry(pose_key).or_insert((
                                 layout,
                                 world,
@@ -2291,7 +2291,7 @@ impl SceneAccelerationState {
                                 );
                             }
                             let (row_dist_sq, row_radius) =
-                                row_camera_dist_sq_and_radius(scene, row, cull_cam);
+                                row_camera_dist_sq_and_radius(scene, row, &cull_cfg);
                             self.scratch_wpo_frame_info.entry(wpo_key).or_insert((
                                 wpo_layout,
                                 wpo_shader_id,
@@ -2454,7 +2454,7 @@ impl SceneAccelerationState {
                     // `MaxUpdatePrimitivesPerFrame` priority budget evaluated across all dynamic BLASes.
                     if !pending_raw_dyn_refits.iter().any(|r| r.blas_key == blas_key) {
                         let (dist_sq, radius) =
-                            row_camera_dist_sq_and_radius(scene, row, cull_cam);
+                            row_camera_dist_sq_and_radius(scene, row, &cull_cfg);
                         let prim_count = entry.submesh_tri_count.max(1);
                         pending_raw_dyn_refits.push(PendingRawDynamicRefit {
                             blas_key,
@@ -3443,7 +3443,7 @@ impl SceneAccelerationState {
         self.rt_tex_ids.clear();
         let mut slot_by_tex_id: HashMap<u32, u32> = HashMap::new();
         if bindless_enabled {
-            let cam = self.cull_config.camera_pos;
+            let cull_cfg = self.cull_config;
             let mut tex_candidates: Vec<(u32, u8, f32)> = Vec::new();
             let push_cand = |cands: &mut Vec<(u32, u8, f32)>,
                              tid: Option<u32>,
@@ -3473,10 +3473,12 @@ impl SceneAccelerationState {
                 };
                 let bmin = scene.world_aabb_min[row];
                 let bmax = scene.world_aabb_max[row];
-                let cx = 0.5 * (bmin[0] + bmax[0]) - cam[0];
-                let cy = 0.5 * (bmin[1] + bmax[1]) - cam[1];
-                let cz = 0.5 * (bmin[2] + bmax[2]) - cam[2];
-                let dist_sq = cx * cx + cy * cy + cz * cz;
+                let center = [
+                    0.5 * (bmin[0] + bmax[0]),
+                    0.5 * (bmin[1] + bmax[1]),
+                    0.5 * (bmin[2] + bmax[2]),
+                ];
+                let dist_sq = min_point_dist_sq_views(center, &cull_cfg);
                 let pbr_flags = scene
                     .materials
                     .get(material_id)

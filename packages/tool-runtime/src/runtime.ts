@@ -10,6 +10,7 @@ import {
   terminalError,
   timeoutError,
 } from './errors.js';
+import { createRandomUuid } from './random-uuid.js';
 import type {
   ArtifactRef,
   JsonValue,
@@ -330,7 +331,7 @@ export function createToolRuntime(contributions: readonly unknown[]): ToolRuntim
     args: TArgs,
     options: ToolRunOptions = {},
   ): ToolRun<TResult> => {
-    const runId = `${contribution.descriptor.id}:${crypto.randomUUID()}`;
+    const runId = `${contribution.descriptor.id}:${createRandomUuid()}`;
     const channel = eventChannel();
     const controller = new AbortController();
     const startedAtMs = performance.now();

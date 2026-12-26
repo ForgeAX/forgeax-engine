@@ -1,0 +1,198 @@
+{
+  "default": {
+    "id": "default",
+    "day_duration_seconds": 1200,
+    "initial_hour": 12,
+    "update_interval_seconds": 0.25,
+    "weather_hold_hours_range": [
+      2,
+      5
+    ],
+    "weather_transition_seconds": 16,
+    "auto_weather": true,
+    "cloud_height_m": 1100,
+    "cloud_extent_m": 26000,
+    "cloud_texture_size": 256,
+    "cloud_texture_period": 5,
+    "cloud_texture_seed": 143,
+    "cloud_tile_m": 3600,
+    "cloud_wind_mps": [
+      8,
+      3
+    ],
+    "cloud_softness": 0.18,
+    "cloud_opacity": 0.9,
+    "cloud_horizon_fade": 0.1,
+    "cloud_day_color": [
+      0.62,
+      0.72,
+      0.83
+    ],
+    "cloud_storm_color": [
+      0.18,
+      0.23,
+      0.31
+    ],
+    "cloud_night_color": [
+      0.018,
+      0.026,
+      0.045
+    ],
+    "night_light_color": [
+      0.42,
+      0.56,
+      0.86
+    ],
+    "night_light_direction": [
+      0.45,
+      -0.7,
+      0.55
+    ],
+    "sky_radius_m": 12000,
+    "storm_sky_zenith": [
+      0.075,
+      0.11,
+      0.15
+    ],
+    "storm_sky_horizon": [
+      0.2,
+      0.25,
+      0.29
+    ],
+    "star_density": 0.018,
+    "star_intensity": 0.7,
+    "moon_radius_rad": 0.009,
+    "moon_color": [
+      0.66,
+      0.78,
+      1.0
+    ],
+    "night_lamp_positions": [
+      [
+        4.4,
+        5.07,
+        -24.5
+      ],
+      [
+        0.6,
+        5.07,
+        -24.5
+      ],
+      [
+        8.5,
+        5.07,
+        -40.4
+      ],
+      [
+        -3.5,
+        5.07,
+        -40.4
+      ]
+    ],
+    "night_lamp_color": [
+      1,
+      0.74,
+      0.42
+    ],
+    "night_lamp_intensity": 6.5,
+    "night_lamp_range_m": 9.0,
+    "rain_particle_count": 7500,
+    "rain_volume_m": [
+      36,
+      22,
+      36
+    ],
+    "rain_width_m": 0.025,
+    "rain_streak_m": 0.42,
+    "rain_fall_speed_mps": 16.0,
+    "rain_wind_mps": [
+      4.5,
+      0.8
+    ],
+    "rain_color": [
+      0.65,
+      0.78,
+      0.9
+    ],
+    "rain_opacity": 0.56,
+    "rain_near_fade_m": [
+      0.55,
+      2.4
+    ],
+    "rain_far_fade_m": [
+      12,
+      24
+    ],
+    "rain_seed": 731,
+    "lightning_first_delay_seconds": 0.35,
+    "lightning_interval_factor_range": [
+      0.65,
+      1.35
+    ],
+    "lightning_duration_seconds": 0.55,
+    "lightning_yaw_spread_deg": 26.0,
+    "lightning_elevation_range_deg": [
+      2,
+      28
+    ],
+    "lightning_jagged_deg": 2.0,
+    "lightning_core_width_deg": 0.1,
+    "lightning_glow_width_deg": 0.75,
+    "lightning_color": [
+      0.67,
+      0.83,
+      1
+    ],
+    "lightning_bolt_energy": 4.0,
+    "lightning_sky_flash": 0.16,
+    "lightning_light_intensity": 2.5,
+    "manual_time_transition_seconds": 6.0,
+    "ambient_horizon_weight": 0.48,
+    "sky_warm_elevation_range_deg": [
+      -10,
+      0,
+      35
+    ],
+    "sky_horizon_sunward_amount": 0.8,
+    "sky_horizon_sunward_power": 2.5,
+    "sky_reflection_blend": 0.65,
+    "sky_reflection_sun_power": 18.0,
+    "sky_reflection_sun_strength": 0.24,
+    "rain_surface_texture_size": 1024,
+    "rain_surface_bounds": [
+      -96,
+      96,
+      -105,
+      86
+    ],
+    "rain_surface_height_max_m": 32.0,
+    "rain_splash_age_seconds": 0.28,
+    "rain_splash_radius_m": 0.115,
+    "rain_splash_height_m": 0.14,
+    "rain_splash_opacity": 0.68,
+    "rain_splash_surface_offset_m": 0.025,
+    "rain_ring_cell_m": 0.55,
+    "rain_ring_lifetime_seconds": 0.62,
+    "rain_ring_radius_m": 0.2,
+    "rain_ring_width_m": 0.023,
+    "rain_ring_slope_strength": 0.27,
+    "rain_ring_light_strength": 0.22,
+    "rain_ring_view_range_m": [
+      12,
+      32
+    ],
+    "lighting_update_interval_seconds": 0.0333333333333333,
+    "rain_boat_texture_size": 256,
+    "rain_boat_surface_bounds": [
+      -2.5,
+      2.5,
+      -5,
+      5
+    ],
+    "rain_boat_surface_height_max_m": 5.0,
+    "night_sea_horizon_fade_range_m": [
+      320,
+      1800
+    ]
+  }
+}

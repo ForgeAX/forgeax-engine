@@ -1,4 +1,5 @@
 import { LOCAL_EXPOSURE_WGSL as code } from '../embedded-wgsl.js';
+import { AUTO_EXPOSURE_DEFAULT_BIAS_EV } from './features/auto-exposure-feature.js';
 import type {
   KernelGraphTextureHandle,
   KernelOwnedAssetApi,
@@ -232,7 +233,9 @@ export function addLocalExposurePasses(
     f[0] = frame.oneOverPreExposure ?? 1;
     f[1] = frame.camera.exposure ?? 1;
     f[2] = s.middleGreyBias;
-    f[3] = frame.camera.autoExposure?.compensationEv ?? 0;
+    f[3] =
+      frame.camera.autoExposure?.compensationEv ??
+      (frame.camera.autoExposure?.mode === 'auto' ? AUTO_EXPOSURE_DEFAULT_BIAS_EV : 0);
     f[4] = s.highlightContrastScale;
     f[5] = s.shadowContrastScale;
     f[6] = s.detailStrength;

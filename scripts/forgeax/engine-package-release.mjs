@@ -167,9 +167,12 @@ async function assertFreshTemplateInstallDocs(project, template) {
   for (const guide of [
     'AGENTS.md',
     'AGENTS.zh-CN.md',
+    'CLAUDE.md',
     'README.md',
     'skills/forgeax-engine-authoring/SKILL.md',
     'skills/forgeax-engine-authoring/SKILL.zh-CN.md',
+    'skills/skye/SKILL.md',
+    'skills/skye/SKILL.zh-CN.md',
   ]) {
     const content = await readFile(resolve(project, guide), 'utf8');
     if (/\bforgeax-engine-sdk\b|@forgeax\/engine-sdk|forgeax sdk install/.test(content))

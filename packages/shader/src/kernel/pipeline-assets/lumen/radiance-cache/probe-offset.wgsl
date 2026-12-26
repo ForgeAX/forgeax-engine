@@ -23,7 +23,7 @@ fn cs_main(
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
   let trace_idx = wid.x;
-  if (trace_idx >= u_rc.params1.z) {
+  if (trace_idx >= u_rc.params1.z || (u_rc.params4.w & 4u) != 0u) {
     return;
   }
   let entry = rc_trace_list[trace_idx];

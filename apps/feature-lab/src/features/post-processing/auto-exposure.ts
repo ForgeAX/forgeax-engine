@@ -5,7 +5,7 @@ import {
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera,
   DirectionalLight,
-  TONEMAP_ACES_FILMIC,
+  TONEMAP_FILMIC,
 } from '@forgeax/engine/render';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { spawnMesh, spawnStage, standard } from '../../lab/stage';
@@ -31,7 +31,7 @@ export default defineFeature({
       eye: [0, 1.6, 5],
       target: [0, 0.5, 0],
       data: {
-        tonemap: TONEMAP_ACES_FILMIC,
+        tonemap: TONEMAP_FILMIC,
         clearColor: [0.004, 0.004, 0.006, 1],
         exposure: 1,
         exposureMode: CAMERA_EXPOSURE_MODE_AUTO,

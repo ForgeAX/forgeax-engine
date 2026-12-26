@@ -54,6 +54,7 @@ fn atmosphere_cubemap_apply_lower_hemisphere(
   direction: vec3<f32>,
   groundAlbedo: vec3<f32>,
   groundDirectBounce: vec4<f32>,
+  skyBounceScale: f32,
 ) -> vec3<f32> {
   if direction.y >= 0.0 {
     return radiance;
@@ -64,7 +65,7 @@ fn atmosphere_cubemap_apply_lower_hemisphere(
   // Respects explicit black groundAlbedo ([0,0,0] -> UE 5.9 LowerHemisphereColor = Black).
   let luma = dot(radiance, vec3<f32>(0.2126, 0.7152, 0.0722));
   let albedo = max(groundAlbedo, vec3<f32>(0.0));
-  let skyGroundBounce = mix(radiance, vec3<f32>(luma), 0.55) * albedo * 0.28;
+  let skyGroundBounce = mix(radiance, vec3<f32>(luma), 0.55) * albedo * skyBounceScale;
   let directGroundBounce = select(
     vec3<f32>(0.0),
     max(groundDirectBounce.rgb, vec3<f32>(0.0)),
@@ -75,6 +76,18 @@ fn atmosphere_cubemap_apply_lower_hemisphere(
   return mix(radiance, groundBounce, t);
 }
 
+fn atmosphere_cubemap_sky_tint() -> vec3<f32> {
+  return select(
+    vec3<f32>(1.0),
+    max(view.ssrParams.rgb, vec3<f32>(0.0)),
+    view.ssrParams.w > 0.5,
+  );
+}
+
+fn atmosphere_cubemap_sky_bounce_scale() -> f32 {
+  return select(0.50, view.ssrQuality.x, view.ssrQuality.x > 0.0);
+}
+
 @fragment
 fn atmosphere_cubemap_fs(input: AtmosphereCubeVsOut) -> @location(0) vec4<f32> {
   let origin=atmosphere_observer(view.atmosphere,view.cameraPos);
@@ -82,29 +95,30 @@ fn atmosphere_cubemap_fs(input: AtmosphereCubeVsOut) -> @location(0) vec4<f32> {
   let raw_direction = normalize(input.direction);
   let direction = atmosphere_cubemap_sample_dir(raw_direction);
   let skySize = vec2f(textureDimensions(sky));
+  let skyTint = atmosphere_cubemap_sky_tint();
+  let skyBounceScale = atmosphere_cubemap_sky_bounce_scale();
   if view_atmosphere_ue5(view.atmosphereControl) {
     let uv = atmosphere_ue5_sky_uv(view.atmosphere, origin, sun, direction, skySize);
     let rgb = atmosphere_cubemap_apply_lower_hemisphere(
-      textureSampleLevel(sky, filtering, uv, 0.0).rgb,
+      textureSampleLevel(sky, filtering, uv, 0.0).rgb * skyTint,
       raw_direction,
       view.atmosphere.ground.rgb,
       view.groundSolar,
+      skyBounceScale,
     );
     return vec4f(clampLinearHdr(rgb), 1.0);
   }
   let uv = atmosphere_sky_uv_sized(view.atmosphere, origin, sun, direction, skySize);
-#ifdef SKY_IBL_CAPTURE_GAIN
-  // The capture-only uniform already carries RGB OuterSpaceIlluminance times Skylight.color
-  // (UE 5.9 SkyAtmosphere.usf:1404 + USkyLightComponent::LightColor).
-  let gain = view.lightColor;
-#else
-  let gain = atmosphere_sun_luminance(view.lightColor);
-#endif
+  // Upper-hemisphere Rayleigh sky uses scalar solar luminance (matching
+  // `atmosphere-background.wgsl` and `atmosphere-optics.wgsl` so a warm sun
+  // does not cancel the blue Rayleigh sky), multiplied by optional Skylight.color tint.
+  let gain = atmosphere_sun_luminance(view.lightColor) * skyTint;
   let rgb = atmosphere_cubemap_apply_lower_hemisphere(
     textureSampleLevel(sky, filtering, uv, 0.0).rgb * gain,
     raw_direction,
     view.atmosphere.ground.rgb,
     view.groundSolar,
+    skyBounceScale,
   );
   return vec4<f32>(clampLinearHdr(rgb), 1.0);
 }
@@ -122,10 +136,11 @@ fn atmosphere_cubemap_ue5_fs(input: AtmosphereCubeVsOut) -> @location(0) vec4f {
   let ray = atmosphere_integrate(medium, origin, direction, 1e7,
     normalize(-view.lightDir), view.lightColor, transmittance, multiple, filtering, 32u, 1.0);
   let rgb = atmosphere_cubemap_apply_lower_hemisphere(
-    ray.luminance,
+    ray.luminance * atmosphere_cubemap_sky_tint(),
     raw_direction,
     view.atmosphere.ground.rgb,
     view.groundSolar,
+    atmosphere_cubemap_sky_bounce_scale(),
   );
   return vec4f(clampLinearHdr(rgb), 1.0);
 }

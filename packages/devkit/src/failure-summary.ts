@@ -223,9 +223,17 @@ function processSerializedLine(
   }
   const match = SERIALIZED_DIAGNOSTIC_LINE_PATTERN.exec(trimmed);
   const path = match?.groups?.path;
+  const field = match?.groups?.field;
   const val = match?.groups?.val?.trim() ?? '';
   if (path === undefined || val.length === 0) return;
-  applySerializedField(ensureDiagnosticNode(nodes, path), match?.groups?.field, val, path, state);
+  // A `.detail.<field>` line (e.g. `detail.cause.detail.cause.detail.reason`) belongs to its
+  // owning error node rather than creating a deeper wrapper-less leaf that shadows the parent
+  // error's `code`, `expected` (field + operation), and `hint`.
+  const ownerPath =
+    field !== undefined && path.endsWith('.detail') && path.length > '.detail'.length
+      ? path.slice(0, -'.detail'.length)
+      : path;
+  applySerializedField(ensureDiagnosticNode(nodes, ownerPath), field, val, ownerPath, state);
 }
 
 function selectDeepestSerializedCause(
@@ -385,8 +393,10 @@ export function extractRootCause(error: unknown): ExtractedRootCause | undefined
 export function formatRootCauseSummary(rootCause: ExtractedRootCause): string {
   const headline = [rootCause.code, rootCause.message].filter(Boolean).join(': ');
   const extras: string[] = [];
-  if (rootCause.expected !== undefined) extras.push(`expected ${rootCause.expected}`);
-  if (rootCause.hint !== undefined) extras.push(`hint: ${rootCause.hint}`);
+  if (rootCause.expected !== undefined && !headline.includes(rootCause.expected))
+    extras.push(`expected ${rootCause.expected}`);
+  if (rootCause.hint !== undefined && !headline.includes(rootCause.hint))
+    extras.push(`hint: ${rootCause.hint}`);
   const main =
     headline.length > 0
       ? extras.length > 0
@@ -398,6 +408,89 @@ export function formatRootCauseSummary(rootCause: ExtractedRootCause): string {
       ? ''
       : ` (${rootCause.stackFrame.startsWith('at ') ? rootCause.stackFrame : `at ${rootCause.stackFrame}`})`;
   return `${main}${location}`.trim();
+}
+
+const COMPACT_REASON_THRESHOLD = 2_048;
+const COMPACT_REASON_LIMIT = 1_500;
+const COMPACT_HINT_BASE_LIMIT = 240;
+const FAILED_OWNER_RECOVERY_HINT =
+  'Edit the failing source and run forgeax dev reload or forgeax dev look (no need to dev stop && dev start).';
+
+/**
+ * Keeps small structured errors by exact reference while bounding multi-kilobyte serialized
+ * browser startup dumps once `rootCause` has already been extracted, pointing callers to dev.log.
+ */
+export function compactLiveFailureErrorDetail<T>(
+  errorDetail: T,
+  rootCause: ExtractedRootCause | undefined,
+): T {
+  if (
+    rootCause === undefined ||
+    errorDetail === null ||
+    typeof errorDetail !== 'object' ||
+    Array.isArray(errorDetail)
+  ) {
+    return errorDetail;
+  }
+  const record = errorDetail as Record<string, unknown>;
+  const detail = asRecord(record.detail);
+  const reason = detail?.reason;
+  if (typeof reason !== 'string' || reason.length <= COMPACT_REASON_THRESHOLD) {
+    return errorDetail;
+  }
+  return {
+    ...record,
+    detail: {
+      ...detail,
+      reason: `${reason.slice(0, COMPACT_REASON_LIMIT)}\n... (truncated ${reason.length - COMPACT_REASON_LIMIT} chars; full diagnostics in .forgeax/dev.log)`,
+      reasonTruncated: true,
+    },
+  } as T;
+}
+
+/**
+ * Formats a concise, actionable `live-not-ready` hint that hoists the innermost root cause,
+ * avoids echoing multi-kilobyte serialized diagnostic dumps, and guides warm recovery when the
+ * dev owner is still alive in `failed` phase.
+ */
+export function formatLiveNotReadyHint(
+  rootCause: ExtractedRootCause | undefined,
+  baseHint: string,
+  phase?: string,
+): string {
+  const hoistedLead = rootCause === undefined ? undefined : formatRootCauseSummary(rootCause);
+  let hint: string;
+  if (hoistedLead !== undefined && hoistedLead.length > 0) {
+    if (
+      baseHint.includes(hoistedLead) &&
+      baseHint.length <= COMPACT_HINT_BASE_LIMIT + hoistedLead.length
+    ) {
+      hint = baseHint;
+    } else if (baseHint.length > COMPACT_HINT_BASE_LIMIT || baseHint.includes('\n')) {
+      const prefixCode = /^([a-z][a-z0-9-]+):/i.exec(baseHint)?.[1];
+      hint = prefixCode ? `${hoistedLead} [${prefixCode}]` : hoistedLead;
+    } else {
+      hint = `${hoistedLead}; ${baseHint}`;
+    }
+  } else {
+    hint = baseHint;
+  }
+  const hasStructuredCause =
+    rootCause !== undefined &&
+    (rootCause.code !== undefined ||
+      rootCause.expected !== undefined ||
+      rootCause.stackFrame !== undefined);
+  if (
+    phase === 'failed' &&
+    hasStructuredCause &&
+    hoistedLead !== undefined &&
+    hoistedLead.length > 0 &&
+    !hint.includes('dev reload')
+  ) {
+    const sep = /[.!?]$/.test(hint) ? ' ' : '. ';
+    hint = `${hint}${sep}${FAILED_OWNER_RECOVERY_HINT}`;
+  }
+  return hint;
 }
 
 function codedCause(value: unknown): CodedFailure | undefined {

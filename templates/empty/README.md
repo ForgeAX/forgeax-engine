@@ -3,7 +3,7 @@
 
 # ForgeAX Empty Game
 
-This project pins one dependency for the Engine and its authoring tools, `@forgeax/engine`. See [AGENTS.md](AGENTS.md) for quick references and commands.
+This project pins one dependency for the Engine and its authoring tools, `@forgeax/engine`. See [AGENTS.md](AGENTS.md) for quick references and commands. Open your AI coding CLI inside this game root so `AGENTS.md`, `CLAUDE.md`, and project skills load automatically; call `Skye` (`/skye`) whenever you want engine-representative advice or project diagnosis.
 
 This is the Engine's minimal authoring starting point: one asset directory, one native scene Pack with zero entities, and an extensible plugin-composition entry.
 It supplies neutral initial content for 2D and other game types.

@@ -3,7 +3,7 @@ import {
   readPackAuthoringDeclaration,
 } from '@forgeax/engine-pack/build';
 import { describe, expect, it } from 'vitest';
-import { extractRootCause, failureSummary } from '../failure-summary.js';
+import { extractRootCause, failureSummary, formatRootCauseSummary } from '../failure-summary.js';
 import { readyResult } from '../live-dev-client.js';
 import { type PlayReport, playFailureError, sessionOpenFailure } from '../play.js';
 
@@ -201,6 +201,80 @@ export default definePack({ schemaVersion: '2.0.0', packageId: definePackageId('
     });
     expect(result.error.detail.errorDetail).toBe(wrapped);
     expect(result.error.detail.status).toBeDefined();
+    expect((result.error.detail.status as Record<string, unknown>).errorDetail).toBeUndefined();
+    expect(result.error.hint).toContain('forgeax dev reload');
+  });
+
+  it('preserves geometryError field and operation instead of shadowing with .detail.reason and compacts multi-KB dumps', () => {
+    const padding =
+      'at internalFrame (http://127.0.0.1:62766/node_modules/@forgeax/engine/x.js:1:1)\n'.repeat(
+        90,
+      );
+    const serializedDiagnostics = [
+      'App: game unversioned | engine abc123',
+      'rootCause: asset-parse-failed: [AssetError asset-parse-failed] expected: valid procedural rootFlare: must be finite and >= 1 (operation=buildBranchSkeletonGeometry)',
+      'at: at buildGnarledVineMesh (http://127.0.0.1:62766/@fs/project/assets/geometry-kit.ts:1342:9)',
+      'AppError app-execution-bootstrap-failed: App bootstrap failed',
+      'detail.cause: Error plugin-startup-failed',
+      'detail.cause.detail.cause: AssetError asset-parse-failed: [AssetError asset-parse-failed] expected: valid procedural rootFlare: must be finite and >= 1 (operation=buildBranchSkeletonGeometry); hint: check inputs',
+      'detail.cause.detail.cause.expected: valid procedural rootFlare: must be finite and >= 1 (operation=buildBranchSkeletonGeometry)',
+      'detail.cause.detail.cause.hint: check inputs',
+      'detail.cause.detail.cause.detail.field: rootFlare',
+      'detail.cause.detail.cause.detail.reason: must be finite and >= 1',
+      'detail.cause.detail.cause.stack: AssetError: must be finite and >= 1',
+      '    at buildGnarledVineMesh (http://127.0.0.1:62766/@fs/project/assets/geometry-kit.ts:1342:9)',
+      padding,
+    ].join('\n');
+
+    const root = extractRootCause({
+      code: 'live-startup-failed',
+      detail: { reason: serializedDiagnostics },
+    });
+    expect(root).toMatchObject({
+      code: 'asset-parse-failed',
+      expected:
+        'valid procedural rootFlare: must be finite and >= 1 (operation=buildBranchSkeletonGeometry)',
+      stackFrame:
+        'at buildGnarledVineMesh (http://127.0.0.1:62766/@fs/project/assets/geometry-kit.ts:1342:9)',
+    });
+
+    expect(root).toBeDefined();
+    if (root === undefined) throw new Error('expected extracted rootCause');
+    const summary = formatRootCauseSummary(root);
+    expect(summary).toContain('rootFlare');
+    expect(summary).toContain('buildBranchSkeletonGeometry');
+    expect(summary.split('valid procedural rootFlare').length - 1).toBe(1);
+
+    const wrapped = {
+      code: 'live-startup-failed',
+      detail: { reason: serializedDiagnostics },
+    };
+    const result = readyResult({
+      ok: true,
+      value: {
+        phase: 'failed',
+        error: `live-startup-failed: ${serializedDiagnostics}`,
+        errorDetail: wrapped,
+      },
+    }) as {
+      ok: false;
+      error: {
+        hint: string;
+        detail: {
+          status: Record<string, unknown>;
+          errorDetail: { detail: { reason: string; reasonTruncated?: boolean } };
+          rootCause: unknown;
+        };
+      };
+    };
+    const serializedBytes = JSON.stringify(result).length;
+    expect(serializedBytes).toBeLessThan(3_800);
+    expect(result.error.detail.status.errorDetail).toBeUndefined();
+    expect(result.error.detail.errorDetail.detail.reasonTruncated).toBe(true);
+    expect(result.error.detail.errorDetail.detail.reason).toContain('.forgeax/dev.log');
+    expect(result.error.hint).toContain('rootFlare');
+    expect(result.error.hint).toContain('buildBranchSkeletonGeometry');
+    expect(result.error.hint).toContain('dev reload');
   });
 
   it('handles circular references, max depth bounds, detail.error, and detail.subDiagnostics[0]', () => {

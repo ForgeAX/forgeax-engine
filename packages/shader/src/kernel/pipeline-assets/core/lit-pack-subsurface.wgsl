@@ -11,7 +11,7 @@
   } else if (_model_code == 3u) {
     shading_model = COMPACT_PREINTEGRATED_SKIN;
     custom_d = encodeSubsurfaceMaterial(u_mat.subsurface.rgb, u_mat.subsurface.a);
-  } else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
+  }__FX_TPL_2__ else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
     shading_model = select(
       COMPACT_TWO_SIDED_FOLIAGE,
       COMPACT_TWO_SIDED_FOLIAGE | COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT,

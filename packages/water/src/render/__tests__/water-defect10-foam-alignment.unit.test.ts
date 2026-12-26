@@ -86,7 +86,8 @@ describe('SLW Procedural Textures and BeachFoam Uniform Alignment', () => {
       forwardExtras: false,
     });
 
-    expect(set.forwardWgsl).toContain('slwEvalDirectionalVolumeLighting(');
+    expect(set.forwardWgsl).not.toContain('slwEvalDirectionalVolumeLighting(');
+    expect(set.forwardWgsl).toContain('_slw_vdir += slwEvaluateLightPhase(');
     expect(set.forwardWgsl).toContain('slwResolveSkyDiffuseIrradiance(');
     expect(set.forwardWgsl).toContain(
       'let wpoCrest = max((waveEval.displacement.y - 0.48) / 0.48, 0.0);',

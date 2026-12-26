@@ -150,6 +150,8 @@ export type StandardTriplanarOptions = { readonly [K in 'scale' | 'sharpness']?:
 export interface StandardOpts {
   /** Shade with each triangle's geometric normal; defaults to smooth vertex normals. */
   readonly flatShading?: boolean;
+  /** Flip normals on backfaces for two-sided surfaces (default `true`). Set `false` for foliage cards carrying transferred/bent canopy normals. */
+  readonly twoSidedNormalFlip?: boolean;
   readonly staticSwitches?: T.MaterialStaticSwitches;
   /** Numeric tuples are linear; Hex/CSS strings and numbers are sRGB inputs. */
   readonly baseColor: MaterialColorInput4;
@@ -293,6 +295,7 @@ type CustomForbidden =
       | 'renderState'
       | 'queue'
       | 'flatShading'
+      | 'twoSidedNormalFlip'
       | 'shadowAlphaMode'
       | 'alphaMode'
       | 'skinned'
@@ -369,6 +372,7 @@ function standardDeclarations(o: StandardOpts): Set<string> {
       for (const k of g.t) if (o[k] !== undefined) names.add(k);
     }
   if (o.flatShading !== undefined) names.add('flatShading');
+  if (o.twoSidedNormalFlip !== undefined) names.add('twoSidedNormalFlip');
   if (o.specularTexture !== undefined) names.add('specularTexture');
   if (o.directMultiscattering === 'lut') names.add('directMultiscatteringLut');
   if (o.planarReflection === true) names.add('planarReflection');
@@ -709,6 +713,7 @@ function populateStdExtraValues(
   o: DefaultStandardOptions,
 ): void {
   if (o.flatShading !== undefined) values.flatShading = Number(o.flatShading);
+  if (o.twoSidedNormalFlip !== undefined) values.twoSidedNormalFlip = Number(o.twoSidedNormalFlip);
   for (const k of DIRECT_KEYS) if (o[k] !== undefined) values[k] = o[k] as T.MaterialValue;
   for (const k of ['sheenColor', 'diffuseTransmissionColor', 'emissive'] as const)
     if (o[k] !== undefined) values[k] = toLinColor(o[k], 3);

@@ -139,7 +139,11 @@ export async function verifyForwardScreenShadow(
     const original = renderer.inspect().profile;
     const request = { source, geometryLane };
     let viewClippingActive = false;
-    function setProfile(screen: boolean, ao: boolean, projection?: ProjectionTestOptions) {
+    function setProfile(
+      screen: boolean,
+      ao: boolean | { readonly maxQuality?: number },
+      projection?: ProjectionTestOptions,
+    ) {
       // View clipping requires the direct receiver. Keep the plane outside
       // this fixture so the control draws exactly the same visible geometry.
       if (viewClippingActive === screen) {
@@ -154,15 +158,18 @@ export async function verifyForwardScreenShadow(
         }
         viewClippingActive = !screen;
       }
+      const aoEnabled = ao !== false;
+      const aoMaxQuality = typeof ao === 'object' ? ao.maxQuality : undefined;
       renderer
         .setProfile({
           ...original,
           renderPath: 'forward',
-          ambientOcclusion: ao
+          ambientOcclusion: aoEnabled
             ? {
                 enabled: true,
                 method: 'ssao',
                 intensity: 1,
+                ...(aoMaxQuality === undefined ? {} : { maxQuality: aoMaxQuality }),
               }
             : { enabled: false },
           ...(projection?.gather ? { forwardShadowSpotFilter: 'gather' as const } : {}),
@@ -179,7 +186,7 @@ export async function verifyForwardScreenShadow(
     async function draw(
       screen: boolean,
       tag = screen ? 'screen' : 'raw',
-      ao = false,
+      ao: boolean | { readonly maxQuality?: number } = false,
       projection?: ProjectionTestOptions,
     ) {
       setProfile(screen, ao, projection);
@@ -258,8 +265,10 @@ export async function verifyForwardScreenShadow(
     });
     await verifyAoCoexistence(renderer, draw);
     world.set(sun, DirectionalLight, { contactShadowLength: 0.3 }).unwrap();
-    const combinedRaw = await draw(false, 'contact-ao-raw', true);
-    const combined = await draw(true, 'contact-ao-screen', true);
+    // Single-level SSAO (`maxQuality: 30`) fuses inline into `fs_directional_rgba`
+    // alongside directional contact shadows without a separate `ssao-calc` pass.
+    const combinedRaw = await draw(false, 'contact-ao-raw', { maxQuality: 30 });
+    const combined = await draw(true, 'contact-ao-screen', { maxQuality: 30 });
     expect(
       renderer.inspect({ fields: ['directionalShadow'] }).directionalShadow.forwardReceiver,
     ).toMatchObject({ mode: 'screen', contact: true, ambientOcclusion: true });
@@ -628,8 +637,19 @@ async function verifyCookieOwnership(
 
 async function verifyAoCoexistence(
   renderer: Renderer,
-  draw: (screen: boolean, tag: string, ao?: boolean) => Promise<ShadowFrame>,
+  draw: (
+    screen: boolean,
+    tag: string,
+    ao?: boolean | { readonly maxQuality?: number },
+  ) => Promise<ShadowFrame>,
 ) {
+  // Single-level SSAO (`maxQuality: 30`) fuses inline into `fs_directional_rgba` (aoSource=1).
+  const rawInline = await draw(false, 'ao-inline-raw', { maxQuality: 30 });
+  const projectedInline = await draw(true, 'ao-inline-screen', { maxQuality: 30 });
+  expect(renderer.inspect().perFramePassNames).not.toContain('ssao-calc');
+  expectDirectionalEdgeParity(rawInline, projectedInline, 'AO inline coexistence');
+
+  // Default multi-mip SSAO resolves into `fs_directional_rgba` channel A (aoSource=2).
   const raw = await draw(false, 'ao-raw', true);
   const projected = await draw(true, 'ao-screen', true);
   const inspection = renderer.inspect({ fields: ['directionalShadow'] }).directionalShadow
@@ -653,7 +673,6 @@ async function verifyAoCoexistence(
     status: 'active',
     output: { channel: 'a' },
   });
-  expect(renderer.inspect().perFramePassNames).not.toContain('ssao-calc');
   for (const work of works) {
     expect(
       work.bindings.some(({ groupIndex, binding }) => groupIndex === 0 && binding === 25),

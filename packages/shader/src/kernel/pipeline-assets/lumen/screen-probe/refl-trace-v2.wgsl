@@ -60,7 +60,8 @@ fn refl_trace_core(
       let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
       let ds_cfg = select(u32(u_lumen.refl_extra.x + 0.5), 2u, u_lumen.refl_extra.x < 0.5);
       let is_full_res = (ds_cfg == 1u) && (out_dims.x == d_dims.x && out_dims.y == d_dims.y);
-      let jit_off = select(refl_tile_jitter(tp, frame_u), vec2<i32>(0, 0), is_full_res);
+      let skip_denoise = (u32(max(u_lumen.refl_extra.w, 0.0) + 0.5) & 4u) != 0u;
+      let jit_off = select(refl_tile_jitter(tp, frame_u), vec2<i32>(0, 0), is_full_res || skip_denoise);
       let dp = select(
         min(tp * 2 + jit_off, d_dims - vec2<i32>(1)),
         min(tp, d_dims - vec2<i32>(1)),
@@ -71,7 +72,6 @@ fn refl_trace_core(
       let mr_dims = vec2<i32>(textureDimensions(t_metal_rough, 0));
       let has_mr = mr_dims.x > 1 || mr_dims.y > 1;
       let mrp = clamp(vec2<i32>(depth_uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
-      let max_rough = max(u_lumen.refl_params.y, 0.08);
       let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
       let np = clamp(vec2<i32>(depth_uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
       let raw_n4 = textureLoad(t_normal, np, 0);
@@ -83,7 +83,8 @@ fn refl_trace_core(
       );
       // UE 5.9.0 ClearCoatCommon.ush:17-20 GetClearCoatRoughness: trace top ClearCoat layer roughness.
       let shading_model = u32(max(raw_n4.w, 0.0) + 0.5);
-      if (has_mr && shading_model == 4u) {
+      let is_foliage = has_mr && (shading_model == LUMEN_SM_TWO_SIDED_FOLIAGE);
+      if (has_mr && shading_model == LUMEN_SM_CLEAR_COAT) {
         let aux_dims = vec2<i32>(textureDimensions(t_shading_aux, 0));
         if (aux_dims.x > 1 || aux_dims.y > 1) {
           let aux_p = clamp(vec2<i32>(depth_uv * vec2<f32>(aux_dims)), vec2<i32>(0), aux_dims - vec2<i32>(1));
@@ -93,6 +94,14 @@ fn refl_trace_core(
           }
         }
       }
+      // UE 5.9.0 LumenReflections.cpp:120-124 MaxRoughnessToTraceForFoliage.
+      let base_max_rough = max(u_lumen.refl_params.y, 0.08);
+      let refl_max_rough_foliage = select(
+        min(base_max_rough, max(u_lumen.refl_extra.z, 0.0)),
+        base_max_rough,
+        u_lumen.refl_extra.x < 0.5 && u_lumen.refl_extra.z <= 0.0,
+      );
+      let max_rough = select(base_max_rough, refl_max_rough_foliage, is_foliage);
 
       // UE 5.9.0 LumenReflections: trace dedicated rays strictly for roughness < maxReflectionRoughness.
       if (depth <= 0.0 || roughness >= max_rough || dot(raw_n, raw_n) < 1e-4) {
@@ -110,9 +119,10 @@ fn refl_trace_core(
         let view_dir = cam_vec / cam_dist;
         let u_rnd = lumen_refl_sample_3d(tp, frame_u);
 
+        let skip_denoise = (u32(u_lumen.refl_extra.w + 0.5) & 4u) != 0u;
         var rd = reflect(-view_dir, wn);
         var inv_pdf = 0.0001;
-        if (roughness > 0.045) {
+        if (!skip_denoise && roughness > 0.045) {
           let onb = lumen_onb(wn);
           let v_local = vec3<f32>(dot(view_dir, onb[0]), dot(view_dir, onb[1]), max(dot(view_dir, wn), 0.01));
           let ggx = refl_sample_ggx_vndf_pdf(v_local, roughness * roughness, vec2<f32>(u_rnd.x * 0.9, u_rnd.y));
@@ -139,9 +149,12 @@ fn refl_trace_core(
         var hit_dist = max_dist;
         var cleared_dist = 0.015;
         // UE 5.9.0 LumenReflectionTracing.cpp:1228: run Screen-Space HZB Traces for both Opaque
-        // (`has_mr`) and Single-Layer Water (`allow_prev_sc`) before falling back to HWRT.
+        // (`has_mr`) and Single-Layer Water / Front-Layer (`allow_prev_sc`) before falling back to HWRT.
+        let prev_sc_dims = vec2<i32>(textureDimensions(t_prev_sc, 0));
+        let has_prev_sc = allow_prev_sc && (prev_sc_dims.x > 1 || prev_sc_dims.y > 1);
         let do_ss = has_mr || allow_prev_sc;
-        if (do_ss) {
+        let run_ss = do_ss && (has_mr || has_prev_sc);
+        if (run_ss) {
           let ss = trace_screen_space_hzb_ex(origin, rd, ss_dist, u_rnd.z, 40, 0.0, u_lumen, t_depth, t_hzb);
           cleared_dist = ss.cleared_dist;
           if (ss.hit) {
@@ -203,8 +216,6 @@ fn refl_trace_core(
                     hist_valid = true;
                   }
                 }
-                let prev_sc_dims = vec2<i32>(textureDimensions(t_prev_sc, 0));
-                let has_prev_sc = allow_prev_sc && (prev_sc_dims.x > 1 || prev_sc_dims.y > 1);
                 if (has_prev_sc) {
                   // UE 5.9.0 LumenReflectionTracing.usf:188-209: accept Screen Trace hits ONLY when
                   // HistoryDepthTest passes (`hist_valid`); otherwise discard and rewind to `cleared_dist`
@@ -246,7 +257,7 @@ fn refl_trace_core(
           let fogged_ss = lumen_get_fog_on_luminance(traced_rad, origin, rd, hit_dist, true, pre_exp, u_lumen);
           textureStore(out_refl_raw, tp, vec4<f32>(lumen_clamp_ray_intensity(fogged_ss, 40.0), hit_dist));
         } else {
-          let tmin = select(0.015, clamp(cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010)), do_ss);
+          let tmin = select(0.015, clamp(cleared_dist - 0.12, 0.010, max(max_dist - 0.05, 0.010)), run_ss);
           let local_idx = atomicAdd(&wg_refl_local_cnt, 1u);
           wg_pending_ray[local_idx] = SpHwrtRay(
             vec4<f32>(origin, tmin),

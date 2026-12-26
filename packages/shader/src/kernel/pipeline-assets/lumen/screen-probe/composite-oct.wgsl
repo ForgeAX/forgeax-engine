@@ -1,6 +1,6 @@
 
-// Pass 4F: Scatter-Composite 64 Importance-Sampled Rays into 8x8 Octahedral Screen Probes
-// with UE 5.8.1 DITHER_TRACE_DIRECTIONS blue-noise oct jitter and ZERO probe-level 0.5 recursive EMA.
+// Pass 4F: Scatter-Composite Importance-Sampled Rays into 8x8 or 16x16 Octahedral Screen Probes
+// with UE 5.9.0 DITHER_TRACE_DIRECTIONS blue-noise oct jitter and ZERO probe-level 0.5 recursive EMA.
 // Packs ScreenProbeMoving fraction into sp_probe_hdr1[probe_idx].w for spatial filtering & FastUpdateMode.
 
 __FX_TPL_0__
@@ -18,11 +18,11 @@ __FX_TPL_0__
 const SP_MAX_RAY_INTENSITY: f32 = 10.0;
 const SP_RAD_FIXED_SCALE: f32 = 6000000.0;
 
-var<workgroup> wg_acc_r: array<atomic<u32>, 64>;
-var<workgroup> wg_acc_g: array<atomic<u32>, 64>;
-var<workgroup> wg_acc_b: array<atomic<u32>, 64>;
-var<workgroup> wg_acc_w: array<atomic<u32>, 64>;
-var<workgroup> wg_min_t: array<atomic<u32>, 64>;
+var<workgroup> wg_acc_r: array<atomic<u32>, 256>;
+var<workgroup> wg_acc_g: array<atomic<u32>, 256>;
+var<workgroup> wg_acc_b: array<atomic<u32>, 256>;
+var<workgroup> wg_acc_w: array<atomic<u32>, 256>;
+var<workgroup> wg_min_t: array<atomic<u32>, 256>;
 var<workgroup> wg_moving_cnt: atomic<u32>;
 var<workgroup> wg_traced_cnt: atomic<u32>;
 var<workgroup> wg_hdr1: vec4<f32>;
@@ -41,26 +41,44 @@ fn cs_main(
     return;
   }
 
+  let tile_size_u = select(u32(u_lumen.sp_scalability.x + 0.5), 16u, u_lumen.sp_scalability.x < 1.0);
+  let oct_res = select(u32(u_lumen.sp_scalability.y + 0.5), 8u, u_lumen.sp_scalability.y < 1.0);
+  let oct_i = i32(oct_res);
+  let oct_f = f32(oct_res);
+  let sub_n = select(1u, 2u, oct_res == 16u);
+  let sub_total = sub_n * sub_n;
+  let rays_per_probe = oct_res * oct_res;
+
   let uniform_count = u32(grid_w * grid_h);
   let probe_idx = u32(pc.y * grid_w + pc.x);
   let total_probes = uniform_count + min(sp_ctrl[1], max_adaptive);
   let flat = lid.y * 8u + lid.x;
-  let oct_px = pc * 8 + vec2<i32>(lid.xy);
+
   if (probe_idx >= total_probes) {
-    textureStore(out_sp_oct, oct_px, vec4<f32>(0.0));
+    for (var sub = 0u; sub < sub_total; sub = sub + 1u) {
+      let ox = (sub & 1u) * 8u + lid.x;
+      let oy = (sub >> 1u) * 8u + lid.y;
+      textureStore(out_sp_oct, pc * oct_i + vec2<i32>(i32(ox), i32(oy)), vec4<f32>(0.0));
+    }
     return;
   }
   var tile_c = pc;
   if (probe_idx >= uniform_count) {
     let packed_px = sp_adaptive_tile[probe_idx - uniform_count];
-    tile_c = vec2<i32>(i32((packed_px & 0xffffu) >> 4u), i32(((packed_px >> 16u) & 0xffffu) >> 4u));
+    tile_c = vec2<i32>(
+      i32((packed_px & 0xffffu) / tile_size_u),
+      i32(((packed_px >> 16u) & 0xffffu) / tile_size_u),
+    );
   }
 
-  atomicStore(&wg_acc_r[flat], 0u);
-  atomicStore(&wg_acc_g[flat], 0u);
-  atomicStore(&wg_acc_b[flat], 0u);
-  atomicStore(&wg_acc_w[flat], 0u);
-  atomicStore(&wg_min_t[flat], 65535u);
+  for (var sub = 0u; sub < sub_total; sub = sub + 1u) {
+    let slot = sub * 64u + flat;
+    atomicStore(&wg_acc_r[slot], 0u);
+    atomicStore(&wg_acc_g[slot], 0u);
+    atomicStore(&wg_acc_b[slot], 0u);
+    atomicStore(&wg_acc_w[slot], 0u);
+    atomicStore(&wg_min_t[slot], 65535u);
+  }
   if (flat == 0u) {
     atomicStore(&wg_moving_cnt, 0u);
     atomicStore(&wg_traced_cnt, 0u);
@@ -71,62 +89,69 @@ fn cs_main(
   let base_valid = floor(wg_hdr1.w + 0.001);
   let max_dist = max(u_lumen.cam_pos_maxdist.w, 12.0);
   if (base_valid >= 0.5) {
-    let rinfo = sp_ray_meta[probe_idx * 64u + flat];
-    let is_active = (rinfo >> 16u) & 1u;
-    if (is_active != 0u) {
-      let rx = rinfo & 0x3fu;
-      let ry = (rinfo >> 6u) & 0x3fu;
-      let lvl = (rinfo >> 12u) & 0xfu;
-      let shift = 2u - lvl;
-      let mip_size = 8.0 * f32(1u << shift);
-      let sample_weight = (8.0 / mip_size) * (8.0 / mip_size);
+    let frame_u = u32(u_lumen.screen_frame.z);
+    let texel_center = lumen_probe_texel_center(tile_c, frame_u);
+    let bn = lumen_upsample_blue_noise(tile_c + vec2<i32>(29, 47), frame_u + 4u);
+    for (var sub = 0u; sub < sub_total; sub = sub + 1u) {
+      let ray_slot = probe_idx * rays_per_probe + sub * 64u + flat;
+      let rinfo = sp_ray_meta[ray_slot];
+      let is_active = (rinfo >> 16u) & 1u;
+      if (is_active != 0u) {
+        let rx = rinfo & 0x3fu;
+        let ry = (rinfo >> 6u) & 0x3fu;
+        let lvl = (rinfo >> 12u) & 0xfu;
+        let shift = 2u - lvl;
+        let mip_size = oct_f * f32(1u << shift);
+        let sample_weight = (oct_f / mip_size) * (oct_f / mip_size);
 
-      let tr = sp_trace_rad[probe_idx * 64u + flat];
-      let hit_t = abs(tr.a);
-      if (hit_t > 1e-4) {
-        atomicAdd(&wg_traced_cnt, 1u);
-        if (tr.a < 0.0) {
-          atomicAdd(&wg_moving_cnt, 1u);
+        let tr = sp_trace_rad[ray_slot];
+        let hit_t = abs(tr.a);
+        if (hit_t > 1e-4) {
+          atomicAdd(&wg_traced_cnt, 1u);
+          if (tr.a < 0.0) {
+            atomicAdd(&wg_moving_cnt, 1u);
+          }
+          // UE 5.9.0 DITHER_TRACE_DIRECTIONS (LumenScreenProbeFiltering.usf:95-103):
+          let gather_f = (vec2<f32>(f32(rx), f32(ry)) + texel_center) * (oct_f / mip_size) - vec2<f32>(0.5);
+          let dither_i = vec2<i32>(floor(gather_f)) + select(vec2<i32>(1, 1), vec2<i32>(0, 0), fract(gather_f) < bn);
+          let wrapped = oct_wrap_n(dither_i, oct_i);
+          let p_idx = u32(wrapped.y) * oct_res + u32(wrapped.x);
+
+          // UE 5.9.0 LumenScreenProbeFiltering.usf:79-85: apply MaxRayIntensity (10.0) AFTER
+          // multiplying by sample_weight so subdivided rays (weight 0.25) preserve 4x energy.
+          let weighted_rad = max(tr.rgb, vec3<f32>(0.0)) * sample_weight;
+          let w_rad = lumen_clamp_ray_intensity(weighted_rad, SP_MAX_RAY_INTENSITY);
+          atomicAdd(&wg_acc_r[p_idx], u32(w_rad.r * SP_RAD_FIXED_SCALE + 0.5));
+          atomicAdd(&wg_acc_g[p_idx], u32(w_rad.g * SP_RAD_FIXED_SCALE + 0.5));
+          atomicAdd(&wg_acc_b[p_idx], u32(w_rad.b * SP_RAD_FIXED_SCALE + 0.5));
+          atomicAdd(&wg_acc_w[p_idx], 1u);
+          atomicMin(&wg_min_t[p_idx], u32(clamp(hit_t / max_dist, 0.002, 1.0) * 65535.0));
         }
-        // UE 5.9.0 DITHER_TRACE_DIRECTIONS (LumenScreenProbeFiltering.usf:95-103):
-        // Per-probe coherent texel center + blue-noise sub-texel dither (bijective across probe rays)
-        // with octahedral wrap border & unbiased fixed-point scatter.
-        let frame_u = u32(u_lumen.screen_frame.z);
-        let texel_center = lumen_probe_texel_center(tile_c, frame_u);
-        let bn = lumen_upsample_blue_noise(tile_c + vec2<i32>(29, 47), frame_u + 4u);
-        let gather_f = (vec2<f32>(f32(rx), f32(ry)) + texel_center) * (8.0 / mip_size) - vec2<f32>(0.5);
-        let dither_i = vec2<i32>(floor(gather_f)) + select(vec2<i32>(1, 1), vec2<i32>(0, 0), fract(gather_f) < bn);
-        let wrapped = oct_wrap_n(dither_i, 8);
-        let p_idx = u32(wrapped.y) * 8u + u32(wrapped.x);
-
-        // UE 5.9.0 LumenScreenProbeFiltering.usf:79-85: apply MaxRayIntensity (10.0) AFTER
-        // multiplying by sample_weight so 16x16 subdivided rays (weight 0.25) preserve 4x energy.
-        let weighted_rad = max(tr.rgb, vec3<f32>(0.0)) * sample_weight;
-        let w_rad = lumen_clamp_ray_intensity(weighted_rad, SP_MAX_RAY_INTENSITY);
-        atomicAdd(&wg_acc_r[p_idx], u32(w_rad.r * SP_RAD_FIXED_SCALE + 0.5));
-        atomicAdd(&wg_acc_g[p_idx], u32(w_rad.g * SP_RAD_FIXED_SCALE + 0.5));
-        atomicAdd(&wg_acc_b[p_idx], u32(w_rad.b * SP_RAD_FIXED_SCALE + 0.5));
-        atomicAdd(&wg_acc_w[p_idx], 1u);
-        atomicMin(&wg_min_t[p_idx], u32(clamp(hit_t / max_dist, 0.002, 1.0) * 65535.0));
       }
     }
   }
   workgroupBarrier();
 
-  let any_valid = atomicLoad(&wg_acc_w[flat]) > 0u;
-  if (base_valid < 0.5 || !any_valid) {
-    textureStore(out_sp_oct, oct_px, vec4<f32>(0.0));
-  } else {
-    let inv_scale = 1.0 / SP_RAD_FIXED_SCALE;
-    let curr_rad = vec3<f32>(
-      f32(atomicLoad(&wg_acc_r[flat])),
-      f32(atomicLoad(&wg_acc_g[flat])),
-      f32(atomicLoad(&wg_acc_b[flat])),
-    ) * inv_scale;
-    let quant_rad = lumen_quantize_fp16(curr_rad, lumen_ign(vec2<f32>(oct_px), u_lumen.screen_frame.z));
-    let min_hit_norm = clamp(f32(atomicLoad(&wg_min_t[flat])) / 65535.0, 0.002, 1.0);
-    // Pure current-frame probe radiance (NO probe-level 0.5 recursive EMA!).
-    textureStore(out_sp_oct, oct_px, vec4<f32>(quant_rad, min_hit_norm));
+  let inv_scale = 1.0 / SP_RAD_FIXED_SCALE;
+  for (var sub = 0u; sub < sub_total; sub = sub + 1u) {
+    let ox = (sub & 1u) * 8u + lid.x;
+    let oy = (sub >> 1u) * 8u + lid.y;
+    let p_idx = oy * oct_res + ox;
+    let oct_px = pc * oct_i + vec2<i32>(i32(ox), i32(oy));
+    let any_valid = atomicLoad(&wg_acc_w[p_idx]) > 0u;
+    if (base_valid < 0.5 || !any_valid) {
+      textureStore(out_sp_oct, oct_px, vec4<f32>(0.0));
+    } else {
+      let curr_rad = vec3<f32>(
+        f32(atomicLoad(&wg_acc_r[p_idx])),
+        f32(atomicLoad(&wg_acc_g[p_idx])),
+        f32(atomicLoad(&wg_acc_b[p_idx])),
+      ) * inv_scale;
+      let quant_rad = lumen_quantize_fp16(curr_rad, lumen_ign(vec2<f32>(oct_px), u_lumen.screen_frame.z));
+      let min_hit_norm = clamp(f32(atomicLoad(&wg_min_t[p_idx])) / 65535.0, 0.002, 1.0);
+      // Pure current-frame probe radiance (NO probe-level 0.5 recursive EMA!).
+      textureStore(out_sp_oct, oct_px, vec4<f32>(quant_rad, min_hit_norm));
+    }
   }
 
   if (flat == 0u && base_valid >= 0.5) {

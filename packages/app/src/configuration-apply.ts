@@ -1,4 +1,10 @@
-import type { Renderer } from '@forgeax/engine-render';
+import {
+  ANTIALIAS_FXAA,
+  ANTIALIAS_MSAA,
+  ANTIALIAS_MSAA_FXAA,
+  type Renderer,
+  type RenderProfile,
+} from '@forgeax/engine-render';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   EngineConfigurationError,
@@ -33,12 +39,116 @@ export function staleConfiguration(reason: string): EngineConfigurationError {
   return new EngineConfigurationError('configuration-stale', { path: 'configuration', reason });
 }
 
+function isSoftwareAdapterInspection(
+  adapterInfo:
+    | {
+        readonly isFallbackAdapter?: boolean | null;
+        readonly vendor?: string;
+        readonly architecture?: string;
+        readonly device?: string;
+        readonly description?: string;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (adapterInfo == null) return false;
+  if (adapterInfo.isFallbackAdapter === true) return true;
+  const text =
+    `${adapterInfo.vendor ?? ''} ${adapterInfo.architecture ?? ''} ${adapterInfo.device ?? ''} ${adapterInfo.description ?? ''}`.toLowerCase();
+  return (
+    text.includes('swiftshader') ||
+    text.includes('llvmpipe') ||
+    text.includes('lavapipe') ||
+    text.includes('software') ||
+    text.includes('subzero') ||
+    text.includes('basic render driver')
+  );
+}
+
+/**
+ * Resolves the effective startup `RenderProfile` for a live renderer backend.
+ * - Mobile WebGL2 unified-memory hosts degrade inherited default MSAA to FXAA.
+ * - CPU software/fallback WebGPU adapters (SwiftShader, llvmpipe, lavapipe) degrade
+ *   inherited default desktop `deferred` -> `forward` and disable inherited profile SSAO
+ *   while preserving explicit author `renderPath`, `renderPathByPreset`,
+ *   `ambientOcclusion`, per-camera `AmbientOcclusion` components, and hardware GPU defaults.
+ */
+export function resolveRenderProfileForRenderer(
+  renderer: Pick<Renderer, 'inspect'>,
+  plan: EngineStartupPlan,
+): RenderProfile | undefined {
+  const profile = projectEngineStartup(plan).standardProfile;
+  if (profile === undefined) return undefined;
+  let inspected:
+    | {
+        readonly capabilities?: { readonly backendKind?: string };
+        readonly deviceInfo?: {
+          readonly adapterInfo?: {
+            readonly isFallbackAdapter?: boolean | null;
+            readonly vendor?: string;
+            readonly architecture?: string;
+            readonly device?: string;
+            readonly description?: string;
+          } | null;
+        };
+      }
+    | undefined;
+  try {
+    inspected = renderer.inspect({ fields: ['capabilities', 'deviceInfo'] });
+  } catch {
+    return profile;
+  }
+  let next: RenderProfile = profile;
+  const mobile = plan.facts.platform === 'ios' || plan.facts.platform === 'android';
+  if (
+    mobile &&
+    plan.settings.rendering?.profile?.defaultAntialias === undefined &&
+    (next.defaultAntialias === ANTIALIAS_MSAA || next.defaultAntialias === ANTIALIAS_MSAA_FXAA) &&
+    inspected?.capabilities?.backendKind === 'wgpu-webgl2'
+  ) {
+    next = { ...next, defaultAntialias: ANTIALIAS_FXAA };
+  }
+  if (isSoftwareAdapterInspection(inspected?.deviceInfo?.adapterInfo)) {
+    const inheritedDefaultRenderPath =
+      plan.sources['rendering.renderPath']?.startsWith('default-render-path.') === true;
+    if (inheritedDefaultRenderPath && next.renderPath === 'deferred') {
+      next = { ...next, renderPath: 'forward' };
+    }
+    if (
+      plan.settings.rendering?.profile?.ambientOcclusion === undefined &&
+      next.ambientOcclusion?.enabled === true
+    ) {
+      next = {
+        ...next,
+        ambientOcclusion: { ...next.ambientOcclusion, enabled: false },
+      };
+    }
+  }
+  return next;
+}
+
+/**
+ * Applies any backend-dependent startup profile adjustment (such as mobile WebGL2
+ * default MSAA -> FXAA fallback) right after renderer construction.
+ */
+export function syncRendererStartupProfileForBackend(
+  renderer: Pick<Renderer, 'inspect' | 'setProfile'>,
+  plan: EngineStartupPlan | undefined,
+): void {
+  if (plan === undefined) return;
+  const baseProfile = projectEngineStartup(plan).standardProfile;
+  const effective = resolveRenderProfileForRenderer(renderer, plan);
+  if (effective !== undefined && effective !== baseProfile) {
+    renderer.setProfile(effective);
+  }
+}
+
 /** Synchronous constructor-profile transaction, used only between frame recordings. */
 export function applyRenderConfiguration(
   renderer: Renderer,
   plan: EngineStartupPlan,
 ): Result<void, EngineConfigurationError> {
-  const profile = projectEngineStartup(plan).standardProfile;
+  const profile = resolveRenderProfileForRenderer(renderer, plan);
   if (profile === undefined) return err(staleConfiguration('the render configuration is absent'));
   const applied = renderer.setProfile(profile);
   return applied.ok

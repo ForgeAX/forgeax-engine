@@ -59,7 +59,7 @@ export async function prepareWavyStudy(
   app.world
     .spawn({
       component: Skylight,
-      data: { intensity: 0.38, ambientIrradiance: [0.21, 0.19, 0.17] },
+      data: { color: [0.44685, 0.44048, 0.43411], intensity: 1 },
     })
     .unwrap();
   const lamps: [number, number, number, number][] =

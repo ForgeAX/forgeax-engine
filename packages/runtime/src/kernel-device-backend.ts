@@ -5,6 +5,14 @@ import { isAndroidBrowserHost, resolveAndroidBrowserBackend } from './android-ba
 export type KernelRequestedBackend = 'auto' | 'webgpu' | 'webgl2';
 export type KernelDeviceBackend = 'webgpu' | 'webgl2';
 
+export interface KernelAdapterInfo {
+  readonly vendor: string;
+  readonly architecture: string;
+  readonly device: string;
+  readonly description: string;
+  readonly isFallbackAdapter: boolean | null;
+}
+
 export interface KernelBackendDecision {
   readonly requested: KernelRequestedBackend;
   readonly backend: KernelDeviceBackend;
@@ -19,10 +27,27 @@ export interface KernelBackendDecision {
   readonly webgpuAdapterProbed: boolean | undefined;
   /** True when the probed WebGPU adapter is a CPU software/fallback adapter (e.g. SwiftShader/llvmpipe). */
   readonly isSoftwareAdapter?: boolean | undefined;
+  /** Adapter identity reported by the probed WebGPU adapter, when available. */
+  readonly adapterInfo?: KernelAdapterInfo | undefined;
 }
 
-function isSoftwareWebGpuAdapter(adapter: unknown): boolean {
-  if (adapter === null || typeof adapter !== 'object') return false;
+export function isSoftwareAdapterInfo(info: KernelAdapterInfo | undefined): boolean {
+  if (info === undefined) return false;
+  if (info.isFallbackAdapter === true) return true;
+  const text =
+    `${info.vendor} ${info.architecture} ${info.device} ${info.description}`.toLowerCase();
+  return (
+    text.includes('swiftshader') ||
+    text.includes('llvmpipe') ||
+    text.includes('lavapipe') ||
+    text.includes('software') ||
+    text.includes('subzero') ||
+    text.includes('basic render driver')
+  );
+}
+
+export function readWebGpuAdapterInfo(adapter: unknown): KernelAdapterInfo | undefined {
+  if (adapter === null || typeof adapter !== 'object') return undefined;
   const candidate = adapter as {
     readonly isFallbackAdapter?: boolean;
     readonly info?: {
@@ -32,22 +57,33 @@ function isSoftwareWebGpuAdapter(adapter: unknown): boolean {
       readonly device?: string;
       readonly description?: string;
     };
+    readonly adapterInfo?: {
+      readonly isFallbackAdapter?: boolean;
+      readonly vendor?: string;
+      readonly architecture?: string;
+      readonly device?: string;
+      readonly description?: string;
+    };
   };
-  if (candidate.isFallbackAdapter === true || candidate.info?.isFallbackAdapter === true) {
-    return true;
-  }
-  const info = candidate.info;
-  if (info === undefined) return false;
-  const text =
-    `${info.vendor ?? ''} ${info.architecture ?? ''} ${info.device ?? ''} ${info.description ?? ''}`.toLowerCase();
-  return (
-    text.includes('swiftshader') ||
-    text.includes('llvmpipe') ||
-    text.includes('lavapipe') ||
-    text.includes('software') ||
-    text.includes('subzero') ||
-    text.includes('basic render driver')
-  );
+  const info = candidate.info ?? candidate.adapterInfo;
+  const fallbackFlag =
+    typeof info?.isFallbackAdapter === 'boolean'
+      ? info.isFallbackAdapter
+      : typeof candidate.isFallbackAdapter === 'boolean'
+        ? candidate.isFallbackAdapter
+        : null;
+  if (info === undefined && fallbackFlag === null) return undefined;
+  return Object.freeze({
+    vendor: typeof info?.vendor === 'string' ? info.vendor : '',
+    architecture: typeof info?.architecture === 'string' ? info.architecture : '',
+    device: typeof info?.device === 'string' ? info.device : '',
+    description: typeof info?.description === 'string' ? info.description : '',
+    isFallbackAdapter: fallbackFlag,
+  });
+}
+
+function isSoftwareWebGpuAdapter(adapter: unknown): boolean {
+  return isSoftwareAdapterInfo(readWebGpuAdapterInfo(adapter));
 }
 
 /**
@@ -111,6 +147,7 @@ export async function resolveKernelDeviceBackend(options?: {
         };
   }
   const adapter = await gpu.requestAdapter().catch(() => null);
+  const adapterInfo = readWebGpuAdapterInfo(adapter);
   return adapter === undefined || adapter === null
     ? {
         requested,
@@ -126,6 +163,7 @@ export async function resolveKernelDeviceBackend(options?: {
         isAndroidHost: false,
         webgpuAdapterProbed: true,
         ...(isSoftwareWebGpuAdapter(adapter) ? { isSoftwareAdapter: true } : {}),
+        ...(adapterInfo === undefined ? {} : { adapterInfo }),
       };
 }
 

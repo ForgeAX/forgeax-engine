@@ -205,6 +205,7 @@ function querySingleWgsl(
   rawQuery: string,
   contracts: readonly WgslContractEntry[],
   limit: number,
+  searchMode = false,
 ): CommandResult<unknown> {
   const trimmed = rawQuery.trim();
   if (!trimmed || trimmed === '*' || trimmed.toLowerCase() === 'list') {
@@ -232,8 +233,11 @@ function querySingleWgsl(
     });
   }
   const exact = findExactWgslContracts(trimmed, contracts);
-  const matched =
-    exact.length > 0 ? exact.slice(0, limit) : findPartialWgslContracts(trimmed, contracts, limit);
+  const matched = searchMode
+    ? findPartialWgslContracts(trimmed, contracts, limit)
+    : exact.length > 0
+      ? exact.slice(0, limit)
+      : findPartialWgslContracts(trimmed, contracts, limit);
   if (matched.length === 0) {
     return failCommand(
       'api-wgsl-not-found',
@@ -253,17 +257,19 @@ export function queryWgslContracts(
   rawQuery: string,
   enginePkgPath: string,
   limit: number,
+  options: { readonly search?: boolean } = {},
 ): CommandResult<unknown> {
   const contracts = loadWgslContracts(enginePkgPath);
+  const searchMode = options.search === true;
   const queries = rawQuery
     .split(',')
     .map((q) => q.trim())
     .filter(Boolean);
   if (queries.length <= 1) {
-    return querySingleWgsl(queries[0] ?? rawQuery, contracts, limit);
+    return querySingleWgsl(queries[0] ?? rawQuery, contracts, limit, searchMode);
   }
   const results = queries.map((q) => {
-    const res = querySingleWgsl(q, contracts, limit);
+    const res = querySingleWgsl(q, contracts, limit, searchMode);
     return res.ok ? res.value : { wgsl: q, error: res.error };
   });
   return completeCommand({ batch: true, queryCount: queries.length, results });

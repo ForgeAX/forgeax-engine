@@ -617,7 +617,7 @@ export const HDRP_SCREEN_SSAO_SETUP_WGSL = [
   wgslSection(
     HDRP_SCREEN_SSAO_STRUCT_AND_HELPERS,
     'struct ScreenSsaoUniform {',
-    'fn screenSsaoDepthData(',
+    'fn screenAoResolvedAtPixel(',
   ),
   HDRP_SCREEN_SSAO_NORMAL_DATA,
   wgslSection(
@@ -646,7 +646,34 @@ export const HDRP_SCREEN_SSAO_SETUP_COARSE_WGSL = [
     'fn screenSsaoDownsample(',
     '@fragment\nfn fs_ssao_setup(',
   ),
-  wgslSection(HDRP_SCREEN_SSAO_DOWNSAMPLE, '@fragment\nfn fs_ssao_setup_coarse('),
+  wgslSection(
+    HDRP_SCREEN_SSAO_DOWNSAMPLE,
+    '@fragment\nfn fs_ssao_setup_coarse(',
+    '@fragment\nfn fs_ssao_setup_depth(',
+  ),
+].join('\n');
+
+/**
+ * Forward Screen SSAO half-res depth-only setup (`vs_ssao`, `fs_ssao_setup_depth`).
+ * Dense bindings: 0=screenSsao(uniform), 1=hdr_depth(depth).
+ */
+export const HDRP_SCREEN_SSAO_SETUP_DEPTH_WGSL = [
+  FULLSCREEN_COMMON_WGSL,
+  COMMON_RECONSTRUCT_DEPTH_WGSL,
+  HDRP_SSAO_STRUCT_AND_VS,
+  '@group(0) @binding(0) var<uniform> screenSsao : ScreenSsaoUniform;',
+  '@group(0) @binding(1) var hdr_depth : texture_depth_2d;',
+  wgslSection(
+    HDRP_SCREEN_SSAO_STRUCT_AND_HELPERS,
+    'struct ScreenSsaoUniform {',
+    'fn screenAoResolvedAtPixel(',
+  ),
+  wgslSection(
+    HDRP_SCREEN_SSAO_DOWNSAMPLE,
+    'fn screenSsaoDownsample(',
+    '@fragment\nfn fs_ssao_setup(',
+  ),
+  wgslSection(HDRP_SCREEN_SSAO_DOWNSAMPLE, '@fragment\nfn fs_ssao_setup_depth('),
 ].join('\n');
 
 /**
@@ -694,7 +721,53 @@ export const HDRP_SCREEN_SSAO_COARSE_UPSAMPLE_WGSL = [
     'fn screenSsaoDepthData(',
   ),
   HDRP_SCREEN_SSAO_CORE,
-  wgslSection(HDRP_SSAO_CLEAN, '@fragment\nfn fs_ssao_coarse_upsample(', 'fn screenAoPixel('),
+  wgslSection(
+    HDRP_SSAO_CLEAN,
+    '@fragment\nfn fs_ssao_coarse_upsample(',
+    '@fragment\nfn fs_ssao_full_depth_upsample(',
+  ),
+].join('\n');
+
+/**
+ * Forward Screen SSAO full-depth with half-res coarse upsample (`vs_ssao`, `fs_ssao_full_depth_upsample`).
+ * Dense bindings: 0=screenSsao(uniform), 1=hdr_depth(depth), 2=ssaoFurthestDepth(f32),
+ *                 3=ssaoCoarseSetup(f32), 4=ssaoCoarseVisibility(f32).
+ */
+export const HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL = [
+  FULLSCREEN_COMMON_WGSL,
+  DEPTH_PYRAMID_SAMPLE_BODY,
+  COMMON_RECONSTRUCT_DEPTH_WGSL,
+  HDRP_SSAO_STRUCT_AND_VS,
+  '@group(0) @binding(0) var<uniform> screenSsao : ScreenSsaoUniform;',
+  '@group(0) @binding(1) var hdr_depth : texture_depth_2d;',
+  '@group(0) @binding(2) var ssaoFurthestDepth : texture_2d<f32>;',
+  '@group(0) @binding(3) var ssaoCoarseSetup : texture_2d<f32>;',
+  '@group(0) @binding(4) var ssaoCoarseVisibility : texture_2d<f32>;',
+  HDRP_SCREEN_SSAO_STRUCT_AND_HELPERS,
+  HDRP_SCREEN_SSAO_CORE,
+  wgslSection(
+    HDRP_SSAO_CLEAN,
+    '@fragment\nfn fs_ssao_full_depth_upsample(',
+    '@fragment\nfn fs_ssao_smooth(',
+  ),
+].join('\n');
+
+/**
+ * Screen SSAO plane-predicted 5x5 depth-aware smooth filter (`vs_ssao`, `fs_ssao_smooth`).
+ * Dense bindings: 0=screenSsao(uniform), 1=hdr_depth(depth), 2=ssaoCoarseVisibility(f32).
+ */
+export const HDRP_SCREEN_SSAO_SMOOTH_WGSL = [
+  FULLSCREEN_COMMON_WGSL,
+  HDRP_SSAO_STRUCT_AND_VS,
+  '@group(0) @binding(0) var<uniform> screenSsao : ScreenSsaoUniform;',
+  '@group(0) @binding(1) var hdr_depth : texture_depth_2d;',
+  '@group(0) @binding(2) var ssaoCoarseVisibility : texture_2d<f32>;',
+  wgslSection(
+    HDRP_SCREEN_SSAO_STRUCT_AND_HELPERS,
+    'struct ScreenSsaoUniform {',
+    'fn screenSsaoPositionAtDistance(',
+  ),
+  wgslSection(HDRP_SSAO_CLEAN, '@fragment\nfn fs_ssao_smooth(', 'fn screenAoPixel('),
 ].join('\n');
 
 /**
@@ -915,14 +988,22 @@ export const HDRP_SCREEN_GTAO_TEMPORAL_VELOCITY_WGSL = [
 ].join('\n');
 
 /**
- * HDRP Screen GTAO 4-tap bilinear min-resolve upsample (`vs_ssao`, `fs_gtao_resolve`).
- * Dense bindings: 0=ssaoCoarseVisibility(f32).
+ * Screen GTAO depth-aware 4-tap bilateral upsample (`vs_ssao`, `fs_gtao_resolve`),
+ * used only when `downsample === true`.
+ * Dense bindings: 0=screenSsao(uniform), 1=hdr_depth(depth), 2=ssaoCoarseVisibility(f32).
  */
 export const HDRP_SCREEN_GTAO_RESOLVE_WGSL = [
   FULLSCREEN_COMMON_WGSL,
   HDRP_SSAO_STRUCT_AND_VS,
-  '@group(0) @binding(0) var ssaoCoarseVisibility : texture_2d<f32>;',
-  wgslSection(HDRP_SSAO_CLEAN, 'fn screenAoBilinear(', 'fn screenGtaoCameraMotion('),
+  '@group(0) @binding(0) var<uniform> screenSsao : ScreenSsaoUniform;',
+  '@group(0) @binding(1) var hdr_depth : texture_depth_2d;',
+  '@group(0) @binding(2) var ssaoCoarseVisibility : texture_2d<f32>;',
+  wgslSection(
+    HDRP_SCREEN_SSAO_STRUCT_AND_HELPERS,
+    'struct ScreenSsaoUniform {',
+    'fn screenSsaoPositionAtDistance(',
+  ),
+  wgslSection(HDRP_SSAO_CLEAN, 'fn screenAoPixel(', 'fn screenGtaoHorizon('),
   wgslSection(HDRP_SSAO_CLEAN, '@fragment\nfn fs_gtao_resolve(', '@fragment\nfn fs_gtao_depth('),
 ].join('\n');
 

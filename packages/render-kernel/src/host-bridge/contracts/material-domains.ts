@@ -52,6 +52,8 @@ export function cloudInstance<TParameters extends Readonly<Record<string, CloudP
 
 export interface LightFunctionMaterialOptions {
   readonly module: string;
+  /** When `false`, forces Deferred lights to evaluate at full screen resolution instead of the 2D Atlas. */
+  readonly atlasCompatible?: boolean;
   readonly parameters?: readonly MaterialParameter[];
   readonly values?: Readonly<Record<string, MaterialValue>>;
   readonly colorSpace?: MaterialRootAsset['colorSpace'];
@@ -60,7 +62,10 @@ export function lightFunction(options: LightFunctionMaterialOptions): MaterialRo
   const material: MaterialRootAsset = {
     kind: 'material',
     domain: 'light-function',
-    lightFunction: { module: options.module.trim() },
+    lightFunction: {
+      module: options.module.trim(),
+      ...(options.atlasCompatible === false ? { atlasCompatible: false } : {}),
+    },
     ...(options.parameters === undefined ? {} : { parameters: options.parameters }),
     ...(options.values === undefined ? {} : { values: options.values }),
     ...(options.colorSpace === undefined ? {} : { colorSpace: options.colorSpace }),

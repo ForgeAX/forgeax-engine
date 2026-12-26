@@ -746,6 +746,76 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     return { env, maxStorage, fix, clusterController, vsm, input };
   }
 
+  it('shares opaque raster layouts by current input values only within a shadow pass', () => {
+    const { fix, input, clusterController, vsm } = makeClusterWindowFixture(9);
+    const mesh = fix.meshesById.get(10 as MeshId);
+    if (!mesh) throw new Error('Missing mesh');
+    const position = { shaderLocation: 0, format: 'float32x3' as GPUVertexFormat, offset: 0 };
+    const stream = { arrayStride: 24, size: 768, offset: 0, attributes: [position] };
+    const split = { ...mesh, hasSplitStreams: true, vertexStreams: [stream] };
+    fix.meshesById.set(mesh.meshId, split);
+    const frame = {
+      ...input,
+      clusterConfig: resolveClusterLodConfig(false),
+      resolveObject: (id: number) => {
+        // One borrowed stream changes without replacing its mesh identifier.
+        position.offset = id < 3 ? 0 : 4;
+        position.format = id < 5 ? 'float32x3' : 'float32x4';
+        stream.arrayStride = id < 4 ? 24 : 32;
+        const obj = fix.objects.get(id);
+        return id === 6 && obj ? { ...obj, objFlags: obj.objFlags | OBJ_FLAG_MASKED } : obj;
+      },
+    };
+    const first = vsm.prepareFrame(frame);
+    const draws = first?.regularDraws ?? [];
+    expect(draws).toHaveLength(9);
+    const specs = draws.map((draw) => draw.rasterLayout);
+    expect(specs[0]).toBe(specs[1]);
+    expect(specs.slice(0, 5).map((layout) => layout.key)).toEqual([
+      'op:24:0:float32x3',
+      'op:24:0:float32x3',
+      'op:24:4:float32x3',
+      'op:32:4:float32x3',
+      'op:32:4:float32x4',
+    ]);
+    expect(specs[5]?.masked).toBe(true);
+    expect(specs[6]).toEqual(specs[4]);
+    expect(specs[6]).not.toBe(specs[4]);
+    expect(specs[7]).toBe(specs[6]);
+    vsm.discardPreparedFrame();
+    const next = vsm.prepareFrame(frame);
+    expect(next?.regularDraws[0]?.rasterLayout).toEqual(specs[0]);
+    expect(next?.regularDraws[0]?.rasterLayout).not.toBe(specs[0]);
+    vsm.commitPreparedFrame();
+    vsm.dispose();
+    clusterController.dispose();
+  });
+
+  it('keeps rigid draws separate from skinned layouts with the same position stream', () => {
+    const { fix, input, clusterController, vsm } = makeClusterWindowFixture(3);
+    const mesh = fix.meshesById.get(10 as MeshId);
+    if (!mesh) throw new Error('Missing mesh');
+    fix.meshesById.set(mesh.meshId, { ...mesh, vertexStrideBytes: 80 });
+    const plan = vsm.prepareFrame({
+      ...input,
+      clusterConfig: resolveClusterLodConfig(false),
+      resolveObject(id) {
+        const obj = fix.objects.get(id);
+        return id === 1 && obj ? { ...obj, skinned: true } : obj;
+      },
+    });
+    const layouts = plan?.regularDraws.map((draw) => draw.rasterLayout);
+    expect(layouts?.map((layout) => layout.key)).toEqual([
+      'sk:op:in:80',
+      'op:80:0:float32x3',
+      'op:80:0:float32x3',
+    ]);
+    expect(layouts?.[1]).toBe(layouts?.[2]);
+    vsm.discardPreparedFrame();
+    vsm.dispose();
+    clusterController.dispose();
+  });
+
   it('keeps dense references opt-in on every level, with explicit index limits taking precedence', () => {
     const fine = { enabled: true, fineClusterReferences: true };
     expect(validateVirtualShadowMapProfile(fine)).toBeUndefined();
@@ -974,6 +1044,32 @@ describe('Virtual Shadow Map math, page allocator & WGSL stage limits', () => {
     const wider = prepare(2200, 128);
     expect(wider.totalRasterDrawCount).toBe(6600);
     expect(env.liveBuffers.get(wider.clusterWindowIndicesBuffer)?.size).toBe(33_554_432);
+    vsm.dispose();
+    clusterController.dispose();
+  });
+
+  it('leaves regular programs lazy for consumers that replace the plan resolver', () => {
+    const { env, input, clusterController, vsm } = makeClusterWindowFixture(3);
+    const register = env.assets.registerShaderProgram.bind(env.assets);
+    let attempts = 0;
+    env.assets.registerShaderProgram = (desc) => {
+      if (desc.label?.startsWith('vsm.raster.')) {
+        attempts++;
+        return kernelErr('kernel-shader-compile-failed', 'test', 'default program', 'unavailable');
+      }
+      return register(desc);
+    };
+    const plan = vsm.prepareFrame({ ...input, clusterConfig: resolveClusterLodConfig(false) });
+    if (!plan) throw new Error('Missing plan for custom raster programs');
+    const shaders: typeof plan.shaders = {
+      ...plan.shaders,
+      resolveRasterShader: () => 777 as ShaderProgramId,
+    };
+    expect(plan.regularDraws.map((draw) => shaders.resolveRasterShader(draw.rasterLayout))).toEqual(
+      [777, 777, 777],
+    );
+    expect(attempts).toBe(0);
+    vsm.discardPreparedFrame();
     vsm.dispose();
     clusterController.dispose();
   });

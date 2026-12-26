@@ -14,35 +14,40 @@ async function exists(path) {
 
 export async function linkTemplateAgents(root = repositoryRoot) {
   const templatesRoot = resolve(root, 'templates');
-  const shared = resolve(templatesRoot, 'AGENTS.md');
-  await access(shared);
+  const sharedFiles = ['AGENTS.md', 'CLAUDE.md'];
+  for (const name of sharedFiles) await access(resolve(templatesRoot, name));
   const linked = [];
   const unchanged = [];
   for (const entry of await readdir(templatesRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const templateRoot = resolve(templatesRoot, entry.name);
     if (!(await exists(resolve(templateRoot, 'forge.json')))) continue;
-    const target = resolve(templateRoot, 'AGENTS.md');
-    const expected = relative(templateRoot, shared);
-    try {
-      const info = await lstat(target);
-      if (!info.isSymbolicLink() || (await readlink(target)) !== expected) {
-        throw new Error(`template-agents-conflict: ${target}`);
+    let templateLinked = false;
+    for (const name of sharedFiles) {
+      const shared = resolve(templatesRoot, name);
+      const target = resolve(templateRoot, name);
+      const expected = relative(templateRoot, shared);
+      try {
+        const info = await lstat(target);
+        if (!info.isSymbolicLink() || (await readlink(target)) !== expected) {
+          throw new Error(`template-agents-conflict: ${target}`);
+        }
+      } catch (cause) {
+        if (
+          cause !== null &&
+          typeof cause === 'object' &&
+          'code' in cause &&
+          cause.code === 'ENOENT'
+        ) {
+          await symlink(expected, target, 'file');
+          templateLinked = true;
+          continue;
+        }
+        throw cause;
       }
-      unchanged.push(entry.name);
-    } catch (cause) {
-      if (
-        cause !== null &&
-        typeof cause === 'object' &&
-        'code' in cause &&
-        cause.code === 'ENOENT'
-      ) {
-        await symlink(expected, target, 'file');
-        linked.push(entry.name);
-        continue;
-      }
-      throw cause;
     }
+    if (templateLinked) linked.push(entry.name);
+    else unchanged.push(entry.name);
   }
   return { linked, unchanged };
 }

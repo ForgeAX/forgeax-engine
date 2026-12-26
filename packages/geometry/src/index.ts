@@ -22,6 +22,22 @@ export {
   PROCEDURAL_FLOATS_PER_VERTEX,
 } from './box';
 export {
+  type BranchAnchor,
+  type BranchAnchorTransformOptions,
+  type BranchAnchorTrs,
+  type BranchLevelSpec,
+  type BranchRollMode,
+  type BranchSegment,
+  type BranchSkeleton,
+  type BranchSkeletonBounds,
+  type BranchSkeletonGeometryOptions,
+  type BranchSkeletonSpec,
+  branchAnchorToMat4,
+  branchAnchorToTrs,
+  buildBranchSkeletonGeometry,
+  generateBranchSkeleton,
+} from './branch-graph';
+export {
   type BakeClothOptions,
   bakeClothSurface,
   clothAssetContribution,
@@ -62,7 +78,24 @@ export { distanceFieldTexel } from './distance-field-bricks';
 export { createEdgesGeometry, createWireframeGeometry } from './edges';
 export { createExtrusionGeometry, type ExtrusionOptions } from './extrusion';
 export { type BakeFleshOptions, bakeFlesh, fleshAssetContribution } from './flesh';
-export { InstanceBatcher } from './instance-batcher';
+export {
+  generatePhyllotaxisFrames,
+  generatePolylineFrames,
+  type PhyllotaxisDistributionMode,
+  type PhyllotaxisFramesOptions,
+  type PlacementFrame,
+  type PlacementFrameTransformOptions,
+  type PlacementFrameTrs,
+  type PolylineFramesOptions,
+  placementFrameToMat4,
+  placementFrameToTrs,
+} from './frame-arrays';
+export {
+  type InstanceAttributes,
+  type InstanceBatchData,
+  InstanceBatcher,
+  type InstanceBatcherOptions,
+} from './instance-batcher';
 export { isFiniteAabb, withMeshAabb } from './mesh-aabb.js';
 export * from './mesh-builder';
 export * from './mesh-card-artifact';
@@ -104,6 +137,22 @@ export {
   skinWeightDenominator,
 } from './mesh-storage';
 export { type MeshTriangleData, readMeshTriangles } from './mesh-triangles';
+export {
+  type BakeColorRampOptions,
+  bakeColorRamp,
+  type ColorRampStop,
+  type EllipsoidLobe,
+  type LinearColorInput,
+  type RadialNormalMode,
+  type SpatialColorSample,
+  type TransferLobeFieldNormalsOptions,
+  type TransferNormalsFromMeshOptions,
+  type TransferRadialNormalsOptions,
+  transferLobeFieldNormals,
+  transferNormalsFromMesh,
+  transferRadialNormals,
+  withNormals,
+} from './normal-transfer';
 export { packMeshTangentFrame32 } from './pack-tangent-frame32';
 export {
   createParametricGridGeometry,
@@ -114,7 +163,26 @@ export { createPlaneGeometry } from './plane';
 export * from './polyhedron';
 export * from './procedural';
 export { createProfileSweepGeometry, type ProfileSweepOptions } from './profile-sweep';
+export {
+  createRibbonGeometry,
+  type RibbonGeometryOptions,
+  type RibbonPivot,
+} from './ribbon';
 export { createRoundedBoxGeometry } from './rounded-box';
+export {
+  type LobeFieldScatterPoint,
+  type PoissonDisk2DOptions,
+  type ScatterOnLobeFieldOptions,
+  type ScatterOnMeshOptions,
+  type SurfaceFrameTransformOptions,
+  type SurfaceFrameTrs,
+  type SurfaceScatterPoint,
+  samplePoissonDisk2D,
+  scatterOnLobeField,
+  scatterOnMesh,
+  surfaceFrameToMat4,
+  surfaceFrameToTrs,
+} from './scatter';
 export { createShapeGeometry, type ShapeGeometryOptions } from './shape-geometry';
 export { createShape2D, Shape2D } from './shape2d';
 export { createSphereGeometry } from './sphere';

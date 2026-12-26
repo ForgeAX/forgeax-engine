@@ -15,7 +15,7 @@ Application assembly (`createApp`), Cordis plugin host lifecycle, Worker executi
 ## Engine configuration
 
 - Declare build/runtime quality settings via `EngineConfigurationDefinition` (`createEngineConfigurationControl`).
-- To route presets to different pipelines, supply `renderPathByPreset: { low: 'forward', medium: 'forward', high: 'deferred' }` on the configuration definition. The selected base preset (including a device default or saved choice) picks a path before mobile defaults apply. Per-group adjustments retain the base path. A fixed `settings.rendering.renderPath` or authored profile takes precedence. Omitted entries retain the usual renderer defaults.
+- On desktop hosts (non-mobile, non-WeChat), `resolveEngineStartup` defaults to `{ low: 'forward', medium: 'forward', high: 'deferred', epic: 'deferred', cinematic: 'deferred' }` while mobile and WeChat hosts default to `'forward'`. Desktop hosts use the base scalability table while Android and iOS layer platform deltas (`android` / `ios`) so mobile `high` and `epic` stay within mobile GPU budgets. Supply `renderPathByPreset` on the configuration definition to override per base preset (including device defaults or saved choices) before mobile defaults apply. Per-group adjustments retain the base path. A fixed `settings.rendering.renderPath` or authored profile takes precedence.
 - `app.configuration.setQuality(...)` applies hot quality preset/group updates dynamically across workers; changes that alter texture residency or `settings.rendering.renderPath` return `configuration-recreate-required` so callers recreate cleanly.
 
 ## Worker execution

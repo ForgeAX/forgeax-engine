@@ -1,0 +1,26 @@
+[
+  {
+    "languageId": "zh-CN",
+    "enabled": true,
+    "sortOrder": 10,
+    "isDefault": true
+  },
+  {
+    "languageId": "en-US",
+    "enabled": true,
+    "sortOrder": 20,
+    "isDefault": false
+  },
+  {
+    "languageId": "ja-JP",
+    "enabled": true,
+    "sortOrder": 30,
+    "isDefault": false
+  },
+  {
+    "languageId": "ko-KR",
+    "enabled": true,
+    "sortOrder": 40,
+    "isDefault": false
+  }
+]

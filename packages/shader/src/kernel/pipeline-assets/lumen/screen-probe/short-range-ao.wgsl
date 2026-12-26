@@ -1,7 +1,9 @@
 
-// Pass 1B: Half-Res UE 5.9.0 Bent-Normal Short-Range GTAO (Horizon Search + Jimenez Algorithm 2).
-// - 2 orthogonal slices x 2 sides x 3 steps sampling full-res depth (step 0) + Furthest-HZB (.r)
-// - Screen-space trace radius locked to probe spacing: MaxScreenTraceFraction = 2 * SP_TILE_SIZE / res (32px)
+// Pass 1B: UE 5.9.0 Bent-Normal Short-Range GTAO (Horizon Search + Jimenez Algorithm 2).
+// - Full-res (DownsampleFactor=1, HorizonSearch.HZB=0 at Epic/Cine) or Half-res with 4-frame
+//   rotating 2x2 GetDownsampleJitter2x2 subpixel jitter (DownsampleFactor=2 at High)
+// - Configurable 1 or 2 slices (ao_scalability.y) and BentNormal toggle (ao_scalability.z)
+// - Screen-space trace radius locked to probe spacing: MaxScreenTraceFraction = 2 * spDownsampleFactor / res
 // - Depth-relative foreground sample rejection: ForegroundSampleRejectDistanceFraction = 0.3
 // - Exact GTAO Correction divisor + Jimenez 2016 Algorithm 2 cosine-weighted bent-normal integral
 // - Output RGBA16F: .xy = oct_encode(bent_normal), .z = short_ao (min 0.03), .w = cam_dist.
@@ -21,6 +23,12 @@ const SHORT_AO_STEPS_PER_SLICE: i32 = 3;
 const SHORT_AO_FG_REJECT_FRACTION: f32 = 0.3;
 const SHORT_AO_MIN_VISIBILITY: f32 = 0.03;
 
+// UE 5.9.0 StochasticLightingUpsample.ush:17-26 GetDownsampleJitter2x2 (4-rooks 4-frame rotating jitter).
+fn gtao_downsample_jitter_2x2(px: vec2<i32>, frame_u: u32) -> vec2<i32> {
+  let lin = (u32(px.x) & 1u) + (u32(px.y) & 1u) * 2u + frame_u;
+  return vec2<i32>(select(0, 1, (lin & 2u) != 0u), select(1, 0, (lin & 1u) != 0u));
+}
+
 struct GtaoSliceOut {
   visibility: f32,
   correction: f32,
@@ -32,6 +40,7 @@ fn gtao_sample_horizon_side(
   step_uv: vec2<f32>,
   step_idx: i32,
   mip: i32,
+  use_full_res_depth: bool,
   d_dims: vec2<i32>,
   wp: vec3<f32>,
   cam_pos: vec3<f32>,
@@ -47,7 +56,9 @@ fn gtao_sample_horizon_side(
     return cur_h_cos;
   }
   var sd = 0.0;
-  if (step_idx == 0) {
+  // UE 5.9.0 BaseScalability.ini: HorizonSearch.HZB = 0 at Epic/Cine (full-res depth on all steps);
+  // at High (DownsampleFactor = 2), step 0 samples full-res depth and outer steps use Furthest-HZB (.r).
+  if (use_full_res_depth || step_idx == 0) {
     let sdp = clamp(vec2<i32>(suv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
     sd = textureLoad(t_depth, sdp, 0);
   } else {
@@ -77,6 +88,8 @@ fn gtao_eval_slice(
   d_dims: vec2<i32>,
   out_dims: vec2<i32>,
   max_mip: i32,
+  use_full_res_depth: bool,
+  want_bent_normal: bool,
   max_screen_frac: vec2<f32>,
   inv_res: vec2<f32>,
   wp: vec3<f32>,
@@ -122,10 +135,10 @@ fn gtao_eval_slice(
     let mip = clamp(i32(floor(log2(max(step_px, 1.0)) - 0.5)), 0, max_mip);
 
     h_cos0 = gtao_sample_horizon_side(
-      uv, sample_off, s, mip, d_dims, wp, cam_pos, cam_fwd, view_dir, scene_depth, inv_fg_dist, low_h_cos0, h_cos0,
+      uv, sample_off, s, mip, use_full_res_depth, d_dims, wp, cam_pos, cam_fwd, view_dir, scene_depth, inv_fg_dist, low_h_cos0, h_cos0,
     );
     h_cos1 = gtao_sample_horizon_side(
-      uv, -sample_off, s, mip, d_dims, wp, cam_pos, cam_fwd, view_dir, scene_depth, inv_fg_dist, low_h_cos1, h_cos1,
+      uv, -sample_off, s, mip, use_full_res_depth, d_dims, wp, cam_pos, cam_fwd, view_dir, scene_depth, inv_fg_dist, low_h_cos1, h_cos1,
     );
   }
 
@@ -136,18 +149,21 @@ fn gtao_eval_slice(
   let arc1 = (cos_n + 2.0 * h1 * sin_n - cos(2.0 * h1 - n_ang)) * 0.25;
   let vis_slice = proj_n_len * max(arc0 + arc1, 0.0);
 
-  let t0 = (
-    6.0 * sin(h0 - n_ang) - sin(3.0 * h0 - n_ang)
-    + 6.0 * sin(h1 - n_ang) - sin(3.0 * h1 - n_ang)
-    + 16.0 * sin_n
-    - 3.0 * (sin(h0 + n_ang) + sin(h1 + n_ang))
-  ) * (1.0 / 12.0);
-  let t1 = (
-    -cos(3.0 * h0 - n_ang) - cos(3.0 * h1 - n_ang)
-    + 8.0 * cos_n
-    - 3.0 * (cos(h0 + n_ang) + cos(h1 + n_ang))
-  ) * (1.0 / 12.0);
-  let local_bent = (slice_t * t0 + view_dir * t1) * proj_n_len;
+  var local_bent = wn;
+  if (want_bent_normal) {
+    let t0 = (
+      6.0 * sin(h0 - n_ang) - sin(3.0 * h0 - n_ang)
+      + 6.0 * sin(h1 - n_ang) - sin(3.0 * h1 - n_ang)
+      + 16.0 * sin_n
+      - 3.0 * (sin(h0 + n_ang) + sin(h1 + n_ang))
+    ) * (1.0 / 12.0);
+    let t1 = (
+      -cos(3.0 * h0 - n_ang) - cos(3.0 * h1 - n_ang)
+      + 8.0 * cos_n
+      - 3.0 * (cos(h0 + n_ang) + cos(h1 + n_ang))
+    ) * (1.0 / 12.0);
+    local_bent = (slice_t * t0 + view_dir * t1) * proj_n_len;
+  }
 
   return GtaoSliceOut(vis_slice, correction, local_bent);
 }
@@ -160,7 +176,14 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let px = vec2<i32>(gid.xy);
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
-  let dp = clamp(px * 2, vec2<i32>(0), d_dims - vec2<i32>(1));
+  let frame_u = u32(u_lumen.screen_frame.z);
+  let ao_ds_cfg = select(u32(u_lumen.ao_scalability.x + 0.5), 2u, u_lumen.ao_scalability.x < 0.5);
+  let is_full_res = (ao_ds_cfg == 1u) && (out_dims.x == d_dims.x && out_dims.y == d_dims.y);
+  let dp = select(
+    clamp(px * 2 + gtao_downsample_jitter_2x2(px, frame_u), vec2<i32>(0), d_dims - vec2<i32>(1)),
+    clamp(px, vec2<i32>(0), d_dims - vec2<i32>(1)),
+    is_full_res,
+  );
   let depth = textureLoad(t_depth, dp, 0);
   let mode_code = u32(u_lumen.gi_params.z + 0.5);
   let ao_strength = clamp(u_lumen.rc_prev_origin1.w, 0.0, 1.5);
@@ -197,21 +220,30 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let scene_depth = max(dot(wp - cam_pos, cam_fwd), 0.1);
   let inv_fg_dist = 1.0 / max(scene_depth * SHORT_AO_FG_REJECT_FRACTION, 1e-4);
 
+  let sp_ds_f = select(u_lumen.sp_scalability.x, 16.0, u_lumen.sp_scalability.x < 1.0);
+  let probe_spacing_px = select(sp_ds_f * 2.0, SHORT_AO_PROBE_SPACING_PX, abs(sp_ds_f - 16.0) < 0.5);
   let inv_res = vec2<f32>(1.0) / res_f;
-  let max_screen_frac = vec2<f32>(SHORT_AO_PROBE_SPACING_PX) * inv_res;
-  let frame_u = u32(u_lumen.screen_frame.z);
+  let max_screen_frac = vec2<f32>(probe_spacing_px) * inv_res;
   let bn = lumen_upsample_blue_noise(px, frame_u);
   let max_mip = min(i32(textureNumLevels(t_hzb)) - 1, 3);
+
+  let slice_count = clamp(
+    select(i32(u_lumen.ao_scalability.y + 0.5), 2, u_lumen.ao_scalability.y < 0.5),
+    1,
+    2,
+  );
+  let want_bent_normal = u_lumen.ao_scalability.z >= 0.5;
+  let inv_slices = 1.0 / f32(slice_count);
 
   var vis_sum = 0.0;
   var corr_sum = 0.0;
   var bent_sum = vec3<f32>(0.0);
 
-  for (var slice = 0; slice < 2; slice = slice + 1) {
-    let phi = ((f32(slice) + bn.x) * 0.5) * PI;
+  for (var slice = 0; slice < slice_count; slice = slice + 1) {
+    let phi = ((f32(slice) + bn.x) * inv_slices) * PI;
     let sr = gtao_eval_slice(
-      phi, bn.y, uv, d_dims, out_dims, max_mip, max_screen_frac, inv_res,
-      wp, wn, cam_pos, cam_right, cam_up, cam_fwd, view_dir, scene_depth, inv_fg_dist,
+      phi, bn.y, uv, d_dims, out_dims, max_mip, is_full_res, want_bent_normal,
+      max_screen_frac, inv_res, wp, wn, cam_pos, cam_right, cam_up, cam_fwd, view_dir, scene_depth, inv_fg_dist,
     );
     vis_sum += sr.visibility;
     corr_sum += sr.correction;
@@ -222,8 +254,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let raw_ao = clamp(vis_sum / max(corr_sum, 1e-4), SHORT_AO_MIN_VISIBILITY, 1.0);
   let eff_strength = saturate(ao_strength);
   let final_ao = clamp(mix(1.0, raw_ao, eff_strength), SHORT_AO_MIN_VISIBILITY, 1.0);
-  let bent_len = length(bent_sum);
-  var bent_n = select(wn, bent_sum / bent_len, bent_len > 1e-4);
-  bent_n = normalize(mix(wn, bent_n, eff_strength));
+  var bent_n = wn;
+  if (want_bent_normal) {
+    let bent_len = length(bent_sum);
+    bent_n = select(wn, bent_sum / bent_len, bent_len > 1e-4);
+    bent_n = normalize(mix(wn, bent_n, eff_strength));
+  }
   textureStore(out_short_ao_raw, px, vec4<f32>(oct_encode(bent_n), final_ao, cam_dist));
 }

@@ -20,6 +20,23 @@ import type { TextureId } from '../handles.js';
 import { type ExternalTextureSource, isExternalTextureSource } from './scene-helpers.js';
 import { kernelTextureFormatCode } from './viewport-output.js';
 
+// Retained image sources invalidate consuming materials when their content
+// changes. Stage new subscriptions until the full pass set has been accepted.
+export interface MaterialImageDependencies {
+  consumers?: Set<Set<number>>;
+}
+
+export function trackImageConsumer(
+  keys: Set<number>,
+  consumer: number | MaterialImageDependencies,
+) {
+  if (typeof consumer === 'number') keys.add(consumer);
+  else {
+    consumer.consumers ??= new Set();
+    consumer.consumers.add(keys);
+  }
+}
+
 export interface KernelExternalTextureResolvedImage {
   readonly kind: 'imageSource';
   readonly source: KernelExternalImageSource;
@@ -68,14 +85,18 @@ export interface ExternalSlotShaderBinding {
 const EXTERNAL_UNLIT_SHADER_KEY = 'ecs:external-texture:unlit';
 const EXTERNAL_UNLIT_WGSL = RENDER_WGSL_ASSETS['ecs/external-texture/external-unlit'];
 
-interface TrackedOrdinaryExternalTexture {
+interface OrdinaryBinding {
   readonly key: string;
+  readonly textureId: TextureId;
+  readonly copy?: { readonly width: number; readonly height: number };
+}
+
+interface TrackedOrdinaryExternalTexture {
   readonly source: ExternalTextureSource;
-  textureId: TextureId | undefined;
-  version: number;
-  imageCopy: { readonly width: number; readonly height: number } | undefined;
-  resolverOwned: boolean;
-  readonly materialKeys: Set<number>;
+  binding: OrdinaryBinding | undefined;
+  materialKeys: Set<number>;
+  generation: number;
+  changed: boolean;
 }
 
 function externalSourceCacheKey(source: ExternalTextureSource): string {
@@ -118,7 +139,11 @@ export class EcsExternalTextureSync {
   >();
   private readonly ordinaryEntries = new Map<string, TrackedOrdinaryExternalTexture>();
 
-  constructor(source: KernelSceneSource, host?: ExternalTextureSyncHostAdapter) {
+  constructor(
+    source: KernelSceneSource,
+    host?: ExternalTextureSyncHostAdapter,
+    private readonly retireImage?: (users: Set<number>, release: () => void) => void,
+  ) {
     this.source = source;
     this.host = host;
   }
@@ -165,9 +190,10 @@ export class EcsExternalTextureSync {
 
   ensureExternalSlotBinding(
     extSource: ExternalTextureSource,
-  ): ExternalSlotShaderBinding | undefined {
+  ): ExternalSlotShaderBinding | undefined | null {
+    if (!this.kernelBindsExternal(extSource)) return undefined;
     const customShaderKey = this.ensureExternalUnlitShader();
-    if (customShaderKey === undefined || !this.kernelBindsExternal(extSource)) return undefined;
+    if (customShaderKey === undefined) return null;
     const key = externalSourceCacheKey(extSource);
     if (!this.kernelExternalSlots.has(key)) {
       this.kernelExternalSlots.set(key, { source: extSource, bound: false });
@@ -180,8 +206,8 @@ export class EcsExternalTextureSync {
 
   resolveExternalSlotOverride(
     asset: MaterialAsset,
-    materialKey: number,
-  ): Partial<KernelStandardMaterialInput> | undefined {
+    materialKey: number | MaterialImageDependencies,
+  ): Partial<KernelStandardMaterialInput> | undefined | null {
     const extSource = findExternalTextureParamSource(asset);
     if (extSource === undefined) return undefined;
     if (this.externalSlotSamplesCopy(extSource)) {
@@ -194,7 +220,7 @@ export class EcsExternalTextureSync {
       };
     }
     const binding = this.ensureExternalSlotBinding(extSource);
-    if (binding === undefined) return undefined;
+    if (binding === undefined || binding === null) return binding;
     return {
       unlit: true,
       doubleSided: true,
@@ -219,127 +245,108 @@ export class EcsExternalTextureSync {
     }
   }
 
+  private releaseBinding(binding: OrdinaryBinding | undefined): void {
+    if (!binding) return;
+    this.host?.unregisterExternalTexture(binding.key);
+    if (binding.copy) this.host?.assets.destroyTexture?.(binding.textureId);
+  }
+
+  private replaceBinding(
+    entry: TrackedOrdinaryExternalTexture,
+    textureId?: TextureId,
+    image?: KernelExternalTextureResolvedImage,
+  ): void {
+    const previous = entry.binding;
+    if (!previous && textureId === undefined) return;
+    if (this.retireImage) {
+      this.retireImage(entry.materialKeys, () => this.releaseBinding(previous));
+      entry.materialKeys = new Set();
+    } else {
+      this.releaseBinding(previous);
+      if (entry.materialKeys.size) entry.changed = true;
+    }
+    entry.binding = undefined;
+    if (textureId === undefined) return;
+    const base = externalSourceCacheKey(entry.source);
+    entry.generation++;
+    const key = this.retireImage && entry.generation > 1 ? `${base}:g${entry.generation}` : base;
+    this.host?.registerExternalTexture(key, textureId);
+    entry.binding = {
+      key,
+      textureId,
+      ...(image ? { copy: { width: image.width, height: image.height } } : {}),
+    };
+  }
+
   private applyResolvedImage(
     entry: TrackedOrdinaryExternalTexture,
     resolved: KernelExternalTextureResolvedImage,
-  ): boolean {
-    const host = this.host;
-    const assets = host?.assets;
-    if (!host || !assets?.copyExternalImageToTexture) return false;
-    let changed = false;
-    const copy = entry.imageCopy;
-    if (
-      entry.textureId === undefined ||
-      !copy ||
-      copy.width !== resolved.width ||
-      copy.height !== resolved.height
-    ) {
-      this.releaseOrdinaryEntry(entry);
-      const created = assets.createTexture?.({
-        width: resolved.width,
-        height: resolved.height,
-        format: TEXTURE_FORMAT_RGBA8_UNORM,
-        usage: IMAGE_COPY_TEXTURE_USAGE,
-        label: 'ecs.external-image-copy',
-      });
-      if (!created?.ok) return false;
-      host.registerExternalTexture(entry.key, created.value);
-      entry.textureId = created.value;
-      entry.imageCopy = { width: resolved.width, height: resolved.height };
-      changed = true;
+  ): void {
+    const assets = this.host?.assets;
+    if (!assets?.copyExternalImageToTexture) return;
+    const { width, height, source } = resolved;
+    const current = entry.binding;
+    if (current?.copy?.width === width && current.copy.height === height) {
+      assets.copyExternalImageToTexture(current.textureId, source, width, height);
+      return;
     }
-    assets.copyExternalImageToTexture(
-      entry.textureId,
-      resolved.source,
-      resolved.width,
-      resolved.height,
-    );
-    return changed;
-  }
-
-  private applyResolvedKernelTexture(
-    entry: TrackedOrdinaryExternalTexture,
-    resolved: KernelExternalTextureResolvedKernelTexture,
-  ): boolean {
-    if (entry.resolverOwned && entry.textureId === resolved.textureId) return false;
-    this.releaseOrdinaryEntry(entry);
-    this.host?.registerExternalTexture(entry.key, resolved.textureId);
-    entry.textureId = resolved.textureId;
-    entry.version = resolved.version;
-    entry.resolverOwned = true;
-    return true;
-  }
-
-  private applyResolved(
-    entry: TrackedOrdinaryExternalTexture,
-    resolved: KernelExternalTextureResolvedImage | KernelExternalTextureResolvedKernelTexture,
-  ): boolean {
-    if (resolved.kind === 'kernelTexture') return this.applyResolvedKernelTexture(entry, resolved);
-    if (entry.resolverOwned) this.releaseOrdinaryEntry(entry);
-    return this.applyResolvedImage(entry, resolved);
-  }
-
-  private releaseOrdinaryEntry(entry: TrackedOrdinaryExternalTexture): boolean {
-    if (entry.textureId === undefined) return false;
-    this.host?.unregisterExternalTexture(entry.key);
-    if (entry.resolverOwned) {
-      entry.resolverOwned = false;
-    } else {
-      this.host?.assets.destroyTexture?.(entry.textureId);
-      entry.imageCopy = undefined;
+    const created = assets.createTexture?.({
+      width,
+      height,
+      format: TEXTURE_FORMAT_RGBA8_UNORM,
+      usage: IMAGE_COPY_TEXTURE_USAGE,
+      label: 'ecs.external-image-copy',
+    });
+    if (!created?.ok) return;
+    if (!assets.copyExternalImageToTexture(created.value, source, width, height).ok) {
+      assets.destroyTexture?.(created.value);
+      return;
     }
-    entry.textureId = undefined;
-    entry.version = -1;
-    return true;
+    this.replaceBinding(entry, created.value, resolved);
+  }
+
+  private refreshBinding(entry: TrackedOrdinaryExternalTexture): void {
+    const resolved = this.resolver?.resolve(entry.source, false);
+    if (resolved?.kind === 'imageSource') this.applyResolvedImage(entry, resolved);
+    else if (resolved?.kind !== 'kernelTexture') this.replaceBinding(entry);
+    else if (entry.binding?.copy || entry.binding?.textureId !== resolved.textureId)
+      this.replaceBinding(entry, resolved.textureId);
   }
 
   ensureOrdinaryTexture(
     extSource: ExternalTextureSource,
-    materialKey: number,
+    materialKey: number | MaterialImageDependencies,
   ): KernelResourceKey | undefined {
     const key = externalSourceCacheKey(extSource);
     let entry = this.ordinaryEntries.get(key);
     if (!entry) {
       entry = {
-        key,
         source: extSource,
-        textureId: undefined,
-        version: -1,
-        imageCopy: undefined,
-        resolverOwned: false,
+        binding: undefined,
         materialKeys: new Set(),
+        generation: 0,
+        changed: false,
       };
       this.ordinaryEntries.set(key, entry);
     }
-    entry.materialKeys.add(materialKey);
-    const resolved = this.resolver?.resolve(extSource, false);
-    if (!resolved || resolved.kind === 'kernelExternal') {
-      this.releaseOrdinaryEntry(entry);
-      return undefined;
-    }
-    this.applyResolved(entry, resolved);
-    return entry.textureId === undefined ? undefined : entry.key;
+    this.refreshBinding(entry);
+    trackImageConsumer(entry.materialKeys, materialKey);
+    return entry.binding?.key;
   }
 
-  syncOrdinaryTextures(invalidateMaterial: (materialKey: number) => void): void {
+  syncOrdinaryTextures(invalidateMaterial?: (materialKey: number) => void): void {
     this.syncKernelExternalSlots();
     if (this.ordinaryEntries.size === 0 || !this.resolver) return;
     for (const entry of this.ordinaryEntries.values()) {
-      const resolved = this.resolver.resolve(entry.source, false);
-      if (!resolved || resolved.kind === 'kernelExternal') {
-        if (this.releaseOrdinaryEntry(entry)) {
-          for (const mk of entry.materialKeys) invalidateMaterial(mk);
-        }
-        continue;
-      }
-      if (this.applyResolved(entry, resolved)) {
-        for (const mk of entry.materialKeys) invalidateMaterial(mk);
-      }
+      this.refreshBinding(entry);
+      if (!entry.changed || !invalidateMaterial) continue;
+      entry.changed = false;
+      for (const mk of entry.materialKeys) invalidateMaterial(mk);
     }
   }
 
   clear(): void {
-    for (const entry of this.ordinaryEntries.values()) this.releaseOrdinaryEntry(entry);
+    for (const entry of this.ordinaryEntries.values()) this.releaseBinding(entry.binding);
     this.ordinaryEntries.clear();
     for (const slot of this.kernelExternalSlots.values()) {
       if (slot.bound) this.host?.assets.setExternalTexture?.(slot.source.id, undefined);

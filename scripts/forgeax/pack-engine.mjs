@@ -34,6 +34,7 @@ import {
   normalizeLicenseReport,
   normalizePackageArchive,
   prepareWasmPackageForPack,
+  resolvePackageManagerInvocation,
   sha256,
   stable,
   streamFile,
@@ -99,14 +100,7 @@ async function mapConcurrent(items, limit, worker) {
 }
 
 function processInvocation(file, commandArgs) {
-  if (process.platform !== 'win32' || (file !== 'corepack' && file !== 'pnpm')) {
-    return { file, args: commandArgs };
-  }
-  const corepackCli = resolve(dirname(process.execPath), 'node_modules/corepack/dist/corepack.js');
-  return {
-    file: process.execPath,
-    args: [corepackCli, ...(file === 'pnpm' ? ['pnpm'] : []), ...commandArgs],
-  };
+  return resolvePackageManagerInvocation(file, commandArgs, { pnpmVersion });
 }
 
 async function run(file, commandArgs, options = {}) {
@@ -116,6 +110,7 @@ async function run(file, commandArgs, options = {}) {
     const pending = execFileAsync(invocation.file, invocation.args, {
       cwd: root,
       maxBuffer: 64 * 1024 * 1024,
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       ...rest,
       env: { ...process.env, CI: process.env.CI ?? 'true', ...env },
     });
@@ -527,6 +522,7 @@ try {
           return (
             path !== 'AGENTS.md' &&
             path !== 'AGENTS.zh-CN.md' &&
+            path !== 'CLAUDE.md' &&
             path !== 'scripts/smoke-browser.mjs' &&
             path !== 'scripts/smoke-dawn.mjs' &&
             !/(^|\/)(node_modules|dist|\.forgeax)(\/|$)/.test(path)
@@ -543,7 +539,7 @@ try {
         );
         if (migrated !== source) await writeFile(path, migrated);
       }
-      for (const name of ['AGENTS.md', 'AGENTS.zh-CN.md'])
+      for (const name of ['AGENTS.md', 'AGENTS.zh-CN.md', 'CLAUDE.md'])
         await cp(resolve(root, 'templates', name), resolve(template, name));
       await cp(
         resolve(root, 'templates', 'pnpm-workspace.yaml'),
@@ -571,6 +567,7 @@ try {
           doctor: 'forgeax project check',
           test: 'forgeax project test',
           typecheck: 'pnpm exec tsc --noEmit',
+          postinstall: 'forgeax project skill install',
         },
         ...(Object.keys(consumerForgeax).length > 0 ? { forgeax: consumerForgeax } : {}),
         dependencies,
@@ -592,6 +589,7 @@ try {
           packageManager,
           'install',
           '--no-frozen-lockfile',
+          '--ignore-scripts',
           '--child-concurrency=1',
           '--registry',
           `http://127.0.0.1:${port}`,

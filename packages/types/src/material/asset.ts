@@ -21,6 +21,7 @@ import {
 import {
   isMaterialLightFunctionDeclaration,
   LIGHT_FUNCTION_ATLAS_FORMATS,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
   lightFunctionBakePassName,
   type MaterialLightFunctionDeclaration,
 } from './light-function-model.js';
@@ -541,12 +542,15 @@ const LIGHT_FUNCTION_BAKE_PASS_NAMES = /* @__PURE__ */ new Set<string>(
 
 function isCookedLightFunctionBakePass(pass: unknown): boolean {
   if (!isRecord(pass) || typeof pass.name !== 'string') return false;
-  if (!LIGHT_FUNCTION_BAKE_PASS_NAMES.has(pass.name)) return false;
   try {
-    return (
-      materialPassLightMode(pass as unknown as Pick<MaterialPass, 'renderState'>) ===
-      'LightFunctionBake'
-    );
+    const mode = materialPassLightMode(pass as unknown as Pick<MaterialPass, 'renderState'>);
+    if (LIGHT_FUNCTION_BAKE_PASS_NAMES.has(pass.name)) {
+      return mode === 'LightFunctionBake';
+    }
+    if (pass.name === LIGHT_FUNCTION_SCREEN_PASS_NAME) {
+      return mode === 'LightFunctionScreen';
+    }
+    return false;
   } catch {
     return false;
   }

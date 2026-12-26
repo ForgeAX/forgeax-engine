@@ -12,7 +12,6 @@ import type { CachedMaterialRecord } from './standard-renderer-resources.js';
 import { isVirtualShadowMapOptionEnabled } from './virtual-shadow-map/vsm-types.js';
 // Internal pure packing, topology, texture-upload, and culling helpers for KernelStandardSceneRenderer.
 
-import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 import { resolveBloomQualityLevel } from './bloom-kernels.js';
 import { computePointShadowFaceMatricesReverseZ } from './csm-math.js';
 import { ATMOSPHERE_SKY_FEATURE_NAME } from './features/atmosphere-sky-feature.js';
@@ -343,6 +342,7 @@ type StandardTopologyBaseInput = {
   readonly rg16floatRenderable?: boolean | undefined;
   readonly rgba16floatRenderable?: boolean | undefined;
   readonly supportsStorageTexture?: boolean | undefined;
+  readonly maxColorAttachmentBytesPerSample?: number | undefined;
   readonly hasPlanarReflectionInline?: boolean | undefined;
 };
 
@@ -379,18 +379,20 @@ function isDirectOutputMergedPass(
 }
 
 function isScreenDepthFeature(f: KernelRenderFeature<KernelStandardPipelineFrame>): boolean {
+  if (f.enabled === false) return false;
+  if (f.needsResolvedDepth !== undefined) return f.needsResolvedDepth;
+  // Preserve implicit inputs for features that have not declared their depth contract.
   return (
-    f.enabled !== false &&
-    (f.name.includes('decal') ||
-      f.name.includes('gtao') ||
-      f.name.includes('dof') ||
-      f.name.includes('ssr') ||
-      f.name.includes('volumetric') ||
-      f.name.includes('fog') ||
-      f.name.includes('atmosphere') ||
-      f.name.includes('cloud') ||
-      f.name.includes('water') ||
-      f.name.includes('planar'))
+    f.name.includes('decal') ||
+    f.name.includes('gtao') ||
+    f.name.includes('dof') ||
+    f.name.includes('ssr') ||
+    f.name.includes('volumetric') ||
+    f.name.includes('fog') ||
+    f.name.includes('atmosphere') ||
+    f.name.includes('cloud') ||
+    f.name.includes('water') ||
+    f.name.includes('planar')
   );
 }
 
@@ -418,33 +420,122 @@ function resolveFeatureTopologyFlags(
   };
 }
 
+export function resolveDeferredGbufferBytesPerSample(
+  hdrFormat: GPUTextureFormat,
+  compact: boolean,
+  withSubsurface: boolean,
+  withCompactChannels: boolean,
+  withTemporal: boolean,
+  rgba16floatRenderable = true,
+): number {
+  const hdrBytes = hdrFormat === 'rgba16float' ? 8 : 4;
+  const temporalBytes = withTemporal
+    ? hdrFormat === 'rgba8unorm' || !rgba16floatRenderable
+      ? 4
+      : 8
+    : 0;
+  if (compact) {
+    return hdrBytes + 16 + (withCompactChannels ? 4 : 0) + temporalBytes;
+  }
+  return hdrBytes + 28 + (withSubsurface ? 4 : 0) + temporalBytes;
+}
+
+function resolveEffectiveDeferredCompactBudget(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  deferredPath: boolean,
+): { readonly compactGbuffer: boolean; readonly compactGbufferChannels: boolean } {
+  const requestedCompact = input.compactGbuffer === true;
+  const requestedChannels = input.compactGbufferChannels === true;
+  const maxBytes = base.maxColorAttachmentBytesPerSample;
+  if (!deferredPath || maxBytes === undefined) {
+    return {
+      compactGbuffer: requestedCompact,
+      compactGbufferChannels: requestedCompact && requestedChannels,
+    };
+  }
+  const hasTemporalFeature = features.some(
+    (f) => f.enabled !== false && (f.name.includes('tsr') || f.name.includes('taa')),
+  );
+  const withTemporal =
+    input.deferredSsr?.enabled === true ||
+    input.visibleSurface !== undefined ||
+    (base.hasForwardOnlyDeferred === true && hasTemporalFeature);
+  const fullSubsurface =
+    features.some((f) => f.enabled !== false && f.name === 'kernel.subsurface-scatter') ||
+    base.hasFullDeferredContextY === true;
+  const fullBytes = resolveDeferredGbufferBytesPerSample(
+    base.hdrFormat,
+    false,
+    fullSubsurface,
+    false,
+    withTemporal,
+    base.rgba16floatRenderable !== false,
+  );
+  const compactGbuffer = requestedCompact || fullBytes > maxBytes;
+  if (!compactGbuffer || !requestedChannels) {
+    return { compactGbuffer, compactGbufferChannels: false };
+  }
+  const compactWithChannelsBytes = resolveDeferredGbufferBytesPerSample(
+    base.hdrFormat,
+    true,
+    false,
+    true,
+    withTemporal,
+    base.rgba16floatRenderable !== false,
+  );
+  return {
+    compactGbuffer: true,
+    compactGbufferChannels: compactWithChannelsBytes <= maxBytes,
+  };
+}
+
+function normalizeAoLevels(levels: number | undefined): 1 | 2 | 3 | undefined {
+  return levels === 1 || levels === 2 || levels === 3 ? levels : undefined;
+}
+
+function resolveDeferredGtaoTopology(
+  dao: KernelStandardFrameInput['deferredAo'],
+  deferredAo: boolean,
+  supportsCompute: boolean,
+) {
+  const deferredGtao = deferredAo && dao?.method === 'gtao';
+  if (!deferredGtao) {
+    return {
+      deferredGtao: false,
+      deferredGtaoSpatialFilter: undefined,
+      deferredGtaoTemporalFilter: undefined,
+      deferredGtaoDownsample: undefined,
+      deferredGtaoUseNormals: undefined,
+      deferredGtaoCompute: undefined,
+    };
+  }
+  return {
+    deferredGtao: true,
+    deferredGtaoSpatialFilter: dao?.spatialFilter !== false,
+    deferredGtaoTemporalFilter: dao?.temporalFilter !== false,
+    deferredGtaoDownsample: dao?.downsample === true,
+    deferredGtaoUseNormals: dao?.useNormals === true,
+    deferredGtaoCompute: dao?.execution === 'fragment' ? false : supportsCompute,
+  };
+}
+
 function resolveDeferredTopology(
   input: Omit<KernelStandardFrameInput, 'objects'>,
   base: StandardTopologyBaseInput,
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
   deferredPath: boolean,
   supportsCompute: boolean,
+  compactGbuffer: boolean,
 ) {
   const deferredAo = deferredPath && input.deferredAo?.enabled === true;
-  const deferredGtao = deferredAo && input.deferredAo?.method === 'gtao';
-  const deferredGtaoSpatialFilter = deferredGtao
-    ? input.deferredAo?.spatialFilter !== false
-    : undefined;
-  const deferredGtaoTemporalFilter = deferredGtao
-    ? input.deferredAo?.temporalFilter !== false
-    : undefined;
-  const deferredGtaoDownsample = deferredGtao ? input.deferredAo?.downsample === true : undefined;
-  const deferredGtaoUseNormals = deferredGtao ? input.deferredAo?.useNormals !== false : undefined;
-  const deferredGtaoCompute = deferredGtao
-    ? input.deferredAo?.execution === 'fragment'
-      ? false
-      : supportsCompute
-    : undefined;
+  const gtao = resolveDeferredGtaoTopology(input.deferredAo, deferredAo, supportsCompute);
   const deferredSsr = deferredPath && input.deferredSsr?.enabled === true;
   const deferredSubsurface =
     deferredPath &&
     (features.some((f) => f.enabled !== false && f.name === 'kernel.subsurface-scatter') ||
-      (input.compactGbuffer !== true && base.hasFullDeferredContextY === true));
+      (!compactGbuffer && base.hasFullDeferredContextY === true));
   const hasForwardOnlyDeferred = deferredPath && base.hasForwardOnlyDeferred === true;
   const hasDeferredSceneData =
     hasForwardOnlyDeferred &&
@@ -453,12 +544,8 @@ function resolveDeferredTopology(
   const deferredVisibleSurfaceTwoPhase = deferredVisibleSurface && input.geometryLane !== 'direct';
   return {
     deferredAo,
-    deferredGtao,
-    deferredGtaoSpatialFilter,
-    deferredGtaoTemporalFilter,
-    deferredGtaoDownsample,
-    deferredGtaoUseNormals,
-    deferredGtaoCompute,
+    deferredAoLevels: deferredAo ? normalizeAoLevels(input.deferredAo?.levels) : undefined,
+    ...gtao,
     deferredSsr,
     deferredSubsurface,
     hasForwardOnlyDeferred,
@@ -493,6 +580,54 @@ function resolveOpaqueHzbTwoPhase(
   );
 }
 
+function resolveForwardAoTopology(
+  fwdAoCfg: KernelStandardFrameInput['forwardFullDepthSsao'],
+  forwardFullDepthSsao: boolean,
+  supportsCompute: boolean,
+) {
+  const forwardAoLevels = forwardFullDepthSsao ? normalizeAoLevels(fwdAoCfg?.levels) : undefined;
+  const forwardGtao = forwardFullDepthSsao && fwdAoCfg?.method === 'gtao';
+  if (!forwardGtao) {
+    return {
+      forwardAoLevels,
+      forwardGtao: false,
+      forwardGtaoSpatialFilter: undefined,
+      forwardGtaoTemporalFilter: undefined,
+      forwardGtaoDownsample: undefined,
+      forwardGtaoCompute: undefined,
+    };
+  }
+  return {
+    forwardAoLevels,
+    forwardGtao: true,
+    forwardGtaoSpatialFilter: fwdAoCfg?.spatialFilter !== false,
+    forwardGtaoTemporalFilter: fwdAoCfg?.temporalFilter !== false,
+    forwardGtaoDownsample: fwdAoCfg?.downsample === true,
+    forwardGtaoCompute: fwdAoCfg?.execution === 'fragment' ? false : supportsCompute,
+  };
+}
+
+function resolveForwardScreenSurfaceAo(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  forwardBase: boolean,
+  effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'],
+): {
+  readonly forwardPostBase: boolean;
+  readonly forwardFullDepthSsao: boolean;
+  readonly routeAAo: boolean;
+} {
+  const forwardPostBase = forwardBase && effectiveForwardScreenShadow === undefined;
+  const routeAAo =
+    forwardBase &&
+    effectiveForwardScreenShadow !== undefined &&
+    input.forwardScreenShadow?.ambientOcclusion === true;
+  return {
+    forwardPostBase,
+    forwardFullDepthSsao: forwardPostBase && input.forwardFullDepthSsao?.enabled === true,
+    routeAAo,
+  };
+}
+
 function resolveForwardPostTopology(
   input: Omit<KernelStandardFrameInput, 'objects'>,
   base: StandardTopologyBaseInput,
@@ -501,14 +636,19 @@ function resolveForwardPostTopology(
   forwardPrepass: boolean,
   sampleCount: 1 | 4,
   effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'],
+  deferredCompact: { readonly compactGbuffer: boolean; readonly compactGbufferChannels: boolean },
 ) {
-  const forwardPostBase =
-    forwardPrepass &&
-    !compositeOnly &&
-    !base.directTargetOutput &&
-    !deferredPath &&
-    effectiveForwardScreenShadow === undefined;
-  const forwardFullDepthSsao = forwardPostBase && input.forwardFullDepthSsao?.enabled === true;
+  const forwardBase = forwardPrepass && !compositeOnly && !base.directTargetOutput && !deferredPath;
+  const { forwardPostBase, forwardFullDepthSsao, routeAAo } = resolveForwardScreenSurfaceAo(
+    input,
+    forwardBase,
+    effectiveForwardScreenShadow,
+  );
+  const forwardAo = resolveForwardAoTopology(
+    input.forwardFullDepthSsao,
+    forwardFullDepthSsao || routeAAo,
+    base.supportsCompute === true,
+  );
   const aoEnabled = forwardPostBase && !forwardFullDepthSsao && input.camera.ao?.enabled === true;
   const forwardInlineSsr = forwardPostBase && input.forwardInlineSsr?.enabled === true;
   // Retire legacy Forward `mrtGBuffer` SSR: never enable MRT GBuffer for Forward SSR.
@@ -518,9 +658,10 @@ function resolveForwardPostTopology(
     sampleCount === 1 &&
     base.supportsScene4Bgl &&
     input.mrtGBuffer === true;
-  const compactGbuffer = (mrtGBuffer || deferredPath) && input.compactGbuffer === true;
-  const compactGbufferChannels =
-    deferredPath && compactGbuffer && input.compactGbufferChannels === true;
+  const compactGbuffer = deferredPath
+    ? deferredCompact.compactGbuffer
+    : mrtGBuffer && input.compactGbuffer === true;
+  const compactGbufferChannels = deferredPath && deferredCompact.compactGbufferChannels;
   const rawLensTopo = resolveLensPostTopology(input, base.directTargetOutput);
   // On 4x MSAA with `forwardPrepass: false`, motion blur has no resolved depth source so drop it.
   const lensTopo =
@@ -529,6 +670,7 @@ function resolveForwardPostTopology(
       : rawLensTopo;
   return {
     forwardFullDepthSsao,
+    ...forwardAo,
     aoEnabled,
     mrtGBuffer,
     compactGbuffer,
@@ -591,6 +733,7 @@ function requiresResolvedDepth(
     velocity ||
     flags.hasScreenDepthFeature ||
     t.hasOpaqueDepthSnapshot === true ||
+    (!t.supportsScene4Bgl && t.hasOpaqueFog === true) ||
     t.hasMotionBlur === true ||
     t.hasDebugLines === true ||
     (t.forwardInlineSsr === true && !(t.supportsCompute ?? t.supportsScene4Bgl))
@@ -655,12 +798,22 @@ export function resolveStandardPrepassPlan(
 
 function topologyPostVariantKey(topology: KernelStandardGraphTopology): string {
   const gtaoDownsample =
-    topology.deferredGtao === true ? (topology.deferredGtaoDownsample ?? 0) : 0;
+    topology.deferredGtao === true
+      ? (topology.deferredGtaoDownsample ?? 0)
+      : topology.forwardGtao === true
+        ? (topology.forwardGtaoDownsample ?? 0)
+        : 0;
   const lensFlare =
     topology.hasLensFlare === true ? (topology.lensFlareConsumerKind ?? 'grade') : '';
   const ao = topology.forwardSsaoScale;
   const scaled = ao === undefined ? '' : `:ssao-${ao}`;
-  return `${gtaoDownsample}:${topology.forwardScreenShadow?.sceneReceiver ? 'scene' : (topology.forwardScreenShadow?.format ?? '')}:${lensFlare}${scaled}`;
+  const aoLevels = topology.deferredAoLevels ?? topology.forwardAoLevels;
+  const levelsTag = aoLevels === undefined ? '' : `:aol-${aoLevels}`;
+  const fwdGtaoTag =
+    topology.forwardGtao === true
+      ? `:fgtao-${Number(topology.forwardGtaoSpatialFilter !== false)}${Number(topology.forwardGtaoTemporalFilter !== false)}${Number(topology.forwardGtaoCompute === true)}`
+      : '';
+  return `${gtaoDownsample}:${topology.forwardScreenShadow?.sceneReceiver ? 'scene' : (topology.forwardScreenShadow?.format ?? '')}:${lensFlare}${scaled}${levelsTag}${fwdGtaoTag}`;
 }
 
 function topologyShadowArrayKey(topology: KernelStandardGraphTopology): string {
@@ -1020,7 +1173,20 @@ export function buildStandardTopologyKey(
   // all backends (WebGL2 uses Case 3b `msaa-center-only` 1x depth prepass when needed instead of
   // downgrading main MSAA).
   const sampleCount: 1 | 4 = deferredPath ? 1 : rawSampleCount;
-  const deferred = resolveDeferredTopology(input, base, features, deferredPath, supportsCompute);
+  const deferredCompact = resolveEffectiveDeferredCompactBudget(
+    input,
+    base,
+    features,
+    deferredPath,
+  );
+  const deferred = resolveDeferredTopology(
+    input,
+    base,
+    features,
+    deferredPath,
+    supportsCompute,
+    deferredCompact.compactGbuffer,
+  );
   const featureFlags = resolveFeatureTopologyFlags(
     compositeOnly,
     base.directTargetOutput,
@@ -1054,6 +1220,7 @@ export function buildStandardTopologyKey(
     forwardPrepass,
     sampleCount,
     effectiveForwardScreenShadow,
+    deferredCompact,
   );
   const renderScale = standardSceneScale(input, base);
   const hzbMipCount = forwardPost.forwardInlineSsr
@@ -1087,6 +1254,7 @@ export function buildStandardTopologyKey(
     ...buildDeferredGtaoTopologyOptions(deferred),
     forwardInlineSsr: forwardPost.forwardInlineSsr,
     forwardFullDepthSsao: forwardPost.forwardFullDepthSsao,
+    ...buildForwardAoTopologyOptions(forwardPost),
     ...forwardAoScaleOptions(
       input,
       forwardPost.forwardFullDepthSsao,
@@ -1121,9 +1289,33 @@ export function buildStandardTopologyKey(
   };
 }
 
+function buildForwardAoTopologyOptions(forwardPost: ReturnType<typeof resolveForwardPostTopology>) {
+  return {
+    ...(forwardPost.forwardAoLevels === undefined
+      ? {}
+      : { forwardAoLevels: forwardPost.forwardAoLevels }),
+    ...(forwardPost.forwardGtao ? { forwardGtao: true } : {}),
+    ...(forwardPost.forwardGtaoSpatialFilter === undefined
+      ? {}
+      : { forwardGtaoSpatialFilter: forwardPost.forwardGtaoSpatialFilter }),
+    ...(forwardPost.forwardGtaoTemporalFilter === undefined
+      ? {}
+      : { forwardGtaoTemporalFilter: forwardPost.forwardGtaoTemporalFilter }),
+    ...(forwardPost.forwardGtaoDownsample === undefined
+      ? {}
+      : { forwardGtaoDownsample: forwardPost.forwardGtaoDownsample }),
+    ...(forwardPost.forwardGtaoCompute === undefined
+      ? {}
+      : { forwardGtaoCompute: forwardPost.forwardGtaoCompute }),
+  };
+}
+
 function buildDeferredGtaoTopologyOptions(deferred: ReturnType<typeof resolveDeferredTopology>) {
   return {
     deferredAo: deferred.deferredAo,
+    ...(deferred.deferredAoLevels === undefined
+      ? {}
+      : { deferredAoLevels: deferred.deferredAoLevels }),
     ...(deferred.deferredGtao ? { deferredGtao: true } : {}),
     ...(deferred.deferredGtaoSpatialFilter === undefined
       ? {}
@@ -1306,130 +1498,6 @@ export function encodeStandardViewRenderFlags(
 }
 
 export const BACKGROUND_CUBE_UBO_FLOATS = 36;
-
-export function encodeDirectOutputClearColor(
-  color: readonly [number, number, number, number],
-  exposure: number,
-  tonemapCode: number,
-  encodeSrgb: boolean,
-): readonly [number, number, number, number] {
-  const exp =
-    tonemapCode === TONEMAP_SHADER_MODE.none ? 1 : Number.isFinite(exposure) ? exposure : 1;
-  const rx = Math.max(0, color[0] * exp);
-  const ry = Math.max(0, color[1] * exp);
-  const rz = Math.max(0, color[2] * exp);
-  let lr = rx;
-  let lg = ry;
-  let lb = rz;
-  if (
-    tonemapCode === TONEMAP_SHADER_MODE.acesFilmic ||
-    tonemapCode === TONEMAP_SHADER_MODE.ueFilmic
-  ) {
-    // Exact ACESFilmicToneMapping matching tone-mapping.wgsl
-    const sx = rx / 0.6;
-    const sy = ry / 0.6;
-    const sz = rz / 0.6;
-    const ax = 0.59719 * sx + 0.35458 * sy + 0.04823 * sz;
-    const ay = 0.076 * sx + 0.90834 * sy + 0.01566 * sz;
-    const az = 0.0284 * sx + 0.13383 * sy + 0.83777 * sz;
-    const fit = (v: number) =>
-      (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.432951) + 0.238081);
-    const fx = fit(ax);
-    const fy = fit(ay);
-    const fz = fit(az);
-    lr = Math.min(1, Math.max(0, 1.60475 * fx - 0.53108 * fy - 0.07367 * fz));
-    lg = Math.min(1, Math.max(0, -0.10208 * fx + 1.10813 * fy - 0.00605 * fz));
-    lb = Math.min(1, Math.max(0, -0.00327 * fx - 0.07276 * fy + 1.07602 * fz));
-  } else if (tonemapCode === TONEMAP_SHADER_MODE.agx) {
-    const r2020x = 0.6274 * rx + 0.3293 * ry + 0.0433 * rz;
-    const r2020y = 0.0691 * rx + 0.9195 * ry + 0.0113 * rz;
-    const r2020z = 0.0164 * rx + 0.088 * ry + 0.8956 * rz;
-    const agxPoly = (vIn: number) => {
-      const v = Math.min(
-        1,
-        Math.max(0, (Math.log2(Math.max(vIn, 1e-10)) + 12.47393) / (4.026069 + 12.47393)),
-      );
-      const v2 = v * v;
-      const v4 = v2 * v2;
-      return (
-        15.5 * v4 * v2 -
-        40.14 * v4 * v +
-        31.96 * v4 -
-        6.868 * v2 * v +
-        0.4298 * v2 +
-        0.1191 * v -
-        0.00232
-      );
-    };
-    const px = agxPoly(0.8566271533 * r2020x + 0.0951212405 * r2020y + 0.0482516061 * r2020z);
-    const py = agxPoly(0.1373189729 * r2020x + 0.7612419906 * r2020y + 0.1014390365 * r2020z);
-    const pz = agxPoly(0.111898213 * r2020x + 0.0767994186 * r2020y + 0.8113023684 * r2020z);
-    const ox = Math.max(0, 1.1271005818 * px - 0.1106066431 * py - 0.0164939387 * pz) ** 2.2;
-    const oy = Math.max(0, -0.1413297635 * px + 1.1578237022 * py - 0.0164939387 * pz) ** 2.2;
-    const oz = Math.max(0, -0.1413297635 * px - 0.1106066431 * py + 1.2519364066 * pz) ** 2.2;
-    lr = Math.min(1, Math.max(0, 1.6605 * ox - 0.5876 * oy - 0.0728 * oz));
-    lg = Math.min(1, Math.max(0, -0.1246 * ox + 1.1329 * oy - 0.0083 * oz));
-    lb = Math.min(1, Math.max(0, -0.0182 * ox - 0.1006 * oy + 1.1187 * oz));
-  } else if (tonemapCode === TONEMAP_SHADER_MODE.reinhard) {
-    lr = rx / (1 + rx);
-    lg = ry / (1 + ry);
-    lb = rz / (1 + rz);
-  } else if (tonemapCode === TONEMAP_SHADER_MODE.neutral) {
-    const startC = 0.76;
-    const xMin = Math.min(rx, ry, rz);
-    const off = xMin < 0.08 ? xMin - 6.25 * xMin * xMin : 0.04;
-    const adjR = rx - off;
-    const adjG = ry - off;
-    const adjB = rz - off;
-    const peak = Math.max(adjR, adjG, adjB);
-    if (peak < startC) {
-      lr = Math.max(0, adjR);
-      lg = Math.max(0, adjG);
-      lb = Math.max(0, adjB);
-    } else {
-      const d = 1 - startC;
-      const newPeak = 1 - (d * d) / (peak + d - startC);
-      const s = newPeak / Math.max(peak, 1e-5);
-      const g = 1 - 1 / (0.15 * (peak - newPeak) + 1);
-      lr = adjR * s * (1 - g) + newPeak * g;
-      lg = adjG * s * (1 - g) + newPeak * g;
-      lb = adjB * s * (1 - g) + newPeak * g;
-    }
-  } else if (tonemapCode === TONEMAP_SHADER_MODE.cineon) {
-    const cineon = (v: number) => {
-      const t = Math.max(0, v - 0.004);
-      const c = (t * (6.2 * t + 0.5)) / (t * (6.2 * t + 1.7) + 0.06);
-      return Math.max(0, c) ** 2.2;
-    };
-    lr = cineon(rx);
-    lg = cineon(ry);
-    lb = cineon(rz);
-  } else if (tonemapCode === TONEMAP_SHADER_MODE.reinhardExtended) {
-    const luma = rx * 0.2126 + ry * 0.7152 + rz * 0.0722;
-    const lumaP = (luma * (1 + luma / 16)) / (1 + luma);
-    const s = lumaP / Math.max(luma, 1e-5);
-    lr = Math.min(1, Math.max(0, rx * s));
-    lg = Math.min(1, Math.max(0, ry * s));
-    lb = Math.min(1, Math.max(0, rz * s));
-  } else {
-    lr = Math.min(1, Math.max(0, rx));
-    lg = Math.min(1, Math.max(0, ry));
-    lb = Math.min(1, Math.max(0, rz));
-  }
-  const toSrgb = (c: number) => {
-    const v = Math.min(1, Math.max(0, c));
-    return v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055;
-  };
-  if (encodeSrgb) {
-    return [toSrgb(lr), toSrgb(lg), toSrgb(lb), color[3]];
-  }
-  return [
-    Math.min(1, Math.max(0, lr)),
-    Math.min(1, Math.max(0, lg)),
-    Math.min(1, Math.max(0, lb)),
-    color[3],
-  ];
-}
 
 export function packBackgroundCubeUniform(
   out: Float32Array,

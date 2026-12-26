@@ -1,0 +1,18 @@
+{
+  "default": {
+    "id": "default",
+    "lower_seconds": 0.37,
+    "raise_seconds": 0.48,
+    "lower_offset_m": [
+      0.13,
+      -0.68,
+      0.08
+    ],
+    "lower_pitch_rad": -0.82,
+    "switch_notice_seconds": 3.5,
+    "upgrade_notice_seconds": 7.0,
+    "notice_enter_ms": 280,
+    "row_stagger_ms": 90,
+    "seal_ms": 340
+  }
+}

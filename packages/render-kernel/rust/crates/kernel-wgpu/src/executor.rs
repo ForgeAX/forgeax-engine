@@ -31,6 +31,7 @@ use forgeax_render_kernel_core::pso::{
     SURFACE_DEPTH_SWAPCHAIN_HANDLE, SURFACE_SWAPCHAIN_HANDLE,
 };
 use forgeax_render_kernel_core::scene::{RetainedRenderScene, BATCH_INSTANCE_BIT};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[path = "executor_bindings.rs"]
@@ -185,6 +186,10 @@ pub struct PendingVelloGpuUi {
 
 pub struct WgpuKernelExecutor {
     adapter: Option<wgpu::Adapter>,
+    // UE 5.9 RHI globals reflect negotiated backend capabilities. Keep them
+    // per executor here: the enabled features are immutable for one device. On WebGPU
+    // Device::features() otherwise crosses into JS for every known feature per query.
+    device_features: wgpu::Features,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_name: String,
@@ -192,6 +197,8 @@ pub struct WgpuKernelExecutor {
     pub adapter_driver: String,
     pub adapter_driver_info: String,
     pass_timing: Option<crate::pass_timing::PassTiming>,
+    // Preserve the ticket sequence across timing pool replacement and device recovery.
+    next_pass_timing_ticket: u32,
     /// Pass names indexed by the label id a pass begins with; shown by GPU debuggers.
     pass_labels: std::sync::Arc<Vec<String>>,
     scene_4bgl: Option<Scene4BglState>,
@@ -245,7 +252,7 @@ pub struct WgpuKernelExecutor {
     pso_by_slot_msaa_overflow: HashMap<u32, PsoEntry>,
     frame_binding_sets: HashMap<u32, Vec<FrameBindingEntry>>,
     frame_bg_cache: Vec<wgpu::BindGroup>,
-    frame_bg_index: HashMap<FrameBgKey, usize>,
+    frame_bg_index: HashMap<FrameBgKey<'static>, usize>,
     pass_fullscreen_bgs: Vec<(usize, usize)>,
     pass_shadow_bgs: Vec<(usize, usize)>,
     pass_fss_view_bgs: Vec<(usize, usize)>,
@@ -313,6 +320,7 @@ pub struct WgpuKernelExecutor {
 /// scopes so multi-camera, CubeCamera, and stereo frames submit in one `queue.submit(...)`.
 #[derive(Default)]
 pub(crate) struct FrameBatchState {
+    binding_retirements: executor_bindings::FrameBindingRetirements,
     pub(crate) depth: u32,
     pub(crate) command_buffers: Vec<wgpu::CommandBuffer>,
     pub(crate) deferred_destroy_textures: Vec<wgpu::Texture>,
@@ -783,6 +791,7 @@ impl WgpuKernelExecutor {
         };
         Self {
             adapter,
+            device_features: device.features(),
             device,
             queue,
             adapter_name,
@@ -790,6 +799,7 @@ impl WgpuKernelExecutor {
             adapter_driver,
             adapter_driver_info,
             pass_timing: None,
+            next_pass_timing_ticket: 1,
             pass_labels: std::sync::Arc::default(),
             scene_4bgl,
             hzb_occlusion: None,
@@ -1000,6 +1010,7 @@ impl WgpuKernelExecutor {
 
         Ok(Self {
             adapter: Some(adapter),
+            device_features: device.features(),
             device,
             queue,
             adapter_name: info.name,
@@ -1007,6 +1018,7 @@ impl WgpuKernelExecutor {
             adapter_driver: info.driver,
             adapter_driver_info: info.driver_info,
             pass_timing: None,
+            next_pass_timing_ticket: 1,
             pass_labels: std::sync::Arc::default(),
             scene_4bgl,
             hzb_occlusion: None,
@@ -1125,26 +1137,31 @@ impl WgpuKernelExecutor {
     /// Starts timing every executed pass with timestamp queries. Returns false, and times
     /// nothing, when the device lacks the timestamp-query feature.
     pub fn enable_pass_timing(&mut self, max_passes: u32, max_frames: u32) -> bool {
-        if !self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        if !self.device_features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             return false;
         }
-        self.pass_timing = Some(crate::pass_timing::PassTiming::new(
+        self.disable_pass_timing();
+        let mut timing = crate::pass_timing::PassTiming::new(
             &self.device,
             &self.queue,
             max_passes,
             max_frames,
-        ));
+        );
+        timing.next_ticket = self.next_pass_timing_ticket;
+        self.pass_timing = Some(timing);
         true
     }
 
     pub fn disable_pass_timing(&mut self) {
-        self.pass_timing = None;
+        if let Some(timing) = self.pass_timing.take() {
+            self.next_pass_timing_ticket = timing.next_ticket;
+            self.frame_batch.timing_active = false;
+        }
     }
 
     /// Nanoseconds per timestamp tick, or `None` when the device cannot time passes.
     pub fn timestamp_period_ns(&self) -> Option<f32> {
-        self.device
-            .features()
+        self.device_features
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| self.queue.get_timestamp_period())
     }
@@ -1200,9 +1217,7 @@ impl WgpuKernelExecutor {
 
     /// Whether the active device negotiated `primitive-index` (`@builtin(primitive_index)`).
     pub fn supports_primitive_index(&self) -> bool {
-        self.device
-            .features()
-            .contains(wgpu::Features::PRIMITIVE_INDEX)
+        self.device_features.contains(wgpu::Features::PRIMITIVE_INDEX)
     }
 
     /// Device limits ordered identically to `KERNEL_DEVICE_LIMIT_NAMES`.
@@ -1330,8 +1345,7 @@ impl WgpuKernelExecutor {
 
     /// Whether the device can draw indirectly with a first instance, which occluded draws need.
     pub fn supports_occlusion_draws(&self) -> bool {
-        self.scene_4bgl.is_some()
-            && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+        self.scene_4bgl.is_some() && self.supports_indirect_first_instance()
     }
 
     /// The planned frame's occlusion candidates and occluded draws, for the next scene sync.
@@ -1504,10 +1518,11 @@ impl WgpuKernelExecutor {
     /// Sets the active 2D environment prefilter texture id for `LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW`
     /// (`@group(2) @binding(32)`). `None` clears the explicit override.
     pub fn set_forward_screen_prefilter(&mut self, tex_id: Option<u32>) {
+        // Only the dedicated forward-screen scene group reads this override.
+        // Scene4BglState invalidates that group when the selected ID changes.
         if let Some(scene) = self.scene_4bgl.as_mut() {
             scene.set_forward_screen_prefilter_tex_id(tex_id);
         }
-        self.invalidate_frame_bg_cache();
     }
 
     /// Uploads deferred visible-surface indirection rows, previous-frame object transforms,
@@ -1542,8 +1557,7 @@ impl WgpuKernelExecutor {
 
     /// Returns true when the device enabled WebGPU `indirect-first-instance`.
     pub fn supports_indirect_first_instance(&self) -> bool {
-        self.device
-            .features()
+        self.device_features
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
     }
 
@@ -1824,14 +1838,15 @@ impl WgpuKernelExecutor {
         if self.meshes.get(&mesh_id).is_none() {
             return Err(NativeKernelError::ResourceNotFound(format!("mesh {mesh_id}")));
         }
-        match buffer_id {
+        let old = match buffer_id {
             Some(bid) => {
-                self.meshes.external_vb.insert(mesh_id, bid);
                 self.bump_buffer_write_gen(bid);
+                self.meshes.external_vb.insert(mesh_id, bid)
             }
-            None => {
-                self.meshes.external_vb.remove(&mesh_id);
-            }
+            None => self.meshes.external_vb.remove(&mesh_id),
+        };
+        if old != buffer_id {
+            self.retire_mesh_vertex_binding(mesh_id);
         }
         Ok(())
     }
@@ -1926,14 +1941,12 @@ impl WgpuKernelExecutor {
     }
 
     pub fn supports_rg11b10ufloat_renderable(&self) -> bool {
-        self.device
-            .features()
+        self.device_features
             .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
     }
 
     pub fn supports_depth32float_stencil8(&self) -> bool {
-        self.device
-            .features()
+        self.device_features
             .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
     }
 
@@ -1973,6 +1986,15 @@ impl WgpuKernelExecutor {
             eprintln!("[kernel-wgpu] uncaptured wgpu error (recovered): {err}");
         }));
 
+        // The new device was acquired. Drop old query sets and mapped results
+        // together; callers re-enable profiling against the negotiated features.
+        if self.frame_batch.is_active() {
+            self.abort_frame_batch();
+        }
+        self.disable_pass_timing();
+        // HZB pipelines, pyramid history and pending bounds belong to the old device.
+        self.hzb_occlusion = None;
+        self.hzb_two_phase_pending = None;
         self.meshes.clear();
         self.scene_accel.clear(None);
         self.scene_accel_requested_this_frame = false;
@@ -1995,8 +2017,7 @@ impl WgpuKernelExecutor {
         self.pso_by_slot_msaa.clear();
         self.pso_by_slot_msaa_overflow.clear();
         self.frame_binding_sets.clear();
-        self.frame_bg_cache.clear();
-        self.frame_bg_index.clear();
+        self.invalidate_frame_bg_cache();
         self.frame_uniform_buffer = None;
         self.frame_uniform_capacity = 0;
         self.frame_uploads.clear_and_destroy();
@@ -2065,6 +2086,7 @@ impl WgpuKernelExecutor {
                 s.surface.configure(&device, &s.config);
             }
         }
+        self.device_features = device.features();
         self.device = device;
         self.queue = queue;
         self.device_generation += 1;
@@ -2142,9 +2164,11 @@ impl WgpuKernelExecutor {
         instance_rows: &[u32],
     ) -> SceneSyncStats {
         let mut objects_buf_replaced = false;
+        let mut joints_replaced = false;
         let mut stats = match self.scene_4bgl.as_mut() {
             Some(s4) => {
                 let prev_ver = s4.scene_objects_buffer().1;
+                let joint_version = s4.skin_joints_buffer_version();
                 let st = s4.sync_scene_and_instances(
                     &self.device,
                     &self.queue,
@@ -2154,6 +2178,7 @@ impl WgpuKernelExecutor {
                     instance_rows,
                 );
                 objects_buf_replaced = s4.scene_objects_buffer().1 != prev_ver;
+                joints_replaced = s4.skin_joints_buffer_version() != joint_version;
                 st
             }
             None => SceneSyncStats {
@@ -2162,10 +2187,14 @@ impl WgpuKernelExecutor {
                 material_uploads: 0,
             },
         };
-        if objects_buf_replaced
-            || self.scene_4bgl.as_mut().is_some_and(|scene| scene.take_scene_buffers_replaced())
-        {
+        let buffers_replaced = self
+            .scene_4bgl
+            .as_mut()
+            .is_some_and(|s| s.take_scene_buffers_replaced());
+        if objects_buf_replaced || buffers_replaced {
             self.invalidate_frame_bg_cache();
+        } else if joints_replaced {
+            self.invalidate_frame_skin_bindings();
         }
         let device = &self.device;
         let frame_uploads = &mut self.frame_uploads;
@@ -2294,7 +2323,7 @@ impl WgpuKernelExecutor {
     }
 
     pub fn compression_caps(&self) -> (bool, bool, bool) {
-        let f = self.device.features();
+        let f = self.device_features;
         (
             f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             f.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
@@ -2303,7 +2332,7 @@ impl WgpuKernelExecutor {
     }
 
     pub fn supports_shader_f16(&self) -> bool {
-        self.device.features().contains(wgpu::Features::SHADER_F16)
+        self.device_features.contains(wgpu::Features::SHADER_F16)
     }
 
     pub fn max_texture_array_layers(&self) -> u32 {
@@ -2358,7 +2387,7 @@ impl WgpuKernelExecutor {
         if let Some(old) = self.buffers.remove(&buf_id) {
             let old_bytes = old.size();
             self.defer_or_destroy_buffer(old);
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_buffer_bindings(buf_id);
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_buffer(&self.device, buf_id);
             }
@@ -2377,6 +2406,8 @@ impl WgpuKernelExecutor {
             }
         }
         self.buffers.insert(buf_id, buf);
+        // A still-mapped ID may have used the mesh's own VB while the buffer was absent.
+        self.retire_resolved_vertex_bindings(buf_id);
         self.bump_buffer_write_gen(buf_id);
     }
 
@@ -2418,7 +2449,7 @@ impl WgpuKernelExecutor {
         if let Some(buf) = self.buffers.remove(&buf_id) {
             let bytes = buf.size();
             self.defer_or_destroy_buffer(buf);
-            self.invalidate_frame_bg_cache();
+            self.invalidate_frame_buffer_bindings(buf_id);
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_buffer(&self.device, buf_id);
             }
@@ -2989,6 +3020,7 @@ impl WgpuKernelExecutor {
         joint_matrices: &[f32],
     ) -> Result<(), NativeKernelError> {
         if let Some(ref mut s4) = self.scene_4bgl {
+            let joint_version = s4.skin_joints_buffer_version();
             s4.upload_skin_joints(
                 &self.device,
                 &self.queue,
@@ -2996,6 +3028,9 @@ impl WgpuKernelExecutor {
                 slot_offset,
                 joint_matrices,
             );
+            if s4.skin_joints_buffer_version() != joint_version {
+                self.invalidate_frame_skin_bindings();
+            }
         }
         Ok(())
     }
@@ -3507,32 +3542,23 @@ impl WgpuKernelExecutor {
                     {
                         if let Some([w0, w1, w2, w3, pso_slot]) = scan_pso_cmd {
                             let shader_key = Self::shader_map_key(w1);
-                            let caps = self
-                                .shaders
-                                .get(&shader_key)
-                                .map(|s| s.dynamic_uniform_sizes.clone());
-                            if let Some(layout) = self
-                                .resolve_pso_for_pass(
-                                    w0,
-                                    w1,
-                                    w2,
-                                    w3,
-                                    pso_slot,
-                                    pass_sample_count,
-                                    pass_color_formats,
-                                    pass_depth_format,
-                                )
-                                .map(|entry| entry.pipeline.get_bind_group_layout(slot))
-                            {
-                                let msaa_bit = u64::from(pass_sample_count > 1) << 40;
-                                let owner_tag = (1u64 << 32) | msaa_bit | (pso_slot as u64);
-                                if let Some(idx) = self.get_or_create_frame_bg_slot(
-                                    owner_tag,
+                            if let Some(entry) = self.resolve_pso_for_pass(
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                pso_slot,
+                                pass_sample_count,
+                                pass_color_formats,
+                                pass_depth_format,
+                            ) {
+                                if let Some(bg) = self.prepare_frame_bg_slot(
+                                    FrameBgOwner::Render(Cow::Borrowed(&entry.pipeline)),
                                     slot,
-                                    &layout,
                                     set_id,
-                                    caps.as_ref(),
+                                    Some(shader_key),
                                 ) {
+                                    let idx = self.commit_frame_bg_slot(bg);
                                     self.pass_custom_bgs.push((scan, slot, idx));
                                 }
                             }
@@ -3547,17 +3573,14 @@ impl WgpuKernelExecutor {
                             {
                                 self.pass_custom_bgs.push((scan, slot, idx));
                             }
-                        } else if let Some(layout) =
-                            self.scene_4bgl.as_ref().map(|s4| s4.bgl_instances.clone())
-                        {
-                            let owner_tag = 0x4B_4733_0000_0000u64;
-                            if let Some(idx) = self.get_or_create_frame_bg_slot(
-                                owner_tag,
+                        } else if let Some(s4) = &self.scene_4bgl {
+                            if let Some(bg) = self.prepare_frame_bg_slot(
+                                FrameBgOwner::Explicit(Cow::Borrowed(&s4.bgl_instances)),
                                 slot,
-                                &layout,
                                 set_id,
                                 None,
                             ) {
+                                let idx = self.commit_frame_bg_slot(bg);
                                 self.pass_custom_bgs.push((scan, slot, idx));
                             }
                         }
@@ -3779,10 +3802,6 @@ impl WgpuKernelExecutor {
                 } else if set_id != 0 {
                     if let Some([w0, w1, w2, w3, pso_slot]) = scan_pso_cmd {
                         let shader_key = Self::shader_map_key(w1);
-                        let caps = self
-                            .shaders
-                            .get(&shader_key)
-                            .map(|s| s.dynamic_uniform_sizes.clone());
                         let mut effective_split_mesh = scan_vb0_split_mesh;
                         let mut look = scan + slen;
                         while look < phys_cmds.len() {
@@ -3821,7 +3840,7 @@ impl WgpuKernelExecutor {
                             }
                             look += llen;
                         }
-                        let resolved_layout_and_owner = effective_split_mesh
+                        let resolved_pipeline = effective_split_mesh
                             .and_then(|mid| self.meshes.vertex_streams.get(&mid))
                             .and_then(|streams| {
                                 self.resolve_split_stream_pso(
@@ -3835,15 +3854,7 @@ impl WgpuKernelExecutor {
                                     streams,
                                 )
                             })
-                            .map(|(entry, _, _)| {
-                                let ptr_bits = (std::sync::Arc::as_ptr(&entry.last_used_frame)
-                                    as usize as u64)
-                                    & 0x00ff_ffff_ffff_ffff;
-                                (
-                                    entry.pipeline.get_bind_group_layout(slot),
-                                    (4u64 << 56) | ptr_bits,
-                                )
-                            })
+                            .map(|(entry, _, _)| &entry.pipeline)
                             .or_else(|| {
                                 self.resolve_pso_for_pass(
                                     w0,
@@ -3855,24 +3866,16 @@ impl WgpuKernelExecutor {
                                     pass_color_formats,
                                     pass_depth_format,
                                 )
-                                .map(|entry| {
-                                    let ptr_bits = (std::sync::Arc::as_ptr(&entry.last_used_frame)
-                                        as usize as u64)
-                                        & 0x00ff_ffff_ffff_ffff;
-                                    (
-                                        entry.pipeline.get_bind_group_layout(slot),
-                                        (1u64 << 56) | ptr_bits,
-                                    )
-                                })
+                                .map(|entry| &entry.pipeline)
                             });
-                        if let Some((layout, owner_tag)) = resolved_layout_and_owner {
-                            if let Some(idx) = self.get_or_create_frame_bg_slot(
-                                owner_tag,
+                        if let Some(pipeline) = resolved_pipeline {
+                            if let Some(bg) = self.prepare_frame_bg_slot(
+                                FrameBgOwner::Render(Cow::Borrowed(pipeline)),
                                 slot,
-                                &layout,
                                 set_id,
-                                caps.as_ref(),
+                                Some(shader_key),
                             ) {
+                                let idx = self.commit_frame_bg_slot(bg);
                                 self.pass_custom_bgs.push((scan, slot, idx));
                             }
                         }
@@ -3899,28 +3902,19 @@ impl WgpuKernelExecutor {
                 let binding_set_id = phys_cmds[scan + 2];
                 if binding_set_id != 0 {
                     let shader_key = Self::shader_map_key(shader_id);
-                    let caps = self
-                        .shaders
-                        .get(&shader_key)
-                        .map(|s| s.dynamic_uniform_sizes.clone());
-                    if let Some(layout) = self
-                        .resolve_fullscreen_pipeline(
-                            shader_id,
-                            pass_sample_count,
-                            pass_color_formats,
-                            pass_depth_format,
-                        )
-                        .map(|pso| pso.get_bind_group_layout(0))
-                    {
-                        let msaa_bit = u64::from(pass_sample_count > 1) << 40;
-                        let owner_tag = (2u64 << 32) | msaa_bit | (shader_id as u64);
-                        if let Some(idx) = self.get_or_create_frame_bg_slot(
-                            owner_tag,
+                    if let Some(pipeline) = self.resolve_fullscreen_pipeline(
+                        shader_id,
+                        pass_sample_count,
+                        pass_color_formats,
+                        pass_depth_format,
+                    ) {
+                        if let Some(bg) = self.prepare_frame_bg_slot(
+                            FrameBgOwner::Render(Cow::Borrowed(pipeline)),
                             0,
-                            &layout,
                             binding_set_id,
-                            caps.as_ref(),
+                            Some(shader_key),
                         ) {
+                            let idx = self.commit_frame_bg_slot(bg);
                             self.pass_fullscreen_bgs.push((scan, idx));
                         }
                     }
@@ -3945,24 +3939,18 @@ impl WgpuKernelExecutor {
                 let binding_set_id = phys_cmds[scan + 2];
                 if binding_set_id != 0 {
                     let shader_key = Self::shader_map_key(shader_id);
-                    let caps = self
-                        .shaders
-                        .get(&shader_key)
-                        .map(|s| s.dynamic_uniform_sizes.clone());
-                    if let Some(layout) = self
+                    if let Some(pipeline) = self
                         .shaders
                         .get(&shader_key)
                         .and_then(|s| s.compute_pipeline.as_ref())
-                        .map(|pso| pso.get_bind_group_layout(0))
                     {
-                        let owner_tag = (3u64 << 32) | (shader_id as u64);
-                        if let Some(idx) = self.get_or_create_frame_bg_slot(
-                            owner_tag,
+                        if let Some(bg) = self.prepare_frame_bg_slot(
+                            FrameBgOwner::Compute(Cow::Borrowed(pipeline)),
                             0,
-                            &layout,
                             binding_set_id,
-                            caps.as_ref(),
+                            Some(shader_key),
                         ) {
+                            let idx = self.commit_frame_bg_slot(bg);
                             self.pass_compute_bgs.push((scan, idx));
                         }
                     }
@@ -4029,6 +4017,10 @@ mod memory_reclamation_tests;
 #[cfg(test)]
 #[path = "executor_vb_tests.rs"]
 mod executor_vb_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "__tests__/frame_device.rs"]
+mod frame_device;
 
 #[cfg(not(target_arch = "wasm32"))]
 static WGSL_HARVEST_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);

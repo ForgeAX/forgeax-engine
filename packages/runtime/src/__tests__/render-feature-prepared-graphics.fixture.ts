@@ -6,7 +6,7 @@ import type {
   RenderFrameInput,
   RenderWorldLease,
 } from '@forgeax/engine-render';
-import { Camera } from '@forgeax/engine-render';
+import { Camera, TONEMAP_NONE } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 
@@ -96,7 +96,10 @@ export function preparedWorld(assets?: AssetRegistry): World {
   const world = new World(assets === undefined ? {} : { assets });
   world.spawn(
     { component: Transform, data: { pos: [0, 0, 3], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
-    { component: Camera, data: { fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 } },
+    {
+      component: Camera,
+      data: { fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100, tonemap: TONEMAP_NONE },
+    },
   );
   return world;
 }

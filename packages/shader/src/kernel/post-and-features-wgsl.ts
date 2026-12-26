@@ -413,6 +413,7 @@ export const RC_TEMP_POOL_W = 32;
 export const RC_TEMP_POOL_H = 32;
 export const RC_TEMP_POOL_SHIFT = 5;
 export const RC_FRAMES_TO_KEEP = 8;
+export const RC_DEFAULT_DOWNSAMPLE_DISTANCE_M = 40.0;
 
 export const RC_RAW_RAD_WIDTH = RC_POOL_W * RC_OCT_RES; // 2048
 export const RC_RAW_RAD_HEIGHT = RC_POOL_H * RC_OCT_RES; // 1024
@@ -633,8 +634,9 @@ export function computeSnappedRcOrigin(
   camPos: readonly [number, number, number],
   spacing: number,
   out: [number, number, number],
+  clipmapRes = RC_CLIPMAP_RES,
 ): void {
-  const half = RC_CLIPMAP_RES >> 1;
+  const half = clipmapRes >> 1;
   out[0] = Math.floor(camPos[0] / spacing) - half;
   out[1] = Math.floor(camPos[1] / spacing) - half;
   out[2] = Math.floor(camPos[2] / spacing) - half;

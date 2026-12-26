@@ -71,6 +71,7 @@ import {
   type ConfigurationApplyRequest,
   configurationApplyResponse,
   staleConfiguration,
+  syncRendererStartupProfileForBackend,
 } from '../configuration-apply';
 import { freezeConfiguration } from '../configuration-core';
 import { makeAppError } from '../errors';
@@ -816,7 +817,7 @@ async function constructRealmRendererHost(
   assetDecoderContributions?: readonly import('@forgeax/engine-types').AssetDecoderContributionRef[],
 ): Promise<RendererHostAssembly | undefined> {
   if (init.workers.render.enabled) return undefined;
-  return constructWorkerRendererHost({
+  const host = await constructWorkerRendererHost({
     ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
     ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
     water,
@@ -826,6 +827,8 @@ async function constructRealmRendererHost(
     gpuStub: init.gpuStub,
     rhiCapture: init.diagnostics?.rhiCapture,
   });
+  syncRendererStartupProfileForBackend(host.renderer, init.startup);
+  return host;
 }
 
 function realmCatalogSource(

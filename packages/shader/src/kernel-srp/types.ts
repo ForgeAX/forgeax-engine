@@ -32,6 +32,7 @@ export type KernelResourceKey = string | number;
 
 /** Closed output-transform tone curve vocabulary aligned with `@forgeax/engine-render`. */
 export type KernelTonemapMode =
+  | 'filmic'
   | 'aces'
   | 'agx'
   | 'reinhard'
@@ -39,10 +40,9 @@ export type KernelTonemapMode =
   | 'neutral'
   | 'none'
   | 'linear'
-  | 'cineon'
-  | 'ue-filmic';
+  | 'cineon';
 
-export type KernelStandardAutoExposureMode = 'manual' | 'auto' | 'ue-eye-adaptation';
+export type KernelStandardAutoExposureMode = 'manual' | 'auto';
 
 export interface KernelStandardAutoExposureInput {
   readonly mode: KernelStandardAutoExposureMode;
@@ -392,6 +392,8 @@ export interface KernelSurfaceMaterialInput {
   readonly occlusionTextureKey?: KernelResourceKey | undefined;
   /** Optional custom 4-BGL WGSL shader key registered via `registerCustomShader`. */
   readonly customShaderKey?: KernelResourceKey | undefined;
+  /** Authored rigid Surface V1 hook with no fragment discard or alpha test. */
+  readonly rigidOpaqueSurface?: true | undefined;
   /** The compiled surface uses the Standard-only layout even when blending or alpha testing. */
   readonly customStandardPbrOnly?: true | undefined;
   /** Optional custom 4-BGL depth-only shadow shader key (e.g. TSL `positionNode` / `alphaTestNode`). */
@@ -434,6 +436,8 @@ export interface KernelStandardMaterialInput extends KernelSurfaceMaterialInput 
   readonly specularAa?: boolean | undefined;
   readonly mobileBrdf?: boolean | undefined;
   readonly flatShading?: boolean | undefined;
+  /** When false, backfaces preserve authored/transferred vertex normals (e.g. bent canopy foliage normals). Defaults to true. */
+  readonly twoSidedNormalFlip?: boolean | undefined;
   readonly alphaHash?: boolean | undefined;
   readonly clippingPlanes?: readonly (readonly [number, number, number, number])[] | undefined;
   readonly clippingIntersection?: boolean | undefined;
@@ -663,6 +667,7 @@ export interface KernelStandardCameraInput {
   /** Optional physical pre-exposure override when an upstream debug view forces `tonemap: 'none'` and `exposure: 1`. */
   readonly preExposureHint?: number | undefined;
   readonly whitePoint?: number | undefined;
+  /** Filmic when omitted. The explicit 'none' value bypasses tone mapping. */
   readonly tonemap?: KernelTonemapMode | undefined;
   /** Forward the camera post-processing state for Filmic output quantization. */
   readonly postProcessing?: boolean | undefined;
@@ -695,7 +700,7 @@ export interface KernelStandardCameraInput {
   readonly clippingPlanes?: readonly (readonly [number, number, number, number])[] | undefined;
   /** Optional solar angular source radius (radians) packed into `translated_world_origin.w`. */
   readonly sunSourceRadius?: number | undefined;
-  /** Optional CPU `f64`-computed camera-relative translation (`-cameraPos`) packed into `translated_world_origin.xyz`. */
+  /** CPU world-to-render translation in `translated_world_origin.xyz`. The render eye is absolute eye + translation. */
   readonly preViewTranslation?: readonly [number, number, number] | undefined;
   /** When true and two clipping planes are active, clips only the intersection (`c0 && c1`) instead of union (`c0 || c1`). */
   readonly clipIntersection?: boolean | undefined;
@@ -1026,6 +1031,35 @@ export type KernelStandardCloudShadowSource = (
 
 export type ForwardPrepassPolicy = 'auto' | boolean;
 
+/** Unified screen-space ambient occlusion parameters shared by Forward and Deferred paths. */
+export interface KernelScreenAoInput {
+  readonly enabled: boolean;
+  readonly method?: 'ssao' | 'gtao' | undefined;
+  readonly radius?: number | undefined;
+  readonly intensity?: number | undefined;
+  readonly power?: number | undefined;
+  readonly bias?: number | undefined;
+  readonly fadeDistance?: number | undefined;
+  readonly fadeRadius?: number | undefined;
+  readonly radiusInWorldSpace?: boolean | undefined;
+  readonly mipBlend?: number | undefined;
+  readonly mipScale?: number | undefined;
+  readonly mipThreshold?: number | undefined;
+  readonly mipLevelFactor?: number | undefined;
+  readonly levels?: 0 | 1 | 2 | 3 | undefined;
+  readonly falloffEnd?: number | undefined;
+  readonly thicknessBlend?: number | undefined;
+  readonly numAngles?: number | undefined;
+  readonly filterWidth?: number | undefined;
+  readonly qualityPermutation?: number | undefined;
+  readonly spatialFilter?: boolean | undefined;
+  readonly temporalFilter?: boolean | undefined;
+  readonly temporalBlendWeight?: number | undefined;
+  readonly downsample?: boolean | undefined;
+  readonly useNormals?: boolean | undefined;
+  readonly execution?: 'compute' | 'fragment' | undefined;
+}
+
 export interface KernelStandardFrameInput {
   readonly width: number;
   readonly height: number;
@@ -1058,8 +1092,6 @@ export interface KernelStandardFrameInput {
   readonly envCubeSource?: 'physical-atmosphere' | 'specified-equirect' | undefined;
   /** Linear light color for the physical IBL capture only. Consumers sample the tinted cube. */
   readonly envCubeTint?: readonly [number, number, number] | undefined;
-  /** Optional linear lower-hemisphere ground reflectance for physical IBL capture (UE 5.9 Skylight lower hemisphere). */
-  readonly envCubeGroundColor?: readonly [number, number, number] | undefined;
   /** Specular IBL intensity multiplier (defaults to 1.0 when `envCubeTextureId` is set). */
   readonly envCubeIntensity?: number | undefined;
   /** Mip level count of `envCubeTextureId` for roughness-driven specular reflection lod. */
@@ -1160,30 +1192,8 @@ export interface KernelStandardFrameInput {
   readonly mrtGBuffer?: boolean | undefined;
   /** When true, executes the packed Deferred GBuffer (`fs_gbuffer`) + Deferred Lighting (`fs_standard_deferred`) pipeline. */
   readonly deferredPath?: boolean | undefined;
-  /** Optional deferred screen-space ambient occlusion parameters (runs HDRP SSAO or GTAO before deferred lighting). */
-  readonly deferredAo?:
-    | {
-        readonly enabled: boolean;
-        readonly method?: 'ssao' | 'gtao' | undefined;
-        readonly radius?: number | undefined;
-        readonly intensity?: number | undefined;
-        readonly power?: number | undefined;
-        readonly bias?: number | undefined;
-        readonly fadeDistance?: number | undefined;
-        readonly fadeRadius?: number | undefined;
-        readonly falloffEnd?: number | undefined;
-        readonly thicknessBlend?: number | undefined;
-        readonly numAngles?: number | undefined;
-        readonly filterWidth?: number | undefined;
-        readonly qualityPermutation?: number | undefined;
-        readonly spatialFilter?: boolean | undefined;
-        readonly temporalFilter?: boolean | undefined;
-        readonly temporalBlendWeight?: number | undefined;
-        readonly downsample?: boolean | undefined;
-        readonly useNormals?: boolean | undefined;
-        readonly execution?: 'compute' | 'fragment' | undefined;
-      }
-    | undefined;
+  /** Optional deferred screen-space ambient occlusion parameters (runs SSAO or GTAO before deferred lighting). */
+  readonly deferredAo?: KernelScreenAoInput | undefined;
   /** Optional deferred screen-space reflection parameters (runs HZB `ssr-trace` -> `ssr-temporal` -> `ssr-reflection-mip` -> `ssr-compose`). */
   readonly deferredSsr?:
     | {
@@ -1297,14 +1307,13 @@ export interface KernelStandardFrameInput {
     | undefined;
   /** SSAO evaluation scale relative to the internal scene. Visibility is resolved at scene size. */
   readonly forwardSsaoScale?: number | undefined;
-  /** Optional Forward full-depth SSAO configuration (`standard-scene-surface-center` -> `ssao-calc`). */
+  /** Optional Forward pre-opaque screen-space AO configuration (`ssao` or `gtao`). */
   readonly forwardFullDepthSsao?:
-    | {
-        readonly enabled: boolean;
+    | (KernelScreenAoInput & {
         readonly radius: number;
         readonly bias: number;
         readonly intensity: number;
-      }
+      })
     | undefined;
   /** Explicit override for the fused Forward screen pass route (`'auto'` picks Route A vs Route B). */
   readonly forwardScreenRoute?: 'auto' | 'none' | 'route-a' | 'route-b' | undefined;
@@ -1488,6 +1497,8 @@ export interface KernelUniformFallbackDraw {
   /** When true alongside `vertexColors`, read linear RGBA colors from inline 1-slot interleaved `tangent.w > 1.5` instead of a split vertex stream at slot 1. */
   readonly interleavedVertexColors?: boolean | undefined;
   readonly flatShading?: boolean | undefined;
+  /** When false, backfaces preserve authored/transferred vertex normals (e.g. bent canopy foliage normals). Defaults to true. */
+  readonly twoSidedNormalFlip?: boolean | undefined;
   readonly flipYBaseColor?: boolean | undefined;
   readonly primitiveTopology?: KernelPrimitiveTopology | undefined;
   readonly baseColor: readonly [number, number, number, number];
@@ -1819,6 +1830,10 @@ export interface KernelStandardPipelineFrame {
     readonly deferredLightingReflections: ShaderProgramId;
     readonly deferredLightingSubsurface?: ShaderProgramId | undefined;
     readonly deferredLightingReflectionsSubsurface?: ShaderProgramId | undefined;
+    readonly deferredLightingSingleLight?: ShaderProgramId | undefined;
+    readonly deferredLightingSingleLightSubsurface?: ShaderProgramId | undefined;
+    readonly deferredLightingSingleLightVsm?: ShaderProgramId | undefined;
+    readonly deferredLightingSingleLightVsmSubsurface?: ShaderProgramId | undefined;
     readonly ssaoFullDepth: ShaderProgramId;
     readonly hzbSeed: ShaderProgramId;
     readonly hzbSeedMsaa?: ShaderProgramId | undefined;
@@ -1880,8 +1895,6 @@ export interface KernelStandardPipelineFrame {
   readonly envCubeSource?: 'physical-atmosphere' | 'specified-equirect' | undefined;
   /** Linear light color for the physical IBL capture only. Consumers sample the tinted cube. */
   readonly envCubeTint?: readonly [number, number, number] | undefined;
-  /** Optional linear lower-hemisphere ground reflectance for physical IBL capture (UE 5.9 Skylight lower hemisphere). */
-  readonly envCubeGroundColor?: readonly [number, number, number] | undefined;
   readonly envCubeIntensity?: number | undefined;
   readonly envCubeMipCount?: number | undefined;
   readonly envCubePrefiltered?: boolean | undefined;
@@ -1892,16 +1905,13 @@ export interface KernelStandardPipelineFrame {
   readonly atmosphereAerial?: KernelStandardAtmosphereAerialInput | undefined;
   readonly skipScene4BglDraw: boolean;
   readonly hasTexturedMaterial?: boolean | undefined;
-  readonly deferredAoConfig?: KernelStandardFrameInput['deferredAo'] | undefined;
+  readonly deferredAoConfig?: KernelScreenAoInput | undefined;
   readonly forwardAoConfig?:
-    | {
-        readonly radius?: number | undefined;
-        readonly intensity?: number | undefined;
-        readonly bias?: number | undefined;
+    | (Omit<KernelScreenAoInput, 'enabled'> & {
+        readonly enabled?: boolean | undefined;
         readonly sampleCount?: number | undefined;
-        readonly method?: 'ssao' | 'gtao' | undefined;
         readonly thickness?: number | undefined;
-      }
+      })
     | undefined;
   readonly deferredSsrConfig?: KernelStandardFrameInput['deferredSsr'] | undefined;
   readonly compositeOnly: boolean;
@@ -2040,6 +2050,7 @@ export interface KernelStandardPipelineFrame {
   readonly standardOutputV2GradeUboBytes?: Uint8Array | undefined;
   readonly standardOutputV2EncodeUboBytes?: Uint8Array | undefined;
   readonly standardOutputV2FinalUboBytes?: Uint8Array | undefined;
+  readonly getFilmicLut?: (() => TextureId | undefined) | undefined;
   readonly getStandardOutputV2Shader?:
     | ((
         entryPoint: import('../standard-output-source.js').StandardOutputV2EntryPoint,

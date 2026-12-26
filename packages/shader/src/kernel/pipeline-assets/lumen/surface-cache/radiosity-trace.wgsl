@@ -1,11 +1,12 @@
 // Pass SC-RAD-1: LumenRadiosityTraceCS (UE 5.9.0 LumenRadiosityHardwareRayTracing).
-// 1 workgroup (64 threads = 4 probes x 16 hemisphere rays) per updated 8x8 Radiosity ScCardTile
+// 1 workgroup (up to 64 threads = probes_per_tile x hemi_res^2 rays) per updated 8x8 Radiosity ScCardTile
 // (`dispatchIndirect` from indirectArgsB at byte offset 16).
-// - Places 2x2 probes per 8x8 tile (`ProbeSpacing = 4`) with temporal 4x4 sub-texel jitter.
+// - Supports dynamic UE 5.9.0 scalability: `ProbeSpacing` in {4, 8} (2x2 or 1x1 probes per 8x8 tile)
+//   and `HemisphereProbeResolution` in {3, 4} (3x3 = 9 or 4x4 = 16 rays per probe: 9..64 rays/tile).
 // - Writes persistent physical-atlas-indexed `s_rad_probe_meta` (4B/probe) and RGB9E5
 //   `s_rad_trace_rad` (4B/ray) so cross-page filtering can sample neighbor pages updated on
 //   earlier frames with zero 128x128 page seams.
-// - Traces 4x4 stratified uniform-hemisphere HWRT rays (`p(w) = 1/(2*PI)`):
+// - Traces stratified uniform-hemisphere HWRT rays (`p(w) = 1/(2*PI)`):
 //     * On hit: evaluates `sample_lumen_mesh_cards_final` (Direct + Prev-Frame Indirect -> infinite bounce!).
 //     * On miss: samples `lumen_sample_sky` (real sky visibility inside every card!).
 
@@ -33,6 +34,9 @@ struct ScDirectUniforms {
   solar_meta: vec4<u32>,
   local_dirty_sphere: vec4<f32>,
   far_field_params: vec4<f32>,
+  rad_params: vec4<u32>,
+  frustum_padding: vec4<f32>,
+  extra_frustum_planes: array<vec4<f32>, 18>,
 };
 
 struct ScCardTile {
@@ -203,13 +207,20 @@ fn rad_onb(n: vec3<f32>) -> mat3x3<f32> {
   return mat3x3<f32>(t, bt, n);
 }
 
-fn rad_hemisphere_dir(wn: vec3<f32>, rx: u32, ry: u32, frame_idx: u32) -> vec3<f32> {
+fn rad_hemisphere_dir(
+  wn: vec3<f32>,
+  rx: u32,
+  ry: u32,
+  hemi_res: u32,
+  frame_idx: u32,
+) -> vec3<f32> {
   // R2 quasirandom jitter shared per-frame across probes for coherent 5-tap spatial filtering.
   let f = f32(frame_idx & 63u);
   let jx = fract(0.5 + f * 0.7548776662);
   let jy = fract(0.5 + f * 0.5698402909);
-  let u = clamp((f32(rx) + jx) * 0.25, 0.02, 0.999);
-  let v = fract((f32(ry) + jy) * 0.25);
+  let inv_hemi = 1.0 / f32(hemi_res);
+  let u = clamp((f32(rx) + jx) * inv_hemi, 0.02, 0.999);
+  let v = fract((f32(ry) + jy) * inv_hemi);
   let sin_t = sqrt(max(1.0 - u * u, 0.0));
   let phi = 2.0 * PI * v;
   let local_d = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), u);
@@ -366,8 +377,21 @@ fn rad_pack_rgb9e5(rgb_in: vec3<f32>) -> u32 {
   return rm | (gm << 9u) | (bm << 18u) | (u32(exp_s) << 27u);
 }
 
-fn rad_pack_probe_meta(chosen_dx: u32, chosen_dy: u32, frame_idx: u32) -> u32 {
-  return 1u | ((chosen_dx & 3u) << 1u) | ((chosen_dy & 3u) << 3u) | ((frame_idx & 0x7ffffffu) << 5u);
+fn rad_pack_probe_meta(
+  chosen_dx: u32,
+  chosen_dy: u32,
+  probe_spacing: u32,
+  hemi_res: u32,
+  frame_idx: u32,
+) -> u32 {
+  let sp8 = select(0u, 1u, probe_spacing >= 8u);
+  let h3 = select(0u, 1u, hemi_res == 3u);
+  return 1u |
+    ((chosen_dx & 7u) << 1u) |
+    ((chosen_dy & 7u) << 4u) |
+    (sp8 << 7u) |
+    (h3 << 8u) |
+    ((frame_idx & 0x7fffffu) << 9u);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -379,19 +403,30 @@ fn cs_main(
   if (tid >= arrayLength(&s_card_tiles)) {
     return;
   }
+  let probe_spacing = select(4u, 8u, u_sc_dir.rad_params.x >= 8u);
+  let probe_shift = select(2u, 3u, probe_spacing >= 8u);
+  let probes_per_tile_axis = 8u >> probe_shift;
+  let probes_per_tile = probes_per_tile_axis * probes_per_tile_axis;
+  let hemi_res = select(4u, 3u, u_sc_dir.rad_params.y == 3u);
+  let rays_per_probe = hemi_res * hemi_res;
+  let total_rays = probes_per_tile * rays_per_probe;
+  if (lidx >= total_rays) {
+    return;
+  }
+
   let tile = s_card_tiles[tid];
   let ptx = tile.phys_tile_xy & 0xffffu;
   let pty = tile.phys_tile_xy >> 16u;
   let frame_idx = max(u_sc_dir.params0.x, 1u);
-  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * probes_per_tile_axis;
 
-  let probe_idx = lidx >> 4u; // 0..3 (2x2 probes in this 8x8 tile)
-  let ray_idx = lidx & 15u;   // 0..15 (4x4 hemisphere rays per probe)
-  let px = probe_idx & 1u;
-  let py = probe_idx >> 1u;
-  let rx = ray_idx & 3u;
-  let ry = ray_idx >> 2u;
-  let probe_atlas_idx = ((pty << 1u) + py) * probe_atlas_w + ((ptx << 1u) + px);
+  let probe_idx = lidx / rays_per_probe;
+  let ray_idx = lidx % rays_per_probe;
+  let px = select(probe_idx & 1u, 0u, probe_spacing >= 8u);
+  let py = select(probe_idx >> 1u, 0u, probe_spacing >= 8u);
+  let rx = ray_idx % hemi_res;
+  let ry = ray_idx / hemi_res;
+  let probe_atlas_idx = (pty * probes_per_tile_axis + py) * probe_atlas_w + (ptx * probes_per_tile_axis + px);
   let ray_atlas_idx = (probe_atlas_idx << 4u) | ray_idx;
 
   let page = s_card_pages[tile.page_idx];
@@ -400,20 +435,24 @@ fn cs_main(
   let ltx = tile.page_tile_xy & 0xffffu;
   let lty = tile.page_tile_xy >> 16u;
 
-  // Per-page decorrelated temporal 4x4 sub-texel jitter (matches 033.wgsl exactly).
-  let j_seq = ((frame_idx + tile.page_idx) * 5u) & 15u;
-  var chosen_dx = j_seq & 3u;
-  var chosen_dy = (j_seq >> 2u) & 3u;
+  // Per-page decorrelated temporal sub-texel jitter matching sc_rad_probe_jitter in direct-common.wgsl.
+  let cell_texels = probe_spacing * probe_spacing;
+  let cell_mask = cell_texels - 1u;
+  let axis_mask = probe_spacing - 1u;
+  let j_step = select(5u, 21u, probe_spacing >= 8u);
+  let j_seq = ((frame_idx + tile.page_idx) * j_step) & cell_mask;
+  var chosen_dx = j_seq & axis_mask;
+  var chosen_dy = (j_seq >> probe_shift) & axis_mask;
   var found = false;
   var depth_val = 1.0;
   var phys_coord = vec2<i32>(0, 0);
 
-  for (var attempt = 0u; attempt < 16u; attempt = attempt + 1u) {
-    let s_idx = (j_seq + attempt) & 15u;
-    let dx = s_idx & 3u;
-    let dy = (s_idx >> 2u) & 3u;
-    let lx = (px << 2u) + dx;
-    let ly = (py << 2u) + dy;
+  for (var attempt = 0u; attempt < cell_texels; attempt = attempt + 1u) {
+    let s_idx = (j_seq + attempt) & cell_mask;
+    let dx = s_idx & axis_mask;
+    let dy = (s_idx >> probe_shift) & axis_mask;
+    let lx = (px << probe_shift) + dx;
+    let ly = (py << probe_shift) + dy;
     let c = vec2<i32>(i32((ptx << 3u) + lx), i32((pty << 3u) + ly));
     if (c.x < i32(dims.x) && c.y < i32(dims.y)) {
       let d = textureLoad(t_sc_depth, c, 0).r;
@@ -438,18 +477,24 @@ fn cs_main(
     return;
   }
 
-  let lx = (px << 2u) + chosen_dx;
-  let ly = (py << 2u) + chosen_dy;
+  let lx = (px << probe_shift) + chosen_dx;
+  let ly = (py << probe_shift) + chosen_dy;
   let texel_in_page = vec2<f32>(f32((ltx << 3u) + lx), f32((lty << 3u) + ly));
   let raw_n = textureLoad(t_sc_normal, phys_coord, 0).rg;
   let wn = rad_decode_card_normal_world(card, raw_n);
   let wp = rad_reconstruct_world_pos(card, page, texel_in_page, depth_val);
 
   if (ray_idx == 0u && probe_atlas_idx < arrayLength(&s_rad_probe_meta)) {
-    s_rad_probe_meta[probe_atlas_idx] = rad_pack_probe_meta(chosen_dx, chosen_dy, frame_idx);
+    s_rad_probe_meta[probe_atlas_idx] = rad_pack_probe_meta(
+      chosen_dx,
+      chosen_dy,
+      probe_spacing,
+      hemi_res,
+      frame_idx,
+    );
   }
 
-  let ray_dir = rad_hemisphere_dir(wn, rx, ry, frame_idx);
+  let ray_dir = rad_hemisphere_dir(wn, rx, ry, hemi_res, frame_idx);
   // UE 5.9.0 LumenRadiosityHardwareRayTracing: small normal bias to clear R16F card depth quantization without punching through 0.15m walls.
   let card_ext = rad_card_local_extent(card);
   let bias = clamp(card_ext.z * 0.002, 0.008, 0.025);

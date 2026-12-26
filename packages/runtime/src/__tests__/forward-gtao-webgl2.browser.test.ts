@@ -563,8 +563,8 @@ function maxDisplayDelta(
 it.each([
   ['SSAO', 'ssao'],
   ['GTAO', 'gtao'],
-])(
-  'runs Forward %s requests through SSAO, Cluster packing and lighting on WebGL2',
+] as const)(
+  'runs Forward %s requests through native AO, Cluster packing and lighting on WebGL2',
   {
     timeout: 180_000,
   },
@@ -582,7 +582,11 @@ it.each([
         ...recording.options,
         standardProfile: {
           ...DEFAULT_STANDARD_PROFILE,
-          ambientOcclusion: { enabled: false, method: algorithm },
+          ambientOcclusion: {
+            enabled: false,
+            method: algorithm,
+            ...(algorithm === 'gtao' ? { gtao: { temporalFilter: false } } : {}),
+          },
         },
         captureGpuTimings: true,
         profiler,
@@ -727,7 +731,7 @@ it.each([
       }
       return receipt;
     };
-    const captureTarget = async (name: 'ssao-calc') => {
+    const captureTarget = async (name: 'ssao-calc' | 'gtao-resolve') => {
       failureOperation = `capture-target:${name}`;
       for (let attempt = 0; attempt < 120; attempt += 1) {
         try {
@@ -975,14 +979,15 @@ it.each([
         'WebGL2 AO inspection is missing',
       );
       expect(aoInspection).toMatchObject({
-        algorithm: 'ssao',
+        algorithm,
         requestedMethod: algorithm,
+        effectiveMethod: algorithm,
         execution: 'fragment',
         input: { normalSchema: 'depth-reconstruction' },
         output: { extent: { width, height }, filteredFormat: 'r8unorm' },
       });
       const captureStart = clusterWorkObservations.length;
-      const visibility = await captureTarget('ssao-calc');
+      const visibility = await captureTarget(algorithm === 'gtao' ? 'gtao-resolve' : 'ssao-calc');
       expectNoClusterWritesDuringCaptures(clusterWorkObservations.slice(captureStart));
       const evidenceRoot = 'packages/runtime/reports/portable-gpu-data-kernels-and-ao';
       const clusterCapture = prepareClusterCapture(debugHost);
@@ -1155,9 +1160,53 @@ it.each([
       });
       expect(stableOwnerWrite.calls).toBe(0);
       expect(stableOwnerWrite.bytes).toBe(0);
-      const aoOutput = frameModel.works.find(({ pipeline }) =>
-        pipeline.shaders.some(({ entryPoint }) => entryPoint === 'fs_ssao_full_depth'),
-      )?.attachments?.colorViewHandleIds[0];
+      let aoOutput: string | undefined;
+      if (algorithm === 'ssao') {
+        aoOutput = frameModel.works.find(({ pipeline }) =>
+          pipeline.shaders.some(({ entryPoint }) => entryPoint === 'fs_ssao_smooth'),
+        )?.attachments?.colorViewHandleIds[0];
+      } else {
+        expect(
+          frameModel.works.some(({ pipeline }) =>
+            pipeline.shaders.some(({ entryPoint }) => entryPoint === 'fs_gtao_depth'),
+          ),
+        ).toBe(true);
+        const spatialViewId = frameModel.works.find(({ pipeline }) =>
+          pipeline.shaders.some(({ entryPoint }) => entryPoint === 'fs_gtao_spatial'),
+        )?.attachments?.colorViewHandleIds[0];
+        expect(spatialViewId).toBeDefined();
+        const resources = [
+          ...tapeTransaction.tape.bootstrap.map((resource) => resource.create),
+          ...tapeTransaction.tape.events,
+        ];
+        const spatialView = resources.find(
+          (event) => event.kind === 'createTextureView' && event.resultHandleId === spatialViewId,
+        );
+        const spatialTexId =
+          spatialView?.kind === 'createTextureView' ? spatialView.sourceHandleId : undefined;
+        const resolveCopy = tapeTransaction.tape.events.find(
+          (event) =>
+            event.kind === 'copyTextureToTexture' && event.source.textureHandleId === spatialTexId,
+        );
+        const resolvedTexId =
+          resolveCopy?.kind === 'copyTextureToTexture'
+            ? resolveCopy.destination.textureHandleId
+            : undefined;
+        const resolvedViewIds = new Set(
+          resources
+            .filter(
+              (event) =>
+                event.kind === 'createTextureView' && event.sourceHandleId === resolvedTexId,
+            )
+            .map((event) => (event.kind === 'createTextureView' ? event.resultHandleId : '')),
+        );
+        const boundAoBinding = mainOpaqueWorks(frameModel)[0]?.bindings.find(
+          (b) => b.groupIndex === 0 && b.binding === 15,
+        );
+        if (boundAoBinding?.resourceId && resolvedViewIds.has(boundAoBinding.resourceId)) {
+          aoOutput = boundAoBinding.resourceId;
+        }
+      }
       expect(aoOutput).toBeDefined();
       // Only mask presence changes the layout. Light edits must reuse the active pipelines.
       const masked = mainOpaquePipelines(frameModel);
@@ -1169,8 +1218,19 @@ it.each([
         );
       }
       expect(renderer.inspect().standardLighting).toMatchObject({ transport: 'cpu-texture' });
+      expect(renderer.inspect().standardLighting?.ambientOcclusion?.passes).toEqual(
+        expect.arrayContaining(
+          algorithm === 'gtao'
+            ? ['gtao-calc', 'gtao-spatial', 'gtao-resolve']
+            : ['ssao-calc', 'ssao-smooth'],
+        ),
+      );
       expect(renderer.inspect().output.graphPassNames).toEqual(
-        expect.arrayContaining(['ssao-calc', 'main']),
+        expect.arrayContaining(
+          algorithm === 'gtao'
+            ? ['ssao-calc', 'gtao-resolve', 'main']
+            : ['ssao-calc', 'ssao-smooth', 'main'],
+        ),
       );
       expect(renderer.inspect().output.graphPassNames).not.toContain('ssao-cluster-pack');
       const displayDelta = maxDisplayDelta(
@@ -1237,14 +1297,19 @@ it.each([
       const disabledAoGraphPassNames = [...renderer.inspect().output.graphPassNames];
       for (const passName of [
         'ssao-calc',
+        'ssao-smooth',
+        'gtao-calc',
         'gtao-calc-compute',
         'gtao-calc-fragment',
+        'gtao-spatial',
+        'gtao-resolve',
         'ssao-blur',
         'ssao-cluster-pack',
       ]) {
         expect(disabledAoGraphPassNames).not.toContain(passName);
       }
       expect(debugHost.getCurrentGraphTarget('ssao-calc')).toBeUndefined();
+      expect(debugHost.getCurrentGraphTarget('gtao-resolve')).toBeUndefined();
       expect(debugHost.getCurrentGraphTarget('ssao-blurred')).toBeUndefined();
       expectStableClusterTransport(
         clusterWorkObservations,

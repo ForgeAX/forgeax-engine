@@ -1,0 +1,118 @@
+{
+  "spot_pier": {
+    "id": "spot_pier",
+    "name_key": "spot.pier.name",
+    "clue_key": "spot.pier.clue",
+    "layer": "L0",
+    "is_offshore": false,
+    "min_boat_tier": 1,
+    "world_pos": [
+      2.5,
+      2.05,
+      -40.5
+    ],
+    "water_depth_m": 6.5,
+    "wave_mul": 0.45,
+    "recommended_bait": "B01",
+    "recommended_pe": 1.0,
+    "target_fish_ids": [
+      "F01",
+      "F02",
+      "F11",
+      "F13"
+    ]
+  },
+  "spot_l0_reef": {
+    "id": "spot_l0_reef",
+    "name_key": "spot.l0_reef.name",
+    "clue_key": "spot.l0_reef.clue",
+    "layer": "L0",
+    "is_offshore": true,
+    "min_boat_tier": 1,
+    "world_pos": [
+      -22,
+      1.55,
+      -165
+    ],
+    "water_depth_m": 24.0,
+    "wave_mul": 0.85,
+    "recommended_bait": "B01",
+    "recommended_pe": 1.0,
+    "target_fish_ids": [
+      "F01",
+      "F02",
+      "F11",
+      "F13",
+      "F16"
+    ]
+  },
+  "spot_l1_slope": {
+    "id": "spot_l1_slope",
+    "name_key": "spot.l1_slope.name",
+    "clue_key": "spot.l1_slope.clue",
+    "layer": "L1",
+    "is_offshore": true,
+    "min_boat_tier": 2,
+    "world_pos": [
+      -190,
+      1.72,
+      -520
+    ],
+    "water_depth_m": 42.0,
+    "wave_mul": 1.15,
+    "recommended_bait": "B02",
+    "recommended_pe": 1.5,
+    "target_fish_ids": [
+      "F03",
+      "F04",
+      "F16",
+      "F02"
+    ]
+  },
+  "spot_l2_shelf": {
+    "id": "spot_l2_shelf",
+    "name_key": "spot.l2_shelf.name",
+    "clue_key": "spot.l2_shelf.clue",
+    "layer": "L2",
+    "is_offshore": true,
+    "min_boat_tier": 3,
+    "world_pos": [
+      260,
+      1.92,
+      -1040
+    ],
+    "water_depth_m": 96.0,
+    "wave_mul": 1.45,
+    "recommended_bait": "B03",
+    "recommended_pe": 2.5,
+    "target_fish_ids": [
+      "F05",
+      "F09",
+      "F07",
+      "F03"
+    ]
+  },
+  "spot_l3_kuroshio": {
+    "id": "spot_l3_kuroshio",
+    "name_key": "spot.l3_kuroshio.name",
+    "clue_key": "spot.l3_kuroshio.clue",
+    "layer": "L3",
+    "is_offshore": true,
+    "min_boat_tier": 4,
+    "world_pos": [
+      0,
+      2.15,
+      -1850
+    ],
+    "water_depth_m": 220.0,
+    "wave_mul": 1.75,
+    "recommended_bait": "B04",
+    "recommended_pe": 5.0,
+    "target_fish_ids": [
+      "F08",
+      "F06",
+      "F07",
+      "F09"
+    ]
+  }
+}

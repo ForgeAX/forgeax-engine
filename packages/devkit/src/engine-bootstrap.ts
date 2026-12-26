@@ -2,6 +2,14 @@ import { resolve } from 'node:path';
 import { parseAllDocuments } from 'yaml';
 import { execFileCommand } from './child-process.js';
 import type { EngineAuthoringContext } from './engine-authoring.js';
+import { shellArgument } from './types.js';
+
+export interface ReopenInProjectRootGuidance {
+  readonly currentCwd: string;
+  readonly projectRoot: string;
+  readonly cdCommand: string;
+  readonly hint: string;
+}
 
 interface AgentOnboarding {
   readonly read: readonly string[];
@@ -13,13 +21,26 @@ interface AgentOnboarding {
     readonly cwd: string;
     readonly argv: readonly string[];
   };
+  readonly reopenInProjectRoot?: ReopenInProjectRootGuidance;
 }
 
 export function agentOnboarding(
   engine: EngineAuthoringContext,
   projectRoot?: string,
+  currentCwd?: string,
 ): AgentOnboarding {
   const root = projectRoot ?? engine.root;
+  const reopenInProjectRoot =
+    projectRoot !== undefined &&
+    currentCwd !== undefined &&
+    resolve(currentCwd) !== resolve(projectRoot)
+      ? {
+          currentCwd: resolve(currentCwd),
+          projectRoot: resolve(projectRoot),
+          cdCommand: `cd ${shellArgument(resolve(projectRoot))}`,
+          hint: `IMPORTANT: Your session started in ${resolve(currentCwd)}, outside the new game root (a shell cd does not change your conversation root). Run "cd ${shellArgument(resolve(projectRoot))}" and reopen your coding CLI (or open ${resolve(projectRoot)} directly in your coding app) — otherwise AGENTS.md, CLAUDE.md, and project skills (including Skye / /skye, ForgeAX's engine specialist) will not load automatically and you will miss the engine's full guided support.`,
+        }
+      : undefined;
   return {
     read: [
       resolve(root, 'AGENTS.md'),
@@ -36,6 +57,7 @@ export function agentOnboarding(
     ...(projectRoot === undefined
       ? {}
       : { next: { cwd: root, argv: ['pnpm', 'exec', 'forgeax', 'help', '--tree', '--json'] } }),
+    ...(reopenInProjectRoot === undefined ? {} : { reopenInProjectRoot }),
   };
 }
 

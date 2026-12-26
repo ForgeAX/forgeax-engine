@@ -60,10 +60,23 @@ const INDIRECT_STORAGE_BUF = 0x100 | STORAGE_BUF;
 const SC_DIRECT_UPDATE_FACTOR = 32;
 const SC_RADIOSITY_UPDATE_FACTOR = 64;
 const SC_DEFAULT_MAX_LIGHTS_PER_TILE = 8;
-const SC_UBO_BYTES = 240; // 15 x vec4
+const SC_UBO_BYTES = 560; // 35 x vec4 (includes rad_params, frustum_padding, 3 extra view frustums)
 // UE 5.9.0 r.LumenScene.DirectLighting.HardwareRayTracing.ShadowRayBias = 1.0cm (0.01m), EndBias = 1.0cm.
 export const SC_SHADOW_RAY_BIAS_M = 0.01;
 export const SC_SHADOW_END_BIAS_M = 0.01;
+// UE 5.9.0 LumenSceneLighting.cpp:34-40: MaxDistanceFromFrustumToPrioritize = 500cm (5.0m), LUMEN_MAX_VIEWS = 4.
+export const SC_MAX_VIEWS = 4;
+export const SC_MAX_DISTANCE_FROM_FRUSTUM_M = 5.0;
+
+export interface ScRadiosityConfig {
+  readonly probeSpacing: 4 | 8;
+  readonly hemisphereProbeResolution: 3 | 4;
+}
+
+const DEFAULT_SC_RADIOSITY_CONFIG: ScRadiosityConfig = {
+  probeSpacing: 4,
+  hemisphereProbeResolution: 4,
+};
 
 export interface ScDirectBudgetConfig {
   readonly directUpdateFactor?: number | undefined;
@@ -110,16 +123,30 @@ export function computeScCardShadowBias(ndl: number, biasValue = SC_SHADOW_RAY_B
   return biasValue + 2 * biasValue * sat;
 }
 
-/** Persistent per-probe metadata word (4B/probe): bit 0 = valid, bits 1..2 = jx, bits 3..4 = jy, bits 5..31 = frame. */
+/**
+ * Persistent per-probe metadata word (4B/probe):
+ * bit 0 = valid, bits 1..3 = jx (0..7), bits 4..6 = jy (0..7),
+ * bit 7 = spacing_is_8, bit 8 = hemi_is_3, bits 9..31 = frame (23 bits).
+ */
 export function packScRadProbeMeta(
   valid: boolean,
   chosenDx: number,
   chosenDy: number,
   frameIndex: number,
+  probeSpacing: 4 | 8 = 4,
+  hemisphereProbeResolution: 3 | 4 = 4,
 ): number {
   if (!valid) return 0;
+  const sp8 = probeSpacing >= 8 ? 1 : 0;
+  const h3 = hemisphereProbeResolution === 3 ? 1 : 0;
   return (
-    (1 | ((chosenDx & 3) << 1) | ((chosenDy & 3) << 3) | ((frameIndex & 0x7ffffff) << 5)) >>> 0
+    (1 |
+      ((chosenDx & 7) << 1) |
+      ((chosenDy & 7) << 4) |
+      (sp8 << 7) |
+      (h3 << 8) |
+      ((frameIndex & 0x7fffff) << 9)) >>>
+    0
   );
 }
 
@@ -132,9 +159,9 @@ export function unpackScRadProbeMeta(packed: number): {
   const u = packed >>> 0;
   return {
     valid: (u & 1) !== 0,
-    chosenDx: (u >>> 1) & 3,
-    chosenDy: (u >>> 3) & 3,
-    frameTag: u >>> 5,
+    chosenDx: (u >>> 1) & 7,
+    chosenDy: (u >>> 4) & 7,
+    frameTag: u >>> 9,
   };
 }
 
@@ -462,6 +489,28 @@ function writeViewProjFrustumPlanes(out: Float32Array, off: number, m: Float32Ar
   writeNormalizedPlane(out, off + 20, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w);
 }
 
+function writeExtraViewFrustum(out: Float32Array, off: number, data: Float32Array): boolean {
+  if (data.length === 16) {
+    writeViewProjFrustumPlanes(out, off, data);
+    return true;
+  }
+  if (data.length >= 24) {
+    for (let p = 0; p < 6; p++) {
+      const base = p * 4;
+      writeNormalizedPlane(
+        out,
+        off + base,
+        data[base] ?? 0,
+        data[base + 1] ?? 0,
+        data[base + 2] ?? 0,
+        data[base + 3] ?? 0,
+      );
+    }
+    return true;
+  }
+  return false;
+}
+
 function packScUniformCommon(
   frame: KernelStandardPipelineFrame,
   u: Uint32Array,
@@ -484,6 +533,9 @@ function packScUniformCommon(
   cachedPreExposure: number,
   farFieldParams: readonly [number, number, number, number],
   shadowRayBias: number,
+  radiosityConfig: ScRadiosityConfig,
+  extraViewFrustums: readonly Float32Array[] | undefined,
+  maxDistanceFromFrustumToPrioritize: number,
 ): void {
   u[0] = Math.max(1, frameIndex + 1);
   u[1] = maxUpdateTiles;
@@ -536,6 +588,33 @@ function packScUniformCommon(
   f[57] = farFieldParams[1];
   f[58] = farFieldParams[2];
   f[59] = farFieldParams[3];
+
+  if (u.length >= 140) {
+    let numViews = 1;
+    if (extraViewFrustums !== undefined) {
+      for (let i = 0; i < extraViewFrustums.length && numViews < SC_MAX_VIEWS; i++) {
+        const extra = extraViewFrustums[i];
+        if (extra !== undefined && writeExtraViewFrustum(f, 68 + (numViews - 1) * 24, extra)) {
+          numViews += 1;
+        }
+      }
+    }
+    for (let v = numViews; v < SC_MAX_VIEWS; v++) {
+      f.fill(0, 68 + (v - 1) * 24, 68 + v * 24);
+    }
+
+    u[60] = radiosityConfig.probeSpacing === 8 ? 8 : 4;
+    u[61] = radiosityConfig.hemisphereProbeResolution === 3 ? 3 : 4;
+    u[62] = numViews;
+    u[63] = 0;
+
+    f[64] = Number.isFinite(maxDistanceFromFrustumToPrioritize)
+      ? maxDistanceFromFrustumToPrioritize
+      : SC_MAX_DISTANCE_FROM_FRUSTUM_M;
+    f[65] = 0;
+    f[66] = 0;
+    f[67] = 0;
+  }
 }
 
 export function packScDirectUniforms(
@@ -553,6 +632,9 @@ export function packScDirectUniforms(
   radiosityUpdateFactor = SC_RADIOSITY_UPDATE_FACTOR,
   directUpdateFactor = SC_DIRECT_UPDATE_FACTOR,
   shadowRayBias = SC_SHADOW_RAY_BIAS_M,
+  radiosityConfig: ScRadiosityConfig = DEFAULT_SC_RADIOSITY_CONFIG,
+  extraViewFrustums?: readonly Float32Array[],
+  maxDistanceFromFrustumToPrioritize = SC_MAX_DISTANCE_FROM_FRUSTUM_M,
 ): void {
   const b = sc.budgets;
   packScUniformCommon(
@@ -577,6 +659,9 @@ export function packScDirectUniforms(
     cachedPreExposure,
     farFieldParams,
     shadowRayBias,
+    radiosityConfig,
+    extraViewFrustums,
+    maxDistanceFromFrustumToPrioritize,
   );
   packScUniformCommon(
     frame,
@@ -600,6 +685,9 @@ export function packScDirectUniforms(
     cachedPreExposure,
     farFieldParams,
     shadowRayBias,
+    radiosityConfig,
+    extraViewFrustums,
+    maxDistanceFromFrustumToPrioritize,
   );
 }
 
@@ -649,6 +737,8 @@ export interface ScDirectPassContext {
   readonly getDirectUpdateFactor?: () => number;
   readonly getRadiosityUpdateFactor?: () => number;
   readonly getShadowRayBias?: () => number;
+  readonly getRadiosityConfig?: () => ScRadiosityConfig;
+  readonly getExtraViewFrustums?: (frame: KernelStandardPipelineFrame) => readonly Float32Array[];
   readonly ensureAtlas: () => void;
 }
 
@@ -1102,6 +1192,8 @@ export function addScDirectLightingGraphPasses(
       ctx.getRadiosityUpdateFactor?.() ?? SC_RADIOSITY_UPDATE_FACTOR,
       ctx.getDirectUpdateFactor?.() ?? SC_DIRECT_UPDATE_FACTOR,
       ctx.getShadowRayBias?.() ?? SC_SHADOW_RAY_BIAS_M,
+      ctx.getRadiosityConfig?.() ?? DEFAULT_SC_RADIOSITY_CONFIG,
+      ctx.getExtraViewFrustums?.(frame) ?? [],
     );
     directUbo = res.writeUniform(sc.uboBytes);
     sc.lastDirectUboOffset = directUbo.offset;

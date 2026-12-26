@@ -1898,6 +1898,23 @@ function deferredSceneMaterialReader(registry: AssetRegistry) {
     records?.resolveStoredAsset<unknown>(Number(handle)) ?? registry.read(handle);
 }
 
+function deferredSubsurfaceProfileKey(material: unknown): string | undefined {
+  if (material === null || typeof material !== 'object') return undefined;
+  const vals = (material as { readonly values?: Record<string, unknown> }).values;
+  if (vals === undefined) return undefined;
+  const scatterMask = typeof vals.scatterMask === 'number' ? vals.scatterMask : 0;
+  const sssOpacity = typeof vals.subsurfaceOpacity === 'number' ? vals.subsurfaceOpacity : 0;
+  const shape = vals.profileShapeMm as ArrayLike<number> | undefined;
+  const sr = shape !== undefined && shape.length >= 3 ? Number(shape[0]) : 0;
+  const sg = shape !== undefined && shape.length >= 3 ? Number(shape[1]) : 0;
+  const sb = shape !== undefined && shape.length >= 3 ? Number(shape[2]) : 0;
+  const maxShape = Math.max(sr, sg, sb);
+  const hasDiffusion =
+    (sssOpacity > 0.01 && maxShape > 0) ||
+    (scatterMask > 0.1 && (shape === undefined || maxShape > 0));
+  return hasDiffusion ? `${sr.toFixed(4)},${sg.toFixed(4)},${sb.toFixed(4)}` : undefined;
+}
+
 export function validateDeferredSubsurfaceScene(
   world: World | undefined,
   fallbackAssets: AssetRegistry,
@@ -1919,41 +1936,17 @@ export function validateDeferredSubsurfaceScene(
       if (handleNum === 0 || seenHandles.has(handleNum)) continue;
       seenHandles.add(handleNum);
       const readRes = readMaterial(mh);
-      if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') continue;
-      const vals = (readRes.value as { readonly values?: Record<string, unknown> }).values;
-      const scatterMask = typeof vals?.scatterMask === 'number' ? vals.scatterMask : 0;
-      const sssOpacity = typeof vals?.subsurfaceOpacity === 'number' ? vals.subsurfaceOpacity : 0;
-      const shape = vals?.profileShapeMm as ArrayLike<number> | undefined;
-      const sr = shape !== undefined && shape.length >= 3 ? Number(shape[0]) : 0;
-      const sg = shape !== undefined && shape.length >= 3 ? Number(shape[1]) : 0;
-      const sb = shape !== undefined && shape.length >= 3 ? Number(shape[2]) : 0;
-      const maxShape = Math.max(sr, sg, sb);
-      if (sssOpacity > 0.01 || (scatterMask > 0.1 && (shape === undefined || maxShape > 0))) {
-        distinctProfiles.add(`${sr.toFixed(4)},${sg.toFixed(4)},${sb.toFixed(4)}`);
-      }
+      if (!readRes.ok) continue;
+      const key = deferredSubsurfaceProfileKey(readRes.value);
+      if (key !== undefined) distinctProfiles.add(key);
     }
   });
-  if (distinctProfiles.size === 0) return ok(undefined);
   if (distinctProfiles.size > 16) {
     return err(
       makeSubsurfaceDescriptorError(
         `at most 16 active subsurface profiles per frame (received ${distinctProfiles.size})`,
       ),
     );
-  }
-  const probeQ = world.query({ with: [ReflectionProbe] });
-  if (probeQ.ok) {
-    let hasProbe = false;
-    probeQ.value.forEach(() => {
-      hasProbe = true;
-    });
-    if (hasProbe) {
-      return err(
-        makeSubsurfaceDescriptorError(
-          'no active ReflectionProbe capture while subsurface diffusion is active',
-        ),
-      );
-    }
   }
   return ok(undefined);
 }

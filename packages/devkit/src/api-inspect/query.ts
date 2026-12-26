@@ -9,6 +9,7 @@ import {
   stripComponentFieldDocs,
   stripJsDocComments,
   stripNonPublicClassMembers,
+  tightenDeclarationSpacing,
 } from './compact.js';
 import { formatApiInspectOutput } from './format.js';
 import { facadeRank } from './index-cache.js';
@@ -1893,6 +1894,11 @@ function compactBatchResultsForBudget(
     if (batchWithinBudget(currentPayload())) return currentPayload();
   }
 
+  // Stage 7: Last-resort lossless punctuation spacing compaction when still over budget.
+  results = mapBatchResolvedSymbols(results, (sym) => ({
+    ...sym,
+    declaration: tightenDeclarationSpacing(sym.declaration),
+  }));
   return currentPayload();
 }
 

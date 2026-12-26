@@ -1525,3 +1525,305 @@ fn bytemuck_f32s(vals: &[f32]) -> Vec<u8> {
     }
     out
 }
+
+mod idle_acceleration_builds {
+    use crate::*;
+    use wgc::id::{Marker, PointerId};
+    use wgc::ray_tracing::{OwnedTlasInstance, OwnedTlasPackage};
+
+    type Inst = OwnedTlasInstance<PointerReferences>;
+    type Tlas = OwnedTlasPackage<PointerReferences>;
+    fn ptr<T: Marker>(p: usize) -> PointerId<T> {
+        PointerId::PointerId(NonZeroUsize::new(p).unwrap(), std::marker::PhantomData)
+    }
+
+    fn insert(t: &mut ResourceTable, p: usize, ns: ResourceNamespace, handle: &str) -> EntryId {
+        t.insert_resource(
+            ns,
+            NonZeroUsize::new(p).unwrap(),
+            handle.into(),
+            json!({"kind":ns.bootstrap_kind().unwrap(), "handleId":handle}),
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    fn row(p: usize, i: u32) -> Option<Inst> {
+        Some(Inst {
+            blas: ptr(p),
+            transform: std::array::from_fn(|k| i as f32 / 31.0 + k as f32 * 0.2),
+            custom_data: i,
+            mask: ((i as u8).wrapping_add(7)),
+        })
+    }
+    fn pkg(rows: Vec<Option<Inst>>) -> Tlas {
+        Tlas {
+            tlas: ptr(1),
+            instances: rows,
+            lowest_unmodified: 0,
+        }
+    }
+    fn setup() -> (ResourceTable, EntryId, EntryId, EntryId) {
+        let mut t = ResourceTable::new();
+        let id = insert(&mut t, 1, ResourceNamespace::Tlas, "tlas:1");
+        let a = insert(&mut t, 11, ResourceNamespace::Blas, "blas:1");
+        let b = insert(&mut t, 12, ResourceNamespace::Blas, "blas:2");
+        (t, id, a, b)
+    }
+    fn boot(t: &ResourceTable, id: EntryId) -> Vec<Value> {
+        t.build_topological_bootstrap(&HashSet::from([id]), &HashMap::new(), &mut HashSet::new())
+    }
+    fn check(t: &mut ResourceTable, id: EntryId, p: &Tlas) {
+        let (_, expected) = translate_as_builds(t, &[], std::slice::from_ref(p));
+        let before = boot(t, id);
+        record_idle_as_builds(t, &[], std::slice::from_ref(p));
+        let result = boot(t, id);
+        if let Some((_, _, list, refs)) = expected.first() {
+            let vals = &result.last().unwrap()["create"]["build"]["instances"];
+            assert_eq!(
+                serde_json::to_vec(list).unwrap(),
+                serde_json::to_vec(vals).unwrap()
+            );
+            let mut unique = vec![];
+            for &dep in refs {
+                if !unique.contains(&dep) {
+                    unique.push(dep)
+                }
+            }
+            assert_eq!(
+                t.entries[&id].last_as_build.as_ref().unwrap().build_deps,
+                unique
+            );
+            assert_eq!(result.len(), unique.len() + 1);
+        } else {
+            assert_eq!(before, result);
+        }
+    }
+    #[test]
+    fn changing_sparse_dense_and_reordered_inputs() {
+        let (mut t, id, a, b) = setup();
+        let mut rows = (0..256)
+            .map(|i| row(11 + (i % 2) as usize, i))
+            .collect::<Vec<_>>();
+        for step in 0..48 {
+            if step % 8 == 0 {
+                rows.rotate_right(81)
+            }
+            if step % 10 == 0 {
+                rows.fill_with(|| row(12, step))
+            }
+            let k = step as usize * 17 % 256;
+            rows[k] = if step % 3 == 1 { None } else { row(11, step) };
+            check(&mut t, id, &pkg(rows.clone()));
+        }
+        check(&mut t, id, &pkg(vec![None, None]));
+        assert_eq!((t.entries[&a].dependents, t.entries[&b].dependents), (0, 0));
+        check(
+            &mut t,
+            id,
+            &pkg(vec![row(11, 0), None, row(11, 1), row(12, 1)]),
+        );
+        assert_eq!((t.entries[&a].dependents, t.entries[&b].dependents), (1, 1));
+    }
+    #[test]
+    fn unresolved_row_keeps_latest_whole_build_and_retries() {
+        let (mut t, id, a, b) = setup();
+        check(&mut t, id, &pkg(vec![row(11, 1), row(12, 2)]));
+        let bad = pkg(vec![row(12, 7), row(13, 4)]);
+        check(&mut t, id, &bad);
+        assert_eq!((t.entries[&a].dependents, t.entries[&b].dependents), (1, 1));
+        let c = insert(&mut t, 13, ResourceNamespace::Blas, "blas:3");
+        check(&mut t, id, &bad);
+        assert_eq!((t.entries[&a].dependents, t.entries[&c].dependents), (0, 1));
+    }
+    #[test]
+    fn reuses_pointer_without_retargeting_retained_rows() {
+        let (mut t, id, a, _) = setup();
+        let p = pkg(vec![row(11, 0), None, row(11, 1)]);
+        check(&mut t, id, &p);
+        let old = boot(&t, id);
+        t.mark_dropped(
+            ResourceNamespace::Blas,
+            NonZeroUsize::new(11).unwrap(),
+            false,
+        );
+        let b = insert(&mut t, 11, ResourceNamespace::Blas, "blas:new");
+        assert_eq!(boot(&t, id), old);
+        check(&mut t, id, &p);
+        assert!(!t.entries.contains_key(&a));
+        assert_eq!(t.entries[&b].dependents, 1);
+        t.mark_dropped(
+            ResourceNamespace::Tlas,
+            NonZeroUsize::new(1).unwrap(),
+            false,
+        );
+        assert_eq!(t.entries[&b].dependents, 0);
+    }
+    #[test]
+    fn reexport_preserves_signed_zero_nonfinite_and_small_changes() {
+        let (mut t, id, _, _) = setup();
+        let mut p = pkg(vec![row(11, 1)]);
+        for f in [
+            0.,
+            -0.,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            1.0,
+            f32::from_bits(1f32.to_bits() + 1),
+        ] {
+            p.instances[0].as_mut().unwrap().transform[0] = f;
+            check(&mut t, id, &p);
+        }
+        p.instances[0].as_mut().unwrap().mask = 0;
+        check(&mut t, id, &p);
+        p.instances[0].as_mut().unwrap().custom_data = 0xffffff;
+        check(&mut t, id, &p);
+    }
+    #[test]
+    fn refill_after_blas_drop_keeps_bootstrap_valid() {
+        let (mut t, id, a, _) = setup();
+        check(&mut t, id, &pkg(vec![row(11, 1)]));
+        let orig = boot(&t, id);
+        let recipe = t.entries[&id].last_as_build.clone().unwrap();
+        t.mark_dropped(
+            ResourceNamespace::Blas,
+            NonZeroUsize::new(11).unwrap(),
+            false,
+        );
+        t.update_as_build(id, recipe);
+        let now = boot(&t, id);
+        assert_eq!(now, orig);
+        assert_eq!(t.entries[&a].dependents, 1);
+    }
+
+    #[test]
+    fn retains_unchanged_transform_storage_but_replaces_a_moved_instance() {
+        let (mut t, id, _, _) = setup();
+        let mut p = pkg(vec![row(11, 1), row(11, 2)]);
+        check(&mut t, id, &p);
+        let first = |t: &ResourceTable| {
+            let data = &t.entries[&id].last_as_build.as_ref().unwrap().payload;
+            data["instances"][0]["transform"]
+                .as_array()
+                .unwrap()
+                .as_ptr()
+        };
+        let same = first(&t);
+        p.instances[1].as_mut().unwrap().transform[2] += 1.0;
+        check(&mut t, id, &p);
+        assert_eq!(same, first(&t));
+    }
+
+    #[test]
+    fn armed_submit_tracks_latest_then_recording_still_serializes_every_build() {
+        let (table, id, _, _) = setup();
+        let mut inner = RecorderInner {
+            next_capture_id: 8,
+            device_features: wgt::Features::empty(),
+            canvas_format: wgt::TextureFormat::Rgba8Unorm,
+            table,
+            armed: Some((7, Default::default())),
+            recording: None,
+            completed: HashMap::new(),
+        };
+        let command = |p: Tlas| Command::BuildAccelerationStructures {
+            blas: Vec::new(),
+            tlas: vec![p],
+        };
+        let a = pkg(vec![row(11, 5), None, row(12, 7)]);
+        let b = pkg(vec![row(11, 4), row(11, 5)]);
+        let c = pkg(vec![row(12, 8), row(11, 77)]);
+        let translate = |p: &Tlas| {
+            translate_as_builds(&inner.table, &[], std::slice::from_ref(p)).1[0]
+                .2
+                .clone()
+        };
+        let (av, bv, cv) = (translate(&a), translate(&b), translate(&c));
+        handle_trace_action(&mut inner, Action::Submit(1, vec![command(a)]), false);
+        assert_eq!(
+            boot(&inner.table, id).last().unwrap()["create"]["build"]["instances"],
+            av
+        );
+        let (cid, opts) = inner.armed.take().unwrap();
+        inner.recording = Some(ActiveCapture::new(cid, opts));
+        handle_trace_action(
+            &mut inner,
+            Action::Submit(2, vec![command(b), command(c)]),
+            true,
+        );
+        let events = &inner.recording.as_ref().unwrap().events;
+        let rows: Vec<Value> = events
+            .iter()
+            .filter_map(|record| match record {
+                RecordedEventItem::Regular(v) if v["kind"] == "buildAccelerationStructures" => {
+                    Some(v["tlas"][0]["instances"].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, vec![bv, cv.clone()]);
+        assert_eq!(
+            boot(&inner.table, id).last().unwrap()["create"]["build"]["instances"],
+            cv
+        );
+    }
+
+    #[test]
+    fn retirement_during_capture_keeps_only_the_version_needed_by_the_build() {
+        let (mut table, id, old, _) = setup();
+        let original = pkg(vec![row(11, 12), row(11, 13)]);
+        check(&mut table, id, &original);
+        let before = boot(&table, id);
+        table.mark_dropped(
+            ResourceNamespace::Blas,
+            NonZeroUsize::new(11).unwrap(),
+            true,
+        );
+        let new = table.insert_resource(
+            ResourceNamespace::Blas,
+            NonZeroUsize::new(11).unwrap(),
+            "blas:replacement".into(),
+            json!({"kind":"createBlas"}),
+            vec![],
+            true,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(before, boot(&table, id));
+        table.finish_capture_cleanup();
+        assert_eq!(before, boot(&table, id));
+        assert!(table.entries.contains_key(&old));
+        assert_eq!(
+            Some(new),
+            table.lookup_entry_id(ResourceNamespace::Blas, NonZeroUsize::new(11).unwrap())
+        );
+        check(&mut table, id, &original);
+        assert!(!table.entries.contains_key(&old));
+        assert_eq!(table.entries[&new].dependents, 1);
+        table.mark_dropped(ResourceNamespace::Tlas, NonZeroUsize::new(1).unwrap(), true);
+        table.finish_capture_cleanup();
+        assert!(!table.entries.contains_key(&id));
+        assert_eq!(table.entries[&new].dependents, 0);
+    }
+
+    #[test]
+    fn rebuilding_missing_acceleration_structure_does_not_pin_dependencies() {
+        let (mut table, id, a, _) = setup();
+        check(&mut table, id, &pkg(vec![row(11, 2)]));
+        let recipe = table.entries[&id].last_as_build.clone().unwrap();
+        table.mark_dropped(
+            ResourceNamespace::Tlas,
+            NonZeroUsize::new(1).unwrap(),
+            false,
+        );
+        table.update_as_build(id, recipe);
+        assert_eq!(table.entries[&a].dependents, 0);
+    }
+}

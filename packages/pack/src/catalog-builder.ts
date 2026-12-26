@@ -27,7 +27,8 @@ export type CatalogBuildErrorCode =
   | 'catalog-raw-source-unsupported'
   | 'catalog-scriptable-pack-invalid'
   | 'catalog-host-kind-conflict'
-  | 'pack-source-revision-conflict';
+  | 'pack-source-revision-conflict'
+  | 'pack-source-mutation-unsupported';
 
 export interface CatalogBuildError {
   readonly code: CatalogBuildErrorCode;
@@ -254,6 +255,53 @@ export function emptyCatalogProjection(
   };
 }
 
+function catalogScanError(scannedError: PackError, roots: readonly string[]): CatalogBuildError {
+  const message =
+    scannedError.detail === undefined
+      ? scannedError.message
+      : `${scannedError.message}; detail=${JSON.stringify(scannedError.detail)}`;
+  const detail = scannedError.detail;
+  if (scannedError.code === 'pack-source-revision-conflict') {
+    const path = 'path' in detail && typeof detail.path === 'string' ? detail.path : '<scan>';
+    return {
+      code: 'pack-source-revision-conflict',
+      path,
+      message,
+      expected: scannedError.expected,
+      actual: message,
+      hint: scannedError.hint,
+      subjects: [...roots],
+      cause: scannedError,
+    };
+  }
+  if (scannedError.code === 'pack-source-mutation-unsupported') {
+    const path =
+      'sourcePath' in detail && typeof detail.sourcePath === 'string'
+        ? detail.sourcePath
+        : '<scan>';
+    return {
+      code: 'pack-source-mutation-unsupported',
+      path,
+      message,
+      expected: scannedError.expected,
+      actual: message,
+      hint: scannedError.hint,
+      subjects: [...roots],
+      cause: scannedError,
+    };
+  }
+  return {
+    code: 'catalog-scan-failed',
+    path: '<scan>',
+    message,
+    expected: 'one inventory scan across all Catalog roots to pass Pack scanning',
+    actual: message,
+    hint: 'repair the roots before treating any Catalog rows as authoritative',
+    subjects: [...roots],
+    cause: scannedError,
+  };
+}
+
 export async function buildCatalogProjection(
   roots: readonly string[],
   options: CatalogBuildProjectionOptions,
@@ -272,29 +320,7 @@ export async function buildCatalogProjection(
   const scanned = await scanInventory(roots, options.scanOptions);
   timing('scan-inventory');
   if (!scanned.ok) {
-    const isConflict = scanned.error.code === 'pack-source-revision-conflict';
-    const message =
-      scanned.error.detail === undefined
-        ? scanned.error.message
-        : `${scanned.error.message}; detail=${JSON.stringify(scanned.error.detail)}`;
-    const conflictPath =
-      isConflict && 'path' in scanned.error.detail && typeof scanned.error.detail.path === 'string'
-        ? scanned.error.detail.path
-        : '<scan>';
-    const error: CatalogBuildError = {
-      code: isConflict ? 'pack-source-revision-conflict' : 'catalog-scan-failed',
-      path: conflictPath,
-      message,
-      expected: isConflict
-        ? scanned.error.expected
-        : 'one inventory scan across all Catalog roots to pass Pack scanning',
-      actual: message,
-      hint: isConflict
-        ? scanned.error.hint
-        : 'repair the roots before treating any Catalog rows as authoritative',
-      subjects: [...roots],
-      cause: scanned.error,
-    };
+    const error = catalogScanError(scanned.error, roots);
     warnErrors([error]);
     return emptyCatalogProjection([error]);
   }

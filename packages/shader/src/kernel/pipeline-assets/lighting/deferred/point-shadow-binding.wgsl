@@ -44,17 +44,7 @@ __FX_TPL_27__
 @group(2) @binding(27) var<uniform> u_planar_reflection: PlanarReflectionUniform;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 
-__FX_TPL_5__
-
-@vertex
-fn vs_standard_deferred(@builtin(vertex_index) idx: u32) -> VsOut {
-  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-  var uv = array<vec2<f32>, 3>(vec2(0.0, 1.0), vec2(2.0, 1.0), vec2(0.0, -1.0));
-  var o: VsOut;
-  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
-  o.uv = uv[idx];
-  return o;
-}
+__FX_TPL_29__
 
 __FX_TPL_6__
 __FX_TPL_7__
@@ -79,7 +69,7 @@ fn deferred_thin_surface_transmission(signed_ndotl: f32, vdotl: f32, is_ue5_foli
 __FX_TPL_17__
 
 @fragment
-fn __FX_TPL_18__(in: VsOut) -> __FX_TPL_19__ {
+fn __FX_TPL_18__(in: __FX_TPL_33__) -> __FX_TPL_19__ {
   let px = vec2<i32>(in.pos.xy);
   let is_compact = (u_view.view_flags.x & 1024u) != 0u;
   let packed_normal = textureLoad(t_gbuf_normal, px, 0).rg;
@@ -212,11 +202,12 @@ fn __FX_TPL_18__(in: VsOut) -> __FX_TPL_19__ {
   let screen_ao = select(
     1.0,
     textureLoad(t_screen_ao, clamp(px, vec2<i32>(0), vec2<i32>(ao_dims) - vec2<i32>(1)), 0).r,
-    ao_dims.x > 1u || ao_dims.y > 1u,
+    __FX_TPL_32__ && (ao_dims.x > 1u || ao_dims.y > 1u),
   );
-  let ao = mat_ao * screen_ao;
+  let ao = min(mat_ao, screen_ao);
   if (colored_sss_active) {
-    setSubsurfaceMaterial(colored_sss_color, colored_sss_opacity, ao, colored_sss_preintegrated);
+    // Subsurface direct backscatter uses material AO only (matching Forward); screen-space AO applies to indirect lighting.
+    setSubsurfaceMaterial(colored_sss_color, colored_sss_opacity, mat_ao, colored_sss_preintegrated);
   }
 
   let to_cam = u_view.camera_pos_exposure.xyz - world_pos;
@@ -247,44 +238,7 @@ fn __FX_TPL_18__(in: VsOut) -> __FX_TPL_19__ {
   var direct_area = vec3<f32>(0.0);
   var direct_trans = vec3<f32>(0.0);
   var contact_applied = false;
-  let _cl_active = s_cluster_data[0u] > 0u;
-  var _cl_dir_count: u32 = 0u;
-  var _cl_dir_offset: u32 = 16u;
-  var _cl_idx_offset: u32 = 16u;
-  var _cl_range = vec2<u32>(0u, 0u);
-  if (_cl_active) {
-    _cl_dir_count = s_cluster_data[10u];
-    _cl_dir_offset = s_cluster_data[9u];
-    _cl_idx_offset = s_cluster_data[8u];
-    _cl_range = kernel_cluster_cell_range(in.pos.xy, world_pos);
-  }
-  let _cl_total = _cl_dir_count + _cl_range.y;
-  var i_at: u32 = 0u;
-  loop {
-    var i: u32 = 0u;
-    if (_cl_active) {
-      if (i_at >= _cl_total) { break; }
-      if (i_at < _cl_dir_count) {
-        i = s_cluster_data[_cl_dir_offset + i_at];
-      } else {
-        i = s_cluster_data[_cl_idx_offset + _cl_range.x + (i_at - _cl_dir_count)];
-      }
-      i_at = i_at + 1u;
-    } else {
-      if (i_at == 0xffffffffu) { break; }
-      let i_node = s_light_tree[i_at];
-      let i_node_in = all(world_pos >= i_node.box_min) && all(world_pos <= i_node.box_max);
-      var i_next = select(i_node.skip, i_at + 1u, i_node_in && i_node.light == 0xffffffffu);
-      if (i_next <= i_at) {
-        i_next = 0xffffffffu;
-      }
-      i_at = i_next;
-      if (!i_node_in || i_node.light == 0xffffffffu) {
-        continue;
-      }
-      i = i_node.light;
-    }
-    let light = s_lights[i];
+__FX_TPL_30__
     if (!lightingChannelsMatch(light.flags_meta.w, light_channels)) {
       continue;
     }
@@ -314,7 +268,7 @@ fn __FX_TPL_18__(in: VsOut) -> __FX_TPL_19__ {
           n, v, world_pos, vec3<f32>(1.0), metallic,
           light.position_range.xyz, half_w, half_h, lcol, two_sided,
         );
-        direct_diff_irr = direct_diff_irr + rect_diff_irr * kernel_light_modulation(i, light, world_pos);
+        direct_diff_irr = direct_diff_irr + rect_diff_irr * __FX_TPL_31__;
         rect_color = max(rect_color - rect_diff_irr, vec3<f32>(0.0));
       }
       if (transmits) {
@@ -398,7 +352,7 @@ __FX_TPL_28__
       }
     }
     if (kind == 3u || (light.direction_intensity.w > 0.0 && (atten > 0.0 || (colored_sss_active && !colored_sss_preintegrated)))) {
-      let light_mod = kernel_light_modulation(i, light, world_pos);
+      let light_mod = __FX_TPL_31__;
       if (kind == 3u) {
         var rect_vis = 1.0;
         if (recv_shadow && (light.flags_meta.y & 1u) != 0u && u_view.light_meta.y != 0u) {
@@ -450,19 +404,21 @@ __FX_TPL_28__
           }
         }
         if (colored_sss_active) {
-          let sss_atten = select(
-            select(atten, sss_trans_vis, kind == 0u),
-            atten,
-            colored_sss_preintegrated,
-          );
+          let use_trans = !colored_sss_preintegrated && kind == 0u && sss_trans_vis > atten;
+          let sss_atten = select(atten, sss_trans_vis, use_trans);
+          let sss_optical = select(1.0, sss_trans_vis, use_trans);
           if (sss_atten > 0.0) {
-            direct_trans = direct_trans + subsurfaceTransmission(dot(n, l), dot(v, l), sss_atten) * unshadowed_radiance * sss_atten;
+            direct_trans = direct_trans + subsurfaceTransmission(dot(n, l), dot(v, l), sss_optical) * unshadowed_radiance * sss_atten;
           }
         }
       }
     }
   }
 
+  var indirect_diff_irr = vec3<f32>(0.0);
+  var indirect_specular = vec3<f32>(0.0);
+  var spec_env_response = vec3<f32>(0.0);
+  if (__FX_TPL_32__) {
   let hemi_dir = u_view.fog_params2.yzw;
   let hemi_len = length(hemi_dir);
   let hemi_up = select(vec3<f32>(0.0, 1.0, 0.0), hemi_dir / hemi_len, hemi_len > 1e-4);
@@ -483,12 +439,12 @@ __FX_TPL_28__
   let _r2 = roughness * roughness;
   let _spec_ao = saturate(pow(max(ndotv + ao, 0.0), _r2) - 1.0 + ao);
   let _kd = max(vec3<f32>(1.0) - _single_d - _multi_d, vec3<f32>(0.0)) * (1.0 - metallic);
-  let spec_env_response = _single * _spec_ao + _multi * ao;
+  spec_env_response = _single * _spec_ao + _multi * ao;
 
   let _lumen_op_gi = (u_view.subsurface_profile_meta.w & 4u) != 0u;
   let _lumen_op_refl = (u_view.subsurface_profile_meta.w & 8u) != 0u;
-  var indirect_diff_irr = select(_kd * base_hemi_irr * ao, vec3<f32>(0.0), _lumen_op_gi);
-  var indirect_specular = vec3<f32>(0.0);
+  let _diff_ao = kernel_ao_multi_bounce(ao, diffuse_albedo * (1.0 - metallic));
+  indirect_diff_irr = select(_kd * base_hemi_irr * _diff_ao, vec3<f32>(0.0), _lumen_op_gi);
   let _def_off_s = saturate(1.0 - _r2);
   let r_dir = normalize(mix(n, reflect(-v, n), _def_off_s * (sqrt(_def_off_s) + _r2)));
   let _rp_def = eval_scene_reflection_probes(world_pos, r_dir, roughness);
@@ -538,7 +494,7 @@ __FX_TPL_28__
     }
     indirect_specular = env_rad * _single * _spec_ao + _spec_irr * _multi * ao;
     // UE 5.8 ReflectionEnvironmentPixelShader.usf: SH/cubemap sky diffuse replaces fallback hemisphere fill (never double-count).
-    indirect_diff_irr = _kd * env_irr * ao;
+    indirect_diff_irr = _kd * env_irr * _diff_ao;
     if (transmits && !_lumen_op_gi) {
       // UE 5.9 SkyLightingDiffuseShared.ush:95-102: backlit sky irradiance at -N.
       let _back_n_rot = -n_rot;
@@ -593,6 +549,7 @@ __FX_TPL_28__
     // Subsurface shading model adds subsurfaceColor to indirect skylight diffuse scatter
     // so shadowed translucent ice/snow/jade retains volumetric sky glow.
     direct_trans = direct_trans + colored_sss_color * indirect_diff_irr;
+  }
   }
 __FX_TPL_26__
 }

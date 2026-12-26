@@ -160,7 +160,7 @@ export const courtyardEngine: Plugin.Object<{ readonly scene: string }> = {
       const computeDiscreteKey = (): string => {
         const settings = readLightFunctionAtlasSettings(world);
         const stats = readLightFunctionAtlasStats(world);
-        return `${camera.getActiveCamera()}|${camera.getLastPreset()}|${fixtures.isVisible()}|${gyro.isPaused()}|${lf.getFogEnabled()}|${lf.getTimeSpeed()}|${lf.getRenderPath()}|${settings.enabled}|${settings.format}|${settings.debugPreview}|${stats.activeLights}|${stats.uniqueSlots}|${stats.deduplicatedCount}|${stats.evictedCount}|${stats.degraded}|${lf.getHeroParams().stressTestEnabled}`;
+        return `${camera.getActiveCamera()}|${camera.getLastPreset()}|${fixtures.isVisible()}|${gyro.isPaused()}|${lf.getFogEnabled()}|${lf.getTimeSpeed()}|${lf.getRenderPath()}|${settings.enabled}|${settings.format}|${settings.slotResolution}|${settings.supersample}|${settings.deferredUsesAtlas}|${settings.debugPreview}|${stats.activeLights}|${stats.uniqueSlots}|${stats.deduplicatedCount}|${stats.evictedCount}|${stats.screenSpaceCount}|${stats.degraded}|${lf.getHeroParams().stressTestEnabled}`;
       };
 
       const broadcastState = () => {
@@ -196,6 +196,13 @@ export const courtyardEngine: Plugin.Object<{ readonly scene: string }> = {
         lf.setAtlasSettings({
           ...(typeof cmd.enabled === 'boolean' ? { enabled: cmd.enabled } : {}),
           ...(format === undefined ? {} : { format }),
+          ...(typeof cmd.slotResolution === 'number' && Number.isFinite(cmd.slotResolution)
+            ? { slotResolution: cmd.slotResolution }
+            : {}),
+          ...(typeof cmd.supersample === 'boolean' ? { supersample: cmd.supersample } : {}),
+          ...(typeof cmd.deferredUsesAtlas === 'boolean'
+            ? { deferredUsesAtlas: cmd.deferredUsesAtlas }
+            : {}),
           ...(typeof cmd.debugPreview === 'boolean' ? { debugPreview: cmd.debugPreview } : {}),
         });
         broadcastState();

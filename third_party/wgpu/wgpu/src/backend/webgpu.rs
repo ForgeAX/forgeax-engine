@@ -939,7 +939,10 @@ fn map_adapter_info(adapter_info: &webgpu_sys::GpuAdapterInfo) -> wgt::AdapterIn
     }
 }
 
-fn map_js_sys_limits(limits: &wgt::Limits) -> js_sys::Object<js_sys::Number> {
+fn map_js_sys_limits(
+    limits: &wgt::Limits,
+    adapter_limits: &webgpu_sys::GpuSupportedLimits,
+) -> js_sys::Object<js_sys::Number> {
     let object = js_sys::Object::<js_sys::Number>::new_typed();
 
     macro_rules! set_properties {
@@ -994,6 +997,55 @@ fn map_js_sys_limits(limits: &wgt::Limits) -> js_sys::Object<js_sys::Number> {
         (maxComputeWorkgroupSizeZ, max_compute_workgroup_size_z),
         (maxComputeWorkgroupsPerDimension, max_compute_workgroups_per_dimension),
     ];
+
+    // WebGPU defines separate vertex/fragment storage buffer and storage texture
+    // limits (`maxStorage{Buffers,Textures}In{Vertex,Fragment}Stage`) whose core
+    // defaults (8 and 4) stay clamped unless explicitly requested in
+    // `requiredLimits` (enforced by Safari/WebKit). Mirror the requested
+    // per-stage counts onto each key that the adapter actually exposes, clamped
+    // to the adapter's reported cap and only when above the spec default so
+    // older browsers and lower-cap adapters never reject `requestDevice`.
+    for (js_name, requested, spec_default) in [
+        (
+            "maxStorageBuffersInVertexStage",
+            limits.max_storage_buffers_per_shader_stage,
+            8u32,
+        ),
+        (
+            "maxStorageBuffersInFragmentStage",
+            limits.max_storage_buffers_per_shader_stage,
+            8u32,
+        ),
+        (
+            "maxStorageTexturesInVertexStage",
+            limits.max_storage_textures_per_shader_stage,
+            4u32,
+        ),
+        (
+            "maxStorageTexturesInFragmentStage",
+            limits.max_storage_textures_per_shader_stage,
+            4u32,
+        ),
+    ] {
+        if requested <= spec_default {
+            continue;
+        }
+        let key = wasm_bindgen::JsValue::from_str(js_name);
+        let Ok(adapter_val) = js_sys::Reflect::get(adapter_limits.as_ref(), &key) else {
+            continue;
+        };
+        let Some(adapter_cap) = adapter_val.as_f64() else {
+            continue;
+        };
+        if !adapter_cap.is_finite() || adapter_cap < 0.0 {
+            continue;
+        }
+        let effective = (requested as f64).min(adapter_cap.floor());
+        if effective > spec_default as f64 {
+            js_sys::Reflect::set(&object, &key, &wasm_bindgen::JsValue::from(effective))
+                .expect("Setting Object properties should never fail.");
+        }
+    }
 
     object
 }
@@ -1791,7 +1843,8 @@ impl dispatch::AdapterInterface for WebAdapter {
 
         let mapped_desc = webgpu_sys::GpuDeviceDescriptor::new();
 
-        let required_limits = map_js_sys_limits(&desc.required_limits);
+        let adapter_limits = self.inner.limits();
+        let required_limits = map_js_sys_limits(&desc.required_limits, &adapter_limits);
         mapped_desc.set_required_limits(&required_limits);
 
         let required_features = FEATURES_MAPPING

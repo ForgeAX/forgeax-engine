@@ -54,12 +54,17 @@ export function isLightFunctionPassName(passName: string): boolean {
   return (
     passName === 'light-function-atlas-bake' ||
     passName === 'light-function-atlas-debug-pip' ||
-    passName === 'rt2d-ripple'
+    passName === 'rt2d-ripple' ||
+    passName.startsWith('light-function-screen-')
   );
 }
 
 export function isLightFunctionConsumerPassName(passName: string): boolean {
-  return LF_LIGHTING_CONSUMER_PASS_NAMES.has(passName);
+  return (
+    LF_LIGHTING_CONSUMER_PASS_NAMES.has(passName) ||
+    passName === 'standard-deferred-lighting' ||
+    passName.startsWith('standard-deferred-lighting-lf-')
+  );
 }
 
 /** Tracks completed frame count and measured FPS over 500ms windows (aligned with vc-ue5). */
@@ -139,7 +144,7 @@ function gpuFrameMilliseconds(frame: GpuPassTimingFrame): {
 /** Union of measured GPU intervals for a named pass subset. */
 function summarizePassSubsetGpu(
   frame: GpuPassTimingFrame,
-  passNames: ReadonlySet<string>,
+  matcher: (passName: string) => boolean,
   emptyReason: string,
   allowZeroWhenAbsent: boolean,
 ): {
@@ -152,7 +157,7 @@ function summarizePassSubsetGpu(
   const intervals: [bigint, bigint][] = [];
   const matchedNames: string[] = [];
   for (const pass of frame.passes) {
-    if (!passNames.has(pass.passName)) continue;
+    if (!matcher(pass.passName)) continue;
     matchedNames.push(pass.passName);
     if (pass.status !== 'measured') {
       return {
@@ -208,16 +213,21 @@ function summarizePassSubsetGpu(
   };
 }
 
-/** Union of measured GPU intervals for Light Function bake passes (`light-function-atlas-bake` + `rt2d-ripple`). */
+/** Union of measured GPU intervals for Light Function bake & screen-space evaluation passes. */
 function summarizeLfBakeGpu(frame: GpuPassTimingFrame) {
-  return summarizePassSubsetGpu(frame, LF_BAKE_PASS_NAMES, '本帧无光函数图集烘焙 Pass', true);
+  return summarizePassSubsetGpu(
+    frame,
+    (name) => LF_BAKE_PASS_NAMES.has(name) || name.startsWith('light-function-screen-'),
+    '本帧无光函数图集烘焙 Pass',
+    true,
+  );
 }
 
-/** Union of measured GPU intervals for lighting consumer passes sampling Light Function Atlas. */
+/** Union of measured GPU intervals for lighting consumer passes sampling Light Function Atlas / Path A mask. */
 function summarizeLfLightingGpu(frame: GpuPassTimingFrame) {
   return summarizePassSubsetGpu(
     frame,
-    LF_LIGHTING_CONSUMER_PASS_NAMES,
+    isLightFunctionConsumerPassName,
     '本帧未匹配到光函数光照消费 Pass',
     false,
   );

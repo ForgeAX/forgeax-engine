@@ -118,25 +118,41 @@ fn cs_compact_feedback_hash(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // Stamp GPU high-res last-used frame in s_page_state[slot].z bits [31:16]
-  // (UE 5.9.0 LumenSurfaceCacheSampling.ush:121,557 + LumenSceneLighting.usf:163-173):
-  // resolve CardPageIndex = s_page_table[pt_idx].y before indexing s_card_pages.
+  // (UE 5.9.0 LumenSurfaceCacheSampling.ush:121,150-163,557 + LumenSceneLighting.usf:163-173):
+  // compute the requested multi-page grid at `desired_res` with `res_level_xy_bias`, map
+  // `(local_px, local_py)` cleanly onto the resident hi-res or locked page table, and resolve
+  // `CardPageIndex = s_page_table[pt_idx].y` before indexing `s_card_pages`.
   let card_idx = packed_a & 0xffffffu;
+  let desired_res = clamp((packed_a >> 24u) & 0xffu, 3u, 11u);
   let local_px = packed_b & 0xffu;
   let local_py = (packed_b >> 8u) & 0xffu;
   if (card_idx < arrayLength(&s_cards)) {
     let card = s_cards[card_idx];
+    let bias_x = card.page_meta.z & 0xffu;
+    let bias_y = (card.page_meta.z >> 8u) & 0xffu;
+    let des_rx = clamp(select(0u, desired_res - bias_x, desired_res > bias_x), 3u, 11u);
+    let des_ry = clamp(select(0u, desired_res - bias_y, desired_res > bias_y), 3u, 11u);
+    let des_px = select(1u, 1u << (des_rx - 7u), des_rx > 7u);
+    let des_py = select(1u, 1u << (des_ry - 7u), des_ry > 7u);
+    let fb_px = min(local_px, des_px - 1u);
+    let fb_py = min(local_py, des_py - 1u);
+
     let packed_meta = bitcast<u32>(card.mc_origin_axes.w);
     let hires_px = (packed_meta >> 9u) & 0x3fu;
     let hires_py = (packed_meta >> 26u) & 0x3fu;
     let hires_pt_off = card.page_meta.w;
     var pt_idx = 0xffffffffu;
-    if (hires_px > 0u && hires_py > 0u && hires_pt_off != 0xffffffffu && local_px < hires_px && local_py < hires_py) {
-      pt_idx = hires_pt_off + local_py * hires_px + local_px;
+    if (hires_px > 0u && hires_py > 0u && hires_pt_off != 0xffffffffu) {
+      let mapped_hx = min((fb_px * hires_px) / des_px, hires_px - 1u);
+      let mapped_hy = min((fb_py * hires_py) / des_py, hires_py - 1u);
+      pt_idx = hires_pt_off + mapped_hy * hires_px + mapped_hx;
     } else {
       let pages_x = card.page_meta.x & 0xffffu;
       let pages_y = (card.page_meta.x >> 16u) & 0xffffu;
-      if (local_px < pages_x && local_py < pages_y) {
-        pt_idx = card.page_meta.y + local_py * pages_x + local_px;
+      if (pages_x > 0u && pages_y > 0u) {
+        let mapped_lx = min((fb_px * pages_x) / des_px, pages_x - 1u);
+        let mapped_ly = min((fb_py * pages_y) / des_py, pages_y - 1u);
+        pt_idx = card.page_meta.y + mapped_ly * pages_x + mapped_lx;
       }
     }
     if (pt_idx < arrayLength(&s_page_table)) {

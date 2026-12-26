@@ -298,6 +298,7 @@ export function prepareWaveEMaterialInput(
     shadingModel: raw.unlit === true ? 'unlit' : raw.shadingModel,
     forwardOnlyInDeferred: raw.forwardOnlyInDeferred,
     flatShading: raw.flatShading === true,
+    twoSidedNormalFlip: raw.twoSidedNormalFlip,
     specularAa: raw.specularAa,
     mobileBrdf: raw.mobileBrdf,
     ...waveEMaterialTextureInputs(raw, splitStreams),

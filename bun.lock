@@ -1854,6 +1854,19 @@
         "vitest": "4.1.12",
       },
     },
+    "apps/showcase/sea-finishing": {
+      "name": "@forgeax/app-showcase-sea-finishing",
+      "version": "0.0.0",
+      "dependencies": {
+        "@forgeax/engine": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/node": "^20.14.0",
+        "typescript": "6.0.3",
+        "vite": "8.3.8",
+        "vitest": "4.1.12",
+      },
+    },
     "apps/showcase/volumetric-clouds": {
       "name": "@forgeax/app-showcase-volumetric-clouds",
       "version": "0.1.0",
@@ -3613,6 +3626,8 @@
     "@forgeax/app-modeling-show": ["@forgeax/app-modeling-show@workspace:apps/modeling-show"],
 
     "@forgeax/app-showcase-cluster-lod-sanctum": ["@forgeax/app-showcase-cluster-lod-sanctum@workspace:apps/showcase/cluster-lod-sanctum"],
+
+    "@forgeax/app-showcase-sea-finishing": ["@forgeax/app-showcase-sea-finishing@workspace:apps/showcase/sea-finishing"],
 
     "@forgeax/app-showcase-volumetric-clouds": ["@forgeax/app-showcase-volumetric-clouds@workspace:apps/showcase/volumetric-clouds"],
 

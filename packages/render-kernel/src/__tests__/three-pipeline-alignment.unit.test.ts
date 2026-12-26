@@ -457,14 +457,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
             screenGtaoTemporal: stubProg,
             screenGtaoTemporalSceneData: stubProg,
             screenGtaoResolve: stubProg,
-            forwardDepthCalc: stubProg,
-            forwardDepthCalcMsaa: stubProg,
-            forwardDepthBlur: stubProg,
-            forwardDepthBlurMsaa: stubProg,
             forwardModulate: stubProg,
-            kernelBytes: new Uint8Array(64 * 16),
-            noiseTexture: 1 as never,
-            noiseSampler: 1 as never,
           },
         },
       ),
@@ -532,14 +525,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
               screenGtaoTemporal: stubProg,
               screenGtaoTemporalSceneData: stubProg,
               screenGtaoResolve: stubProg,
-              forwardDepthCalc: stubProg,
-              forwardDepthCalcMsaa: stubProg,
-              forwardDepthBlur: stubProg,
-              forwardDepthBlurMsaa: stubProg,
               forwardModulate: stubProg,
-              kernelBytes: new Uint8Array(64 * 16),
-              noiseTexture: 1 as never,
-              noiseSampler: 1 as never,
             },
           },
         ),
@@ -798,5 +784,128 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
       expect.objectContaining({ queueMin: 2451, queueMax: 2470, overrideShader: 13 }),
       expect.objectContaining({ queueMin: 2472, queueMax: 2488, overrideShader: 13 }),
     ]);
+  });
+
+  it('suppresses Deferred SSAO/GTAO when Lumen HWRT GI is active and wires Forward GTAO pre-opaque', () => {
+    const stubProg = 1 as ShaderProgramId;
+    const aoDeps = {
+      depthPyramidShaders: {
+        seedFurthestCompute: stubProg,
+        seedFurthestMsaaCompute: stubProg,
+        reduceFurthestCompute: stubProg,
+        seedFurthestFragment: stubProg,
+        seedFurthestPaddedFragment: stubProg,
+        reduceFurthestFragment: stubProg,
+      },
+      hdrpAoShaders: {
+        screenSsaoFullNormal: stubProg,
+        screenSsaoFullDepth: stubProg,
+        screenSsaoFullDepthUpsample: stubProg,
+        screenSsaoSetup: stubProg,
+        screenSsaoSetupDepth: stubProg,
+        screenSsaoSetupCoarse: stubProg,
+        screenSsaoCoarse: stubProg,
+        screenSsaoCoarseUpsample: stubProg,
+        screenSsaoFullNormalUpsample: stubProg,
+        screenSsaoSmooth: stubProg,
+        screenGtaoDepthRaster: stubProg,
+        screenGtaoDepthCompute: stubProg,
+        screenGtaoNormalRaster: stubProg,
+        screenGtaoNormalCompute: stubProg,
+        screenGtaoSpatial: stubProg,
+        screenGtaoTemporal: stubProg,
+        screenGtaoTemporalSceneData: stubProg,
+        screenGtaoResolve: stubProg,
+        forwardModulate: 0 as ShaderProgramId,
+        dispose() {},
+      },
+    };
+    const lumenStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
+      name: 'kernel.lumen-hwrt',
+      stage: 'before-post',
+      install() {
+        return ok(undefined);
+      },
+    };
+    const withLumen = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        baseTopology({
+          deferredPath: true,
+          deferredAo: true,
+          hasForwardOnlyDeferred: true,
+          surfaceWidth: 128,
+          surfaceHeight: 128,
+        }),
+        aoDeps,
+      ),
+      [lumenStub],
+      { surfaceSize: { width: 128, height: 128 } },
+    );
+    expect(withLumen.ok).toBe(true);
+    if (withLumen.ok) {
+      const inspected = withLumen.value.inspect();
+      const names = inspected.passes.map((p) => p.name);
+      expect(names).not.toContain('ssao-calc');
+      expect(names).not.toContain('ssao-smooth');
+      expect(
+        inspected.dependencies.some(
+          (d) =>
+            d.toPass === 'standard-deferred-forward-opaque' &&
+            d.resource === 'standard-deferred-ssao',
+        ),
+      ).toBe(false);
+    }
+
+    const withoutLumen = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        baseTopology({
+          deferredPath: true,
+          deferredAo: true,
+          hasForwardOnlyDeferred: true,
+          surfaceWidth: 128,
+          surfaceHeight: 128,
+        }),
+        aoDeps,
+      ),
+      [],
+      { surfaceSize: { width: 128, height: 128 } },
+    );
+    expect(withoutLumen.ok).toBe(true);
+    if (withoutLumen.ok) {
+      const inspected = withoutLumen.value.inspect();
+      expect(
+        inspected.dependencies.some(
+          (d) =>
+            d.toPass === 'standard-deferred-forward-opaque' &&
+            d.resource === 'standard-deferred-ssao',
+        ),
+      ).toBe(true);
+    }
+
+    const forwardGtao = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        baseTopology({
+          forwardPrepass: true,
+          forwardFullDepthSsao: true,
+          forwardGtao: true,
+          forwardGtaoSpatialFilter: true,
+          forwardGtaoTemporalFilter: false,
+          forwardGtaoCompute: false,
+          surfaceWidth: 128,
+          surfaceHeight: 128,
+        }),
+        aoDeps,
+      ),
+      [],
+      { surfaceSize: { width: 128, height: 128 } },
+    );
+    expect(forwardGtao.ok).toBe(true);
+    if (forwardGtao.ok) {
+      const names = forwardGtao.value.inspect().passes.map((p) => p.name);
+      expect(names).toContain('gtao-calc');
+      expect(names).toContain('gtao-spatial');
+      expect(names).toContain('gtao-resolve');
+      expect(names.indexOf('gtao-resolve')).toBeLessThan(names.indexOf('standard-forward-opaque'));
+    }
   });
 });

@@ -111,3 +111,13 @@ test('a failed bundle replacement restores the previous usable directory', async
   await installBundle(candidate, root);
   await verifyProvenance({ root });
 });
+
+test('CRLF line endings in text inputs preserve the same content identity', async (t) => {
+  const { engine, root, source } = await fixture(t);
+  await writeFile(join(engine, 'third_party/blitz/packages/blitz-dom/lib.rs'), 'line1\nline2\n');
+  const lf = await resolveAsset(root);
+  await writeFile(join(engine, 'third_party/blitz/packages/blitz-dom/lib.rs'), 'line1\r\nline2\r\n');
+  const crlf = await resolveAsset(root);
+  assert.equal(crlf.sha256, lf.sha256);
+  assert.notEqual(lf.sha256, source.sha256);
+});

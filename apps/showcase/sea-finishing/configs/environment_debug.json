@@ -1,0 +1,164 @@
+{
+  "rainIntensity": {
+    "id": "rainIntensity",
+    "label_key": "environment.debug.rain_intensity",
+    "group_key": "environment.debug.group.precipitation",
+    "min": 0.0,
+    "max": 1.0,
+    "step": 0.01,
+    "control": "range"
+  },
+  "thunderEnabled": {
+    "id": "thunderEnabled",
+    "label_key": "environment.debug.thunder_enabled",
+    "group_key": "environment.debug.group.precipitation",
+    "min": 0.0,
+    "max": 1.0,
+    "step": 1.0,
+    "control": "toggle"
+  },
+  "lightningFrequency": {
+    "id": "lightningFrequency",
+    "label_key": "environment.debug.lightning_frequency",
+    "group_key": "environment.debug.group.precipitation",
+    "min": 0.0,
+    "max": 30.0,
+    "step": 1.0,
+    "control": "range"
+  },
+  "sunIntensity": {
+    "id": "sunIntensity",
+    "label_key": "environment.debug.sun_intensity",
+    "group_key": "environment.debug.group.light",
+    "min": 0.0,
+    "max": 10.0,
+    "step": 0.05,
+    "control": "range"
+  },
+  "ambientIntensity": {
+    "id": "ambientIntensity",
+    "label_key": "environment.debug.ambient_intensity",
+    "group_key": "environment.debug.group.light",
+    "min": 0.0,
+    "max": 3.0,
+    "step": 0.01,
+    "control": "range"
+  },
+  "nightFill": {
+    "id": "nightFill",
+    "label_key": "environment.debug.night_fill",
+    "group_key": "environment.debug.group.light",
+    "min": 0.0,
+    "max": 3.0,
+    "step": 0.01,
+    "control": "range"
+  },
+  "nightLampIntensity": {
+    "id": "nightLampIntensity",
+    "label_key": "environment.debug.night_lamp_intensity",
+    "group_key": "environment.debug.group.light",
+    "min": 0.0,
+    "max": 20.0,
+    "step": 0.1,
+    "control": "range"
+  },
+  "exposureBias": {
+    "id": "exposureBias",
+    "label_key": "environment.debug.exposure",
+    "group_key": "environment.debug.group.light",
+    "min": -4.0,
+    "max": 4.0,
+    "step": 0.05,
+    "control": "range"
+  },
+  "fogDensity": {
+    "id": "fogDensity",
+    "label_key": "environment.debug.fog_density",
+    "group_key": "environment.debug.group.sky",
+    "min": 0.0,
+    "max": 0.02,
+    "step": 0.0001,
+    "control": "range"
+  },
+  "cloudCoverage": {
+    "id": "cloudCoverage",
+    "label_key": "environment.debug.cloud_coverage",
+    "group_key": "environment.debug.group.sky",
+    "min": 0.0,
+    "max": 1.0,
+    "step": 0.01,
+    "control": "range"
+  },
+  "cloudOpacity": {
+    "id": "cloudOpacity",
+    "label_key": "environment.debug.cloud_opacity",
+    "group_key": "environment.debug.group.sky",
+    "min": 0.0,
+    "max": 1.0,
+    "step": 0.01,
+    "control": "range"
+  },
+  "waveScale": {
+    "id": "waveScale",
+    "label_key": "environment.debug.wave_scale",
+    "group_key": "environment.debug.group.water",
+    "min": 0.0,
+    "max": 3.0,
+    "step": 0.01,
+    "control": "range"
+  },
+  "waterExtinctionScale": {
+    "id": "waterExtinctionScale",
+    "label_key": "environment.debug.water_extinction",
+    "group_key": "environment.debug.group.water",
+    "min": 0.0,
+    "max": 4.0,
+    "step": 0.05,
+    "control": "range"
+  },
+  "waterRoughnessScale": {
+    "id": "waterRoughnessScale",
+    "label_key": "environment.debug.water_roughness",
+    "group_key": "environment.debug.group.water",
+    "min": 0.0,
+    "max": 3.0,
+    "step": 0.05,
+    "control": "range"
+  },
+  "waterReflectionScale": {
+    "id": "waterReflectionScale",
+    "label_key": "environment.debug.water_reflection",
+    "group_key": "environment.debug.group.water",
+    "min": 0.0,
+    "max": 3.0,
+    "step": 0.05,
+    "control": "range"
+  },
+  "waterRippleScale": {
+    "id": "waterRippleScale",
+    "label_key": "environment.debug.water_ripple",
+    "group_key": "environment.debug.group.water",
+    "min": 0.0,
+    "max": 3.0,
+    "step": 0.05,
+    "control": "range"
+  },
+  "waterFoamOpacity": {
+    "id": "waterFoamOpacity",
+    "label_key": "environment.debug.water_foam",
+    "group_key": "environment.debug.group.water",
+    "min": 0.0,
+    "max": 1.0,
+    "step": 0.01,
+    "control": "range"
+  },
+  "waterCausticScale": {
+    "id": "waterCausticScale",
+    "label_key": "environment.debug.water_caustic",
+    "group_key": "environment.debug.group.water",
+    "min": 0.0,
+    "max": 3.0,
+    "step": 0.05,
+    "control": "range"
+  }
+}

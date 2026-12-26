@@ -17,7 +17,6 @@ import {
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
 } from '../core-index.js';
-import { decodeKernelSkylightInput } from './scene-helpers.js';
 
 export interface KernelEnvSyncComponents {
   readonly Skylight: unknown;
@@ -26,11 +25,9 @@ export interface KernelEnvSyncComponents {
 }
 interface EnvEquirectRow {
   readonly color?: ArrayLike<number>;
-  readonly groundColor?: ArrayLike<number>;
   readonly equirect?: number;
   readonly intensity?: number;
   readonly rotation?: ArrayLike<number>;
-  readonly ambientIrradiance?: ArrayLike<number>;
 }
 type World = {
   readonly assets?: unknown;
@@ -96,7 +93,6 @@ export interface EcsSkylightDiagnostics {
   readonly assetHandle: number | undefined;
   readonly assetRevision: number | undefined;
   readonly duplicateEntityCount: number;
-  readonly conflict: 'physical-sky-ambient-irradiance-forbidden' | null;
 }
 
 /** One immutable selection per admitted view. Never retain an ECS row across queries. */
@@ -104,7 +100,6 @@ export interface EcsSkylightSelection {
   readonly diagnostics: EcsSkylightDiagnostics;
   readonly intensity: number;
   readonly tint: readonly [number, number, number];
-  readonly groundColor?: readonly [number, number, number] | undefined;
   readonly rotation?: readonly [number, number, number, number] | undefined;
   readonly skylight: KernelStandardSkylightInput;
 }
@@ -122,30 +117,11 @@ const OFF: EcsSkylightSelection = {
     assetHandle: undefined,
     assetRevision: undefined,
     duplicateEntityCount: 0,
-    conflict: null,
   },
   intensity: 0,
   tint: WHITE,
   skylight: DARK,
 };
-
-function hasNonzeroAmbient(ambient: ArrayLike<number> | undefined): boolean {
-  return (
-    ambient !== undefined &&
-    ((ambient[0] ?? 0) !== 0 || (ambient[1] ?? 0) !== 0 || (ambient[2] ?? 0) !== 0)
-  );
-}
-
-function resolveSkylightStatus(
-  conflict: EcsSkylightDiagnostics['conflict'],
-  source: EcsSkylightSourceKind,
-  skylightIntensity: number,
-  intensity: number,
-): EcsSkylightReadinessStatus {
-  if (conflict) return 'failed';
-  if (source === 'legacy-hemisphere' && skylightIntensity > 0) return 'ready';
-  return intensity <= 0 ? 'disabled' : 'unbound';
-}
 
 function resolveSkylightRotation(
   handle: number,
@@ -153,19 +129,6 @@ function resolveSkylightRotation(
 ): readonly [number, number, number, number] | undefined {
   if (!(handle > 0) || !rot || rot.length < 4) return undefined;
   return [rot[0] ?? 0, rot[1] ?? 0, rot[2] ?? 0, rot[3] ?? 1];
-}
-
-function resolvePhysicalGroundColor(
-  source: EcsSkylightSourceKind,
-  rawGround: ArrayLike<number> | undefined,
-): readonly [number, number, number] | undefined {
-  if (source !== 'physical-atmosphere' || rawGround === undefined || rawGround.length < 3) {
-    return undefined;
-  }
-  const r = lightChannel(rawGround[0]);
-  const g = lightChannel(rawGround[1]);
-  const b = lightChannel(rawGround[2]);
-  return r > 0 || g > 0 || b > 0 ? ([r, g, b] as const) : undefined;
 }
 
 function buildSkylightSelection(
@@ -178,25 +141,12 @@ function buildSkylightSelection(
     handle > 0 ? 'specified-equirect' : hasAtmosphere ? 'physical-atmosphere' : 'legacy-hemisphere';
   const rawIntensity = Number(sky.intensity ?? 1);
   const intensity = Number.isFinite(rawIntensity) ? Math.max(0, rawIntensity) : 0;
-  const conflict =
-    hasAtmosphere && hasNonzeroAmbient(sky.ambientIrradiance)
-      ? 'physical-sky-ambient-irradiance-forbidden'
-      : null;
-  const color = sky.color ?? WHITE;
-  const tint =
-    source === 'physical-atmosphere'
-      ? ([lightChannel(color[0]), lightChannel(color[1]), lightChannel(color[2])] as const)
-      : WHITE;
-  const groundColor = resolvePhysicalGroundColor(source, sky.groundColor);
-  const skylight = hasAtmosphere
-    ? DARK
-    : decodeKernelSkylightInput({
-        color,
-        intensity,
-        equirect: handle,
-        ambientIrradiance: sky.ambientIrradiance,
-        groundColor: sky.groundColor,
-      });
+  const c = sky.color;
+  const color =
+    c === undefined
+      ? WHITE
+      : ([lightChannel(c[0]), lightChannel(c[1]), lightChannel(c[2])] as const);
+  const solid = source === 'legacy-hemisphere';
   return {
     diagnostics: {
       source,
@@ -204,13 +154,11 @@ function buildSkylightSelection(
       assetHandle: handle > 0 ? handle : undefined,
       assetRevision: undefined,
       duplicateEntityCount: 0,
-      conflict,
-      status: resolveSkylightStatus(conflict, source, skylight.intensity, intensity),
+      status: intensity <= 0 ? 'disabled' : solid ? 'ready' : 'unbound',
     },
     intensity,
-    tint,
-    ...(groundColor === undefined ? {} : { groundColor }),
-    skylight,
+    tint: color,
+    skylight: solid ? { skyColor: color, groundColor: color, intensity } : DARK,
     rotation: resolveSkylightRotation(handle, sky.rotation),
   };
 }
@@ -245,7 +193,6 @@ export function selectKernelSkylight(
 
 export interface EcsEnvFrameBinding {
   readonly envCubeTint?: readonly [number, number, number] | undefined;
-  readonly envCubeGroundColor?: readonly [number, number, number] | undefined;
   readonly envCubeTextureId?: TextureId | undefined;
   readonly envCubeSource?: 'physical-atmosphere' | 'specified-equirect' | undefined;
   readonly envCubeIntensity?: number | undefined;
@@ -961,20 +908,19 @@ export class KernelEnvSync {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
   ): EcsEnvFrameBinding {
-    const { diagnostics: diag, intensity, rotation, tint, groundColor } = selection;
+    const { diagnostics: diag, intensity, rotation, tint } = selection;
     if (diag.source === 'physical-atmosphere') {
       return {
         envCubeSource: diag.source,
-        envCubeIntensity: diag.conflict ? 0 : intensity,
+        envCubeIntensity: intensity,
         envCubeTint: tint,
-        ...(groundColor === undefined ? {} : { envCubeGroundColor: groundColor }),
         skylightDiagnostics: diag,
       };
     }
     if (diag.source !== 'specified-equirect' || diag.assetHandle === undefined)
       return { skylightDiagnostics: diag };
     const envCubeSource = diag.source;
-    if (diag.conflict || intensity <= 0) return { envCubeSource, skylightDiagnostics: diag };
+    if (intensity <= 0) return { envCubeSource, skylightDiagnostics: diag };
     const handle = diag.assetHandle as unknown as AssetHandle;
     const revision = registry?.revision(handle);
     if (!registry || !revision?.ok)

@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
@@ -13,15 +13,19 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertNoRetiredPackageFiles,
+  buildWindowsCmdCommand,
   CONSUMER_EXCLUDED_SKILLS,
   ENGINE_TEMPLATES,
+  escapeWindowsCmdArg,
   fetchWithRetry,
   filterConsumerCapabilities,
   ignoresProjectState,
   normalizePackageArchive,
+  resolvePackageManagerInvocation,
   waitForNpmPublications,
   writePackageArchive,
 } from '../engine-package-lib.mjs';
+import { stageViewConsumerSkills } from '../engine-view.mjs';
 
 const tempRoots = [];
 const execFileAsync = promisify(execFile);
@@ -491,6 +495,163 @@ describe('Engine pack npm registry response lifetime', () => {
         server.closeAllConnections();
         await new Promise((accept) => server.close(accept));
       }
+    }
+  });
+});
+
+describe('Windows package manager invocation hardening', () => {
+  it('passes through unchanged on POSIX and for non-package-manager commands on Windows', () => {
+    expect(
+      resolvePackageManagerInvocation('pnpm', ['build:engine'], { platform: 'darwin' }),
+    ).toEqual({ file: 'pnpm', args: ['build:engine'] });
+    expect(
+      resolvePackageManagerInvocation('git', ['rev-parse', 'HEAD'], { platform: 'win32' }),
+    ).toEqual({ file: 'git', args: ['rev-parse', 'HEAD'] });
+  });
+
+  it('prefers bundled corepack.js, then Corepack pnpm-native.exe (COREPACK_HOME or LOCALAPPDATA)', () => {
+    const execPath = 'C:\\Program Files\\nodejs\\node.exe';
+    const corepackCli = 'C:\\Program Files\\nodejs\\node_modules\\corepack\\dist\\corepack.js';
+    expect(
+      resolvePackageManagerInvocation('pnpm', ['pack', '--pack-destination', 'C:\\out dir'], {
+        platform: 'win32',
+        execPath,
+        pnpmVersion: '10.6.1',
+        env: {},
+        pathExists: (p) => p === corepackCli,
+        pathModule: win32,
+      }),
+    ).toEqual({
+      file: execPath,
+      args: [corepackCli, 'pnpm', 'pack', '--pack-destination', 'C:\\out dir'],
+    });
+
+    const nativeFromLocal =
+      'C:\\work\\space dir\\AppData\\Local\\node\\corepack\\v1\\pnpm\\10.6.1\\pnpm-native.exe';
+    expect(
+      resolvePackageManagerInvocation(
+        'corepack',
+        ['pnpm@10.6.1', 'install', '--store-dir', 'C:\\a b'],
+        {
+          platform: 'win32',
+          execPath,
+          pnpmVersion: '10.6.1',
+          env: { LOCALAPPDATA: 'C:\\work\\space dir\\AppData\\Local' },
+          pathExists: (p) => p === nativeFromLocal,
+          pathModule: win32,
+        },
+      ),
+    ).toEqual({
+      file: nativeFromLocal,
+      args: ['install', '--store-dir', 'C:\\a b'],
+    });
+
+    const nativeFromHome = 'D:\\cache\\corepack\\v1\\pnpm\\10.6.1\\pnpm-native.exe';
+    expect(
+      resolvePackageManagerInvocation('pnpm', ['build:engine'], {
+        platform: 'win32',
+        execPath,
+        pnpmVersion: '10.6.1',
+        env: { COREPACK_HOME: 'D:\\cache\\corepack' },
+        pathExists: (p) => p === nativeFromHome,
+        pathModule: win32,
+      }),
+    ).toEqual({
+      file: nativeFromHome,
+      args: ['build:engine'],
+    });
+
+    // Non-pnpm corepack subcommands must NOT route to pnpm-native.exe.
+    const nonPnpm = resolvePackageManagerInvocation('corepack', ['enable'], {
+      platform: 'win32',
+      execPath,
+      pnpmVersion: '10.6.1',
+      env: { COREPACK_HOME: 'D:\\cache\\corepack', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      pathExists: (p) => p === nativeFromHome,
+      pathModule: win32,
+    });
+    expect(nonPnpm.file).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(nonPnpm.windowsVerbatimArguments).toBe(true);
+    expect(nonPnpm.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+  });
+
+  it('quotes spaces, neutralizes %VAR%, rejects CR/LF, and keeps cmd.exe metacharacters safe in the Windows fallback', () => {
+    expect(escapeWindowsCmdArg('build:engine')).toBe('"build:engine"');
+    expect(escapeWindowsCmdArg('')).toBe('""');
+    expect(escapeWindowsCmdArg('C:\\work\\space dir\\out dir\\')).toBe(
+      '"C:\\work\\space dir\\out dir\\\\"',
+    );
+    expect(escapeWindowsCmdArg('a&calc|echo%TEMP%')).toBe('"a&calc|echo%%cd:~,%TEMP%%cd:~,%"');
+    expect(escapeWindowsCmdArg('say "hi"')).toBe('"say ""hi"""');
+    expect(() => escapeWindowsCmdArg('line1\nline2')).toThrow(/CR or LF/);
+
+    const fallback = resolvePackageManagerInvocation(
+      'pnpm',
+      ['pack', '--pack-destination', 'C:\\work\\space dir\\out & tmp'],
+      {
+        platform: 'win32',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        pnpmVersion: '10.6.1',
+        env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+        pathExists: () => false,
+        pathModule: win32,
+      },
+    );
+    expect(fallback).toEqual({
+      file: 'C:\\Windows\\System32\\cmd.exe',
+      args: [
+        '/d',
+        '/s',
+        '/c',
+        buildWindowsCmdCommand('pnpm', [
+          'pack',
+          '--pack-destination',
+          'C:\\work\\space dir\\out & tmp',
+        ]),
+      ],
+      windowsVerbatimArguments: true,
+    });
+    expect(fallback.args[3]).toBe(
+      '""pnpm" "pack" "--pack-destination" "C:\\work\\space dir\\out & tmp""',
+    );
+  });
+
+  it('stages View consumer skills with CRLF line endings cleanly on Windows checkouts', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'engine-view-crlf-'));
+    try {
+      const viewRoot = join(temp, 'view');
+      const cliSkillDir = join(viewRoot, 'skills', 'forgeax-view-cli');
+      const startSkillDir = join(viewRoot, 'skills', 'forgeax-view-start');
+      const guideRoot = join(temp, 'guide');
+      const skillsOut = join(temp, 'out');
+      await mkdir(cliSkillDir, { recursive: true });
+      await mkdir(startSkillDir, { recursive: true });
+      await mkdir(guideRoot, { recursive: true });
+
+      const crlfCli =
+        '# Title\r\n\r\nSee ../forgeax-view-start/SKILL.md first.\r\n\r\n> [!IMPORTANT]\r\n> Use SDK command.\r\n';
+      for (const name of ['SKILL.md', 'SKILL.zh-CN.md']) {
+        await writeFile(join(cliSkillDir, name), crlfCli, 'utf8');
+        await writeFile(
+          join(guideRoot, name.replace('SKILL', 'VIEW-START')),
+          '# View Start\r\n',
+          'utf8',
+        );
+        await writeFile(
+          join(guideRoot, name.replace('SKILL', 'VIEW-CLI-INTRO')),
+          'Engine intro.\r\n',
+          'utf8',
+        );
+      }
+
+      const staged = await stageViewConsumerSkills(viewRoot, skillsOut, guideRoot);
+      expect(staged).toEqual(['forgeax-view-cli', 'forgeax-view-start']);
+      const rendered = await readFile(join(skillsOut, 'forgeax-view-cli', 'SKILL.md'), 'utf8');
+      expect(rendered).toContain('Engine intro.');
+      expect(rendered).toContain('Engine command.');
+      expect(rendered).not.toContain('\r\n');
+    } finally {
+      await rm(temp, { recursive: true, force: true });
     }
   });
 });

@@ -29,8 +29,11 @@ fn cs_main() {
   rc_indirect_args[2] = 1u;
   rc_indirect_args[3] = 0u;
 
-  // Offset 16 (u32[4..6]): 4 workgroups of (8,8,1) = 16x16 oct per traced probe (rc-trace & rc-filter).
-  rc_indirect_args[4] = select(0u, 4u, num_traced > 0u);
+  // Offset 16 (u32[4..6]): parameterized 8x8 trace tiles per probe (1 for 8x8, 4 for 16x16, 16 for 32x32).
+  let oct_res = max(u_rc.params0.w, 8u);
+  let tiles_per_axis = max(oct_res / 8u, 1u);
+  let tiles_per_probe = tiles_per_axis * tiles_per_axis;
+  rc_indirect_args[4] = select(0u, tiles_per_probe, num_traced > 0u);
   rc_indirect_args[5] = num_traced;
   rc_indirect_args[6] = select(0u, 1u, num_traced > 0u);
   rc_indirect_args[7] = 0u;
@@ -40,16 +43,16 @@ fn cs_main() {
   rc_stats[1] = max_probes;
   rc_stats[2] = active_probes;
   rc_stats[3] = free_probes;
-  rc_stats[4] = u32(max(atomicLoad(&rc_ctrl[6]), 0)); // allocatedThisFrame
-  rc_stats[5] = u32(max(atomicLoad(&rc_ctrl[7]), 0)); // freedThisFrame
-  rc_stats[6] = num_traced;                           // tracedThisFrame
-  rc_stats[7] = u32(max(atomicLoad(&rc_ctrl[8]), 0)); // overflowCount
-  rc_stats[8] = u32(max(atomicLoad(&rc_ctrl[16]), 0)); // bucket0Count
+  rc_stats[4] = u32(max(atomicLoad(&rc_ctrl[6]), 0));  // allocatedThisFrame
+  rc_stats[5] = u32(max(atomicLoad(&rc_ctrl[7]), 0));  // freedThisFrame
+  rc_stats[6] = num_traced;                            // tracedThisFrame
+  rc_stats[7] = u32(max(atomicLoad(&rc_ctrl[8]), 0));  // overflowCount
+  rc_stats[8] = u32(max(atomicLoad(&rc_ctrl[10]), 0)); // bucket0Count (probe count)
   rc_stats[9] = u32(max(atomicLoad(&rc_ctrl[5]), 0));  // bucket0Downsample
   rc_stats[10] = alloc_ptr;
   rc_stats[11] = free_top;
   rc_stats[12] = u32(max(atomicLoad(&rc_ctrl[3]), 0)); // maxUpdateBucket
-  rc_stats[13] = u32(max(atomicLoad(&rc_ctrl[4]), 0)); // maxTracesFromMaxBucket
-  rc_stats[14] = 0u;
+  rc_stats[13] = u32(max(atomicLoad(&rc_ctrl[4]), 0)); // maxTraceCostFromMaxBucket
+  rc_stats[14] = oct_res;
   rc_stats[15] = 0u;
 }

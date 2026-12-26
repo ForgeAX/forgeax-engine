@@ -100,7 +100,8 @@ function hasWaveETier1SamplingFlags(input: KernelStandardMaterialInput): boolean
     input.environmentBrdfApprox === false ||
     (input.clippingPlanes?.length ?? 0) > 0 ||
     (input.iridescence ?? 0) > 0 ||
-    (input.diffuseTransmission ?? 0) > 0
+    (input.diffuseTransmission ?? 0) > 0 ||
+    input.twoSidedNormalFlip === false
   );
 }
 
@@ -368,6 +369,7 @@ function materialShaderOrAlphaChanged(
       ((prev.specularAa === false) !== (next.specularAa === false) ||
         (prev.mobileBrdf === true) !== (next.mobileBrdf === true) ||
         (prev.flatShading === true) !== (next.flatShading === true) ||
+        (prev.twoSidedNormalFlip === false) !== (next.twoSidedNormalFlip === false) ||
         standardForwardTextureMask(prev) !== standardForwardTextureMask(next))) ||
     (specializeOpaquePbr &&
       prev.customShaderKey === undefined &&

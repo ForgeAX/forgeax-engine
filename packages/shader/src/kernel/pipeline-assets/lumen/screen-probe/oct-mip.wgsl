@@ -42,8 +42,25 @@ fn cs_main(
     wg_valid = sp_probe_hdr1[probe_idx].w;
   }
   if (lid.x < 8u && lid.y < 8u) {
-    let s = textureLoad(t_sp_oct, pc * 8 + vec2<i32>(lid.xy), 0);
-    wg_m0[lid.y * 8u + lid.x] = select(vec3<f32>(0.0), max(s.rgb, vec3<f32>(0.0)), s.a > 0.0005);
+    let oct_res = select(8, 16, u_lumen.sp_scalability.y > 12.0);
+    if (oct_res == 16) {
+      let base = pc * 16 + vec2<i32>(lid.xy) * 2;
+      var sum = vec3<f32>(0.0);
+      var wsum = 0.0;
+      for (var dy = 0; dy < 2; dy = dy + 1) {
+        for (var dx = 0; dx < 2; dx = dx + 1) {
+          let s = textureLoad(t_sp_oct, base + vec2<i32>(dx, dy), 0);
+          if (s.a > 0.0005) {
+            sum += max(s.rgb, vec3<f32>(0.0));
+            wsum += 1.0;
+          }
+        }
+      }
+      wg_m0[lid.y * 8u + lid.x] = select(vec3<f32>(0.0), sum / max(wsum, 1.0), wsum > 0.0);
+    } else {
+      let s = textureLoad(t_sp_oct, pc * 8 + vec2<i32>(lid.xy), 0);
+      wg_m0[lid.y * 8u + lid.x] = select(vec3<f32>(0.0), max(s.rgb, vec3<f32>(0.0)), s.a > 0.0005);
+    }
   }
   workgroupBarrier();
 

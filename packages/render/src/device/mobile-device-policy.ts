@@ -49,6 +49,6 @@ export function mobileQualityRecommendation(facts: {
   return smallCpu && (legacy || (facts.memoryGiB ?? Infinity) <= 4) ? 'limited-cpu' : 'standard';
 }
 
-export function mobileSceneShortSide(level: 'low' | 'medium' | 'high') {
+export function mobileSceneShortSide(level: 'low' | 'medium' | 'high' | 'epic' | 'cinematic') {
   return level === 'low' ? 540 : level === 'medium' ? 720 : undefined;
 }

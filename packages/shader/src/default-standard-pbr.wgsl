@@ -74,7 +74,7 @@ enable primitive_index;
 #endif
 #import forgeax_pbr::temporal::{applyPbrTemporalCoverage, packStandardTemporalCoverage}
 #import forgeax_pbr::brdf::{setSubsurfaceMaterial, standardOpaqueF0FromDielectric, standardDielectricF0, v_smith, d_ggx}
-#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion}
+#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion, standardAoMultiBounce}
 #import forgeax_pbr::specular_aa::{geometricNormalSpread, shadingNormalSpread, specularAntiAliasedRoughness}
 #import forgeax_pbr::ibl_sampling::{projectSpecularRadiance, environmentDfg}
 #ifdef CLEARCOAT_AVAILABLE
@@ -1620,14 +1620,16 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
   environment.specular = planar.rgb * environment.response.rgb + environment.specular * (1.0 - planar.a);
 #endif
   let ao = surface.occlusion;
-  let specularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao * screenAo, iblRoughness);
+  let combinedAo = min(ao, screenAo);
+  let specularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), combinedAo, iblRoughness);
   let materialSpecularAo = standardSpecularOcclusion(max(dot(n, v), 0.0), ao, iblRoughness);
-  let envDiffuse = environment.diffuse * ao * screenAo;
+  let diffuseAo = standardAoMultiBounce(combinedAo, diffuseAlbedo);
+  let envDiffuse = environment.diffuse * diffuseAo;
   let envSpecular = environment.specular * specularAo;
   var ambient = envDiffuse + envSpecular;
 #ifdef SHEEN_AVAILABLE
   let sheen = evaluateStandardSheen(physicalUvs, finiteScalar(material.sheenRoughness, 0.0));
-  ambient = evaluateSheenLayer(envDiffuse, envSpecular, sheen, dot(n, v), (irradiance.front + viewSkylight.ambientIrradiance.xyz * 0.318309886) * ao * screenAo);
+  ambient = evaluateSheenLayer(envDiffuse, envSpecular, sheen, dot(n, v), (irradiance.front + viewSkylight.ambientIrradiance.xyz * 0.318309886) * combinedAo);
 #endif
   var reflectionFallback = environment.specular * specularAo;
 #ifdef REFLECTION_FALLBACK_AVAILABLE
@@ -1736,7 +1738,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #endif
   );
   let clearcoatEnvironment = clearcoatIbl *
-    standardSpecularOcclusion(clearcoatNoV, ao * screenAo, clearcoatRoughnessValue);
+    standardSpecularOcclusion(clearcoatNoV, combinedAo, clearcoatRoughnessValue);
   // Apply roughness-integrated DFG topcoat attenuation to lower IBL, transmission & emissive.
   let baseAttenuation = 1.0 - clearcoatIblFresnel(clearcoatDfg, clearcoatFactor);
 #ifdef TRANSMISSION_AVAILABLE
@@ -1759,7 +1761,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #endif
 #ifdef THIN_TRANSLUCENT
   let coating = saturate(material.coatingOpacity);
-  let indirectSheetDiffuse = environment.diffuse * ao * screenAo;
+  let indirectSheetDiffuse = environment.diffuse * diffuseAo;
   let sheetDiffuse = directLighting.diffuse + indirectSheetDiffuse;
   color = thinSheetRadiance(directLighting.radiance + ambient - sheetDiffuse, sheetDiffuse + surface.emissive, coating);
 #ifdef SURFACE_FINISH_AVAILABLE
@@ -1769,7 +1771,7 @@ fn standardForwardLitSurface(in : VsOut, frontFacing : bool, prepared : Standard
 #else
 #ifdef SURFACE_FINISH_AVAILABLE
   // The Surface's own last word on the lit color, ahead of alpha, fog and output.
-  var indirectDiffuse = environment.diffuse * ao * screenAo;
+  var indirectDiffuse = environment.diffuse * diffuseAo;
 #ifdef CLEARCOAT_AVAILABLE
   indirectDiffuse *= baseAttenuation;
 #endif

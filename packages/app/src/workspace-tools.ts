@@ -12,6 +12,7 @@ import {
   type ToolExecutionContext,
   toolJsonSchema,
 } from '@forgeax/engine-tool-runtime';
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import {
   type EngineWorkspaceCameraInput,
   EngineWorkspaceError,
@@ -83,8 +84,6 @@ const LIGHTING_SCHEMA = {
     environment: { type: ['string', 'null'], minLength: 1 },
     intensity: { type: 'number', minimum: 0 },
     color: RGB_SCHEMA,
-    groundColor: RGB_SCHEMA,
-    ambientIrradiance: RGB_SCHEMA,
     rotation: { ...RGB_SCHEMA, items: { type: 'number' } },
     keyIntensity: { type: 'number', minimum: 0 },
     keyColor: RGB_SCHEMA,
@@ -815,7 +814,7 @@ export function createEngineWorkspaceTools(
         if (!invoke) throw new Error(`engine workspace ${operation} capability unavailable`);
         const input = cameraInput(
           operation === 'camera.begin' && args.interactionId === undefined
-            ? { ...args, interactionId: crypto.randomUUID() }
+            ? { ...args, interactionId: createRandomUuid() }
             : args,
           context,
         );

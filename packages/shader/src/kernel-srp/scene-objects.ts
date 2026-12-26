@@ -299,6 +299,9 @@ export type SceneObjectRecord = {
     entityId: number;
     meshKey: string | number;
     materialKey: string | number;
+    /** Untranslated model origin while a single ECS view owns this row. */
+    rebasedAt?: number | undefined;
+    absoluteOrigin?: [number, number, number] | undefined;
     baseQueue?: number | undefined;
     stamp: number;
     skinned: boolean;
@@ -361,6 +364,7 @@ export class KernelSceneObjects {
   private packedCount = 0;
   private packedStart = 0;
   readonly drawParams: SceneObjectRecord[] = [];
+  private readonly viewOffset: [number, number, number] = [0, 0, 0];
   private stamp = 0;
   private seen = 0;
   private nextId = 1;
@@ -707,7 +711,7 @@ export class KernelSceneObjects {
       this.upserts.push(row);
       this.count(row, 1);
     }
-    if (moved) this.transforms.push(row);
+    if (moved && row.rebasedAt !== this.stamp) this.transforms.push(row);
     if (nowShadowCaster && (metaChanged || moved)) {
       this.recordShadowBounds(row, nextStatic);
     }
@@ -912,6 +916,14 @@ export class KernelSceneObjects {
     return this.byObjectId.get(objectId);
   }
 
+  /** Mirrored writes have already been submitted in render space. */
+  private rememberRenderPosition(row: SceneObjectRecord): void {
+    const origin = row.absoluteOrigin;
+    if (!origin) return;
+    for (let i = 0; i < 3; i++)
+      origin[i] = (row.world[row.offset + 12 + i] ?? 0) - (this.viewOffset[i] ?? 0);
+  }
+
   mirrorWorldByObjectId(objectId: number, matrix: ArrayLike<number>): void {
     const row = this.byObjectId.get(objectId);
     if (row === undefined) return;
@@ -919,6 +931,7 @@ export class KernelSceneObjects {
     const isStatic = (row.objFlags & OBJ_FLAG_STATIC) !== 0;
     if (isShadowCaster) this.recordShadowBounds(row, isStatic);
     for (let k = 0; k < 16; k++) row.world[row.offset + k] = matrix[k] as number;
+    this.rememberRenderPosition(row);
     if (isShadowCaster) this.recordShadowBounds(row, isStatic);
   }
 
@@ -929,7 +942,63 @@ export class KernelSceneObjects {
     }
   }
 
-  moveBatch(ids: ArrayLike<number>, matrices: Float32Array, count: number): void {
+  /** A view origin change moves the coordinate frame, not the primitive.
+   * Invalidate both caster bounds without demoting static meshes or rebuilding
+   * their material, submesh, skin or instance bindings. */
+  rebaseView(translation: readonly [number, number, number]): void {
+    const current = this.viewOffset;
+    if (
+      current[0] === translation[0] &&
+      current[1] === translation[1] &&
+      current[2] === translation[2]
+    )
+      return;
+    current[0] = translation[0];
+    current[1] = translation[1];
+    current[2] = translation[2];
+    for (const row of this.rows.values()) {
+      const origin = row.absoluteOrigin;
+      if (!origin) continue;
+      const { world, offset, objFlags } = row;
+      const x = Math.fround(origin[0] + translation[0]);
+      const y = Math.fround(origin[1] + translation[1]);
+      const z = Math.fround(origin[2] + translation[2]);
+      const i = offset + 12;
+      if (world[i] === x && world[i + 1] === y && world[i + 2] === z) continue;
+      const casts = (objFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER;
+      const fixed = (objFlags & OBJ_FLAG_STATIC) !== 0;
+      if (casts) this.recordShadowBounds(row, fixed);
+      world[i] = x;
+      world[i + 1] = y;
+      world[i + 2] = z;
+      if (casts) this.recordShadowBounds(row, fixed);
+      // The writer reads the final value, including any object edit later in this batch.
+      row.rebasedAt = this.stamp;
+      this.transforms.push(row);
+    }
+  }
+
+  private copyMovedWorld(
+    row: SceneObjectRecord,
+    matrices: Float32Array,
+    offset: number,
+    absolute: boolean,
+  ): void {
+    for (let k = 0; k < 16; k++) row.world[row.offset + k] = matrices[offset + k] as number;
+    if (!absolute) {
+      if (row.absoluteOrigin) this.rememberRenderPosition(row);
+      return;
+    }
+    row.absoluteOrigin ??= [0, 0, 0];
+    const position = row.absoluteOrigin;
+    for (let i = 0; i < 3; i++) {
+      const v = matrices[offset + 12 + i] ?? 0;
+      position[i] = v;
+      row.world[row.offset + 12 + i] = v + (this.viewOffset[i] ?? 0);
+    }
+  }
+
+  moveBatch(ids: ArrayLike<number>, matrices: Float32Array, count: number, absolute = false): void {
     const start = this.transforms.length;
     for (let i = 0; i < count; i++) {
       const id = ids[i] as number;
@@ -939,7 +1008,7 @@ export class KernelSceneObjects {
       const wasStatic = (row.objFlags & OBJ_FLAG_STATIC) !== 0;
       if (isShadowCaster) this.recordShadowBounds(row, wasStatic);
       const offset = i * 16;
-      for (let k = 0; k < 16; k++) row.world[row.offset + k] = matrices[offset + k] as number;
+      this.copyMovedWorld(row, matrices, offset, absolute);
       if (wasStatic) {
         this.count(row, -1);
         row.objFlags &= ~OBJ_FLAG_STATIC;
@@ -947,9 +1016,15 @@ export class KernelSceneObjects {
         this.count(row, 1);
       }
       if (isShadowCaster) this.recordShadowBounds(row, false);
-      this.transforms.push(row);
+      if (row.rebasedAt !== this.stamp) this.transforms.push(row);
     }
-    if (count > 0 && this.transforms.length - start === count && matrices.length >= count * 16) {
+    // The caller's packed buffer is already render-space only in the unshifted path.
+    if (
+      !absolute &&
+      count > 0 &&
+      this.transforms.length - start === count &&
+      matrices.length >= count * 16
+    ) {
       this.packedStart = start;
       this.packedCount = count;
       this.packedMatrices = matrices;

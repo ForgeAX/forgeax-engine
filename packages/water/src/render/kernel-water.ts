@@ -87,7 +87,7 @@ import {
   type WaterProceduralBakeFeatureHandle,
   type WaterResolvedBodyFrameRecord,
 } from './water-surface-sync.js';
-import { WaterKernelMaterialFramePool } from './wave-material.js';
+import { hasSlwStorageSupport, WaterKernelMaterialFramePool } from './wave-material.js';
 
 export type WaterRenderCapabilityTier = 'high' | 'medium' | 'low' | 'disabled';
 export type WaterGpuExecutionMode = 'compute' | 'raster' | 'disabled';
@@ -548,6 +548,12 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     });
     this.activePrimarySnapshot = frameSnapshot;
 
+    // Skip GPU WaterInfo/Fluid/Ocean capture passes on backends without 4-BGL SLW storage
+    // support (e.g., WebGL2) so unused 512x512 float render targets are never allocated.
+    if (!hasSlwStorageSupport(this.host)) {
+      return;
+    }
+
     this.waterInfoSync.sync(
       world,
       this.infoAdapter,
@@ -632,6 +638,7 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
     const fluidStatus = this.fluidSync.status();
     const oceanStatus = this.oceanSync.status();
     const underwaterActive = this.currentUnderwaterStatus.postProcessActive;
+    const surfaceStatus = this.surfaceSync.diagnostics();
 
     return [
       {
@@ -654,6 +661,20 @@ export class KernelWaterSystems implements KernelSurfaceSubsystem {
         status: underwaterActive ? ('active' as const) : ('disabled' as const),
         inspection: this.currentUnderwaterStatus,
       },
+      ...(surfaceStatus.unsupportedBackendReason !== undefined ||
+      surfaceStatus.budgetClampedDraws > 0 ||
+      surfaceStatus.budgetDroppedDraws > 0
+        ? [
+            {
+              identity: 'kernel.water-slw-surface',
+              status:
+                surfaceStatus.unsupportedBackendReason !== undefined
+                  ? ('disabled' as const)
+                  : ('active' as const),
+              inspection: surfaceStatus,
+            },
+          ]
+        : []),
     ];
   }
 

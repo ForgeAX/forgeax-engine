@@ -6,7 +6,7 @@ import {
   AmbientOcclusion,
   ANTIALIAS_TSR,
   Atmosphere,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
   CameraView,
   CapsuleShadow,
@@ -1330,7 +1330,7 @@ describe('createKernelPublishedRendererAdapter', () => {
           data: {
             antialias: ANTIALIAS_TSR,
             transparency: TRANSPARENCY_WEIGHTED_BLENDED,
-            exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
+            exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
             compensationEv: 0.5,
           } as never,
         },
@@ -1553,7 +1553,7 @@ describe('createKernelPublishedRendererAdapter', () => {
         const cam = camRow.get(Camera);
         expect(cam.antialias).toBe(ANTIALIAS_TSR);
         expect(cam.transparency).toBe(TRANSPARENCY_WEIGHTED_BLENDED);
-        expect(cam.exposureMode).toBe(CAMERA_EXPOSURE_MODE_AUTO_UE);
+        expect(cam.exposureMode).toBe(CAMERA_EXPOSURE_MODE_AUTO);
         expect(cam.compensationEv).toBeCloseTo(0.5);
         expect(camRow.get(AmbientOcclusion).radius).toBeCloseTo(1.2);
         expect(camRow.get(ScreenSpaceReflection).maxDistance).toBeCloseTo(24);

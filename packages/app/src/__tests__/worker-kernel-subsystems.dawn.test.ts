@@ -46,7 +46,7 @@ import {
   AmbientOcclusion,
   ANTIALIAS_TSR,
   Atmosphere,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
   DepthOfField,
   DirectionalLight,
@@ -868,7 +868,7 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
             ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.2, far: 200 }),
             postProcessing: true,
             antialias: ANTIALIAS_TSR,
-            exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
+            exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
             clearColor: new Float32Array([0.02, 0.02, 0.03, 1]),
           },
         },
@@ -1089,7 +1089,7 @@ fn evaluateCloudMedium(ctx: CloudMediumContext, params: CloudParameters) -> Clou
     expect(passes).not.toContain('decal-apply');
     expect(passes.some((p) => p.includes('oit'))).toBe(true);
 
-    // Deferred Subsurface Diffusion through Worker bridge (separate from ReflectionProbe per contract)
+    // Deferred Subsurface Diffusion through Worker bridge
     const sssAssets = new AssetRegistry();
     sssAssets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const sssWorld = new World({ assets: sssAssets });

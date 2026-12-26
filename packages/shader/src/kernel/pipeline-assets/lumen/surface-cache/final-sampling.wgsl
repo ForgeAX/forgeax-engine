@@ -36,12 +36,14 @@ struct SurfaceCacheFinalSample {
   best_card_idx: u32,
   best_page_xy: vec2<u32>,
   best_card_max_ext: f32,
+  card_uv: vec2<f32>,
 };
 
 struct CardFinalSampleEx {
   rad_w: vec4<f32>,
   page_xy: vec2<u32>,
   max_ext: f32,
+  card_uv: vec2<f32>,
 };
 
 fn scf_shuffle_pick(v: vec3<f32>, code: u32) -> f32 {
@@ -95,6 +97,31 @@ fn scf_res_level_to_pages(res_lvl: u32) -> u32 {
   return select(1u, 1u << (res_lvl - 7u), res_lvl > 7u);
 }
 
+// UE 5.9.0 LumenSurfaceCacheSampling.ush:94-99 GetSizeInPages:
+// computes the multi-page grid dimensions for `desired_res` using `card.page_meta.z` packed
+// `ResLevelToResLevelXYBias` (bits 0..7 = bias_x, bits 8..15 = bias_y).
+fn sc_get_size_in_pages(card: GpuCardData, desired_res: u32) -> vec2<u32> {
+  let bias_x = card.page_meta.z & 0xffu;
+  let bias_y = (card.page_meta.z >> 8u) & 0xffu;
+  let res_x = clamp(select(0u, desired_res - bias_x, desired_res > bias_x), 3u, 11u);
+  let res_y = clamp(select(0u, desired_res - bias_y, desired_res > bias_y), 3u, 11u);
+  return vec2<u32>(scf_res_level_to_pages(res_x), scf_res_level_to_pages(res_y));
+}
+
+// UE 5.9.0 LumenSurfaceCacheSampling.ush:150-163 feedback LocalPageCoord at `desired_res`:
+// resolves the requested multi-page quadrant from the winning card's `[0, 1)` `card_uv` instead
+// of the currently resident locked mip's page coordinate.
+fn sc_compute_feedback_page_coord(
+  card: GpuCardData,
+  card_uv: vec2<f32>,
+  desired_res: u32,
+) -> vec2<u32> {
+  let level_size_in_pages = sc_get_size_in_pages(card, desired_res);
+  let clamped_uv = clamp(card_uv, vec2<f32>(0.0), vec2<f32>(0.999999));
+  let local_page_coord = vec2<u32>(floor(clamped_uv * vec2<f32>(level_size_in_pages)));
+  return clamp(local_page_coord, vec2<u32>(0u), level_size_in_pages - vec2<u32>(1u));
+}
+
 fn scf_resolve_page_table(
   card: GpuCardData,
   packed_meta: u32,
@@ -133,7 +160,7 @@ fn sample_lumen_card_final_ex(
   mostly_two_sided: bool,
   inv_pre_exposure: f32,
 ) -> CardFinalSampleEx {
-  var zero = CardFinalSampleEx(vec4<f32>(0.0), vec2<u32>(0u), 0.0);
+  var zero = CardFinalSampleEx(vec4<f32>(0.0), vec2<u32>(0u), 0.0, vec2<f32>(0.0));
   let packed_meta = bitcast<u32>(card.mc_origin_axes.w);
   let packed_axes = packed_meta & 0x1ffu;
   let has_pages = ((packed_meta >> 24u) & 1u) != 0u;
@@ -221,7 +248,12 @@ fn sample_lumen_card_final_ex(
   }
 
   if (w_acc > 1e-5) {
-    return CardFinalSampleEx(vec4<f32>(rad_acc / w_acc, w_acc), v_page, max(local_ext.x, local_ext.y));
+    return CardFinalSampleEx(
+      vec4<f32>(rad_acc / w_acc, w_acc),
+      v_page,
+      max(local_ext.x, local_ext.y),
+      clamped_uv,
+    );
   }
   return zero;
 }
@@ -241,7 +273,15 @@ fn sample_lumen_mesh_cards_final_ex(
   world_normal: vec3<f32>,
   inv_pre_exp: f32,
 ) -> SurfaceCacheFinalSample {
-  var out = SurfaceCacheFinalSample(vec3<f32>(0.0), false, false, SC_INVALID_MESH_CARDS, vec2<u32>(0u), 0.0);
+  var out = SurfaceCacheFinalSample(
+    vec3<f32>(0.0),
+    false,
+    false,
+    SC_INVALID_MESH_CARDS,
+    vec2<u32>(0u),
+    0.0,
+    vec2<f32>(0.0),
+  );
   let num_mc = arrayLength(&s_mesh_cards);
   let num_cards = arrayLength(&s_cards);
   if (mesh_cards_index == SC_INVALID_MESH_CARDS || mesh_cards_index >= num_mc) {
@@ -299,6 +339,7 @@ fn sample_lumen_mesh_cards_final_ex(
           out.best_card_idx = card_idx;
           out.best_page_xy = sx.page_xy;
           out.best_card_max_ext = sx.max_ext;
+          out.card_uv = sx.card_uv;
         }
       }
     }

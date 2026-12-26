@@ -12,6 +12,7 @@ import {
   PMREM_ARRAY_SAMPLING_WGSL,
 } from './shader-deps.js';
 import {
+  composeCustomDepthCoverage,
   KERNEL_FULLSCREEN_TRIANGLE,
   KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL,
   KERNEL_MATERIAL_CLIP_HELPER,
@@ -23,6 +24,7 @@ import {
   KERNEL_WGSL_HDR_GUARD,
   KERNEL_WGSL_IBL_ENERGY_COMP,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
+  type Kernel4BglCustomShadowCasterOptions,
   kernelPbrBindings,
   kernelPbrDirectLighting,
   kernelPbrLighting,
@@ -52,6 +54,7 @@ function buildForwardMaterialStructWgsl(extraVec4: number): string {
 }
 
 export interface ForwardScreenShadowReceiverCustomOptions {
+  readonly surfaceCoverage?: Kernel4BglCustomShadowCasterOptions['surfaceCoverage'];
   readonly skinned?: boolean | undefined;
   readonly extraVec4Count?: number | undefined;
   readonly extraGroup1BindingsWgsl?: string | undefined;
@@ -136,7 +139,11 @@ export function buildForwardDepthPrepassCustomWgsl(
   const extraGroup1 = custom?.extraGroup1BindingsWgsl ? `\n${custom.extraGroup1BindingsWgsl}` : '';
   const helpers = custom?.helperWgsl ? `${custom.helperWgsl}\n` : '';
   const vsDeform = custom?.vsDeformWgsl ? `\n${custom.vsDeformWgsl}\n` : '';
-  return PIPELINE_WGSL_ASSETS['shadows/forward-screen/vs-deform']
+  return composeCustomDepthCoverage(
+    PIPELINE_WGSL_ASSETS['shadows/forward-screen/vs-deform'],
+    'prepass',
+    custom?.surfaceCoverage,
+  )
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(matStruct))
     .replaceAll('__FX_TPL_2__', String(KERNEL_SCENE_OBJECT))

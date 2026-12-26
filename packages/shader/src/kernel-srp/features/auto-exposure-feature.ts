@@ -1,4 +1,4 @@
-// GPU Histogram Auto-Exposure KernelRenderFeature (Legacy 256-bin + UE 5 Eye Adaptation 64-bin).
+// GPU 64-bin Histogram Eye-Adaptation Auto-Exposure KernelRenderFeature.
 // Consumes `@forgeax/engine-shader` `AUTO_EXPOSURE_METER_WGSL` (1-pass fused compute) and
 // `AUTO_EXPOSURE_FRAGMENT_WGSL` (WebGL2 raster fallback with persistent ping-pong UBOs).
 // Meters AFTER MotionBlur & CameraPostEffects (sharing `post-scene-color-half`) and publishes
@@ -33,6 +33,10 @@ const GPU_TEX_RENDER_ATTACHMENT = 0x10;
 export const AUTO_EXPOSURE_STATE_BUFFER_BYTES = 256;
 export const AUTO_EXPOSURE_HISTOGRAM_BYTES = 256 * 4;
 export const AUTO_EXPOSURE_PARAMS_BYTES = 48;
+/** Standard 18% middle-grey anchor (aligned with UE 5.9.0 `PostProcessEyeAdaptation.cpp` `kMiddleGrey = 0.18f`). */
+export const AUTO_EXPOSURE_MIDDLE_GREY = 0.18;
+/** Default exposure compensation bias in EV (aligned with UE 5.9.0 `r.DefaultFeature.AutoExposure.Bias = 1.0f`). */
+export const AUTO_EXPOSURE_DEFAULT_BIAS_EV = 1.0;
 const AUTO_EXPOSURE_CANDIDATE_EXTRA_SLOT = 'auto-exposure-candidate';
 
 export { AUTO_EXPOSURE_CANDIDATE_EXTRA_SLOT as AUTO_EXPOSURE_CANDIDATE_EXTRA_KEY };
@@ -329,11 +333,12 @@ function resolveAutoConfig(
 ): ResolvedAutoExposureConfig {
   const camAe = frame.camera.autoExposure;
   const mode: KernelStandardAutoExposureMode = cfg.mode ?? camAe?.mode ?? 'manual';
+  const defaultCompEv = mode === 'auto' ? AUTO_EXPOSURE_DEFAULT_BIAS_EV : 0;
   const range = cfg.rangeEv ?? camAe?.rangeEv ?? [-8, 8];
   const rates = cfg.rates ?? camAe?.rates ?? [3, 1];
   return {
     mode,
-    compEv: cfg.compensationEv ?? camAe?.compensationEv ?? 0,
+    compEv: cfg.compensationEv ?? camAe?.compensationEv ?? defaultCompEv,
     rangeMin: range[0],
     rangeMax: range[1],
     upRate: rates[0],
@@ -346,9 +351,8 @@ function writeMeterUniforms(
   state: AutoExposureMutableState,
   frame: KernelStandardPipelineFrame,
   resolved: ResolvedAutoExposureConfig,
-): boolean {
-  const isUe = resolved.mode === 'ue-eye-adaptation';
-  const viewKey = `${frame.width}x${frame.height}:${resolved.fallback}:${isUe ? 1 : 0}`;
+): void {
+  const viewKey = `${frame.width}x${frame.height}:${resolved.fallback}:1`;
   if (viewKey !== state.lastViewKey) {
     state.lastViewKey = viewKey;
     state.generation += 1;
@@ -362,7 +366,7 @@ function writeMeterUniforms(
   f[5] = Math.max(0, frame.deltaSeconds ?? 1 / 60);
   f[6] = resolved.fallback;
   f[7] = state.generation;
-  f[8] = isUe ? 1 : 0;
+  f[8] = 1;
   f[9] =
     frame.oneOverPreExposure !== undefined &&
     Number.isFinite(frame.oneOverPreExposure) &&
@@ -371,7 +375,6 @@ function writeMeterUniforms(
       : 1.0;
   f[10] = 0;
   f[11] = 0;
-  return isUe;
 }
 
 function recordResolvedInspection(
@@ -481,8 +484,8 @@ function installComputePath(
         state.activeCandidateBuf = neutralBuf;
         return;
       }
-      const isUe = writeMeterUniforms(state, frame, resolved);
-      useHalfThisFrame = isUe && halfColor !== undefined && compute.hasHistHalfShader;
+      writeMeterUniforms(state, frame, resolved);
+      useHalfThisFrame = halfColor !== undefined && compute.hasHistHalfShader;
       const activeSource = useHalfThisFrame && halfColor !== undefined ? halfColor : srcColor;
       assets.writeBuffer(compute.paramBuf, 0, state.meterBytes);
 
@@ -563,7 +566,6 @@ function installRasterReductionPasses(
           ? raster.reduceTilesShader
           : raster.reduceHistShader;
     const srcSlot = level === 0 ? 1 : 2;
-    const needsParams = level <= 1;
     const passName = level === 0 ? `${passPrefix}histogram` : `${passPrefix}reduce-${level}`;
     let levelBg: BindingSetId | 0 = 0;
     const levelPass = builder.addRasterPass(passName, {
@@ -579,9 +581,6 @@ function installRasterReductionPasses(
         }
         const b = res.beginBindingSet();
         res.bindTexture(b, srcSlot, srcTex);
-        if (needsParams) {
-          b.bindUniformSlice(4, cur.paramSlice.offset, cur.paramSlice.length);
-        }
         levelBg = b.finish();
       },
       encode(pass) {
@@ -652,8 +651,8 @@ function installRasterPath(
         state.activeCandidateBuf = neutralBuf;
         return;
       }
-      const isUe = writeMeterUniforms(state, frame, resolved);
-      useHalfThisFrame = isUe && halfColor !== undefined;
+      writeMeterUniforms(state, frame, resolved);
+      useHalfThisFrame = halfColor !== undefined;
       const activeSource = useHalfThisFrame && halfColor !== undefined ? halfColor : srcColor;
       paramSlice = res.writeUniform(state.meterBytes);
 
@@ -837,7 +836,8 @@ export function createAutoExposureKernelFeature(
     lastViewKey: '',
     hasCommitted: false,
     lastMode: options.mode ?? 'manual',
-    lastCompEv: options.compensationEv ?? 0,
+    lastCompEv:
+      options.compensationEv ?? (options.mode === 'auto' ? AUTO_EXPOSURE_DEFAULT_BIAS_EV : 0),
     lastRangeEv: options.rangeEv ?? [-8, 8],
     lastRates: options.rates ?? [3, 1],
     cfg: {

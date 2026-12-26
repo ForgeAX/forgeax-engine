@@ -1,4 +1,4 @@
-import { Atmosphere, DirectionalLight, TONEMAP_ACES_FILMIC } from '@forgeax/engine/render';
+import { Atmosphere, DirectionalLight } from '@forgeax/engine/render';
 import { defineFeature } from '../../lab/feature';
 import { spawnCamera } from '../../lab/stage';
 
@@ -14,7 +14,7 @@ export default defineFeature({
     spawnCamera(world, {
       eye: [0, 1, 0],
       target: [0, 1, -4],
-      data: { exposure: 1 / 5000, tonemap: TONEMAP_ACES_FILMIC, clearColor: [0, 0, 0, 1] },
+      data: { exposure: 1 / 5000, clearColor: [0, 0, 0, 1] },
     });
     world
       .spawn({

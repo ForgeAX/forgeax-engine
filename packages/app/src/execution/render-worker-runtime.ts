@@ -43,6 +43,7 @@ import {
   type ConfigurationApplyRequest,
   configurationApplyResponse,
   staleConfiguration,
+  syncRendererStartupProfileForBackend,
 } from '../configuration-apply';
 import type { EngineStartupPlan } from '../configuration-core';
 import { freezeConfiguration } from '../configuration-core';
@@ -1583,6 +1584,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
     water: prepared.value.water,
   });
   let activeRenderer = constructed.renderer;
+  syncRendererStartupProfileForBackend(activeRenderer, message.startup);
   let levelHost: PublishedLevelHost | undefined;
   if (constructed.architecture === 'kernel' && constructed.kernelHost !== undefined) {
     const adapted = createKernelPublishedRendererAdapter({

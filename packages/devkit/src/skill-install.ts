@@ -2,16 +2,23 @@ import {
   cp,
   lstat,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   readlink,
+  realpath,
+  rename,
   rm,
   rmdir,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
-import type { EngineAuthoringContext, EngineSkill } from './engine-authoring.js';
+import {
+  type EngineAuthoringContext,
+  type EngineSkill,
+  findEngineAuthoringContext,
+} from './engine-authoring.js';
 import { isFilesystemPathWithin, isMissingPathError, sortedFilePaths } from './filesystem-path.js';
 import { commandError, readProjectFacts } from './project.js';
 import type { CommandResult, ProjectCommandOptions } from './types.js';
@@ -35,11 +42,26 @@ interface SkillInstallManifest {
   readonly sourceRoot: 'skills';
   readonly engineVersion?: string;
   readonly engineCommit?: string;
+  readonly engineSkills?: readonly string[];
   readonly skills: readonly EngineSkill[];
   readonly mounts: readonly {
     readonly root: string;
     readonly skills: readonly string[];
   }[];
+}
+
+export interface AgentEnvironmentStatus {
+  readonly cwdMatchesRoot: boolean;
+  readonly rules: {
+    readonly agentsMd: boolean;
+    readonly claudeMd: boolean;
+  };
+  readonly skills: {
+    readonly status: 'ready' | 'unmounted' | 'drift' | 'missing-source';
+    readonly count: number;
+    readonly reason?: string;
+    readonly repairCommand?: 'pnpm exec forgeax project skill install';
+  };
 }
 
 export interface SkillInstallReport {
@@ -147,13 +169,22 @@ async function sameFiles(
   return true;
 }
 
-export async function copyEngineSkills(
+async function retargetMarkdownLinks(directory: string): Promise<void> {
+  for (const name of await skillSourceFiles(directory)) {
+    if (!name.endsWith('.md')) continue;
+    const path = resolve(directory, name);
+    const text = await readFile(path, 'utf8');
+    const linked = projectSkillLinks(text);
+    if (linked !== text) await writeFile(path, linked);
+  }
+}
+
+async function validateEngineSkillSources(
   engine: EngineAuthoringContext,
   projectRoot: string,
-): Promise<void> {
-  const targetSourceRoot = resolve(projectRoot, 'skills');
-  const copies: { source: string; destination: string }[] = [];
-  const retarget = true;
+): Promise<{ readonly id: string; readonly source: string; readonly destination: string }[]> {
+  const entries: { readonly id: string; readonly source: string; readonly destination: string }[] =
+    [];
   for (const skill of engine.manifest.skills) {
     const source = resolve(engine.root, skill.root);
     const destination = resolve(projectRoot, skill.root);
@@ -169,11 +200,23 @@ export async function copyEngineSkills(
       actual.byteCount !== skill.byteCount
     )
       throw new Error(`engine-skill-manifest-drift: ${skill.id}`);
+    entries.push({ id: skill.id, source, destination });
+  }
+  return entries;
+}
+
+export async function copyEngineSkills(
+  engine: EngineAuthoringContext,
+  projectRoot: string,
+): Promise<void> {
+  const targetSourceRoot = resolve(projectRoot, 'skills');
+  const copies: { source: string; destination: string }[] = [];
+  for (const { id, source, destination } of await validateEngineSkillSources(engine, projectRoot)) {
     const kind = await pathKind(destination);
     if (kind === 'missing') {
       copies.push({ source, destination });
-    } else if (kind !== 'directory' || !(await sameFiles(source, destination, retarget)))
-      throw new Error(`project-skill-source-conflict: ${skill.id}`);
+    } else if (kind !== 'directory' || !(await sameFiles(source, destination, true)))
+      throw new Error(`project-skill-source-conflict: ${id}`);
   }
   const created: string[] = [];
   try {
@@ -181,18 +224,72 @@ export async function copyEngineSkills(
     for (const { source, destination } of copies) {
       await cp(source, destination, { recursive: true, errorOnExist: true, force: false });
       created.push(destination);
-      if (!retarget) continue;
-      for (const name of await skillSourceFiles(destination)) {
-        if (!name.endsWith('.md')) continue;
-        const path = resolve(destination, name);
-        const text = await readFile(path, 'utf8');
-        const linked = projectSkillLinks(text);
-        if (linked !== text) await writeFile(path, linked);
-      }
+      await retargetMarkdownLinks(destination);
     }
   } catch (cause) {
     await Promise.all(created.map((path) => rm(path, { recursive: true, force: true })));
     throw cause;
+  }
+}
+
+/**
+ * Refresh Engine-owned skills in an existing project from the installed Engine archive
+ * (for example after upgrading `@forgeax/engine`), while preserving custom user skills
+ * under `skills/` untouched.
+ */
+export async function syncEngineSkills(
+  engine: EngineAuthoringContext,
+  projectRoot: string,
+): Promise<void> {
+  const targetSourceRoot = resolve(projectRoot, 'skills');
+  const entries = await validateEngineSkillSources(engine, projectRoot);
+  const desiredIds = new Set(entries.map(({ id }) => id));
+  const priorManifest = await readInstallManifest(projectRoot);
+  const updates: { readonly id: string; readonly source: string; readonly destination: string }[] =
+    [];
+  for (const entry of entries) {
+    const kind = await pathKind(entry.destination);
+    if (kind === 'missing') {
+      updates.push(entry);
+    } else if (kind !== 'directory') {
+      throw new Error(`project-skill-source-conflict: ${entry.id}`);
+    } else if (!(await sameFiles(entry.source, entry.destination, true))) {
+      updates.push(entry);
+    }
+  }
+  await mkdir(targetSourceRoot, { recursive: true });
+  for (const { id, source, destination } of updates) {
+    const stagingParent = await mkdtemp(resolve(targetSourceRoot, `.${id}.forgeax-sync-`));
+    const staged = resolve(stagingParent, id);
+    try {
+      await cp(source, staged, { recursive: true, errorOnExist: true, force: false });
+      await retargetMarkdownLinks(staged);
+      const kind = await pathKind(destination);
+      if (kind === 'directory') {
+        const backup = resolve(stagingParent, `${id}.previous`);
+        await rename(destination, backup);
+        try {
+          await rename(staged, destination);
+        } catch (replaceCause) {
+          await rename(backup, destination).catch(() => {});
+          throw replaceCause;
+        }
+      } else {
+        await rename(staged, destination);
+      }
+    } finally {
+      await rm(stagingParent, { recursive: true, force: true });
+    }
+  }
+  for (const priorId of priorManifest?.engineSkills ?? []) {
+    if (desiredIds.has(priorId)) continue;
+    const retired = resolve(targetSourceRoot, priorId);
+    if (
+      isFilesystemPathWithin(targetSourceRoot, retired, false) &&
+      (await pathKind(retired)) === 'directory'
+    ) {
+      await rm(retired, { recursive: true, force: true });
+    }
   }
 }
 
@@ -310,9 +407,39 @@ function installedSkillsReport(root: string, skills: readonly string[]): SkillIn
   };
 }
 
+function buildSkillInstallManifest(
+  skills: SkillInstallManifest['skills'],
+  mounts: readonly { readonly root: string }[],
+  ids: readonly string[],
+  provenance:
+    | (Pick<EngineAuthoringContext['manifest'], 'engineVersion' | 'engineCommit'> & {
+        readonly skills?: readonly Pick<EngineSkill, 'id'>[];
+      })
+    | undefined,
+  priorManifest: SkillInstallManifest | undefined,
+): SkillInstallManifest {
+  const engineVersion = provenance?.engineVersion ?? priorManifest?.engineVersion;
+  const engineCommit = provenance?.engineCommit ?? priorManifest?.engineCommit;
+  const engineSkills =
+    provenance?.skills !== undefined
+      ? provenance.skills.map((skill) => skill.id).sort()
+      : priorManifest?.engineSkills;
+  return {
+    schemaVersion: '1.0.0',
+    sourceRoot: 'skills',
+    ...(engineVersion === undefined ? {} : { engineVersion }),
+    ...(engineCommit === undefined ? {} : { engineCommit }),
+    ...(engineSkills === undefined ? {} : { engineSkills }),
+    skills,
+    mounts: mounts.map(({ root }) => ({ root, skills: ids })),
+  };
+}
+
 export async function installProjectSkills(
   root: string,
-  provenance?: Pick<EngineAuthoringContext['manifest'], 'engineVersion' | 'engineCommit'>,
+  provenance?: Pick<EngineAuthoringContext['manifest'], 'engineVersion' | 'engineCommit'> & {
+    readonly skills?: readonly Pick<EngineSkill, 'id'>[];
+  },
 ): Promise<SkillInstallReport> {
   const projectRoot = resolve(root);
   const skills = await discoverProjectSkills(projectRoot);
@@ -378,16 +505,7 @@ export async function installProjectSkills(
         }
       }
     }
-    const engineVersion = provenance?.engineVersion ?? priorManifest?.engineVersion;
-    const engineCommit = provenance?.engineCommit ?? priorManifest?.engineCommit;
-    const manifest: SkillInstallManifest = {
-      schemaVersion: '1.0.0',
-      sourceRoot: 'skills',
-      ...(engineVersion === undefined ? {} : { engineVersion }),
-      ...(engineCommit === undefined ? {} : { engineCommit }),
-      skills,
-      mounts: mounts.map(({ root }) => ({ root, skills: ids })),
-    };
+    const manifest = buildSkillInstallManifest(skills, mounts, ids, provenance, priorManifest);
     await mkdir(dirname(manifestPath), { recursive: true });
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   } catch (cause) {
@@ -442,15 +560,71 @@ export async function verifyProjectSkills(root: string): Promise<SkillInstallRep
   return installedSkillsReport(projectRoot, ids);
 }
 
+export async function inspectAgentEnvironment(
+  root: string,
+  currentCwd = process.cwd(),
+): Promise<AgentEnvironmentStatus> {
+  const projectRoot = resolve(root);
+  const [canonicalRoot, canonicalCwd, agentsKind, claudeKind] = await Promise.all([
+    realpath(projectRoot).catch(() => projectRoot),
+    realpath(resolve(currentCwd)).catch(() => resolve(currentCwd)),
+    pathKind(resolve(projectRoot, 'AGENTS.md')),
+    pathKind(resolve(projectRoot, 'CLAUDE.md')),
+  ]);
+  const rules = {
+    agentsMd: agentsKind === 'file' || agentsKind === 'symlink',
+    claudeMd: claudeKind === 'file' || claudeKind === 'symlink',
+  };
+  let skills: AgentEnvironmentStatus['skills'];
+  try {
+    const verified = await verifyProjectSkills(projectRoot);
+    skills = { status: 'ready', count: verified.skills.length };
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    if (reason === 'project-skills-missing' || reason === 'project-skills-empty') {
+      skills = { status: 'missing-source', count: 0, reason };
+    } else {
+      let count = 0;
+      try {
+        count = (await discoverProjectSkills(projectRoot)).length;
+      } catch {
+        count = 0;
+      }
+      skills = {
+        status: reason === 'skill-install-manifest-missing' ? 'unmounted' : 'drift',
+        count,
+        reason,
+        repairCommand: 'pnpm exec forgeax project skill install',
+      };
+    }
+  }
+  return {
+    cwdMatchesRoot: canonicalRoot === canonicalCwd,
+    rules,
+    skills,
+  };
+}
+
 async function runSkillCommand(
   operation: 'install' | 'verify',
   options: ProjectCommandOptions,
 ): Promise<CommandResult<SkillInstallReport>> {
   const facts = await readProjectFacts(options.root);
   if (!facts.ok) return facts;
-  const run = operation === 'install' ? installProjectSkills : verifyProjectSkills;
   try {
-    return { ok: true, value: await run(facts.value.root) };
+    if (operation === 'verify') {
+      return { ok: true, value: await verifyProjectSkills(facts.value.root) };
+    }
+    const engine = await findEngineAuthoringContext();
+    if (
+      engine !== undefined &&
+      engine.manifest.skills.length > 0 &&
+      !isFilesystemPathWithin(dirname(engine.root), facts.value.root)
+    ) {
+      await syncEngineSkills(engine, facts.value.root);
+      return { ok: true, value: await installProjectSkills(facts.value.root, engine.manifest) };
+    }
+    return { ok: true, value: await installProjectSkills(facts.value.root) };
   } catch (cause) {
     return { ok: false, error: commandError(cause, `skill-${operation}-failed`) };
   }

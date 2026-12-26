@@ -73,6 +73,7 @@ import {
 import {
   LIGHT_FUNCTION_BAKE_FORMAT_DEFINES,
   LIGHT_FUNCTION_FRAGMENT_ENTRY,
+  LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE,
   LIGHT_FUNCTION_VERTEX_ENTRY,
   reflectLightFunctionDynamic,
 } from './light-function-contract.js';
@@ -3156,6 +3157,14 @@ export interface LightFunctionBakeVariant {
   readonly sourceClosureDigest: string;
 }
 
+export interface LightFunctionScreenVariant {
+  readonly vertexEntry: typeof LIGHT_FUNCTION_VERTEX_ENTRY;
+  readonly fragmentEntry: typeof LIGHT_FUNCTION_FRAGMENT_ENTRY;
+  readonly compile: CompileResult;
+  readonly sourceClosure: readonly string[];
+  readonly sourceClosureDigest: string;
+}
+
 export interface CookedLightFunctionMaterial {
   readonly resolved: ResolvedMaterial;
   readonly lightFunctionModule: string;
@@ -3169,6 +3178,7 @@ export interface CookedLightFunctionMaterial {
   readonly readsFrameTime: boolean;
   readonly usesExternalTexture: boolean;
   readonly variants: Readonly<Record<LightFunctionAtlasFormat, LightFunctionBakeVariant>>;
+  readonly screenVariant?: LightFunctionScreenVariant | undefined;
 }
 
 function lightFunctionBakeFormatDefines(
@@ -3182,6 +3192,75 @@ function lightFunctionBakeFormatDefines(
     case 'rgba16float':
       return LIGHT_FUNCTION_BAKE_FORMAT_DEFINES.rgba16float;
   }
+}
+
+function* compileLightFunctionScreenVariant(
+  request: LightFunctionCookRequest,
+  lightFunctionModule: string,
+  schema: Parameters<typeof compareMaterialBindings>[0],
+  derived: ReturnType<typeof derive>,
+  generatedModule: string,
+  authorSource: string,
+  authorPath: string | undefined,
+): MaterialCompilation<LightFunctionScreenVariant | undefined> {
+  if (!request.sources.get(LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE).ok) {
+    return ok(undefined);
+  }
+  const screenComposed = composeLightFunctionSource({
+    material: request.material,
+    templateModule: LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE,
+    lightFunctionModule,
+    sources: request.sources,
+    generatedParameters: generatedModule,
+  });
+  if (!screenComposed.ok) return screenComposed;
+  const screenCompiled = yield [
+    screenComposed.value.source,
+    {
+      id: `${screenComposed.value.templateModule}::${screenComposed.value.lightFunctionModule}`,
+      imports: { ...screenComposed.value.imports },
+      valueMemberReads: 'shader-value-member-reads/1',
+      renderEntries: {
+        vertex: LIGHT_FUNCTION_VERTEX_ENTRY,
+        fragment: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+        colorFormats: ['rgba16float'],
+      },
+    },
+  ];
+  if (!screenCompiled.ok) {
+    return err(
+      mapCookErrorToAuthoredSource(screenCompiled.error, authorSource, screenComposed.value.source),
+    );
+  }
+  const screenBindingCheck = compareMaterialBindings(
+    schema,
+    screenCompiled.value.bindings,
+    screenComposed.value.lightFunctionModule,
+  );
+  if (!screenBindingCheck.ok) return screenBindingCheck;
+  const screenInterfaceCheck = compareDerivedMaterialInterface(
+    derived,
+    screenCompiled.value.reflection,
+  );
+  if (!screenInterfaceCheck.ok) {
+    return err({
+      ...screenInterfaceCheck.error,
+      detail: {
+        ...screenInterfaceCheck.error.detail,
+        material: request.material,
+        pass: 'LightFunctionScreen',
+        module: screenComposed.value.lightFunctionModule,
+        ...(authorPath === undefined ? {} : { source: authorPath }),
+      },
+    });
+  }
+  return ok({
+    vertexEntry: LIGHT_FUNCTION_VERTEX_ENTRY,
+    fragmentEntry: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+    compile: screenCompiled.value,
+    sourceClosure: screenComposed.value.sourceClosure,
+    sourceClosureDigest: screenComposed.value.sourceClosureDigest,
+  });
 }
 
 function* lightFunctionCompilation(
@@ -3293,6 +3372,18 @@ function* lightFunctionCompilation(
     LightFunctionBakeVariant
   >;
 
+  const screenVariantRes = yield* compileLightFunctionScreenVariant(
+    request,
+    asset.lightFunction.module,
+    schema,
+    derived,
+    generatedModule,
+    authorSource,
+    authorRecord.ok ? authorRecord.value.path : undefined,
+  );
+  if (!screenVariantRes.ok) return screenVariantRes;
+  const screenVariant = screenVariantRes.value;
+
   return ok({
     resolved: { ...resolved.value, asset },
     lightFunctionModule: composed.value.lightFunctionModule,
@@ -3306,6 +3397,7 @@ function* lightFunctionCompilation(
     readsFrameTime,
     usesExternalTexture,
     variants,
+    ...(screenVariant === undefined ? {} : { screenVariant }),
   });
 }
 

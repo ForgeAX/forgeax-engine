@@ -1,5 +1,7 @@
 import type {
+  DeferredGBufferTargets,
   KernelDepthPyramidGraphOutput,
+  KernelGraphTextureHandle,
   KernelStandardPipelineFrame,
 } from '@forgeax/engine-shader/kernel-srp';
 import {
@@ -15,7 +17,6 @@ import {
   addVirtualShadowMapDebugViewportPass,
   addVirtualShadowMapPasses,
   addVisibilityBufferGBufferPasses,
-  type DeferredGBufferTargets,
   ensureSharedViewHzb,
   type KernelStandardGraphTopology,
   type StandardGraphTargets,
@@ -31,6 +32,23 @@ import {
   addKernelDeferredGtaoPasses,
   addKernelDeferredSsaoPasses,
 } from '../pipeline/features/gtao-feature.js';
+
+export const LIGHT_FUNCTION_SCREEN_FEATURE = 'kernel.light-function-screen';
+export const LIGHT_FUNCTION_SCREEN_CONTEXT_META_KEY = 'deferredLightFunctionContext';
+
+/** Graph context published by `deferred.ts` right after `standard-deferred-lighting`. */
+export interface DeferredLightFunctionContext {
+  readonly hdrColor: KernelGraphTextureHandle;
+  readonly mainDepth: KernelGraphTextureHandle;
+  readonly shadowDepth: KernelGraphTextureHandle | undefined;
+  readonly dgbuf: DeferredGBufferTargets;
+  readonly contactMask: KernelGraphTextureHandle | undefined;
+  readonly spotShadowDepth: KernelGraphTextureHandle | undefined;
+  readonly pointShadowDepth: KernelGraphTextureHandle | undefined;
+  readonly scaledW: number;
+  readonly scaledH: number;
+}
+
 import { PREPASS_DEPTH_PRIMED_EXTRA_KEY } from '../pipeline/features/scene-velocity-feature.js';
 import {
   findSubsurfaceScatterFeature,
@@ -154,6 +172,56 @@ export function createDeferredPipeline<TGraph extends SrpGraphSink = SrpGraphSin
   return composer;
 }
 
+function addDeferredScreenAoPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  effectiveDgbuf: DeferredGBufferTargets,
+  sharedHzb: KernelDepthPyramidGraphOutput,
+  scaledW: number,
+  scaledH: number,
+  deps: KernelStandardPipelineRuntimeDeps,
+): Result<void, KernelError> {
+  if (effectiveDgbuf.screenAo === undefined || deps.hdrpAoShaders === undefined) {
+    return ok(undefined);
+  }
+  const aoRes =
+    topology.deferredGtao === true && deps.historyPool !== undefined
+      ? addKernelDeferredGtaoPasses(builder, {
+          mainDepth: allocated.mainDepth,
+          normalPacked: effectiveDgbuf.normalPacked,
+          sceneTemporal: effectiveDgbuf.temporal,
+          destination: effectiveDgbuf.screenAo,
+          hzb: sharedHzb,
+          width: scaledW,
+          height: scaledH,
+          compactGbuffer: topology.compactGbuffer === true,
+          spatialFilter: topology.deferredGtaoSpatialFilter,
+          temporalFilter: topology.deferredGtaoTemporalFilter,
+          downsample: topology.deferredGtaoDownsample,
+          useNormals: topology.deferredGtaoUseNormals,
+          useCompute:
+            topology.deferredGtaoCompute ?? topology.supportsCompute ?? topology.supportsScene4Bgl,
+          historyPool: deps.historyPool,
+          shaders: deps.hdrpAoShaders,
+          onHistoryAdvance: deps.onGtaoHistoryAdvance,
+        })
+      : addKernelDeferredSsaoPasses(builder, {
+          mainDepth: allocated.mainDepth,
+          normalPacked: effectiveDgbuf.normalPacked,
+          destination: effectiveDgbuf.screenAo,
+          hzb: sharedHzb,
+          width: scaledW,
+          height: scaledH,
+          levels: topology.deferredAoLevels,
+          compactGbuffer: topology.compactGbuffer === true,
+          shaders: deps.hdrpAoShaders,
+        });
+  if (!aoRes.ok) return aoRes;
+  allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
+  return ok(undefined);
+}
+
 function addDeferredHzbAndAoPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -162,16 +230,18 @@ function addDeferredHzbAndAoPasses(
   scaledW: number,
   scaledH: number,
   ssgiActive: boolean,
+  lumenGiActive: boolean,
   deps?: KernelStandardPipelineRuntimeDeps,
 ): Result<KernelDepthPyramidGraphOutput | undefined, KernelError> {
   // Deferred AO, SSGI and SSR share the existing per-view depth pyramid.
   let sharedHzb: KernelDepthPyramidGraphOutput | undefined;
+  const aoAllowed = !ssgiActive && !lumenGiActive;
   const needWaterDeferredHzb =
     topology.hasWaterSlw === true &&
     deps?.waterSlwShaders !== undefined &&
     (deps.slwDeferredQueues?.length ?? 0) > 0;
   if (
-    topology.deferredAo === true ||
+    (topology.deferredAo === true && aoAllowed) ||
     topology.deferredSsr === true ||
     ssgiActive ||
     needWaterDeferredHzb
@@ -189,49 +259,18 @@ function addDeferredHzbAndAoPasses(
     allocated.targets.setExtraMeta?.('waterSlwOpaqueHzb', sharedHzb);
   }
 
-  // Deferred AO: consumes GBuffer `normalPacked` + `temporal` + `mainDepth` + shared `hzb`.
-  // Supports both compute (WebGPU/Native) and non-compute raster (WebGL2) paths.
-  if (
-    !ssgiActive &&
-    effectiveDgbuf.screenAo !== undefined &&
-    sharedHzb !== undefined &&
-    deps?.hdrpAoShaders !== undefined
-  ) {
-    if (topology.deferredGtao === true && deps.historyPool !== undefined) {
-      const gtaoRes = addKernelDeferredGtaoPasses(builder, {
-        mainDepth: allocated.mainDepth,
-        normalPacked: effectiveDgbuf.normalPacked,
-        sceneTemporal: effectiveDgbuf.temporal,
-        destination: effectiveDgbuf.screenAo,
-        hzb: sharedHzb,
-        width: scaledW,
-        height: scaledH,
-        compactGbuffer: topology.compactGbuffer === true,
-        spatialFilter: topology.deferredGtaoSpatialFilter,
-        temporalFilter: topology.deferredGtaoTemporalFilter,
-        downsample: topology.deferredGtaoDownsample,
-        useNormals: topology.deferredGtaoUseNormals,
-        useCompute:
-          topology.deferredGtaoCompute ?? topology.supportsCompute ?? topology.supportsScene4Bgl,
-        historyPool: deps.historyPool,
-        shaders: deps.hdrpAoShaders,
-        onHistoryAdvance: deps.onGtaoHistoryAdvance,
-      });
-      if (!gtaoRes.ok) return gtaoRes;
-      allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
-    } else {
-      const aoRes = addKernelDeferredSsaoPasses(builder, {
-        mainDepth: allocated.mainDepth,
-        normalPacked: effectiveDgbuf.normalPacked,
-        destination: effectiveDgbuf.screenAo,
-        hzb: sharedHzb,
-        width: scaledW,
-        height: scaledH,
-        shaders: deps.hdrpAoShaders,
-      });
-      if (!aoRes.ok) return aoRes;
-      allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
-    }
+  if (aoAllowed && sharedHzb !== undefined && deps !== undefined) {
+    const aoRes = addDeferredScreenAoPass(
+      builder,
+      topology,
+      allocated,
+      effectiveDgbuf,
+      sharedHzb,
+      scaledW,
+      scaledH,
+      deps,
+    );
+    if (!aoRes.ok) return aoRes;
   }
 
   return ok(sharedHzb);
@@ -245,6 +284,7 @@ function addDeferredForwardOnlySubphase(
   effectiveDgbuf: DeferredGBufferTargets,
   forwardOnlyOcclusionRetest: boolean,
 ): Result<void, KernelError> {
+  const deferredSsao = allocated.targets.extras.deferredAoWritten;
   const fwdRes = addDeferredForwardOpaquePass(
     builder,
     allocated.hdrColor,
@@ -256,6 +296,7 @@ function addDeferredForwardOnlySubphase(
     false,
     allocated.spotShadowDepth,
     allocated.pointShadowDepth,
+    deferredSsao,
   );
   if (!fwdRes.ok) return fwdRes;
   if (forwardOnlyOcclusionRetest) {
@@ -274,6 +315,7 @@ function addDeferredForwardOnlySubphase(
       true,
       allocated.spotShadowDepth,
       allocated.pointShadowDepth,
+      deferredSsao,
     );
     if (!retestRes.ok) return retestRes;
   }
@@ -525,6 +567,40 @@ function installDeferredSssAndTsr(
   return ok({ sssFeature, tsrOpaqueFeature });
 }
 
+function installDeferredLightFunctionScreen(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  litDgbuf: DeferredGBufferTargets,
+  contactMask: StandardGraphTargets['contactMask'],
+  scaledW: number,
+  scaledH: number,
+): Result<KernelRenderFeature<KernelStandardPipelineFrame> | undefined, KernelError> {
+  allocated.targets.setExtraMeta?.(LIGHT_FUNCTION_SCREEN_CONTEXT_META_KEY, {
+    hdrColor: allocated.hdrColor,
+    mainDepth: allocated.mainDepth,
+    shadowDepth: allocated.shadowDepth,
+    dgbuf: litDgbuf,
+    contactMask,
+    spotShadowDepth: allocated.spotShadowDepth,
+    pointShadowDepth: allocated.pointShadowDepth,
+    scaledW,
+    scaledH,
+  });
+  const screenLfFeature = features.find(
+    (f) => f.enabled !== false && f.name === LIGHT_FUNCTION_SCREEN_FEATURE,
+  );
+  if (screenLfFeature !== undefined) {
+    const screenLfRes = builder.installFeatures(
+      screenLfFeature.stage,
+      [screenLfFeature],
+      allocated.targets,
+    );
+    if (!screenLfRes.ok) return screenLfRes;
+  }
+  return ok(screenLfFeature);
+}
+
 function addDeferredGeometryLane(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -561,6 +637,7 @@ function addDeferredGeometryLane(
   if (!gbufRes.ok) return gbufRes;
   const { forwardOnlyOcclusionRetest, deferredDecalFeature, effectiveDgbuf } = gbufRes.value;
 
+  const hasLumenGi = features.some((f) => f.enabled !== false && f.name.includes('lumen'));
   const hzbAoRes = addDeferredHzbAndAoPasses(
     builder,
     topology,
@@ -569,6 +646,7 @@ function addDeferredGeometryLane(
     scaledW,
     scaledH,
     hasActiveSsgi(features),
+    hasLumenGi,
     deps,
   );
   if (!hzbAoRes.ok) return hzbAoRes;
@@ -602,6 +680,17 @@ function addDeferredGeometryLane(
     allocated.pointShadowDepth,
   );
   if (!litRes.ok) return litRes;
+  const screenLfRes = installDeferredLightFunctionScreen(
+    builder,
+    features,
+    allocated,
+    litDgbuf,
+    vsmRes.value ?? allocated.contactMask,
+    scaledW,
+    scaledH,
+  );
+  if (!screenLfRes.ok) return screenLfRes;
+  const screenLfFeature = screenLfRes.value;
   if (topology.virtualShadowMapDebug === true && vsmRes.value !== undefined) {
     const vsmDbgRes = addVirtualShadowMapDebugViewportPass(
       builder,
@@ -648,7 +737,9 @@ function addDeferredGeometryLane(
   ) {
     allocated.targets.setExtra('sceneVelocity', effectiveDgbuf.temporal);
   }
-  return ok({ excludedFeatures: [deferredDecalFeature, sssFeature, tsrOpaqueFeature] });
+  return ok({
+    excludedFeatures: [deferredDecalFeature, screenLfFeature, sssFeature, tsrOpaqueFeature],
+  });
 }
 
 /**

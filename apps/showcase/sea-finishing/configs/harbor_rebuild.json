@@ -1,0 +1,4285 @@
+{
+  "default": {
+    "id": "default",
+    "seed": 20261125.0,
+    "materials": {
+      "stone": {
+        "color": [
+          0.43,
+          0.44,
+          0.42
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "stone_alt": {
+        "color": [
+          0.41,
+          0.42,
+          0.4
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "joint": {
+        "color": [
+          0.24,
+          0.265,
+          0.25
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "plaster": {
+        "color": [
+          0.76,
+          0.72,
+          0.59
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "trim": {
+        "color": [
+          0.18,
+          0.39,
+          0.36
+        ],
+        "roughness": 0.65,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "roof": {
+        "color": [
+          0.22,
+          0.255,
+          0.27
+        ],
+        "roughness": 0.66,
+        "metallic": 0.12,
+        "grain": 0.08
+      },
+      "wood": {
+        "color": [
+          0.12,
+          0.085,
+          0.045
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.19
+      },
+      "wood_light": {
+        "color": [
+          0.15,
+          0.115,
+          0.067
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.16
+      },
+      "metal": {
+        "color": [
+          0.48,
+          0.53,
+          0.54
+        ],
+        "roughness": 0.32,
+        "metallic": 0.7,
+        "grain": 0.08
+      },
+      "white": {
+        "color": [
+          0.66,
+          0.65,
+          0.58
+        ],
+        "roughness": 0.65,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "glass": {
+        "color": [
+          0.075,
+          0.17,
+          0.19
+        ],
+        "roughness": 0.17,
+        "metallic": 0.25,
+        "grain": 0.08
+      },
+      "sand": {
+        "color": [
+          0.57,
+          0.51,
+          0.35
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "grass": {
+        "color": [
+          0.095,
+          0.15,
+          0.033
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "grass_alt": {
+        "color": [
+          0.13,
+          0.175,
+          0.045
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "rock": {
+        "color": [
+          0.1,
+          0.115,
+          0.095
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.36
+      },
+      "bark": {
+        "color": [
+          0.16,
+          0.125,
+          0.075
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.35
+      },
+      "leaf": {
+        "color": [
+          0.045,
+          0.13,
+          0.025
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "leaf_light": {
+        "color": [
+          0.11,
+          0.23,
+          0.045
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "leaf_dark": {
+        "color": [
+          0.025,
+          0.075,
+          0.018
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "umbrella": {
+        "color": [
+          0.1,
+          0.56,
+          0.49
+        ],
+        "roughness": 0.85,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "coral": {
+        "color": [
+          0.72,
+          0.27,
+          0.15
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "skin": {
+        "color": [
+          0.82,
+          0.505,
+          0.33
+        ],
+        "roughness": 0.65,
+        "metallic": 0,
+        "grain": 0.025,
+        "pattern": "skin",
+        "textureSize": 256,
+        "normalScale": 0.055
+      },
+      "lip": {
+        "color": [
+          0.56,
+          0.166,
+          0.11
+        ],
+        "roughness": 0.7,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "hair": {
+        "color": [
+          0.058,
+          0.026,
+          0.018
+        ],
+        "roughness": 0.87,
+        "metallic": 0,
+        "grain": 0.08,
+        "pattern": "hair",
+        "textureSize": 256,
+        "normalScale": 0.22,
+        "strandContrast": 0.48
+      },
+      "eye": {
+        "color": [
+          0.78,
+          0.75,
+          0.69
+        ],
+        "roughness": 0.3,
+        "metallic": 0,
+        "grain": 0.005
+      },
+      "iris": {
+        "color": [
+          0.115,
+          0.058,
+          0.023
+        ],
+        "roughness": 0.24,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "shirt": {
+        "color": [
+          0.045,
+          0.36,
+          0.39
+        ],
+        "roughness": 0.82,
+        "metallic": 0,
+        "grain": 0.08,
+        "pattern": "twill",
+        "threads": 90,
+        "textureSize": 256,
+        "normalScale": 0.16
+      },
+      "pants": {
+        "color": [
+          0.044,
+          0.082,
+          0.121
+        ],
+        "roughness": 0.91,
+        "metallic": 0,
+        "grain": 0.08,
+        "pattern": "twill",
+        "threads": 96,
+        "textureSize": 256,
+        "normalScale": 0.16
+      },
+      "shoe": {
+        "color": [
+          0.095,
+          0.077,
+          0.059
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0.08,
+        "pattern": "leather",
+        "textureSize": 256,
+        "normalScale": 0.38
+      },
+      "nail": {
+        "color": [
+          0.67,
+          0.46,
+          0.34
+        ],
+        "roughness": 0.48,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "bulb": {
+        "color": [
+          1,
+          0.82,
+          0.38
+        ],
+        "roughness": 0.32,
+        "metallic": 0,
+        "grain": 0.08
+      },
+      "quay_stone": {
+        "color": [
+          0.29,
+          0.31,
+          0.29
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "grain": 0.16
+      },
+      "quay_stone_alt": {
+        "color": [
+          0.255,
+          0.275,
+          0.25
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "grain": 0.14
+      },
+      "quay_wet": {
+        "color": [
+          0.075,
+          0.13,
+          0.075
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "grain": 0.22
+      },
+      "quay_cap": {
+        "color": [
+          0.43,
+          0.43,
+          0.37
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "grain": 0.1
+      },
+      "shop_ochre": {
+        "color": [
+          0.38,
+          0.16,
+          0.045
+        ],
+        "roughness": 0.72,
+        "metallic": 0,
+        "grain": 0.1
+      },
+      "shop_teal": {
+        "color": [
+          0.021,
+          0.216,
+          0.227
+        ],
+        "roughness": 0.65,
+        "metallic": 0,
+        "grain": 0.06
+      },
+      "fish_silver": {
+        "color": [
+          0.47,
+          0.6,
+          0.59
+        ],
+        "roughness": 0.3,
+        "metallic": 0.55,
+        "grain": 0.04
+      },
+      "boss_vest": {
+        "color": [
+          0.5,
+          0.326,
+          0.14
+        ],
+        "roughness": 0.92,
+        "metallic": 0,
+        "grain": 0.02,
+        "pattern": "twill",
+        "threads": 100,
+        "normalScale": 0.16
+      },
+      "boss_pants": {
+        "color": [
+          0.075,
+          0.066,
+          0.04
+        ],
+        "roughness": 0.93,
+        "metallic": 0,
+        "grain": 0.02,
+        "pattern": "twill",
+        "threads": 95,
+        "normalScale": 0.16
+      },
+      "boss_boot": {
+        "color": [
+          0.046,
+          0.021,
+          0.009
+        ],
+        "roughness": 0.6,
+        "metallic": 0.03,
+        "grain": 0.03,
+        "pattern": "leather",
+        "normalScale": 0.16
+      },
+      "boss_cap": {
+        "color": [
+          0.045,
+          0.155,
+          0.169
+        ],
+        "roughness": 0.92,
+        "metallic": 0,
+        "grain": 0.02,
+        "pattern": "twill",
+        "threads": 95,
+        "normalScale": 0.16
+      },
+      "boss_beard": {
+        "color": [
+          0.066,
+          0.035,
+          0.024
+        ],
+        "roughness": 0.86,
+        "metallic": 0,
+        "grain": 0.05,
+        "pattern": "hair",
+        "normalScale": 0.16
+      },
+      "boss_plaid": {
+        "color": [
+          0.46,
+          0.08,
+          0.07
+        ],
+        "roughness": 0.86,
+        "metallic": 0,
+        "grain": 0.04,
+        "pattern": "plaid",
+        "plaid": {
+          "repeats": 7,
+          "base": [
+            0.46,
+            0.08,
+            0.07
+          ],
+          "band": [
+            0.21,
+            0.045,
+            0.045
+          ],
+          "cross": [
+            0.035,
+            0.03,
+            0.035
+          ],
+          "line": [
+            0.13,
+            0.05,
+            0.05
+          ]
+        },
+        "normalScale": 0.16
+      },
+      "boss_skin": {
+        "color": [
+          0.71,
+          0.39,
+          0.23
+        ],
+        "roughness": 0.65,
+        "metallic": 0,
+        "grain": 0.02,
+        "pattern": "skin",
+        "normalScale": 0.055,
+        "textureSize": 256
+      },
+      "bc_cedar": {
+        "color": [
+          0.247,
+          0.137,
+          0.069
+        ],
+        "roughness": 0.88,
+        "metallic": 0.04,
+        "grain": 0.1,
+        "pattern": "planks",
+        "planks": {
+          "rows": 6,
+          "grain": 0.9,
+          "weather": 0.3,
+          "gap": 0.03,
+          "hue": 0.06
+        }
+      },
+      "bc_deck": {
+        "color": [
+          0.13,
+          0.086,
+          0.052
+        ],
+        "roughness": 0.9,
+        "metallic": 0.04,
+        "grain": 0.1,
+        "pattern": "planks",
+        "planks": {
+          "rows": 8,
+          "grain": 0.8,
+          "weather": 0.25,
+          "gap": 0.035,
+          "hue": 0.05
+        }
+      },
+      "bc_dark": {
+        "color": [
+          0.087,
+          0.051,
+          0.032
+        ],
+        "roughness": 0.86,
+        "metallic": 0.04,
+        "grain": 0.08,
+        "pattern": "wood",
+        "wood": {
+          "grain": 0.6,
+          "knot": 0.15
+        }
+      },
+      "bc_light": {
+        "color": [
+          0.4,
+          0.23,
+          0.122
+        ],
+        "roughness": 0.84,
+        "metallic": 0.04,
+        "grain": 0.08,
+        "pattern": "wood",
+        "wood": {
+          "grain": 0.7,
+          "knot": 0.2
+        }
+      },
+      "bc_int_wall": {
+        "color": [
+          0.335,
+          0.258,
+          0.185
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0.05,
+        "pattern": "wood",
+        "wood": {
+          "grain": 0.35,
+          "knot": 0.05
+        }
+      },
+      "bc_tin": {
+        "color": [
+          0.044,
+          0.2,
+          0.208
+        ],
+        "roughness": 0.58,
+        "metallic": 0.42,
+        "grain": 0.05,
+        "pattern": "corrugated",
+        "corrugated": {
+          "ribs": 40,
+          "rustColor": [
+            0.23,
+            0.055,
+            0.016
+          ],
+          "rustAmount": 0.46
+        }
+      },
+      "bc_galv": {
+        "color": [
+          0.19,
+          0.22,
+          0.25
+        ],
+        "roughness": 0.46,
+        "metallic": 0.82,
+        "grain": 0.03
+      },
+      "bc_iron": {
+        "color": [
+          0.0185,
+          0.024,
+          0.029
+        ],
+        "roughness": 0.54,
+        "metallic": 0.82,
+        "grain": 0.02
+      },
+      "bc_brass": {
+        "color": [
+          0.44,
+          0.27,
+          0.058
+        ],
+        "roughness": 0.35,
+        "metallic": 0.85,
+        "grain": 0.02
+      },
+      "bc_rope": {
+        "color": [
+          0.33,
+          0.24,
+          0.14
+        ],
+        "roughness": 0.96,
+        "metallic": 0,
+        "grain": 0.05
+      },
+      "bc_glow": {
+        "color": [
+          1,
+          0.77,
+          0.48
+        ],
+        "roughness": 0.4,
+        "metallic": 0,
+        "grain": 0.01,
+        "emissive": [
+          1,
+          0.42,
+          0.05
+        ],
+        "emissiveIntensity": 1.2
+      },
+      "bc_bulb": {
+        "color": [
+          1,
+          0.9,
+          0.64
+        ],
+        "roughness": 0.3,
+        "metallic": 0,
+        "grain": 0.01,
+        "emissive": [
+          1,
+          0.63,
+          0.24
+        ],
+        "emissiveIntensity": 2.6
+      },
+      "bc_glass": {
+        "color": [
+          0.76,
+          0.85,
+          0.9
+        ],
+        "roughness": 0.06,
+        "metallic": 0.08,
+        "grain": 0.0,
+        "opacity": 0.25
+      },
+      "bc_rod_dark": {
+        "color": [
+          0.019,
+          0.021,
+          0.026
+        ],
+        "roughness": 0.35,
+        "metallic": 0.52,
+        "grain": 0.02
+      },
+      "bc_rod_green": {
+        "color": [
+          0.042,
+          0.065,
+          0.036
+        ],
+        "roughness": 0.35,
+        "metallic": 0.52,
+        "grain": 0.02
+      },
+      "bc_fish_green": {
+        "color": [
+          0.1,
+          0.17,
+          0.075
+        ],
+        "roughness": 0.42,
+        "metallic": 0.2,
+        "grain": 0.04
+      },
+      "bc_cooler": {
+        "color": [
+          0.021,
+          0.105,
+          0.18
+        ],
+        "roughness": 0.48,
+        "metallic": 0,
+        "grain": 0.03
+      },
+      "bc_red": {
+        "color": [
+          0.68,
+          0.095,
+          0.046
+        ],
+        "roughness": 0.55,
+        "metallic": 0,
+        "grain": 0.03
+      },
+      "bc_pegboard": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "pegboard",
+        "pegboard": {
+          "bg": "#9c8364",
+          "dot": "#2c2219",
+          "cell": 16,
+          "radius": 2.3
+        }
+      },
+      "bc_sign_main": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.72,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "board",
+        "board": {
+          "aspect": 3.16,
+          "bg": "#2b241d",
+          "border": "#a38967",
+          "borderWidth": 0.055,
+          "grain": 0.35,
+          "lines": [
+            {
+              "key": "harbor.bc.sign.main1",
+              "v": 0.46,
+              "h": 0.36,
+              "color": "#f2e8d5",
+              "bold": true
+            },
+            {
+              "key": "harbor.bc.sign.main2",
+              "v": 0.77,
+              "h": 0.15,
+              "color": "#d6c5a7",
+              "bold": true
+            }
+          ]
+        }
+      },
+      "bc_sign_bait": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.85,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "board",
+        "board": {
+          "aspect": 0.68,
+          "bg": "#b99f7a",
+          "border": "#3b2c1e",
+          "borderWidth": 0.055,
+          "grain": 0.1,
+          "lines": [
+            {
+              "key": "harbor.bc.sign.bait1",
+              "v": 0.38,
+              "h": 0.17,
+              "color": "#261c14",
+              "bold": true
+            },
+            {
+              "key": "harbor.bc.sign.bait2",
+              "v": 0.62,
+              "h": 0.17,
+              "color": "#261c14",
+              "bold": true
+            }
+          ]
+        }
+      },
+      "bc_sign_side": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.85,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "board",
+        "board": {
+          "aspect": 1.33,
+          "bg": "#c4ae8c",
+          "border": "#473626",
+          "borderWidth": 0.08,
+          "grain": 0.15,
+          "lines": [
+            {
+              "key": "harbor.bc.sign.side1",
+              "v": 0.4,
+              "h": 0.22,
+              "color": "#2d2117",
+              "bold": true
+            },
+            {
+              "key": "harbor.bc.sign.side2",
+              "v": 0.68,
+              "h": 0.22,
+              "color": "#2d2117",
+              "bold": true
+            }
+          ]
+        }
+      },
+      "bc_sign_open": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.7,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "board",
+        "board": {
+          "aspect": 2.0,
+          "bg": "#2b3d34",
+          "border": "#d6c5a7",
+          "borderWidth": 0.07,
+          "grain": 0.15,
+          "lines": [
+            {
+              "key": "harbor.bc.sign.open",
+              "v": 0.52,
+              "h": 0.46,
+              "color": "#f2e8d5",
+              "bold": true
+            }
+          ]
+        }
+      },
+      "bc_sign_af": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.85,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "board",
+        "board": {
+          "aspect": 0.65,
+          "bg": "#1e2422",
+          "border": "#755c42",
+          "borderWidth": 0.07,
+          "grain": 0.1,
+          "rules": [
+            {
+              "v": 0.25,
+              "color": "#9ca3af",
+              "width": 0.012
+            }
+          ],
+          "lines": [
+            {
+              "key": "harbor.bc.sign.af.title",
+              "v": 0.16,
+              "h": 0.052,
+              "color": "#f3e7cf",
+              "bold": true
+            },
+            {
+              "key": "harbor.bc.sign.af.l1",
+              "v": 0.38,
+              "h": 0.045,
+              "color": "#e2e8f0"
+            },
+            {
+              "key": "harbor.bc.sign.af.l2",
+              "v": 0.5,
+              "h": 0.045,
+              "color": "#e2e8f0"
+            },
+            {
+              "key": "harbor.bc.sign.af.l3",
+              "v": 0.62,
+              "h": 0.045,
+              "color": "#e2e8f0"
+            },
+            {
+              "key": "harbor.bc.sign.af.foot",
+              "v": 0.82,
+              "h": 0.052,
+              "color": "#fbbf24",
+              "bold": true
+            }
+          ]
+        }
+      },
+      "bc_sign_chalk": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.82,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "board",
+        "board": {
+          "aspect": 2.2,
+          "bg": "#202624",
+          "border": "#6e563f",
+          "borderWidth": 0.085,
+          "grain": 0.1,
+          "lines": [
+            {
+              "key": "harbor.bc.sign.chalk.title",
+              "v": 0.28,
+              "h": 0.125,
+              "color": "#e5e7eb",
+              "bold": true
+            },
+            {
+              "key": "harbor.bc.sign.chalk.l1",
+              "v": 0.5,
+              "h": 0.085,
+              "color": "#cbd5e1"
+            },
+            {
+              "key": "harbor.bc.sign.chalk.l2",
+              "v": 0.64,
+              "h": 0.085,
+              "color": "#cbd5e1"
+            },
+            {
+              "key": "harbor.bc.sign.chalk.l3",
+              "v": 0.78,
+              "h": 0.085,
+              "color": "#cbd5e1"
+            }
+          ]
+        }
+      },
+      "bc_sign_cooler": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.48,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "board",
+        "board": {
+          "aspect": 1.73,
+          "bg": "#2c5c75",
+          "grain": 0.05,
+          "lines": [
+            {
+              "key": "harbor.bc.sign.cooler",
+              "v": 0.62,
+              "h": 0.18,
+              "color": "#f1ebe0",
+              "bold": true
+            }
+          ]
+        }
+      },
+      "bc_water": {
+        "color": [
+          0.008,
+          0.18,
+          0.24
+        ],
+        "roughness": 0.08,
+        "metallic": 0.0,
+        "grain": 0.01,
+        "emissive": [
+          0.004,
+          0.075,
+          0.1
+        ],
+        "emissiveIntensity": 1.6,
+        "opacity": 0.55
+      },
+      "island_white": {
+        "color": [
+          0.81,
+          0.8,
+          0.75
+        ],
+        "roughness": 0.75,
+        "metallic": 0,
+        "grain": 0.03
+      },
+      "island_red": {
+        "color": [
+          0.4,
+          0.024,
+          0.015
+        ],
+        "roughness": 0.68,
+        "metallic": 0,
+        "grain": 0.03
+      },
+      "island_bulb": {
+        "color": [
+          1,
+          0.86,
+          0.62
+        ],
+        "roughness": 0.35,
+        "metallic": 0,
+        "grain": 0.01,
+        "emissive": [
+          1,
+          0.55,
+          0.15
+        ],
+        "emissiveIntensity": 1.4
+      },
+      "island_rock": {
+        "color": [
+          0.0953,
+          0.1046,
+          0.0975
+        ],
+        "roughness": 0.94,
+        "metallic": 0,
+        "grain": 0
+      },
+      "island_pine_branch": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "pine_branch",
+        "alphaCutoff": 0.3
+      },
+      "island_grass": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "grass_blade",
+        "alphaCutoff": 0.28
+      },
+      "island_fern": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fern_shrub",
+        "alphaCutoff": 0.18
+      },
+      "ground": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.94,
+        "metallic": 0.02,
+        "grain": 0
+      },
+      "fbb_dark_timber": {
+        "color": [
+          0.093,
+          0.048,
+          0.024
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "wood",
+        "wood": {
+          "grain": 0.48,
+          "knot": 0.11
+        },
+        "textureSize": 256
+      },
+      "fbb_piling": {
+        "color": [
+          0.0356,
+          0.03071,
+          0.02315
+        ],
+        "roughness": 0.95,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_steel": {
+        "color": [
+          0.32314,
+          0.36131,
+          0.39157
+        ],
+        "roughness": 0.32,
+        "metallic": 0.85,
+        "grain": 0
+      },
+      "fbb_galv": {
+        "color": [
+          0.19462,
+          0.22323,
+          0.2462
+        ],
+        "roughness": 0.48,
+        "metallic": 0.78,
+        "grain": 0
+      },
+      "fbb_dark_iron": {
+        "color": [
+          0.01764,
+          0.02217,
+          0.02732
+        ],
+        "roughness": 0.52,
+        "metallic": 0.82,
+        "grain": 0
+      },
+      "fbb_blue_crate": {
+        "color": [
+          0.02315,
+          0.11444,
+          0.22323
+        ],
+        "roughness": 0.52,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_white_cooler": {
+        "color": [
+          0.71569,
+          0.7011,
+          0.64448
+        ],
+        "roughness": 0.42,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_rubber": {
+        "color": [
+          0.019,
+          0.066,
+          0.076
+        ],
+        "roughness": 0.62,
+        "metallic": 0.08,
+        "grain": 0
+      },
+      "fbb_ice": {
+        "color": [
+          0.68669,
+          0.85499,
+          0.9131
+        ],
+        "roughness": 0.22,
+        "metallic": 0.05,
+        "grain": 0
+      },
+      "fbb_silver_fish": {
+        "color": [
+          0.53948,
+          0.60383,
+          0.65837
+        ],
+        "roughness": 0.26,
+        "metallic": 0.7,
+        "grain": 0
+      },
+      "fbb_int_wall": {
+        "color": [
+          0.27468,
+          0.22697,
+          0.16827
+        ],
+        "roughness": 0.92,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_rope": {
+        "color": [
+          0.33245,
+          0.2384,
+          0.13843
+        ],
+        "roughness": 0.96,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_tire": {
+        "color": [
+          0.01096,
+          0.01298,
+          0.016
+        ],
+        "roughness": 0.92,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_white": {
+        "color": [
+          0.86316,
+          0.85499,
+          0.80695
+        ],
+        "roughness": 0.38,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_paper": {
+        "color": [
+          0.87962,
+          0.8388,
+          0.75294
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_ledger": {
+        "color": [
+          0.83077,
+          0.77582,
+          0.6376
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_hose": {
+        "color": [
+          0.02416,
+          0.07619,
+          0.03955
+        ],
+        "roughness": 0.65,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_ac_body": {
+        "color": [
+          0.53948,
+          0.56471,
+          0.52712
+        ],
+        "roughness": 0.6,
+        "metallic": 0.35,
+        "grain": 0
+      },
+      "fbb_lpg1": {
+        "color": [
+          0.15896,
+          0.19807,
+          0.23455
+        ],
+        "roughness": 0.52,
+        "metallic": 0.65,
+        "grain": 0
+      },
+      "fbb_lpg2": {
+        "color": [
+          0.04374,
+          0.11697,
+          0.18782
+        ],
+        "roughness": 0.52,
+        "metallic": 0.65,
+        "grain": 0
+      },
+      "fbb_log": {
+        "color": [
+          0.13287,
+          0.07036,
+          0.0356
+        ],
+        "roughness": 0.95,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "wood",
+        "wood": {
+          "grain": 0.5,
+          "knot": 0.07
+        },
+        "textureSize": 256
+      },
+      "fbb_black": {
+        "color": [
+          0.00913,
+          0.00913,
+          0.00913
+        ],
+        "roughness": 0.15,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_skin": {
+        "color": [
+          0.61,
+          0.318,
+          0.186
+        ],
+        "roughness": 0.65,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "skin",
+        "normalScale": 0.055,
+        "textureSize": 256
+      },
+      "fbb_pants": {
+        "color": [
+          0.05951,
+          0.06301,
+          0.03955
+        ],
+        "roughness": 0.92,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_boots": {
+        "color": [
+          0.01938,
+          0.02732,
+          0.02217
+        ],
+        "roughness": 0.55,
+        "metallic": 0,
+        "grain": 0
+      },
+      "fbb_cap": {
+        "color": [
+          0.036,
+          0.096,
+          0.135
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "twill",
+        "threads": 64,
+        "textureSize": 128,
+        "normalScale": 0.2
+      },
+      "fbb_beard": {
+        "color": [
+          0.264,
+          0.24,
+          0.207
+        ],
+        "roughness": 0.95,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "hair",
+        "normalScale": 0.18,
+        "textureSize": 128
+      },
+      "fbb_glass": {
+        "color": [
+          0.63076,
+          0.76052,
+          0.83077
+        ],
+        "roughness": 0.08,
+        "metallic": 0,
+        "grain": 0,
+        "opacity": 0.28
+      },
+      "fbb_lamp_glow": {
+        "color": [
+          1.0,
+          0.77582,
+          0.43415
+        ],
+        "roughness": 1,
+        "metallic": 0,
+        "grain": 0,
+        "emissive": [
+          1.0,
+          0.42327,
+          0.05448
+        ],
+        "emissiveIntensity": 0.45
+      },
+      "fbb_sign_bulb": {
+        "color": [
+          1.0,
+          0.87137,
+          0.60383
+        ],
+        "roughness": 1,
+        "metallic": 0,
+        "grain": 0,
+        "emissive": [
+          1.0,
+          0.57758,
+          0.16203
+        ],
+        "emissiveIntensity": 0.4
+      },
+      "fbb_siding": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fbb_siding",
+        "bumpScale": 0.025
+      },
+      "fbb_dock": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.92,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fbb_dock",
+        "bumpScale": 0.024
+      },
+      "fbb_tin": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.56,
+        "metallic": 0.72,
+        "grain": 0,
+        "pattern": "fbb_tin",
+        "bumpScale": 0.04
+      },
+      "fbb_flannel": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.9,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fbb_flannel"
+      },
+      "fbb_main_sign": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.72,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fbb_main_sign"
+      },
+      "fbb_chalkboard": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.84,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fbb_chalkboard"
+      },
+      "fbb_unload_label": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.8,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fbb_unload_label"
+      },
+      "fbb_scale_face": {
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "roughness": 0.4,
+        "metallic": 0,
+        "grain": 0,
+        "pattern": "fbb_scale_face"
+      },
+      "guide_trim": {
+        "color": [
+          0.023,
+          0.071,
+          0.104
+        ],
+        "roughness": 0.88,
+        "metallic": 0,
+        "pattern": "twill",
+        "threads": 72,
+        "textureSize": 128,
+        "normalScale": 0.16
+      },
+      "guide_sole": {
+        "color": [
+          0.047,
+          0.052,
+          0.056
+        ],
+        "roughness": 0.94,
+        "metallic": 0,
+        "pattern": "leather",
+        "textureSize": 128,
+        "normalScale": 0.35
+      },
+      "guide_patch": {
+        "color": [
+          0.98,
+          0.53,
+          0.12
+        ],
+        "roughness": 0.78,
+        "metallic": 0,
+        "pattern": "twill",
+        "threads": 65,
+        "textureSize": 128,
+        "normalScale": 0.16
+      }
+    },
+    "texture_size": 256.0,
+    "terrain": {
+      "bounds": [
+        -80,
+        80,
+        -80,
+        80
+      ],
+      "step_m": 1.0,
+      "floor_m": -48,
+      "shore_width_m": 10,
+      "sand_height_m": 1.3,
+      "rock_slope": 1.05,
+      "noise_scale": 0.035,
+      "noise_height_m": 7.0,
+      "normal_step_m": 0.25,
+      "hills": [
+        [
+          -63,
+          104,
+          69,
+          86,
+          47
+        ],
+        [
+          12,
+          142,
+          87,
+          66,
+          39
+        ],
+        [
+          100,
+          84,
+          46,
+          92,
+          37
+        ],
+        [
+          92,
+          9,
+          27,
+          49,
+          19
+        ],
+        [
+          -99,
+          23,
+          30,
+          64,
+          24
+        ],
+        [
+          -42,
+          158,
+          35,
+          55,
+          68
+        ]
+      ],
+      "flatten_margin_m": 8,
+      "rock_texture_scale": 6,
+      "normal_strength": 2.2,
+      "grass_variation_scale": 0.05,
+      "shelf_width_m": 30,
+      "shelf_depth_m": 2.0,
+      "offshore_slope": 0.52,
+      "plaza_shelf_width_m": 24,
+      "plaza_shelf_depth_m": 0.85,
+      "seabed_attenuation": [
+        0,
+        0,
+        0
+      ],
+      "sandDetail": {
+        "color": [
+          0.52,
+          0.43,
+          0.27
+        ],
+        "patchScale": 0.38,
+        "patchStrength": 0.16,
+        "rippleScale": 13.0,
+        "rippleStrength": 0.065,
+        "grainScale": 48.0,
+        "grainStrength": 0.08,
+        "normalStrength": 0.035,
+        "roughness": 0.88,
+        "wetDarkening": 0.78,
+        "causticScale": 5,
+        "causticSpeed": 0.32,
+        "causticStrength": 0.22,
+        "causticDepth": 4
+      },
+      "peak_exponent": 1.65,
+      "ridge_strength": 0.22,
+      "ridge_scale": 0.065,
+      "landDetail": {
+        "grassColor": [
+          0.085,
+          0.15,
+          0.04
+        ],
+        "mossColor": [
+          0.035,
+          0.066,
+          0.021
+        ],
+        "rockColor": [
+          0.135,
+          0.145,
+          0.13
+        ],
+        "soilColor": [
+          0.06,
+          0.045,
+          0.022
+        ],
+        "noiseScale": 0.12,
+        "detailScale": 2.6,
+        "rockSlopeRange": [
+          0.72,
+          0.94
+        ],
+        "colorVariation": 0.22,
+        "roughness": 0.95,
+        "shoreHeightRange": [
+          0.55,
+          1.4
+        ],
+        "shoreNoiseScale": 0.75,
+        "shoreNoiseAmplitude": 0.22
+      },
+      "ground": {
+        "palette": {
+          "deep": "#4b5854",
+          "sand": "#c8b590",
+          "wet_rock": "#434845",
+          "cliff": "#616460",
+          "grass": "#4e6638",
+          "moss": "#374a29",
+          "pine_floor": "#443b2a",
+          "road": "#8a7558",
+          "gravel": "#7e786e"
+        },
+        "texture_repeat": 28,
+        "roughness": 0.94,
+        "metallic": 0.02,
+        "bump_scale": 0.14,
+        "underwater_sand_color": "#d5c4a0",
+        "underwater_sand_depth_range": [
+          2.0,
+          7.5
+        ],
+        "underwater_sand_normal_range": [
+          0.6,
+          0.88
+        ],
+        "underwater_sand_variation": 0.16,
+        "underwater_sand_scatter_tint": [
+          0.015,
+          0.12,
+          0.18
+        ],
+        "underwater_sand_scatter_rate": 0.21,
+        "mesh_half_extent_m": 80.0,
+        "mesh_segments": 180,
+        "seabed_half_extent_m": 260,
+        "seabed_outer_segments": 60,
+        "continental_shelf": {
+          "depth_ramp_m": [
+            55,
+            155
+          ],
+          "depth_drop_m": 20,
+          "contour_noise_scale_per_m": 0.015,
+          "contour_warp_m": 11
+        }
+      }
+    },
+    "plaza": {
+      "bounds": [
+        -15.3,
+        20.3,
+        -23.1,
+        -7.0
+      ],
+      "height_m": 1.82,
+      "tile_m": 2.8,
+      "joint_m": 0.024,
+      "thickness_m": 0.3,
+      "curb_m": 0.18
+    },
+    "walk": {
+      "eye_height_m": 1.72,
+      "radius_m": 0.28,
+      "step_m": 0.15,
+      "sprint": 1.7,
+      "rectangles": [
+        [
+          -14.6,
+          19.6,
+          -22.4,
+          -7.6
+        ],
+        [
+          0.58,
+          4.42,
+          -41.5,
+          -22.0
+        ],
+        [
+          -4.0,
+          8.9,
+          -41.9,
+          -38.9
+        ]
+      ],
+      "obstacles": [
+        [
+          -7.75,
+          -1.85,
+          -14.65,
+          -9.75
+        ],
+        [
+          -4.28,
+          -2.62,
+          -15.61,
+          -14.83
+        ],
+        [
+          -7.43,
+          -6.27,
+          -15.45,
+          -14.79
+        ],
+        [
+          -7.3,
+          -6.6,
+          -16.75,
+          -15.4
+        ],
+        [
+          -5.2,
+          -4.76,
+          -15.68,
+          -15.22
+        ],
+        [
+          -2.75,
+          -2.15,
+          -16.9,
+          -16.3
+        ],
+        [
+          -7.67,
+          -7.43,
+          -16.9,
+          -16.66
+        ],
+        [
+          -2.17,
+          -1.93,
+          -16.9,
+          -16.66
+        ],
+        [
+          -1.15,
+          -0.75,
+          -17.4,
+          -17.0
+        ],
+        [
+          -3.7,
+          -3.3,
+          -17.4,
+          -17.0
+        ],
+        [
+          -6.3,
+          -5.9,
+          -17.4,
+          -17.0
+        ],
+        [
+          -8.85,
+          -8.45,
+          -17.4,
+          -17.0
+        ],
+        [
+          -1.85,
+          -1.25,
+          -13.45,
+          -12.85
+        ],
+        [
+          -2.0,
+          -1.2,
+          -11.35,
+          -10.55
+        ],
+        [
+          -8.4,
+          -7.75,
+          -13.25,
+          -12.8
+        ],
+        [
+          -7.5,
+          -4.85,
+          -9.68,
+          -9.38
+        ],
+        [
+          7.5,
+          7.72,
+          -16.2,
+          -9.4
+        ],
+        [
+          13.28,
+          13.5,
+          -16.2,
+          -9.4
+        ],
+        [
+          7.5,
+          13.5,
+          -9.62,
+          -9.4
+        ],
+        [
+          7.5,
+          9.6,
+          -16.2,
+          -15.98
+        ],
+        [
+          11.4,
+          13.5,
+          -16.2,
+          -15.98
+        ],
+        [
+          7.68,
+          8.75,
+          -15.0,
+          -10.45
+        ],
+        [
+          11.15,
+          13.25,
+          -13.42,
+          -12.88
+        ],
+        [
+          11.15,
+          11.69,
+          -13.16,
+          -11.4
+        ],
+        [
+          12.17,
+          13.07,
+          -15.27,
+          -14.37
+        ],
+        [
+          7.5,
+          13.5,
+          -10.45,
+          -9.4
+        ]
+      ],
+      "terrain_min_height_m": 0.45
+    },
+    "buildings": [
+      {
+        "id": "workshop",
+        "center": [
+          10.5,
+          -12.8
+        ],
+        "size": [
+          6.8,
+          9.6
+        ],
+        "height": 3.1,
+        "ridge": 1.95,
+        "roof": "roof",
+        "front_width": 10,
+        "sign_key": "harbor.workshop",
+        "merchandise": "tackle",
+        "accent": "shop_ochre",
+        "body_size": [
+          5.6,
+          6.4
+        ],
+        "porch_depth": 1.72,
+        "base_height": 0.28,
+        "peak_height": 5.05,
+        "door_leaf_width_m": 0.84,
+        "door_leaf_height_m": 2.16,
+        "interaction": {
+          "radius_m": 1.6,
+          "talk_radius_m": 3.4,
+          "open_angle_deg": 92,
+          "swing_seconds": 0.55,
+          "prompt_door_open_key": "harbor.tackle.door.open",
+          "prompt_door_close_key": "harbor.tackle.door.close",
+          "prompt_talk_key": "harbor.tackle.talk",
+          "panel_kind": "shop_tackle",
+          "panel_sub_tab": "rod"
+        },
+        "lights": [
+          {
+            "name": "lantern_l",
+            "pos_local": [
+              -0.92,
+              2.72,
+              4.4
+            ],
+            "color": [
+              1.0,
+              0.62396,
+              0.2384
+            ],
+            "intensity": 9.0,
+            "range_m": 9.5
+          },
+          {
+            "name": "lantern_r",
+            "pos_local": [
+              0.92,
+              2.72,
+              4.4
+            ],
+            "color": [
+              1.0,
+              0.62396,
+              0.2384
+            ],
+            "intensity": 9.0,
+            "range_m": 9.5
+          },
+          {
+            "name": "porch_fill",
+            "pos_local": [
+              0.0,
+              3.05,
+              4.75
+            ],
+            "color": [
+              1.0,
+              0.69387,
+              0.39157
+            ],
+            "intensity": 7.0,
+            "range_m": 11.0
+          }
+        ]
+      },
+      {
+        "id": "fishmarket",
+        "center": [
+          -4.8,
+          -12.8
+        ],
+        "size": [
+          7.2,
+          9.2
+        ],
+        "height": 2.95,
+        "ridge": 1.8,
+        "roof": "shop_teal",
+        "front_width": 6.0,
+        "sign_key": "harbor.fishmarket",
+        "merchandise": "fish",
+        "accent": "shop_teal",
+        "body_size": [
+          5.6,
+          4.6
+        ],
+        "base_height": 0.25,
+        "peak_height": 4.75,
+        "cabin_z_m": -0.6,
+        "porch_depth_m": 2.4,
+        "dock_width_m": 8.2,
+        "dock_depth_m": 8.2,
+        "dock_z_m": 0.5,
+        "dock_height_m": 1.2,
+        "lights": [
+          {
+            "name": "porch",
+            "pos_local": [
+              0.25,
+              3.2,
+              2.45
+            ],
+            "color": [
+              1.0,
+              0.69387,
+              0.39157
+            ],
+            "intensity": 16.0,
+            "range_m": 11.0
+          },
+          {
+            "name": "porch_right",
+            "pos_local": [
+              1.45,
+              3.05,
+              2.25
+            ],
+            "color": [
+              1.0,
+              0.62396,
+              0.2384
+            ],
+            "intensity": 7.0,
+            "range_m": 8.5
+          },
+          {
+            "name": "rear",
+            "pos_local": [
+              -1.45,
+              3.4,
+              -3.25
+            ],
+            "color": [
+              1.0,
+              0.47932,
+              0.13287
+            ],
+            "intensity": 3.0,
+            "range_m": 7.0
+          },
+          {
+            "name": "sign_l",
+            "pos_local": [
+              -0.85,
+              3.81,
+              4.31
+            ],
+            "color": [
+              1.0,
+              0.62396,
+              0.2384
+            ],
+            "intensity": 2.0,
+            "range_m": 5.5
+          },
+          {
+            "name": "sign_r",
+            "pos_local": [
+              0.85,
+              3.81,
+              4.31
+            ],
+            "color": [
+              1.0,
+              0.62396,
+              0.2384
+            ],
+            "intensity": 2.0,
+            "range_m": 5.5
+          }
+        ],
+        "interaction": {
+          "talk_radius_m": 4.6,
+          "prompt_talk_key": "harbor.fish_buyer.talk",
+          "panel_kind": "sell_fish",
+          "panel_sub_tab": "sell"
+        }
+      }
+    ],
+    "architecture": {
+      "wall_m": 0.22,
+      "frame_m": 0.09,
+      "roof_overhang_m": 0.55,
+      "roof_seam_m": 0.48,
+      "counter_height_m": 0.98,
+      "counter_depth_m": 0.65,
+      "counter_board_m": 0.12,
+      "window_width_m": 1.4,
+      "window_height_m": 1.45,
+      "window_sill_m": 1.05,
+      "awning_depth_m": 1.45,
+      "awning_drop_m": 0.3,
+      "display_rod_count": 5,
+      "display_rod_length_m": 4.8,
+      "shopfront": {
+        "sign_size_m": [
+          6,
+          1.1,
+          0.16
+        ],
+        "sign_height_m": 3.7,
+        "sign_front_m": 0.32,
+        "stripe_width_m": 0.65,
+        "valance_drop_m": 0.28,
+        "post_radius_m": 0.065,
+        "display_offset_m": 1.05,
+        "tray_size_m": [
+          1.45,
+          0.2,
+          0.85
+        ],
+        "tray_count": 4,
+        "tray_spacing_m": 1.8,
+        "fish_per_tray": 5,
+        "fish_length_m": 0.48,
+        "fish_width_m": 0.12,
+        "rack_count": 7,
+        "rack_spacing_m": 0.65,
+        "rod_height_m": 2.25,
+        "rod_radius_m": 0.014,
+        "crate_size_m": [
+          0.85,
+          0.65,
+          0.7
+        ],
+        "crate_offset_m": 0.6,
+        "icon_scale_m": 0.85,
+        "trim_band_m": 0.14,
+        "shelf_rows": 3,
+        "shelf_spacing_m": 0.55,
+        "shelf_depth_m": 0.45
+      }
+    },
+    "pier": {
+      "plank_m": 0.28,
+      "gap_m": 0.012,
+      "pile_radius_m": 0.14,
+      "pile_spacing_m": 3,
+      "pile_bottom_m": -2,
+      "brace_radius_m": 0.07,
+      "bollard_every_m": 5,
+      "cleat_radius_m": 0.045
+    },
+    "palms": [],
+    "vegetation": {
+      "tree_count": 620,
+      "tree_height_range": [
+        5.5,
+        9.5
+      ],
+      "tree_radius_m": 0.17,
+      "crown_radius_range": [
+        2.1,
+        3.4
+      ],
+      "leaf_clusters": 8,
+      "leaf_segments": 8,
+      "leaf_rings": 6,
+      "forest_min_height_m": 1.8,
+      "forest_max_slope": 1.8,
+      "palm_fronds": 13,
+      "palm_length_m": 3.5,
+      "palm_leaflets": 24,
+      "palm_leaf_width_m": 0.16,
+      "palm_leaf_length_m": 1.1,
+      "palm_ring_spacing_m": 0.16,
+      "bush_count": 520,
+      "leaves_per_cluster": 26,
+      "leaf_length_m": 0.44,
+      "leaf_width_m": 0.18,
+      "cluster_radius_factor": 0.48,
+      "placement_attempts": 32,
+      "forest_clearance_m": 4,
+      "forest_seed": 83019,
+      "canopy_radius_factor": 0.48,
+      "canopy_height_factor": 0.4,
+      "canopy_irregularity": 0.23,
+      "bush_radius_range": [
+        0.7,
+        1.6
+      ],
+      "bush_height_factor": 0.65,
+      "grass_count": 4500,
+      "grass_height_range": [
+        0.35,
+        0.8
+      ],
+      "grass_width_m": 0.09,
+      "grass_blades": 5,
+      "foliageScale": 7.0,
+      "foliageContrast": 0.48,
+      "foliageNormalStrength": 0.22,
+      "pine_count": 205,
+      "shrub_count": 900,
+      "boulder_count": 300,
+      "grass_colors": [
+        "#6e8446",
+        "#5c723a",
+        "#7e9052",
+        "#8e8a54",
+        "#4e6432"
+      ]
+    },
+    "tables": [],
+    "furniture": {
+      "umbrella_radius_m": 2.4,
+      "umbrella_height_m": 3.25,
+      "umbrella_rise_m": 0.65,
+      "umbrella_sides": 12,
+      "table_radius_m": 0.72,
+      "table_height_m": 0.77,
+      "chair_distance_m": 1.1,
+      "chair_width_m": 0.43,
+      "chair_height_m": 0.46,
+      "chair_back_m": 0.48,
+      "chair_leg_m": 0.028,
+      "planter_size_m": 1.25,
+      "planter_height_m": 0.38,
+      "lamp_height_m": 3.5,
+      "lamp_spacing_m": 8,
+      "lamp_radius_m": 0.075,
+      "bulb_spacing_m": 1.1,
+      "rope_sag_m": 0.8
+    },
+    "lamps": [],
+    "human": {
+      "segments": 32,
+      "face_segments": 72,
+      "face_rings": 58,
+      "skin_parts": [
+        [
+          [
+            -0.079,
+            1.627,
+            0.005
+          ],
+          [
+            0.014,
+            0.027,
+            0.016
+          ]
+        ],
+        [
+          [
+            0.079,
+            1.627,
+            0.005
+          ],
+          [
+            0.014,
+            0.027,
+            0.016
+          ]
+        ]
+      ],
+      "head_profile": [
+        [
+          1.511,
+          0.002,
+          0.002,
+          -0.036
+        ],
+        [
+          1.517,
+          0.027,
+          0.036,
+          -0.031
+        ],
+        [
+          1.53,
+          0.044,
+          0.055,
+          -0.02
+        ],
+        [
+          1.546,
+          0.059,
+          0.069,
+          -0.011
+        ],
+        [
+          1.58,
+          0.072,
+          0.083,
+          -0.001
+        ],
+        [
+          1.611,
+          0.08,
+          0.091,
+          0.004
+        ],
+        [
+          1.646,
+          0.081,
+          0.091,
+          0.008
+        ],
+        [
+          1.681,
+          0.082,
+          0.088,
+          0.01
+        ],
+        [
+          1.715,
+          0.076,
+          0.076,
+          0.012
+        ],
+        [
+          1.741,
+          0.06,
+          0.061,
+          0.013
+        ],
+        [
+          1.762,
+          0.032,
+          0.032,
+          0.014
+        ],
+        [
+          1.771,
+          0.001,
+          0.001,
+          0.014
+        ]
+      ],
+      "torso_profile": [
+        [
+          0.91,
+          0.151,
+          0.092,
+          0.004
+        ],
+        [
+          0.94,
+          0.163,
+          0.101,
+          0.004
+        ],
+        [
+          1.03,
+          0.151,
+          0.096,
+          0
+        ],
+        [
+          1.13,
+          0.148,
+          0.098,
+          0.004
+        ],
+        [
+          1.25,
+          0.177,
+          0.114,
+          0.002
+        ],
+        [
+          1.34,
+          0.196,
+          0.108,
+          0.003
+        ],
+        [
+          1.4,
+          0.181,
+          0.087,
+          0.005
+        ],
+        [
+          1.435,
+          0.137,
+          0.071,
+          0.002
+        ],
+        [
+          1.458,
+          0.058,
+          0.053,
+          0.002
+        ]
+      ],
+      "sleeves": [
+        [
+          [
+            -0.147,
+            1.412,
+            0.005,
+            0.01,
+            0.013
+          ],
+          [
+            -0.171,
+            1.381,
+            0.004,
+            0.055,
+            0.056
+          ],
+          [
+            -0.181,
+            1.341,
+            0.004,
+            0.072,
+            0.074
+          ],
+          [
+            -0.209,
+            1.31,
+            0.002,
+            0.064,
+            0.066
+          ],
+          [
+            -0.226,
+            1.2,
+            -0.012,
+            0.05,
+            0.051
+          ],
+          [
+            -0.229,
+            1.17,
+            -0.026,
+            0.049,
+            0.05
+          ]
+        ],
+        [
+          [
+            0.147,
+            1.412,
+            0.005,
+            0.01,
+            0.013
+          ],
+          [
+            0.171,
+            1.381,
+            0.004,
+            0.055,
+            0.056
+          ],
+          [
+            0.181,
+            1.341,
+            0.003,
+            0.072,
+            0.073
+          ],
+          [
+            0.202,
+            1.3,
+            -0.003,
+            0.063,
+            0.065
+          ],
+          [
+            0.214,
+            1.2,
+            -0.02,
+            0.049,
+            0.05
+          ],
+          [
+            0.217,
+            1.17,
+            -0.034,
+            0.048,
+            0.05
+          ]
+        ]
+      ],
+      "arms": [
+        [
+          [
+            -0.229,
+            1.19,
+            -0.022,
+            0.043,
+            0.042
+          ],
+          [
+            -0.231,
+            1.13,
+            -0.037,
+            0.039,
+            0.039
+          ],
+          [
+            -0.238,
+            1.075,
+            -0.052,
+            0.043,
+            0.042
+          ],
+          [
+            -0.243,
+            1.015,
+            -0.067,
+            0.041,
+            0.038
+          ],
+          [
+            -0.248,
+            0.948,
+            -0.083,
+            0.033,
+            0.032
+          ],
+          [
+            -0.248,
+            0.89,
+            -0.091,
+            0.023,
+            0.025
+          ],
+          [
+            -0.246,
+            0.867,
+            -0.096,
+            0.021,
+            0.023
+          ]
+        ],
+        [
+          [
+            0.217,
+            1.19,
+            -0.03,
+            0.043,
+            0.042
+          ],
+          [
+            0.223,
+            1.12,
+            -0.051,
+            0.04,
+            0.039
+          ],
+          [
+            0.23,
+            1.063,
+            -0.078,
+            0.043,
+            0.042
+          ],
+          [
+            0.234,
+            1.004,
+            -0.1,
+            0.038,
+            0.036
+          ],
+          [
+            0.229,
+            0.945,
+            -0.121,
+            0.03,
+            0.032
+          ],
+          [
+            0.222,
+            0.892,
+            -0.133,
+            0.023,
+            0.024
+          ],
+          [
+            0.219,
+            0.872,
+            -0.134,
+            0.021,
+            0.022
+          ]
+        ]
+      ],
+      "legs": [
+        [
+          [
+            -0.091,
+            0.93,
+            0.006,
+            0.087,
+            0.091
+          ],
+          [
+            -0.095,
+            0.85,
+            0.005,
+            0.096,
+            0.092
+          ],
+          [
+            -0.099,
+            0.72,
+            -0.005,
+            0.083,
+            0.078
+          ],
+          [
+            -0.105,
+            0.6,
+            -0.023,
+            0.069,
+            0.067
+          ],
+          [
+            -0.109,
+            0.51,
+            -0.03,
+            0.061,
+            0.064
+          ],
+          [
+            -0.112,
+            0.4,
+            -0.016,
+            0.065,
+            0.068
+          ],
+          [
+            -0.114,
+            0.29,
+            0.003,
+            0.06,
+            0.063
+          ],
+          [
+            -0.116,
+            0.185,
+            0.007,
+            0.05,
+            0.053
+          ],
+          [
+            -0.117,
+            0.118,
+            0.008,
+            0.049,
+            0.049
+          ]
+        ],
+        [
+          [
+            0.091,
+            0.93,
+            0.009,
+            0.089,
+            0.091
+          ],
+          [
+            0.095,
+            0.85,
+            0.012,
+            0.094,
+            0.093
+          ],
+          [
+            0.104,
+            0.72,
+            0.02,
+            0.083,
+            0.079
+          ],
+          [
+            0.112,
+            0.6,
+            0.007,
+            0.065,
+            0.066
+          ],
+          [
+            0.115,
+            0.51,
+            -0.004,
+            0.061,
+            0.062
+          ],
+          [
+            0.117,
+            0.4,
+            0.004,
+            0.065,
+            0.066
+          ],
+          [
+            0.12,
+            0.29,
+            0.022,
+            0.06,
+            0.062
+          ],
+          [
+            0.121,
+            0.185,
+            0.03,
+            0.05,
+            0.054
+          ],
+          [
+            0.122,
+            0.12,
+            0.031,
+            0.05,
+            0.05
+          ]
+        ]
+      ],
+      "eyes_y_m": 1.641,
+      "eye_spacing_m": 0.031,
+      "eye_size": [
+        0.016,
+        0.0071,
+        0.0035
+      ],
+      "iris_size": [
+        0.0068,
+        0.0066,
+        0.0008
+      ],
+      "nostril_size": [
+        0.003,
+        0.00135,
+        0.0014
+      ],
+      "mouth_center": [
+        0,
+        1.574,
+        0
+      ],
+      "mouth_width_m": 0.026,
+      "lip_height_m": 0.0045,
+      "hair_strands": 16,
+      "hand_palm_size": [
+        0.019,
+        0.041,
+        0.036
+      ],
+      "finger_length_m": [
+        0.059,
+        0.071,
+        0.074,
+        0.062
+      ],
+      "finger_radius_m": 0.0075,
+      "shirt_seam_m": 0.003,
+      "button_radius_m": 0.003,
+      "fold_amplitude_m": 0.0027,
+      "fold_frequency": 39,
+      "face_reliefs": [
+        [
+          0,
+          1.64,
+          0.014,
+          0.029,
+          -0.011
+        ],
+        [
+          0,
+          1.617,
+          0.015,
+          0.013,
+          -0.014
+        ],
+        [
+          -0.013,
+          1.609,
+          0.012,
+          0.009,
+          -0.005
+        ],
+        [
+          0.013,
+          1.609,
+          0.012,
+          0.009,
+          -0.005
+        ],
+        [
+          -0.032,
+          1.644,
+          0.021,
+          0.014,
+          0.006
+        ],
+        [
+          0.032,
+          1.644,
+          0.021,
+          0.014,
+          0.006
+        ],
+        [
+          -0.036,
+          1.6239999999999999,
+          0.024,
+          0.025,
+          -0.004
+        ],
+        [
+          0.036,
+          1.6239999999999999,
+          0.024,
+          0.025,
+          -0.004
+        ],
+        [
+          0,
+          1.58,
+          0.025,
+          0.014,
+          -0.005
+        ],
+        [
+          0,
+          1.551,
+          0.027,
+          0.018,
+          -0.004
+        ],
+        [
+          -0.034,
+          1.664,
+          0.026,
+          0.011,
+          -0.003
+        ],
+        [
+          0.034,
+          1.664,
+          0.026,
+          0.011,
+          -0.003
+        ]
+      ],
+      "hip_profile": [
+        [
+          0.841,
+          0.041,
+          0.031,
+          0.009
+        ],
+        [
+          0.884,
+          0.147,
+          0.091,
+          0.007
+        ],
+        [
+          0.91,
+          0.166,
+          0.102,
+          0.005
+        ],
+        [
+          0.98,
+          0.151,
+          0.093,
+          0.002
+        ]
+      ],
+      "eyelid_radius_m": 0.00125,
+      "brow_radius_m": 0.0026,
+      "brow_width_m": 0.036,
+      "brow_rise_m": 0.005,
+      "brow_height_m": 0.017,
+      "pupil_size": [
+        0.004,
+        0.004,
+        0.0006
+      ],
+      "nostril_center": [
+        0.01,
+        1.6079999999999999
+      ],
+      "lip_depth_m": 0.0025,
+      "lip_seam_radius_m": 0.00081,
+      "hair_side_line_y_m": 1.641,
+      "hair_front_line_y_m": 1.706,
+      "hair_back_line_y_m": 1.577,
+      "hair_thickness_m": 0.015,
+      "hair_wave_m": 0.0025,
+      "hand_centers": [
+        [
+          -0.246,
+          0.837,
+          -0.1
+        ],
+        [
+          0.218,
+          0.843,
+          -0.138
+        ]
+      ],
+      "finger_gap_m": 0.014,
+      "finger_bend_m": 0.012,
+      "thumb_length_m": 0.046,
+      "shoe_profile": [
+        [
+          0.102,
+          0.006,
+          0.001
+        ],
+        [
+          0.085,
+          0.046,
+          0.093
+        ],
+        [
+          0.051,
+          0.057,
+          0.123
+        ],
+        [
+          0.014,
+          0.057,
+          0.137
+        ],
+        [
+          -0.035,
+          0.058,
+          0.12
+        ],
+        [
+          -0.079,
+          0.065,
+          0.081
+        ],
+        [
+          -0.127,
+          0.067,
+          0.061
+        ],
+        [
+          -0.163,
+          0.054,
+          0.045
+        ],
+        [
+          -0.178,
+          0.003,
+          0.001
+        ]
+      ],
+      "shoe_sole_height_m": 0.023,
+      "boot_positions": [
+        [
+          -0.117,
+          0,
+          0.008
+        ],
+        [
+          0.122,
+          0,
+          0.031
+        ]
+      ],
+      "clothing": {
+        "zip_y": [
+          0.94,
+          1.427
+        ],
+        "zip_width_m": 0.014,
+        "zip_pull_size": [
+          0.009,
+          0.021,
+          0.005
+        ],
+        "collar_y": [
+          1.425,
+          1.466
+        ],
+        "collar_radius_m": [
+          0.067,
+          0.059
+        ],
+        "cuff_height_m": 0.024,
+        "pockets": [
+          [
+            -0.086,
+            1.275,
+            0.074,
+            0.081
+          ],
+          [
+            0.09,
+            1.076,
+            0.081,
+            0.104
+          ],
+          [
+            -0.101,
+            1.077,
+            0.077,
+            0.104
+          ]
+        ],
+        "pocket_depth_m": 0.0045,
+        "pocket_seam_radius_m": 0.0015,
+        "patch": [
+          -0.086,
+          1.29,
+          0.055,
+          0.024
+        ],
+        "undershirt_y": [
+          1.358,
+          1.445
+        ],
+        "undershirt_width_m": 0.042,
+        "lace_width_m": 0.041,
+        "lace_count": 4,
+        "lace_radius_m": 0.0015
+      },
+      "neck_profile": [
+        [
+          1.417,
+          0.064,
+          0.058,
+          0.004
+        ],
+        [
+          1.456,
+          0.055,
+          0.052,
+          0.005
+        ],
+        [
+          1.48,
+          0.047,
+          0.049,
+          0.006
+        ],
+        [
+          1.516,
+          0.044,
+          0.047,
+          0.007
+        ],
+        [
+          1.541,
+          0.05,
+          0.052,
+          0.005
+        ],
+        [
+          1.556,
+          0.038,
+          0.046,
+          0.002
+        ]
+      ],
+      "hair_part_m": 0.007
+    },
+    "rod": {
+      "segments": 24,
+      "radius_scale": [
+        0.6,
+        0.065
+      ],
+      "origin": [
+        0.19,
+        -0.31,
+        -0.63
+      ],
+      "pitch_rad": -1.16,
+      "end_m": 2.15,
+      "guide_scale": 0.12
+    },
+    "lighting": {
+      "castShadow": true,
+      "cascadeCount": 3,
+      "mapSize": 2048,
+      "shadowDistance": 180,
+      "splitLambda": 0.88,
+      "cascadeBlend": 0.18,
+      "depthBias": 6.5e-05,
+      "normalBias": 0.017,
+      "shadowFilter": 6,
+      "ambient_energy": 0.5,
+      "aa": 2,
+      "interior_color": [
+        1,
+        0.88,
+        0.71
+      ],
+      "interior_intensity": 2.6,
+      "interior_range_m": 9,
+      "interior_height_m": 2.7,
+      "interior_front_offset_m": -0.25,
+      "frontCapCastShadow": false,
+      "bloomQuality": 5
+    },
+    "water": {
+      "surfaceTime": 0,
+      "normalStrength": 1.0,
+      "roughness": 0.085,
+      "foamScale": 0.62,
+      "crestFoam": 0.46,
+      "foamFeather": 0.18,
+      "absorption": [
+        0.32,
+        0.11,
+        0.045
+      ],
+      "scattering": [
+        0.001,
+        0.003,
+        0.008
+      ],
+      "bodyAlbedo": [
+        0.006,
+        0.048,
+        0.115
+      ],
+      "shallowAbsorption": [
+        0.23,
+        0.055,
+        0.026
+      ],
+      "shallowScattering": [
+        0.002,
+        0.006,
+        0.003
+      ],
+      "shallowAlbedo": [
+        0.012,
+        0.26,
+        0.25
+      ],
+      "foamColor": [
+        0.9,
+        0.93,
+        0.95
+      ],
+      "ior": 1.333,
+      "phaseG": 0.24,
+      "sssStrength": 0.68,
+      "sunSpecular": 0.0,
+      "reflectionStrength": 0.96,
+      "farReflectCut": 0.15,
+      "bodyDiffuse": 0.09,
+      "maxDistanceMeters": 100,
+      "transmissionTintWeight": 0,
+      "transmissionEmission": [
+        0,
+        0,
+        0
+      ],
+      "shallowDepthMeters": 2.4,
+      "deepDepthMeters": 20,
+      "shoreFoamDepthMeters": 0.65,
+      "shoreFoamStrength": 0.62,
+      "depthTextureSize": 640,
+      "depthEncodingMeters": 48,
+      "depthBounds": [
+        -220,
+        220,
+        -280,
+        220
+      ],
+      "glintStrength": 0.0,
+      "sunSpecularMax": 0.0,
+      "castShadow": false,
+      "receiveShadow": true,
+      "rippleScale": [
+        0.34,
+        0.88
+      ],
+      "rippleVelocityA": [
+        0.042,
+        0.078
+      ],
+      "rippleVelocityB": [
+        -0.058,
+        0.048
+      ],
+      "rippleStrength": 0.42,
+      "waveSlopeStrength": 1.0,
+      "waveSpeed": 1.0,
+      "textureSettings": {
+        "size": 512,
+        "octaves": 5,
+        "lacunarity": 2,
+        "persistence": 0.5,
+        "normalA": {
+          "seed": 1.7,
+          "period": 8,
+          "strength": 1.35
+        },
+        "normalB": {
+          "seed": 8.3,
+          "period": 16,
+          "strength": 1.55
+        },
+        "foam": {
+          "seed": 4.1,
+          "period": 12
+        },
+        "caustics": {
+          "size": 256,
+          "period": 7,
+          "seed": 31.2,
+          "warp": 0.68,
+          "core_range": [
+            0.012,
+            0.11
+          ],
+          "halo_range": [
+            0.035,
+            0.26
+          ],
+          "halo_weight": 0.35
+        }
+      },
+      "renderMode": "transparent",
+      "blendExtinction": [
+        0.205,
+        0.77
+      ],
+      "grazingMinCos": 0.12,
+      "wave0": [
+        0.28,
+        0.96,
+        32.0,
+        0.4
+      ],
+      "wave1": [
+        -0.36,
+        0.93,
+        19.5,
+        0.27
+      ],
+      "wave2": [
+        0.72,
+        0.69,
+        11.8,
+        0.16
+      ],
+      "wave3": [
+        -0.82,
+        0.57,
+        6.8,
+        0.095
+      ],
+      "wave4": [
+        0.42,
+        -0.91,
+        3.8,
+        0.055
+      ],
+      "wave5": [
+        -0.68,
+        -0.73,
+        2.1,
+        0.032
+      ],
+      "waveSteepnessA": [
+        0.48,
+        0.44,
+        0.42
+      ],
+      "waveSteepnessB": [
+        0.38,
+        0.34,
+        0.3
+      ],
+      "shallowReflectionStrength": 0.61,
+      "foamTexScale": 1.4,
+      "foamTexVelocity": [
+        0.08,
+        0.05
+      ],
+      "streakThreshold": 0.18,
+      "streakStrength": 0.18,
+      "sparkleScale": 3.2,
+      "sparkleVelocity": [
+        0.35,
+        0.2
+      ],
+      "sparkleThreshold": 0.9,
+      "shimmerStrength": 0.04,
+      "shoreTurbidityDepth": 2.2,
+      "shoreTurbidityStrength": 0.085,
+      "shoreMurkColor": [
+        0.03,
+        0.35,
+        0.3
+      ],
+      "baseOpacity": 0.14,
+      "sunDirection": [
+        0.2,
+        0.85,
+        0.5
+      ],
+      "sunGlintColor": [
+        1.0,
+        0.93,
+        0.8
+      ],
+      "shoalBoost": 0.25,
+      "shoalDepthM": 3.5,
+      "vertexDisplacementScale": 1.0,
+      "rippleDisplacementStrength": 0.036,
+      "contactFoamDepthMeters": 0.58,
+      "shoreWaveHeightM": 0.72,
+      "shoreWaveCurl": 0.68,
+      "shoreWaveFreq": 8.5,
+      "shoreWaveSpeed": 1.85,
+      "shoreImpactSurgeM": 0.58,
+      "shoreImpactRadiusM": 3.6,
+      "shoreReboundStrength": 0.36,
+      "shallowSurfaceDetailDepthM": 6.0,
+      "shallowMicroRippleStrength": 0.38,
+      "shallowSpecularRoughness": 0.115,
+      "shoreFoamMipBias": 1.3,
+      "shoreFoamFineDetailStrength": 0.25,
+      "shoreFoamCrestRange": [
+        0.36,
+        0.78
+      ],
+      "shoreFoamContactElevationRange": [
+        0.18,
+        0.52
+      ],
+      "reflectionRippleStrength": 0.16,
+      "reflectionRadianceMax": 1.75,
+      "foamMipBias": 1.1,
+      "foamFineDetailStrength": 0.2,
+      "foamClusterRange": [
+        0.21,
+        0.56
+      ],
+      "surfaceFoamOpacity": 0.0,
+      "harborShelterBounds": [
+        -25,
+        25,
+        -52,
+        -23
+      ],
+      "harborShelterFeatherM": 17.0,
+      "harborShoreWaveScale": 0.58,
+      "harborSwellScale": 0.52,
+      "shallowBodyShadeStrength": 0.44,
+      "shallowSssScale": 0.28,
+      "shallowReflectionRippleStrength": 0.36,
+      "causticTextureScale": 0.14,
+      "causticStrength": 0.26,
+      "causticColor": [
+        0.42,
+        0.73,
+        0.6
+      ],
+      "causticDepthRange": [
+        0.15,
+        5.5
+      ],
+      "causticViewRange": [
+        22.0,
+        58.0
+      ],
+      "causticVelocity": [
+        0.027,
+        -0.019
+      ],
+      "causticWarpM": 0.18,
+      "causticMipBias": 0.4,
+      "coastalBedMatchDepthRange": [
+        3.5,
+        6.0
+      ],
+      "coastalBedMatchToleranceRange": [
+        0.55,
+        1.8
+      ],
+      "coastalBedMatchWeight": 0.7,
+      "causticNormalRange": [
+        0.4,
+        0.88
+      ],
+      "causticLayerWeights": [
+        0.82,
+        0.4
+      ],
+      "causticSecondaryScale": 1.23,
+      "causticSecondarySpeed": 0.72,
+      "harborRippleGroupDirections": [
+        0.3,
+        0.95,
+        -0.81,
+        0.58
+      ],
+      "harborRippleGroupPeriodS": [
+        8.0,
+        13.5
+      ],
+      "harborRippleGroupLengthM": [
+        13.5,
+        21.0
+      ],
+      "harborRippleGroupThreshold": [
+        0.1,
+        0.83
+      ],
+      "harborRippleGroupAmplitudeM": 0.105,
+      "harborRippleSlopeBoost": 0.7,
+      "harborRippleReflectionBoost": 0.22,
+      "rippleWaveDirectionsA": [
+        0.918,
+        0.397,
+        -0.312,
+        0.95
+      ],
+      "rippleWaveDirectionsB": [
+        0.474,
+        -0.88,
+        -0.846,
+        -0.533
+      ],
+      "rippleWaveLengthsM": [
+        2.47,
+        1.63,
+        1.09,
+        0.73
+      ],
+      "rippleWaveWeights": [
+        0.42,
+        0.3,
+        0.18,
+        0.1
+      ],
+      "rippleWaveOffsets": [
+        0.0,
+        1.73,
+        3.41,
+        5.19
+      ],
+      "rippleWaveSpeedScale": 1.12,
+      "rippleWaveWarp": 1.35,
+      "shallowSssTint": [
+        0.02,
+        0.44,
+        0.38
+      ],
+      "shoreSssTint": [
+        0.015,
+        0.62,
+        0.66
+      ],
+      "deepSssTint": [
+        0.008,
+        0.16,
+        0.29
+      ],
+      "depthEdgeFeatherFraction": 0.1,
+      "shelfSwellDepthRange": [
+        3.5,
+        12.0
+      ],
+      "shelfSwellScale": 0.54,
+      "transparencyViewRangeM": [
+        14.0,
+        65.0
+      ]
+    },
+    "seawall": {
+      "segments": [
+        [
+          -15.3,
+          -23.1,
+          0.2,
+          -23.1
+        ],
+        [
+          4.8,
+          -23.1,
+          20.3,
+          -23.1
+        ],
+        [
+          20.3,
+          -23.1,
+          20.3,
+          -7.3
+        ],
+        [
+          -15.3,
+          -23.1,
+          -15.3,
+          -7.3
+        ],
+        [
+          -15.2,
+          -7.0,
+          0.0,
+          -7.0
+        ],
+        [
+          5.0,
+          -7.0,
+          20.2,
+          -7.0
+        ]
+      ],
+      "width_m": 0.9,
+      "bottom_m": -0.7,
+      "top_m": 1.82,
+      "cap_height_m": 0.16,
+      "cap_overhang_m": 0.15,
+      "block_length_m": 1.45,
+      "course_height_m": 0.4,
+      "joint_m": 0.025,
+      "facing_m": 0.12,
+      "wet_top_m": 0.2,
+      "wet_bottom_m": -0.62,
+      "toe_spacing_m": 2.2,
+      "toe_radius_m": 0.6,
+      "toe_offset_m": 0.85,
+      "toe_y_m": -0.3,
+      "drain_spacing_m": 5.0,
+      "drain_height_m": 0.55,
+      "drain_radius_m": 0.075,
+      "pier_clearance_m": 2.4,
+      "materials": {
+        "core": "joint",
+        "dry": "quay_stone",
+        "alternate": "quay_stone_alt",
+        "wet": "quay_wet",
+        "cap": "quay_cap",
+        "toe": "rock"
+      }
+    },
+    "crew_detail": {
+      "guide": {
+        "x": 1,
+        "y": 1,
+        "z": 1,
+        "head": 1.025,
+        "jaw": 0.96,
+        "smile": 0.0049,
+        "brows": 0.96,
+        "nose": 0.87,
+        "eye": 1,
+        "materials": {
+          "shirt": "shirt",
+          "pants": "pants",
+          "skin": "skin",
+          "eye": "eye",
+          "iris": "iris",
+          "lip": "lip",
+          "hair": "hair",
+          "shoe": "shoe",
+          "nail": "nail",
+          "wood_light": "wood_light",
+          "white": "white",
+          "metal": "metal",
+          "guide_trim": "guide_trim",
+          "guide_sole": "guide_sole",
+          "guide_patch": "guide_patch",
+          "ink": "hair"
+        },
+        "armPitch": [
+          0.045,
+          0.169
+        ]
+      },
+      "outfitter": {
+        "x": 1.15,
+        "y": 1.012,
+        "z": 1.2,
+        "head": 1.08,
+        "jaw": 1.09,
+        "smile": 0.0045,
+        "brows": 1.32,
+        "nose": 1.13,
+        "eye": 0.94,
+        "materials": {
+          "shirt": "boss_plaid",
+          "pants": "boss_pants",
+          "skin": "boss_skin",
+          "eye": "eye",
+          "iris": "iris",
+          "lip": "lip",
+          "hair": "boss_beard",
+          "shoe": "boss_boot",
+          "nail": "nail",
+          "wood_light": "wood_light",
+          "white": "white",
+          "metal": "metal",
+          "guide_trim": "boss_cap",
+          "guide_sole": "boss_boot",
+          "guide_patch": "boss_vest",
+          "ink": "fbb_black"
+        },
+        "armPitch": [
+          0.075,
+          0.42
+        ]
+      },
+      "buyer": {
+        "x": 1.215,
+        "y": 0.971,
+        "z": 1.32,
+        "head": 1.125,
+        "jaw": 1.17,
+        "smile": 0.004,
+        "brows": 1.53,
+        "nose": 1.35,
+        "eye": 0.9,
+        "materials": {
+          "shirt": "fbb_flannel",
+          "pants": "fbb_pants",
+          "skin": "fbb_skin",
+          "eye": "eye",
+          "iris": "iris",
+          "lip": "lip",
+          "hair": "fbb_beard",
+          "shoe": "fbb_boots",
+          "nail": "nail",
+          "wood_light": "fbb_dark_timber",
+          "white": "fbb_paper",
+          "metal": "metal",
+          "guide_trim": "fbb_cap",
+          "guide_sole": "fbb_boots",
+          "guide_patch": "fbb_rubber",
+          "ink": "fbb_black"
+        },
+        "armPitch": [
+          0.11,
+          0.019
+        ]
+      },
+      "face": {
+        "catchlight": [
+          -0.0024,
+          0.0023,
+          0.00165
+        ],
+        "cheekTint": [
+          1,
+          0.73,
+          0.68
+        ],
+        "socketTint": [
+          0.7,
+          0.62,
+          0.59
+        ],
+        "cheek": [
+          0.045,
+          1.61,
+          0.024,
+          0.016
+        ],
+        "socket": [
+          0.032,
+          1.65,
+          0.022,
+          0.012
+        ],
+        "ear": [
+          0.086,
+          1.63,
+          -0.006
+        ],
+        "earSize": [
+          0.007,
+          0.016,
+          0.006
+        ],
+        "seamSteps": 16,
+        "lash": 0.00145,
+        "glintY": 0.0011,
+        "liner": 0.00054
+      },
+      "locks": {
+        "bun": [
+          0.028,
+          1.649,
+          0.112
+        ],
+        "size": [
+          0.053,
+          0.06,
+          0.045
+        ],
+        "tie": [
+          0.022,
+          1.631,
+          0.09
+        ],
+        "fringeY": 1.696,
+        "sweep": 0.048,
+        "volume": 0.009,
+        "strands": 4,
+        "temple": [
+          0.074,
+          1.663,
+          -0.029
+        ],
+        "taper": 0.009
+      },
+      "scarf": {
+        "top": 1.485,
+        "bottom": 1.417,
+        "wide": 0.103,
+        "depth": 0.087,
+        "fold": 0.009,
+        "knot": [
+          0.04,
+          1.415,
+          -0.089
+        ],
+        "tip": [
+          0.078,
+          1.316,
+          -0.132
+        ],
+        "bandY": 1.325,
+        "bandHeight": 0.038,
+        "bandTop": 0.025,
+        "tailWidth": 0.022,
+        "cuffY": 1.211
+      },
+      "gear": {
+        "stitch": 0.00155,
+        "button": 0.0052,
+        "band": 0.014,
+        "watch": 0.019,
+        "zip": 0.01,
+        "strapWidth": 0.033,
+        "pocketWidth": 0.088,
+        "pocketHeight": 0.082,
+        "pocketX": 0.091,
+        "pocketsY": [
+          1.272,
+          1.064
+        ],
+        "flap": 0.026,
+        "placket": 0.024,
+        "lapel": 0.058,
+        "vestY": [
+          0.937,
+          1.421
+        ],
+        "vestEase": 0.01,
+        "apronY": [
+          0.566,
+          1.339
+        ],
+        "apronWidth": 0.188,
+        "apronBib": 0.113,
+        "apronHem": 0.026,
+        "apronPleat": 0.005,
+        "apronDepth": 0.151,
+        "strapX": 0.079,
+        "clipSize": [
+          0.154,
+          0.216,
+          0.013
+        ],
+        "paperMargin": 0.012,
+        "clipDrop": 0.094,
+        "clipRows": 5,
+        "apronColor": "guide_patch",
+        "fitting": "bc_brass",
+        "lensBarY": 1.646,
+        "shoeCurve": 0.24,
+        "apronEdge": 0.0025,
+        "grip": 0.028,
+        "bag": [
+          -0.141,
+          0.953,
+          -0.132
+        ],
+        "bagSize": [
+          0.144,
+          0.128,
+          0.058
+        ],
+        "slingX": 0.113,
+        "slingY": 1.43,
+        "slingDepth": 0.019,
+        "compassR": 0.023,
+        "compassY": 1.215,
+        "bagFlap": 0.057,
+        "clasp": 0.016
+      },
+      "hat": {
+        "base": 1.692,
+        "radii": [
+          0.093,
+          0.117,
+          0.105
+        ],
+        "brim": 0.074,
+        "visorWidth": 0.088,
+        "visorDrop": 0.022,
+        "cuff": 0.045,
+        "rib": 0.001,
+        "panelCount": 6,
+        "ribs": 40,
+        "topButton": 0.008,
+        "badge": 0.017
+      },
+      "beard": {
+        "chin": 1.505,
+        "lip": 1.554,
+        "side": 1.633,
+        "thickness": 0.009,
+        "waves": 17,
+        "moustache": 0.008,
+        "glassesZ": -0.109,
+        "frame": 0.00175,
+        "lens": [
+          0.024,
+          0.018
+        ],
+        "bridge": 0.004
+      },
+      "mesh": {
+        "limb": 16,
+        "steps": 4,
+        "small": 8,
+        "loops": 22,
+        "edge": 6,
+        "segments": 20,
+        "stitches": 5,
+        "faceSteps": 20
+      }
+    },
+    "harbor_finish": {
+      "trim": {
+        "overhang": [
+          0.52,
+          0.5
+        ],
+        "roofEnd": [
+          0.39,
+          0.4
+        ],
+        "fascia": 0.115,
+        "cap": 0.037,
+        "rib": 0.014,
+        "ribPitch": 0.52,
+        "overlap": 0.013,
+        "postRadius": 0.116,
+        "sleeve": 0.19,
+        "cuff": 0.045,
+        "stud": 0.017,
+        "trimDepth": 0.085,
+        "roofThickness": 0.06,
+        "awningSteps": 8
+      },
+      "tackle": {
+        "colors": [
+          "shop_teal",
+          "white",
+          "bc_brass"
+        ],
+        "posts": [
+          -2.78,
+          -1.06,
+          1.06,
+          2.78
+        ],
+        "roofY": 2.82,
+        "roofDepth": 0.46,
+        "roofOffset": 0.08,
+        "pitch": 0.34,
+        "width": 0.68,
+        "postInset": 0.12,
+        "postHeight": 2.48,
+        "panels": 17,
+        "drop": 0.17,
+        "scallop": 0.065,
+        "railY": 0.84,
+        "planter": [
+          1.27,
+          0.212,
+          0.218
+        ],
+        "flowers": 9,
+        "leaves": 6,
+        "planterX": -1.89,
+        "floret": 0.043,
+        "leafHeight": 0.18
+      },
+      "market": {
+        "colors": [
+          "bc_red",
+          "fbb_white",
+          "shop_teal"
+        ],
+        "posts": [
+          -2.75,
+          2.75
+        ],
+        "roofY": 2.66,
+        "roofDepth": 0.45,
+        "roofOffset": 0.05,
+        "pitch": 0.24,
+        "width": 0.65,
+        "postInset": 0.12,
+        "postHeight": 2.38,
+        "panels": 15,
+        "drop": 0.12,
+        "scallop": 0.042,
+        "lampY": 1.55,
+        "lampR": 0.101,
+        "ventY": 4.032,
+        "ventR": 0.315,
+        "iceRib": 0.022,
+        "buttons": 7,
+        "fishEye": 0.008,
+        "pendantLength": 0.838,
+        "ventZ": 0.129,
+        "ventSlats": 5,
+        "crateHeight": 0.3,
+        "crateWidth": 0.62,
+        "crateDepth": 0.42,
+        "window": [
+          1.25,
+          1.65,
+          1.6,
+          1.15
+        ],
+        "shutter": 0.081,
+        "lampX": 2.935
+      },
+      "lamp": {
+        "fitting": 0.118,
+        "shade": 0.274,
+        "cap": 0.068,
+        "cage": 0.164,
+        "bar": 0.012,
+        "spokes": 6,
+        "base": 0.154,
+        "lightY": 3.25
+      },
+      "bollard": {
+        "post": 0.184,
+        "cap": 0.202,
+        "rim": 0.048,
+        "turns": 3,
+        "cord": 0.024,
+        "segments": 14,
+        "y": 0.8,
+        "nails": 4
+      },
+      "lighthouse": {
+        "balconyY": 13.7,
+        "height": 0.94,
+        "radius": 1.72,
+        "bars": 14,
+        "rail": 0.042,
+        "beaconR": 1.107,
+        "lanternH": 1.75,
+        "finial": 16.75,
+        "tip": 0.94
+      }
+    },
+    "boat_finish": {
+      "colors": {
+        "navy": [
+          0.014,
+          0.102,
+          0.157,
+          1
+        ],
+        "gelcoat": [
+          0.94,
+          0.91,
+          0.818,
+          1
+        ],
+        "motor": [
+          0.036,
+          0.068,
+          0.088,
+          1
+        ],
+        "amber": [
+          0.92,
+          0.326,
+          0.069,
+          1
+        ],
+        "screen": [
+          0.019,
+          0.14,
+          0.165,
+          1
+        ],
+        "glow": [
+          0.009,
+          0.115,
+          0.15
+        ],
+        "rail": [
+          0.035,
+          0.048,
+          0.06,
+          1
+        ],
+        "amberRoughness": 0.36,
+        "amberMetallic": 0.15
+      },
+      "livery": {
+        "path": [
+          [
+            -2.975,
+            0.146,
+            0.017
+          ],
+          [
+            -2.66,
+            0.145,
+            0.037
+          ],
+          [
+            -1.8,
+            0.179,
+            0.039
+          ],
+          [
+            -0.56,
+            0.214,
+            0.035
+          ],
+          [
+            0.95,
+            0.2,
+            0.031
+          ],
+          [
+            2.1,
+            0.154,
+            0.026
+          ],
+          [
+            2.7,
+            0.109,
+            0.013
+          ],
+          [
+            2.945,
+            0.101,
+            0.002
+          ]
+        ],
+        "gap": 0.024,
+        "hairline": 0.009,
+        "lift": 0.007,
+        "steps": 56
+      },
+      "motor": {
+        "segments": 32,
+        "offset": 0.0045,
+        "bandHeight": 0.041,
+        "bandY": 1.07,
+        "tilt": 0.093,
+        "ventY": 1.24,
+        "vents": 5,
+        "slat": 0.006,
+        "bootY": 0.858,
+        "bootR": 0.014,
+        "feedR": 0.016,
+        "feed": [
+          [
+            0.093,
+            0.874,
+            0.198
+          ],
+          [
+            0.116,
+            0.87,
+            0.296
+          ],
+          [
+            0.166,
+            0.755,
+            0.378
+          ],
+          [
+            0.194,
+            0.68,
+            0.412
+          ],
+          [
+            0.195,
+            0.575,
+            0.438
+          ]
+        ],
+        "ventGap": 0.019,
+        "grilleSpan": 0.78,
+        "inset": 0.012
+      },
+      "safety": {
+        "center": [
+          0.481,
+          0.85,
+          0.044
+        ],
+        "radius": 0.208,
+        "section": 0.057,
+        "angle": 0.38,
+        "segments": 40,
+        "rope": 0.009,
+        "spokes": 4,
+        "handle": 0.059,
+        "saddle": 0.026
+      },
+      "dash": {
+        "screens": [
+          -0.15,
+          0.11
+        ],
+        "width": 0.212,
+        "height": 0.142,
+        "inset": 0.018,
+        "depth": 0.013,
+        "knob": 0.009,
+        "dials": 6,
+        "grid": 3,
+        "trace": 0.0027,
+        "marks": 14,
+        "rings": [
+          0.024,
+          0.048
+        ],
+        "scan": 0.013
+      },
+      "hardtop": {
+        "edge": 0.012,
+        "radomeY": 0.228,
+        "radius": 0.266,
+        "piping": 0.006,
+        "padWidth": 0.92,
+        "padHeight": 0.22,
+        "padDepth": 0.09,
+        "pitch": -0.18,
+        "flute": 0.0038,
+        "flutes": 6,
+        "band": 0.019
+      },
+      "radio": {
+        "position": [
+          0,
+          -0.13,
+          -0.05
+        ],
+        "size": [
+          0.56,
+          0.17,
+          0.34
+        ],
+        "pitch": 0.06,
+        "chassis": [
+          0.486,
+          0.121,
+          0.03
+        ],
+        "dial": 0.028,
+        "readout": [
+          0.147,
+          0.058,
+          0.01
+        ],
+        "frequencyBars": 8,
+        "grille": 9,
+        "buttons": 5,
+        "depth": 0.008
+      },
+      "quilt": {
+        "cells": 8,
+        "puff": 0.33,
+        "grain": 0.019,
+        "freq": 48,
+        "normal": 0.44,
+        "stitch": 0.05
+      }
+    }
+  }
+}

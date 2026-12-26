@@ -176,6 +176,10 @@ it('applies component overrides before resolving the selected static variant', (
       extinctionOverridePerMeter: 0.01,
       layoutWeight: 0.75,
       viewSampleCountScale: 2,
+      bottomMeters: 0,
+      viewMinSamples: 24,
+      viewDistanceToMaxSamplesMeters: 2800,
+      viewTraceDownsample: 2,
       shadowMode: 1,
     },
     {},
@@ -188,6 +192,10 @@ it('applies component overrides before resolving the selected static variant', (
       status: 'sampled',
       useDetail: false,
       programIdentity: 'detail-false',
+      bottomMeters: 0,
+      viewMinSamples: 24,
+      viewDistanceToMaxSamplesMeters: 2800,
+      viewTraceDownsample: 2,
       coverageBias: 0.5,
       extinctionPerMeter: expect.closeTo(0.01),
       weights: [0.75, 1, 1, 1, 1],
@@ -346,9 +354,14 @@ it.each([
   [{ phaseG: 1 }, 'phaseG'],
   [{ phaseBlend: 1.5 }, 'phaseBlend'],
   [{ shadowSamples: 0 }, 'shadowSamples'],
+  [{ bottomMeters: -1 }, 'bottomMeters'],
+  [{ viewMinSamples: 0 }, 'viewMinSamples'],
+  [{ viewMinSamples: 769 }, 'viewMinSamples'],
+  [{ viewDistanceToMaxSamplesMeters: -1 }, 'viewDistanceToMaxSamplesMeters'],
+  [{ viewTraceDownsample: 3 }, 'viewTraceDownsample'],
   [{ shadowDistanceMeters: -1 }, 'shadowDistanceMeters'],
   [{ atmosphereTransmittanceMode: 2 }, 'atmosphereTransmittanceMode'],
-])('reports the exact failing lighting field for %j', (component, expectedField) => {
+])('reports the exact failing cloud field for %j', (component, expectedField) => {
   const f = fixture({}, component);
   try {
     expect(f.extract()).toMatchObject({

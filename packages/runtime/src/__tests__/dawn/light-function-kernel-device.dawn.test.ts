@@ -7,6 +7,8 @@ import {
   MeshFilter,
   MeshRenderer,
   PointLight,
+  readLightFunctionAtlasStats,
+  setLightFunctionAtlasSettings,
 } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
@@ -24,13 +26,31 @@ import { shaderManifestUrl } from '../shader-manifest-url.fixture';
 const SIZE = 96;
 const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 
-/** Lights a white wall with one point light and returns the centre HDR pixel. */
-async function renderWall(lightFunction: boolean) {
-  const red = await cookTestLightFunction('lf-red', 'test_lf::red', 'vec3<f32>(1.0, 0.08, 0.08)');
+/** Lights a white wall with one point light and returns the centre HDR pixel and Atlas stats. */
+async function renderWall(
+  lightFunction: boolean,
+  options?: {
+    readonly renderPath?: 'deferred' | 'forward';
+    readonly slotResolution?: number;
+    readonly supersample?: boolean;
+    readonly deferredUsesAtlas?: boolean;
+    readonly atlasCompatible?: boolean;
+    readonly bodyExpr?: string;
+    readonly id?: string;
+  },
+) {
+  const id = options?.id ?? 'lf-red';
+  const red = await cookTestLightFunction(
+    id,
+    `test_lf::${id.replaceAll('-', '_')}`,
+    options?.bodyExpr ?? 'vec3<f32>(1.0, 0.08, 0.08)',
+    options?.atlasCompatible === false ? { atlasCompatible: false } : undefined,
+  );
   const created = await createKernelCompatRenderer(null, {
     width: SIZE,
     height: SIZE,
     bundler: { shaderManifestUrl: manifestUrl },
+    ...(options?.renderPath ? { standardProfile: { renderPath: options.renderPath } } : {}),
   });
   if (!created.ok) throw created.error;
   const host = created.value;
@@ -41,6 +61,19 @@ async function renderWall(lightFunction: boolean) {
       if (event.kind === 'error') errors.push(event.error);
     });
     const world = new World();
+    if (
+      options?.slotResolution !== undefined ||
+      options?.supersample !== undefined ||
+      options?.deferredUsesAtlas !== undefined
+    ) {
+      setLightFunctionAtlasSettings(world, {
+        ...(options.slotResolution !== undefined ? { slotResolution: options.slotResolution } : {}),
+        ...(options.supersample !== undefined ? { supersample: options.supersample } : {}),
+        ...(options.deferredUsesAtlas !== undefined
+          ? { deferredUsesAtlas: options.deferredUsesAtlas }
+          : {}),
+      });
+    }
     const assets = testAssets(world);
     const wall = assets.create(createPlaneGeometry(10, 10).unwrap()).unwrap();
     const white = assets
@@ -101,9 +134,10 @@ async function renderWall(lightFunction: boolean) {
       if (hdr === undefined) throw new Error('Missing linear-hdr observation');
       centre = readPixel(hdr.bytes, hdr.metadata, SIZE >> 1, SIZE >> 1);
     }
+    const stats = readLightFunctionAtlasStats(world);
     lease.dispose();
     expect(errors).toEqual([]);
-    return { centre };
+    return { centre, stats };
   } finally {
     (await host.renderer.dispose()).unwrap();
   }
@@ -124,4 +158,64 @@ it('modulates a point light through a baked light function on a kernel-owned dev
   expect(g / plainG).toBeGreaterThan(0.04);
   expect(g / plainG).toBeLessThan(0.12);
   expect(b / plainG).toBeLessThan(0.12);
+});
+
+it('supports UE 5.9 Path B high slotResolution (512) and 4x bake supersampling on real GPU', {
+  timeout: 180_000,
+}, async () => {
+  const plain = await renderWall(false);
+  const ss512 = await renderWall(true, {
+    id: 'lf-red-ss512',
+    slotResolution: 512,
+    supersample: true,
+  });
+
+  const [plainR = 0, plainG = 0] = plain.centre;
+  const [r = 0, g = 0, b = 0] = ss512.centre;
+  expect(ss512.stats.slotResolution).toBe(512);
+  expect(ss512.stats.supersample).toBe(true);
+  expect(ss512.stats.uniqueSlots).toBe(1);
+  expect(r / plainR).toBeGreaterThan(0.9);
+  expect(g / plainG).toBeGreaterThan(0.04);
+  expect(g / plainG).toBeLessThan(0.12);
+  expect(b / plainG).toBeLessThan(0.12);
+});
+
+it('renders UE 5.9 Path A full-resolution screen-space Deferred Light Function (deferredUsesAtlas=false & atlasCompatible=false) without double-lighting', {
+  timeout: 180_000,
+}, async () => {
+  const plain = await renderWall(false, { renderPath: 'deferred' });
+  const pathA = await renderWall(true, {
+    id: 'lf-red-path-a',
+    renderPath: 'deferred',
+    deferredUsesAtlas: false,
+  });
+  const incompat = await renderWall(true, {
+    id: 'lf-red-incompat',
+    renderPath: 'deferred',
+    deferredUsesAtlas: true,
+    atlasCompatible: false,
+  });
+
+  const [plainR = 0, plainG = 0] = plain.centre;
+  expect(plainR).toBeGreaterThan(0.05);
+
+  // Path A via deferredUsesAtlas=false: exact single-pass red modulation (no double lighting!).
+  const [rA = 0, gA = 0, bA = 0] = pathA.centre;
+  expect(pathA.stats.screenSpaceCount).toBe(1);
+  expect(rA / plainR).toBeGreaterThan(0.9);
+  expect(rA / plainR).toBeLessThan(1.1);
+  expect(gA / plainG).toBeGreaterThan(0.04);
+  expect(gA / plainG).toBeLessThan(0.12);
+  expect(bA / plainG).toBeLessThan(0.12);
+
+  // Path A via atlasCompatible=false: 0 Atlas slots allocated, 1 screen-space light, exact modulation.
+  const [rI = 0, gI = 0, bI = 0] = incompat.centre;
+  expect(incompat.stats.uniqueSlots).toBe(0);
+  expect(incompat.stats.screenSpaceCount).toBe(1);
+  expect(rI / plainR).toBeGreaterThan(0.9);
+  expect(rI / plainR).toBeLessThan(1.1);
+  expect(gI / plainG).toBeGreaterThan(0.04);
+  expect(gI / plainG).toBeLessThan(0.12);
+  expect(bI / plainG).toBeLessThan(0.12);
 });

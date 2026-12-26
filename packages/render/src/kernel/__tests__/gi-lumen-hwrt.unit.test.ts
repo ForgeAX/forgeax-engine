@@ -219,7 +219,20 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
       shading: 'high',
     });
     expect(validateRenderProfile(low)).toBeUndefined();
-    expect(low.gi).toMatchObject({
+    expect(low.gi).toEqual({ mode: 'off' });
+
+    const medium = renderProfileForQuality(profile, {
+      resolution: 'high',
+      shadows: 'high',
+      ambientOcclusion: 'high',
+      reflections: 'medium',
+      globalIllumination: 'medium',
+      volumetrics: 'high',
+      textures: 'high',
+      shading: 'high',
+    });
+    expect(validateRenderProfile(medium)).toBeUndefined();
+    expect(medium.gi).toMatchObject({
       mode: 'lumen-hwrt',
       gather: 'irradiance-field',
       surfaceCacheAtlasSize: 2048,
@@ -237,18 +250,18 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
       maxDynamicBlasUpdatesPerFrame: 1000,
     });
 
-    const medium = renderProfileForQuality(profile, {
+    const high = renderProfileForQuality(profile, {
       resolution: 'high',
       shadows: 'high',
       ambientOcclusion: 'high',
-      reflections: 'medium',
-      globalIllumination: 'medium',
+      reflections: 'high',
+      globalIllumination: 'high',
       volumetrics: 'high',
       textures: 'high',
       shading: 'high',
     });
-    expect(validateRenderProfile(medium)).toBeUndefined();
-    expect(medium.gi).toMatchObject({
+    expect(validateRenderProfile(high)).toBeUndefined();
+    expect(high.gi).toMatchObject({
       mode: 'lumen-hwrt',
       gather: 'screen-probe',
       surfaceCacheAtlasSize: 3584,
@@ -278,14 +291,14 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
     expect(off.gi).toEqual({ mode: 'off' });
 
     const restored = renderProfileForQuality(profile, {
-      resolution: 'high',
-      shadows: 'high',
-      ambientOcclusion: 'high',
-      reflections: 'high',
-      globalIllumination: 'high',
-      volumetrics: 'high',
-      textures: 'high',
-      shading: 'high',
+      resolution: 'epic',
+      shadows: 'epic',
+      ambientOcclusion: 'epic',
+      reflections: 'epic',
+      globalIllumination: 'epic',
+      volumetrics: 'epic',
+      textures: 'epic',
+      shading: 'epic',
     });
     expect(validateRenderProfile(restored)).toBeUndefined();
     expect(restored.gi).toMatchObject({
@@ -345,7 +358,7 @@ describe('resolveKernelHwrtCapability', () => {
 });
 
 describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
-  it('rejects physical sky mixed with ambient before submitting, then accepts a corrected edit', () => {
+  it('exposes one constant sky color and honors physical sky intensity edits', () => {
     const { kernel } = createMockKernel({ backendKind: 'rust-wgpu-wasm' });
     const host = createKernelRenderHost(kernel, {
       headless: true,
@@ -359,21 +372,14 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
     try {
       world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
       expect(render().ok).toBe(true);
-      for (const intensity of [0, 1]) {
-        world.set(sky, Skylight, { ambientIrradiance: [0.1, 0, 0], intensity }).unwrap();
-        const rejected = render();
-        expect(rejected.ok).toBe(false);
-        if (!rejected.ok) {
-          expect(rejected.error.owner).toBe('Skylight.ambientIrradiance');
-          expect(rejected.error.handle).toBe(Number(sky));
-        }
-        expect(host.getSkylightDiagnostics()?.conflict).toBe(
-          'physical-sky-ambient-irradiance-forbidden',
-        );
+      expect(Skylight.fields).not.toHaveProperty('ambientIrradiance');
+      expect(Skylight.fields).not.toHaveProperty('groundColor');
+      for (const intensity of [0, 1, 0]) {
+        world.set(sky, Skylight, { color: [0.02, 0.04, 0.08], intensity }).unwrap();
+        expect(render().ok).toBe(true);
+        expect(host.getSkylightDiagnostics()?.source).toBe('physical-atmosphere');
+        if (intensity === 0) expect(host.getSkylightDiagnostics()?.status).toBe('disabled');
       }
-      world.set(sky, Skylight, { ambientIrradiance: [0, 0, 0], intensity: 1 }).unwrap();
-      expect(render().ok).toBe(true);
-      expect(host.getSkylightDiagnostics()?.conflict).toBeNull();
     } finally {
       host.dispose();
     }
@@ -793,31 +799,31 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       );
       expect(rtCullCalls).toHaveLength(0);
 
-      // Apply low quality budgets, then enable Lumen with explicit radius override.
+      // Apply medium quality budgets (UE @1 irradiance-field), then enable Lumen with explicit radius override.
       host.setQualityBudgets(
         resolveRenderQualityBudgets({
-          resolution: 'low',
-          shadows: 'low',
-          ambientOcclusion: 'low',
-          reflections: 'low',
-          globalIllumination: 'low',
-          volumetrics: 'low',
-          textures: 'low',
-          shading: 'low',
+          resolution: 'medium',
+          shadows: 'medium',
+          ambientOcclusion: 'medium',
+          reflections: 'medium',
+          globalIllumination: 'medium',
+          volumetrics: 'medium',
+          textures: 'medium',
+          shading: 'medium',
         }),
       );
       const handle = host
         .enableLumenHwrt({
           nearFieldSceneRadius: 240,
           farFieldMaxTraceDistance: 7500,
-          rtSkinningEnabled: true, // Explicit override wins over low-tier default (false)
+          rtSkinningEnabled: true, // Explicit override wins over medium-tier default (false)
         })
         .unwrap();
       expect(handle.getRtCullParams()).toEqual({
         maxDistance: 240,
         farFieldMaxDistance: 7500,
         rtSkinningEnabled: true,
-        maxDynamicBlasUpdatesPerFrame: 1000, // Inherited from low-tier scalability default
+        maxDynamicBlasUpdatesPerFrame: 1000, // Inherited from medium-tier scalability default
         tlasBuildMode: 'fast-build',
         cardMinResolution: 2,
         cardMaxResolution: 256,

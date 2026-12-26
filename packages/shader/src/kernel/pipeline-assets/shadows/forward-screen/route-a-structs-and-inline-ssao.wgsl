@@ -82,12 +82,29 @@ fn screenSsaoPattern(position : vec2<f32>) -> vec2<f32> {
   return vec2<f32>(f32(rg & 255u), f32(rg >> 8u)) * (2.0 / 255.0) - 1.0;
 }
 
-fn screenSsaoWedge(uv : vec2<f32>, center : vec3<f32>, weightedNormal : vec3<f32>) -> f32 {
-  let pixel = vec2<i32>(depthPyramidViewportCell(uv, ssaoFurthestDepth, 0u, vec2<u32>(screenSsao.sourceExtent.xy)));
-  let distance = textureLoad(ssaoFurthestDepth, pixel, 0).r;
-  if (distance <= 0.0) { return 0.0; }
+fn screenSsaoHzbMip(offsetUv : vec2<f32>) -> u32 {
+  let factor = max(screenSsao.phase.w, 0.0);
+  if (factor <= 0.0) { return 0u; }
+  let maxMip = max(u32(screenSsao.sourceExtent.z), 1u) - 1u;
+  if (maxMip == 0u) { return 0u; }
+  let stepPixels = length(offsetUv * screenSsao.sourceExtent.xy);
+  let mip = floor(max(0.0, log2(max(stepPixels * factor * 0.5, 1.0))));
+  return min(u32(mip), maxMip);
+}
+
+fn screenSsaoWedge(uv : vec2<f32>, center : vec3<f32>, normal : vec3<f32>, invHaloSize : f32, mip : u32) -> vec2<f32> {
+  if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { return vec2<f32>(0.0); }
+  let pixel = vec2<i32>(depthPyramidViewportCell(uv, ssaoFurthestDepth, mip, vec2<u32>(screenSsao.sourceExtent.xy)));
+  let distance = textureLoad(ssaoFurthestDepth, pixel, i32(mip)).r;
+  if (distance <= 0.0) { return vec2<f32>(0.0); }
   let delta = screenSsaoPositionAtDistance(uv, distance) - center;
-  return saturate(dot(delta, weightedNormal) / max(dot(delta, delta), 1e-12));
+  let lenSq = dot(delta, delta);
+  if (lenSq <= 1e-8) { return vec2<f32>(0.0); }
+  let invLen = inverseSqrt(lenSq);
+  let dist = lenSq * invLen;
+  let angle = saturate(dot(delta, normal) * invLen);
+  let weight = saturate(1.0 - dist * invHaloSize);
+  return vec2<f32>(angle, weight);
 }
 
 fn screenSsaoVisibility(in : SsaoVsOut, surface : vec4<f32>) -> f32 {
@@ -105,7 +122,7 @@ fn screenSsaoVisibility(in : SsaoVsOut, surface : vec4<f32>) -> f32 {
   let projectionScale = vec2<f32>(screenSsao.projection[0].x, -screenSsao.projection[1].y);
   let screenRadius = projectionScale * radius * (0.5 / centerClip.w);
   let noise = screenSsaoPattern(in.position.xy);
-  let weightedNormal = normal * (0.08 * select(depth, 10.0, worldSpace));
+  let invHaloSize = 1.0 / max(radius * 2.0, 1e-4);
   let smallDisk = array<vec2<f32>, 3>(vec2<f32>(0.0, -0.43), vec2<f32>(0.406, 0.5698), vec2<f32>(-0.58, 0.814));
   let largeDisk = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.2), vec2<f32>(0.325, 0.101), vec2<f32>(0.272, -0.396),
@@ -115,30 +132,44 @@ fn screenSsaoVisibility(in : SsaoVsOut, surface : vec4<f32>) -> f32 {
   let steps = max(1u, min(quality, 3u));
   let directions = select(3u, 6u, large);
   var visibility = 0.0001;
+  var totalWeight = 0.0001;
   for (var axis = 0u; axis < directions; axis++) {
     var disk = largeDisk[axis];
     if (!large) { disk = smallDisk[axis]; }
     let direction = (disk.x * noise + disk.y * vec2<f32>(-noise.y, noise.x)) * screenRadius;
-    var peak = vec2<f32>(0.0);
+    var localL = vec2<f32>(0.0);
+    var localR = vec2<f32>(0.0);
     for (var step = 1u; step <= steps; step++) {
       let offset = direction * (f32(step) / f32(steps));
-      peak = max(peak, vec2<f32>(screenSsaoWedge(centerUv + offset, center, weightedNormal),
-                                 screenSsaoWedge(centerUv - offset, center, weightedNormal)));
+      let mip = screenSsaoHzbMip(offset);
+      let wL = screenSsaoWedge(centerUv + offset, center, normal, invHaloSize, mip);
+      let wR = screenSsaoWedge(centerUv - offset, center, normal, invHaloSize, mip);
+      localL = mix(localL, vec2<f32>(max(localL.x, wL.x), 1.0), wL.y);
+      localR = mix(localR, vec2<f32>(max(localR.x, wR.x), 1.0), wR.y);
     }
-    let open = 1.0 - peak;
-    visibility += dot(open, open);
+    let openL = 1.0 - localL.x;
+    let openR = 1.0 - localR.x;
+    visibility += openL * openL * localL.y + openR * openR * localR.y;
+    totalWeight += localL.y + localR.y;
   }
-  return visibility / (f32(directions * 2u) + 0.0001);
+  return visibility / totalWeight;
 }
 
-fn screenSsaoQuad(in : SsaoVsOut, normal : vec3<f32>, visibility : f32) -> f32 {
+fn screenSsaoQuad(in : SsaoVsOut, normal : vec3<f32>, depth : f32, visibility : f32) -> f32 {
   let center = vec4<f32>(normal, visibility);
   let parity = vec2<f32>(vec2<u32>(in.position.xy) & vec2<u32>(1u)) * 2.0 - 1.0;
   let horizontal = center - dpdxFine(center) * parity.x;
   let vertical = center - dpdyFine(center) * parity.y;
+  let depthH = depth - dpdxFine(depth) * parity.x;
+  let depthV = depth - dpdyFine(depth) * parity.y;
+  let invDepth = 1.0 / max(depth, 0.05);
+  let depthWeight = vec2<f32>(
+    saturate(1.0 - abs(depthH - depth) * invDepth * 10.0),
+    saturate(1.0 - abs(depthV - depth) * invDepth * 10.0),
+  );
   let alignment = saturate(vec2<f32>(dot(normal, horizontal.xyz), dot(normal, vertical.xyz)));
   let squared = alignment * alignment;
-  let weight = squared * squared;
+  let weight = squared * squared * depthWeight;
   let filtered = (visibility + dot(vec2<f32>(horizontal.w, vertical.w), weight)) / (1.0 + weight.x + weight.y);
   let quality = u32(screenSsao.kernel.w);
   return select(visibility, filtered, quality == 1u || quality == 2u);
@@ -148,8 +179,9 @@ fn screenSsaoResolvedDepth(in : SsaoVsOut, surface : vec4<f32>, valid : bool) ->
   let visibility = screenSsaoVisibility(in, surface);
   let fade = saturate(1.0 - (screenSsao.shape.z - surface.w) / screenSsao.shape.w);
   let faded = mix(visibility, 1.0, fade);
-  let shaped = 1.0 - (1.0 - pow(abs(faded), screenSsao.shape.y)) * screenSsao.shape.x;
+  let intensity = saturate(screenSsao.shape.x);
+  let shaped = saturate(1.0 - (1.0 - pow(saturate(faded), screenSsao.shape.y)) * intensity);
   let normal = select(vec3<f32>(0.0), screenSsaoSafeNormal(surface.xyz), valid);
-  let filtered = screenSsaoQuad(in, normal, select(1.0, shaped, valid));
+  let filtered = screenSsaoQuad(in, normal, surface.w, select(1.0, shaped, valid));
   return select(1.0, filtered, valid && surface.w < screenSsao.shape.z);
 }

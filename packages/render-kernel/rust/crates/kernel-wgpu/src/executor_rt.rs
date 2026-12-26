@@ -104,6 +104,7 @@ pub(crate) fn parse_rt_and_sc_config_from_phys_cmds(
                         extra_camera_positions.push(extra_views[idx]);
                     }
                 }
+                cfg.set_extra_camera_positions(&extra_camera_positions);
                 resolved = Some(ParsedRtAndScStreamConfig {
                     rt_cull: cfg,
                     sc_scalability: sc,
@@ -218,7 +219,7 @@ impl WgpuKernelExecutor {
         };
         let flags = adapter.get_downlevel_capabilities().flags;
         let limits = self.device.limits();
-        self.device.features().contains(Self::texture_atomic64_features())
+        self.device_features.contains(Self::texture_atomic64_features())
             && Self::supports_compute_for_caps(Some(flags), &limits)
             && flags.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
             && limits.max_storage_textures_per_shader_stage > 0
@@ -720,8 +721,7 @@ impl WgpuKernelExecutor {
     pub fn ray_query_supported(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.device
-                .features()
+            self.device_features
                 .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
         }
         #[cfg(target_arch = "wasm32")]
@@ -734,7 +734,7 @@ impl WgpuKernelExecutor {
     /// and write-only storage texture (enabling UE 5.9.0 32-bpp Surface Cache lighting atlases).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn supports_rg11b10_storage(&self) -> bool {
-        let feats = self.device.features();
+        let feats = self.device_features;
         if !feats.contains(
             wgpu::Features::RG11B10UFLOAT_RENDERABLE
                 | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
@@ -753,7 +753,7 @@ impl WgpuKernelExecutor {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn surface_cache_format_caps(&self) -> crate::surface_cache::SurfaceCacheFormatCaps {
-        let feats = self.device.features();
+        let feats = self.device_features;
         crate::surface_cache::SurfaceCacheFormatCaps {
             rg11b10_renderable: feats.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE),
             rg11b10_storage: self.supports_rg11b10_storage(),
@@ -827,7 +827,7 @@ impl WgpuKernelExecutor {
         {
             let required = wgpu::Features::TEXTURE_BINDING_ARRAY
                 | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
-            self.device.features().contains(required)
+            self.device_features.contains(required)
                 && (self.device.limits().max_binding_array_elements_per_shader_stage as usize)
                     >= SCENE_RT_TEX_TABLE_SIZE
         }
@@ -1169,6 +1169,10 @@ impl WgpuKernelExecutor {
                 self.surface_cache
                     .set_extra_camera_positions(&parsed.extra_camera_positions);
             }
+            if let Some(ref s4) = self.scene_4bgl {
+                self.surface_cache
+                    .notify_skin_joints_generation(s4.skin_joints_generation());
+            }
             let sc_caps = self.surface_cache_format_caps();
             if sc_caps.rg11b10_storage {
                 self.ensure_sc_lighting_storage_shaders();
@@ -1225,6 +1229,7 @@ impl WgpuKernelExecutor {
                 let mut active_cfg = self.scene_accel.cull_config();
                 if crate::scene_accel::is_tlas_cull_active(&active_cfg) {
                     active_cfg.camera_pos = req.camera_pos;
+                    active_cfg.set_extra_camera_positions(self.surface_cache.extra_camera_positions());
                     self.scene_accel.set_cull_config(active_cfg);
                 }
             }
@@ -1939,7 +1944,7 @@ mod tests {
         let initial_tex_ids = exec.scene_accel.rt_tex_ids().to_vec();
 
         // Populate frame_bg_cache with a real bindless RT texture array bind group (exercising
-        // PARTIALLY_BOUND_BINDING_ARRAY and zero-alloc FrameBgKeyRef cache hits).
+        // PARTIALLY_BOUND_BINDING_ARRAY and borrowed cache hits).
         if exec.bindless_textures_supported() {
             let bgl = exec
                 .device
@@ -1967,12 +1972,18 @@ mod tests {
                     offset: 0,
                 }],
             );
-            let slot_a = exec
-                .get_or_create_frame_bg_slot(0x1234, 0, &bgl, 77, None)
+            use super::super::executor_bindings::FrameBgSlot;
+            use super::super::executor_types::FrameBgOwner;
+            let owner = || FrameBgOwner::Explicit(std::borrow::Cow::Borrowed(&bgl));
+            let fresh = exec
+                .prepare_frame_bg_slot(owner(), 0, 77, None)
                 .expect("create partially-bound RT tex array bind group");
-            let slot_b = exec
-                .get_or_create_frame_bg_slot(0x1234, 0, &bgl, 77, None)
-                .expect("zero-alloc FrameBgKeyRef cache hit");
+            let slot_a = exec.commit_frame_bg_slot(fresh);
+            let hit = exec
+                .prepare_frame_bg_slot(owner(), 0, 77, None)
+                .expect("borrowed frame cache hit");
+            assert!(matches!(hit, FrameBgSlot::Cached(_)));
+            let slot_b = exec.commit_frame_bg_slot(hit);
             assert_eq!(slot_a, slot_b);
             assert_eq!(exec.gpu_resource_counts().frame_bg_cache_len, 1);
         } else {

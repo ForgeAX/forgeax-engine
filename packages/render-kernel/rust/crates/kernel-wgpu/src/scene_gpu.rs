@@ -135,6 +135,20 @@ fn retire_buffer(buf: wgpu::Buffer, deferred: &mut Option<&mut Vec<wgpu::Buffer>
     }
 }
 
+fn create_skin_joints_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    crate::executor::create_traceable_buffer(
+        device,
+        &wgpu::BufferDescriptor {
+            label: Some("kernel.4bgl.skin-joints"),
+            size: (capacity * 64) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        },
+    )
+}
+
 impl SceneBoundsGpu {
     fn new(device: &wgpu::Device, cap_rows: usize) -> Self {
         Self {
@@ -403,6 +417,9 @@ pub struct Scene4BglState {
     skin_joints_generation: u64,
     last_dirty_skin_ranges: Vec<(u32, u32)>,
     skin_direct_dirty_this_frame: bool,
+    // Direct slots are authoritative on the GPU until a retained write replaces them.
+    // Empty for retained-only scenes. Never keep a second CPU copy of the palette.
+    direct_joint_slots: Vec<bool>,
     cluster_data_buf: wgpu::Buffer,
     cluster_data_cap_words: usize,
     cluster_buf_initialized: bool,
@@ -693,12 +710,7 @@ impl Scene4BglState {
             mapped_at_creation: false,
         });
         let skin_joints_cap = 64usize;
-        let skin_joints_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
-            label: Some("kernel.4bgl.skin-joints"),
-            size: (skin_joints_cap * 64) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let skin_joints_buf = create_skin_joints_buffer(device, skin_joints_cap);
         let cluster_data_cap_words = 16usize;
         let cluster_data_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.cluster-data"),
@@ -1275,6 +1287,7 @@ impl Scene4BglState {
             skin_joints_generation: 0,
             last_dirty_skin_ranges: Vec::new(),
             skin_direct_dirty_this_frame: false,
+            direct_joint_slots: Vec::new(),
             cluster_data_buf,
             cluster_data_cap_words,
             cluster_buf_initialized: true,
@@ -3107,6 +3120,16 @@ impl Scene4BglState {
         }
         self.skin_direct_dirty_this_frame = false;
         let joint_len = scene.skin_joints.len();
+        let tracked = self.direct_joint_slots.len().min(joint_len);
+        if tracked != 0 {
+            for &(offset, count) in &scene.skin_dirty_ranges {
+                let start = offset as usize;
+                if start < tracked {
+                    let end = start.saturating_add(count as usize).min(tracked);
+                    self.direct_joint_slots[start..end].fill(false);
+                }
+            }
+        }
         if joint_len > self.skin_joints_cap {
             let mut cap = self.skin_joints_cap.max(64);
             while cap < joint_len {
@@ -3114,24 +3137,20 @@ impl Scene4BglState {
             }
             let old = std::mem::replace(
                 &mut self.skin_joints_buf,
-                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
-                    label: Some("kernel.4bgl.skin-joints"),
-                    size: (cap * 64) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
+                create_skin_joints_buffer(device, cap),
             );
-            retire_buffer(old, &mut deferred_buffers);
             self.invalidate_forward_screen_shadow_scene_bg();
             self.skin_joints_cap = cap;
             self.skin_joints_buf_ver = self.skin_joints_buf_ver.wrapping_add(1).max(1);
             mesh_scene_bg_dirty = true;
             if joint_len > 0 {
                 queue.write_buffer(&self.skin_joints_buf, 0, as_byte_slice(&scene.skin_joints));
+                self.restore_direct_joints(device, queue, &old);
                 self.last_dirty_skin_ranges.clear();
                 self.last_dirty_skin_ranges.push((0, joint_len as u32));
                 self.skin_joints_generation = self.skin_joints_generation.wrapping_add(1).max(1);
             }
+            retire_buffer(old, &mut deferred_buffers);
             scene.skin_dirty_ranges.clear();
         } else if !scene.skin_dirty_ranges.is_empty() && joint_len > 0 {
             // Sort and coalesce overlapping/adjacent skin dirty ranges into minimal staging copies.
@@ -3393,6 +3412,10 @@ impl Scene4BglState {
             return;
         }
         let end_slot = (slot_offset as usize).saturating_add(joint_count);
+        if end_slot > self.direct_joint_slots.len() {
+            self.direct_joint_slots.resize(end_slot, false);
+        }
+        self.direct_joint_slots[slot_offset as usize..end_slot].fill(true);
         if end_slot > self.skin_joints_cap {
             let mut cap = self.skin_joints_cap.max(64);
             while cap < end_slot {
@@ -3400,13 +3423,19 @@ impl Scene4BglState {
             }
             let old = std::mem::replace(
                 &mut self.skin_joints_buf,
-                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
-                    label: Some("kernel.4bgl.skin-joints"),
-                    size: (cap * 64) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
+                create_skin_joints_buffer(device, cap),
             );
+            // Direct uploads may append to a live palette. Queue the prefix copy
+            // before any later writes can overwrite it. A full upload at offset
+            // zero (including retained-scene rebuilds) needs no copy or submit.
+            let prefix = old.size().min(u64::from(slot_offset) * 64);
+            if prefix != 0 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kernel.4bgl.grow-skin-joints"),
+                });
+                encoder.copy_buffer_to_buffer(&old, 0, &self.skin_joints_buf, 0, prefix);
+                queue.submit([encoder.finish()]);
+            }
             retire_buffer(old, &mut deferred_buffers);
             self.invalidate_forward_screen_shadow_scene_bg();
             self.skin_joints_cap = cap;
@@ -3426,5 +3455,37 @@ impl Scene4BglState {
         self.last_dirty_skin_ranges
             .push((slot_offset, joint_count as u32));
         self.skin_joints_generation = self.skin_joints_generation.wrapping_add(1).max(1);
+    }
+
+    // A sparse FXK1 append fills CPU holes with identity matrices. On retained
+    // growth, restore only the still-live direct runs after that initial upload.
+    // Submit once so later writes on this queue always supersede the copy.
+    fn restore_direct_joints(&self, device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer) {
+        let slots = &self.direct_joint_slots;
+        let Some(mut start) = slots.iter().position(|&direct| direct) else {
+            return;
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kernel.4bgl.restore-direct-joints"),
+        });
+        while start < slots.len() {
+            let mut end = start + 1;
+            while end < slots.len() && slots[end] {
+                end += 1;
+            }
+            let offset = start as u64 * 64;
+            encoder.copy_buffer_to_buffer(
+                old,
+                offset,
+                &self.skin_joints_buf,
+                offset,
+                (end - start) as u64 * 64,
+            );
+            start = end;
+            while start < slots.len() && !slots[start] {
+                start += 1;
+            }
+        }
+        queue.submit([encoder.finish()]);
     }
 }

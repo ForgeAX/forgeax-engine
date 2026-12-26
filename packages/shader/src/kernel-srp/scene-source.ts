@@ -176,6 +176,10 @@ export interface KernelSceneSourceCommitOptions {
 }
 
 export interface KernelSceneSourceIncrementalInput {
+  /** With this offset, supply both upserts and transform batches in absolute
+   * coordinates for a single 4BGL view. Publish the full set on entry and
+   * exit. The source shifts retained rows before it applies object edits. */
+  readonly preViewTranslation?: readonly [number, number, number] | undefined;
   readonly upserts?: readonly KernelStandardRenderObjectInput[] | undefined;
   readonly removedEntityIds?: readonly number[] | undefined;
   readonly dirtyTransformEntityIds?: ArrayLike<number> | undefined;
@@ -331,6 +335,7 @@ export class KernelSceneSource {
   private readonly ownedShaderKeys = new Set<KernelResourceKey>();
   private readonly ownedSkinRanges: { readonly offset: number; readonly jointCount: number }[] = [];
   private readonly objects: KernelSceneObjects;
+  private readonly translatedModel = new Float32Array(16);
   private readonly retiredFallbackMeshes = new Set<MeshId>();
   private readonly fallbackDrawsByEntity = new Map<number, KernelUniformFallbackDraw>();
   private isDisposed = false;
@@ -838,12 +843,16 @@ export class KernelSceneSource {
   }
 
   updateSyncMeta(meta: KernelSceneSourceSyncMeta): void {
-    this.hasTransparentObjects = meta.hasTransparent;
-    this.skinnedObjectsCount = meta.skinnedObjectCount ?? 0;
-    this.currentFallbackDraws = meta.fallbackDraws ?? [];
+    this.acceptSyncMeta(meta);
     if (meta.shadowCastersChanged === true) {
       this.host.bumpShadowCastersRevision();
     }
+  }
+
+  private acceptSyncMeta(meta: KernelSceneSourceSyncMeta): void {
+    this.hasTransparentObjects = meta.hasTransparent;
+    this.skinnedObjectsCount = meta.skinnedObjectCount ?? 0;
+    this.currentFallbackDraws = meta.fallbackDraws ?? [];
   }
 
   commitSceneDelta(
@@ -859,11 +868,7 @@ export class KernelSceneSource {
       shadowCastersChanged: options?.meta?.shadowCastersChanged,
       deferCommit: options?.deferCommit,
     });
-    if (res.ok && options?.meta !== undefined) {
-      this.hasTransparentObjects = options.meta.hasTransparent;
-      this.skinnedObjectsCount = options.meta.skinnedObjectCount ?? 0;
-      this.currentFallbackDraws = options.meta.fallbackDraws ?? [];
-    }
+    if (res.ok && options?.meta !== undefined) this.acceptSyncMeta(options.meta);
     return res;
   }
 
@@ -874,6 +879,30 @@ export class KernelSceneSource {
     if (!this.host.supportsScene4Bgl) {
       return ok(this.syncIncrementalFallback(input));
     }
+    const options = {
+      elapsedSeconds: input.elapsedSeconds,
+      deltaSeconds: input.deltaSeconds,
+      sortConfigBits: input.sortConfigBits,
+      lights: input.lights,
+      shadowCastersChanged: false,
+    };
+    let meta: KernelSceneSourceSyncMeta | undefined;
+    const result = this.host.commitPartitionedDelta((writer) => {
+      // Only consume IDs after older partitions and rejected packets have drained.
+      // From here a rejected write is retained by the publication queue with its original IDs.
+      meta = this.stageIncremental(input);
+      options.shadowCastersChanged = meta.shadowCastersChanged === true;
+      this.objects.write(writer);
+      for (const batch of this.pendingInstancedBatches) writer.setInstances(batch);
+    }, options);
+    if (!result.ok) return result;
+    // A host without a delta transport may return ok(false) without invoking the writer.
+    const accepted = meta ?? this.stageIncremental(input);
+    this.acceptSyncMeta(accepted);
+    return ok(accepted);
+  }
+
+  private stageIncremental(input: KernelSceneSourceIncrementalInput): KernelSceneSourceSyncMeta {
     const scene = this.objects;
     scene.begin();
     this.pendingInstancedBatches.length = 0;
@@ -884,23 +913,27 @@ export class KernelSceneSource {
         this.instancedCounts.delete(entityId);
       }
     }
+    if (input.preViewTranslation) scene.rebaseView(input.preViewTranslation);
     if (input.upserts !== undefined) {
       for (let i = 0; i < input.upserts.length; i++) {
-        this.upsertIncrementalObject(input.upserts[i] as KernelStandardRenderObjectInput);
+        this.upsertIncrementalObject(
+          input.upserts[i] as KernelStandardRenderObjectInput,
+          input.preViewTranslation,
+        );
       }
     }
     const ids = input.dirtyTransformEntityIds;
     const mats = input.dirtyTransformMatrices;
     const count = input.dirtyTransformCount ?? 0;
     if (ids !== undefined && mats !== undefined && count > 0) {
-      scene.moveBatch(ids, mats, count);
+      scene.moveBatch(ids, mats, count, input.preViewTranslation !== undefined);
     }
     const shadowCastersChanged =
       scene.upserts.length > 0 ||
       scene.removed.length > 0 ||
       scene.transforms.length > 0 ||
       scene.skinned > 0;
-    const meta: KernelSceneSourceSyncMeta = {
+    return {
       hasTransparent: scene.transparent > (this.host.supportsScene4Bgl ? scene.waterSlw : 0),
       skinnedObjectCount: scene.skinned,
       shadowCastersChanged,
@@ -908,23 +941,6 @@ export class KernelSceneSource {
       dirtyTransforms: scene.transforms.length,
       removed: scene.removed.length,
     };
-    const commitRes = this.commitSceneDelta(
-      (writer) => {
-        scene.write(writer);
-        for (let i = 0; i < this.pendingInstancedBatches.length; i++) {
-          writer.setInstances(this.pendingInstancedBatches[i] as SceneInstancedBatchInput);
-        }
-      },
-      {
-        elapsedSeconds: input.elapsedSeconds,
-        deltaSeconds: input.deltaSeconds,
-        sortConfigBits: input.sortConfigBits,
-        lights: input.lights,
-        meta,
-      },
-    );
-    if (!commitRes.ok) return commitRes;
-    return ok(meta);
   }
 
   dispose(): void {
@@ -1168,7 +1184,10 @@ export class KernelSceneSource {
     }
   }
 
-  private upsertIncrementalObject(obj: KernelStandardRenderObjectInput): void {
+  private upsertIncrementalObject(
+    obj: KernelStandardRenderObjectInput,
+    translation?: readonly [number, number, number],
+  ): void {
     const meshKey = this.resolveResourceKey(obj.meshKey, this.ownedMeshKeys);
     const matKey = this.resolveResourceKey(obj.materialKey, this.ownedMaterialKeys);
     const skinKey = obj.skinKey !== undefined ? this.scopeKey(obj.skinKey) : undefined;
@@ -1185,8 +1204,15 @@ export class KernelSceneSource {
       transparent,
       binding.hasCustomShadow,
     );
+    const model = obj.worldMatrix;
+    if (translation) {
+      // update() copies the matrix into its own page before we reuse this scratch.
+      this.translatedModel.set(model);
+      for (let i = 0; i < 3; ++i)
+        this.translatedModel[i + 12] = (model[i + 12] ?? 0) + (translation[i] ?? 0);
+    }
     const row = this.objects.update(
-      obj,
+      translation ? { ...obj, worldMatrix: this.translatedModel } : obj,
       binding.meshId,
       binding.materialId,
       binding,
@@ -1200,6 +1226,11 @@ export class KernelSceneSource {
       skinSlot,
       binding.skinned,
     );
+    if (translation) {
+      row.absoluteOrigin ??= [0, 0, 0];
+      const origin = row.absoluteOrigin;
+      for (let i = 0; i < 3; i++) origin[i] = model[i + 12] ?? 0;
+    } else if (row.absoluteOrigin) row.absoluteOrigin = undefined;
     const paramZ = encodeIncrementalParamZ(obj);
     this.updateIncrementalObjectParams(row, obj, skinSlot, transparent, binding.skinned, paramZ);
     this.syncIncrementalObjectInstances(obj.entityId, row.objectId, obj, paramZ);

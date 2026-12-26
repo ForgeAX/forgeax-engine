@@ -38,6 +38,10 @@ import {
   ANTIALIAS_SMAA,
   type LightShaftsInvalidParameterError,
   resolveCameraAntialias,
+  SSAO_DEFAULT_BIAS,
+  SSAO_DEFAULT_INTENSITY,
+  SSAO_DEFAULT_QUALITY,
+  SSAO_DEFAULT_RADIUS,
   VolumetricFogSamplingValue,
 } from './contracts/index.js';
 import type { EcsLumenAutowireConfig } from './contracts/standard-profile.js';
@@ -104,7 +108,6 @@ export interface KernelAutowireComponents {
   readonly antialiasTsr: number;
   readonly antialiasSmaa?: number | undefined;
   readonly exposureAuto: number;
-  readonly exposureAutoUe: number;
   readonly aoInherit: number;
   readonly getActiveCameraEntity: (world: unknown) => unknown;
   readonly onLightShaftError: (world: unknown, error: LightShaftsInvalidParameterError) => void;
@@ -993,23 +996,29 @@ export class KernelAutowireSync<TWorld = unknown> {
         if (ao.enabled !== false) {
           nextAo = {
             enabled: true,
-            radius: ao.radius === inh ? 0.75 : clampNum(ao.radius, 0.05, 32, 0.75),
-            intensity: ao.intensity === inh ? 1.25 : clampNum(ao.intensity, 0, 8, 1.25),
+            radius:
+              ao.radius === inh
+                ? SSAO_DEFAULT_RADIUS
+                : clampNum(ao.radius, 0.05, 32, SSAO_DEFAULT_RADIUS),
+            intensity:
+              ao.intensity === inh
+                ? SSAO_DEFAULT_INTENSITY
+                : clampNum(ao.intensity, 0, 1, SSAO_DEFAULT_INTENSITY),
             ...(ao.bias === inh || ao.bias === undefined
               ? {}
-              : { bias: clampNum(ao.bias, 0, 1, 0.025) }),
+              : { bias: clampNum(ao.bias, 0, 100, SSAO_DEFAULT_BIAS) }),
             ...(ao.power === inh || ao.power === undefined
               ? {}
-              : { power: clampNum(ao.power, 0.1, 8, 1) }),
+              : { power: clampNum(ao.power, 0.1, 100, 2) }),
             ...(ao.fadeDistance === inh || ao.fadeDistance === undefined
               ? {}
-              : { fadeDistance: clampNum(ao.fadeDistance, 0, 10_000, 0) }),
+              : { fadeDistance: clampNum(ao.fadeDistance, 0.01, 10_000, 80) }),
             ...(ao.fadeRadius === inh || ao.fadeRadius === undefined
               ? {}
-              : { fadeRadius: clampNum(ao.fadeRadius, 0, 10_000, 0) }),
+              : { fadeRadius: clampNum(ao.fadeRadius, 0.01, 10_000, 50) }),
             ...(ao.quality === inh || ao.quality === undefined
               ? {}
-              : { quality: clampNum(ao.quality, 0, 100, 50) }),
+              : { quality: clampNum(ao.quality, 0, 100, SSAO_DEFAULT_QUALITY) }),
           };
         }
       });
@@ -1280,10 +1289,8 @@ export class KernelAutowireSync<TWorld = unknown> {
     this.applyTaaAutowire(host, aa, actualTsr, camSel);
     this.applySmaaAutowire(host, aa);
     const enAe = host.enableAutoExposure;
-    const wantAe =
-      (expMode === this.comps.exposureAuto || expMode === this.comps.exposureAutoUe) &&
-      typeof enAe === 'function';
-    const wantAeHalf = wantAe && expMode === this.comps.exposureAutoUe;
+    const wantAe = expMode === this.comps.exposureAuto && typeof enAe === 'function';
+    const wantAeHalf = wantAe;
     if (wantAe && !this.h.ae && enAe) {
       const r = enAe.call(host, {});
       if (r.ok) {

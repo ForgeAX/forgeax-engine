@@ -942,6 +942,7 @@ export interface VelocitySkinDrawContext {
   readonly manager: KernelSkinPaletteManager;
   readonly assets: SkinVelBufferApi;
   readonly supportsCompute: boolean;
+  readonly preViewTranslation?: readonly [number, number, number] | undefined;
   readonly readJointWorld: (jointEntityNum: number, out: Float32Array) => void;
 }
 export type VelocityInstances =
@@ -1031,7 +1032,9 @@ function resolveEntityVelocitySurfaceAndLod<TEntry>(
     !skinDraw && customVel?.spec === undefined
       ? extra?.resolveGpuDrivenLodChain?.(eNum, entry)
       : undefined;
-  return { alloc, skinDraw, customVel, cullMode, lodChain };
+  const worldSkin = skinDraw !== undefined && !alloc?.affinePoint;
+  const useClusterObjectId = !skinDraw && customVel?.spec === undefined;
+  return { alloc, skinDraw, customVel, cullMode, lodChain, worldSkin, useClusterObjectId };
 }
 
 function appendOpaqueVelocityDraws(
@@ -1091,6 +1094,35 @@ function pruneUnseenVelocityStates(
   if (!preparedPoses) skinCtx?.manager.pruneVelocityStates(seen);
 }
 
+function velocityTranslation(pvt: VelocitySkinDrawContext['preViewTranslation']) {
+  if (!pvt) return undefined;
+  const translated = SKIN_ID_MAT4.slice();
+  translated[12] = pvt[0] || 0;
+  translated[13] = pvt[1] || 0;
+  translated[14] = pvt[2] || 0;
+  return translated;
+}
+
+function outsideRigidVelocityView<TEntry extends { readonly meshHandle: number }>(
+  eNum: number,
+  entry: TEntry,
+  eff: KernelResourceKey,
+  pose: Float32Array,
+  surface: ReturnType<typeof resolveEntityVelocitySurfaceAndLod>,
+  extra: VelocityEntityExtraContext<TEntry> | undefined,
+): boolean {
+  if (
+    !extra?.outsideView ||
+    surface.alloc ||
+    surface.lodChain ||
+    eff !== entry.meshHandle ||
+    surface.customVel?.spec ||
+    surface.customVel?.hasAnimatedMotion
+  )
+    return false;
+  return extra.outsideView(eNum, entry, pose) && !extra.hasUntrackedDisplacement?.(eNum, entry);
+}
+
 export function buildVelocityDrawsFromGlobalSlabs<
   TEntry extends { readonly meshHandle: number } = { readonly meshHandle: number },
 >(
@@ -1115,26 +1147,38 @@ export function buildVelocityDrawsFromGlobalSlabs<
 ): SceneVelocityDrawItem[] {
   const draws: SceneVelocityDrawItem[] = [];
   const seen = new Set<number>();
+  const translated = velocityTranslation(skinCtx?.preViewTranslation);
+  const writeAllStatic = extra?.writeAllStaticVelocity === true;
   for (const [eNum, entry] of entries) {
     if (!isActiveEntity(eNum) || extra?.shouldSkipEntity?.(eNum, entry)) continue;
     const curr = getSlotMatrix(eNum);
+    if (!curr) continue;
     const eff = getOverrideMesh(eNum) ?? entry.meshHandle;
-    const rec = curr === undefined ? undefined : (getMeshRec(scopeKey(eff)) ?? getMeshRec(eff));
-    if (!curr || !rec) continue;
+    const rec = getMeshRec(scopeKey(eff)) ?? getMeshRec(eff);
+    if (!rec) continue;
     seen.add(eNum);
-    const { currModel, prevModel, moved } = stepEntityVelocityPose(
-      velocityPrev,
-      eNum,
-      curr,
-      preparedPoses,
-    );
-    const { alloc, skinDraw, customVel, cullMode, lodChain } = resolveEntityVelocitySurfaceAndLod(
+    const surface = resolveEntityVelocitySurfaceAndLod(
       eNum,
       entry,
       skinCtx,
       resolveCustomSurface,
       extra,
     );
+    const { alloc, skinDraw, customVel, cullMode, lodChain } = surface;
+    // Track the same post-skin transform as the color row, including the
+    // previous origin on the first frame back from a translated view.
+    const worldSkin = surface.worldSkin;
+    const pose = worldSkin ? (translated ?? SKIN_ID_MAT4) : curr;
+    const { currModel, prevModel, moved } = stepEntityVelocityPose(
+      velocityPrev,
+      eNum,
+      pose,
+      preparedPoses,
+    );
+    // The prepared pose becomes history only after a successful frame receipt.
+    if (outsideRigidVelocityView(eNum, entry, eff, pose, surface, extra)) continue;
+    const writeVelocity = moved || writeAllStatic;
+    const applyTranslation = worldSkin && (translated !== undefined || moved);
     const matProps = extra?.resolveVelocityMaterial?.(eNum, entry);
     if (lodChain !== undefined) {
       appendLodChainVelocityDraws(
@@ -1144,7 +1188,7 @@ export function buildVelocityDrawsFromGlobalSlabs<
         getMeshRec,
         currModel,
         prevModel,
-        moved || extra?.writeAllStaticVelocity === true,
+        writeVelocity,
         getRenderLayers?.(eNum),
         cullMode,
         matProps,
@@ -1155,15 +1199,15 @@ export function buildVelocityDrawsFromGlobalSlabs<
     const opaqueRanges = extra?.resolveOpaqueSubmeshRanges?.(eNum, entry);
     if (opaqueRanges?.length === 0) continue;
     const objectId =
-      opaqueRanges === undefined && !skinDraw && customVel?.spec === undefined
+      opaqueRanges === undefined && surface.useClusterObjectId
         ? resolveObjectId?.(eNum, entry)
         : undefined;
     const baseItem = assembleVelocityDrawItem(
       rec,
       currModel,
       prevModel,
-      moved || extra?.writeAllStaticVelocity === true,
-      Boolean(alloc?.affinePoint),
+      writeVelocity,
+      applyTranslation || Boolean(alloc?.affinePoint),
       skinDraw,
       customVel,
       getRenderLayers?.(eNum),

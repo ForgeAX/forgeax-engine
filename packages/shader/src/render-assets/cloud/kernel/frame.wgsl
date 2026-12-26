@@ -30,6 +30,7 @@ struct CloudFrame {
   atmosphere_geometry: vec4f,      // x atmosphere height km, yzw unused
   fog_color_density: vec4f,        // xyz fog color, w density (negative for exp2, linear far when maxOpacity < 0)
   fog_height_opacity: vec4f,       // x heightFalloff (or linear near), y maxOpacity (negative for linear), z aerialFadeEnabled, w fogEnabled
+  view_sampling: vec4f,       // x distance to full view budget (m), y minimum view steps
 };
 @group(0) @binding(0) var<uniform> cloud: CloudFrame;
 
@@ -44,7 +45,9 @@ fn vs_main(@builtin(vertex_index) index: u32) -> CloudVertex {
   return CloudVertex(vec4f(p * 2.0 - 1.0, 0.0, 1.0), vec2f(p.x, 1.0 - p.y));
 }
 
-const CLOUD_PLANET_RADIUS_METERS: f32 = 6360000.0;
+fn cloud_radius_meters() -> f32 {
+  return cloud.atmosphere_origin_radius.w * 1000.0;
+}
 
 struct CloudRay { origin: vec3f, direction: vec3f }
 
@@ -53,10 +56,17 @@ fn cloud_view_ray(uv: vec2f) -> CloudRay {
   return CloudRay(cloud.camera.xyz, normalize(h.xyz / h.w - cloud.camera.xyz));
 }
 
-// The planet surface is the plane y = 0 below the camera; a camera below it sees the layer
-// from the surface.
+// Use the same local ground origin and sphere as the atmosphere. Mirrored cameras
+// below the ground still observe clouds from the surface.
 fn cloud_planet_position(positionMeters: vec3f) -> vec3f {
-  return vec3f(0.0, CLOUD_PLANET_RADIUS_METERS + max(positionMeters.y, 0.0), 0.0);
+  let relative = positionMeters - cloud.atmosphere_origin_radius.xyz * 1000.0;
+  let center_to_eye = relative + vec3f(0.0, cloud_radius_meters(), 0.0);
+  let radius = length(center_to_eye);
+  if radius < cloud_radius_meters() {
+    return select(vec3f(0.0, cloud_radius_meters(), 0.0),
+      center_to_eye * ((cloud_radius_meters() + 1.0) / max(radius, 0.001)), radius > 0.001);
+  }
+  return center_to_eye;
 }
 
 fn cloud_controls() -> CloudDensityControls {

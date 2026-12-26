@@ -10,13 +10,21 @@
 import { err, type PackErrorCode, type PackErrorDetail } from '@forgeax/engine-types';
 import type { PackAuthoringError, PackAuthoringErrorCode } from './pack-authoring.js';
 
-export type PackScannerErrorCode = PackErrorCode | 'pack-source-revision-conflict';
+export type PackScannerErrorCode =
+  | PackErrorCode
+  | 'pack-source-revision-conflict'
+  | 'pack-source-mutation-unsupported';
 
 export type PackScannerErrorDetail =
   | PackErrorDetail
   | {
       readonly code: 'pack-source-revision-conflict';
       readonly path: string;
+      readonly reason: string;
+    }
+  | {
+      readonly code: 'pack-source-mutation-unsupported';
+      readonly sourcePath: string;
       readonly reason: string;
     };
 
@@ -51,6 +59,8 @@ function sourceModuleContext(detail: PackScannerErrorDetail): string {
   if (detail.code === 'pack-module-not-found')
     return `; import ${JSON.stringify(detail.specifier)} from ${JSON.stringify(detail.sourcePath)}`;
   if (detail.code === 'pack-source-revision-conflict') return `; ${detail.reason} (${detail.path})`;
+  if (detail.code === 'pack-source-mutation-unsupported')
+    return `; ${detail.reason} (${detail.sourcePath})`;
   return '';
 }
 

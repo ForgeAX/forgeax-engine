@@ -263,7 +263,7 @@ export function configureS1Baseline(world, active, options = {}) {
     antialias,
     exposureMode:
       exposureMode === 'auto'
-        ? render.CAMERA_EXPOSURE_MODE_AUTO_UE
+        ? render.CAMERA_EXPOSURE_MODE_AUTO
         : render.CAMERA_EXPOSURE_MODE_MANUAL,
     exposure: manualExposure,
     ...(historyVersion !== undefined ? { historyVersion } : {}),
@@ -329,7 +329,7 @@ export function applyS4ExposureState(world, active, options = {}) {
     antialias,
     exposureMode:
       mode === 'auto'
-        ? render.CAMERA_EXPOSURE_MODE_AUTO_UE
+        ? render.CAMERA_EXPOSURE_MODE_AUTO
         : render.CAMERA_EXPOSURE_MODE_MANUAL,
     exposure: manualExposure,
     compensationEv: isAlpine ? -0.3 : atriumEnvironment.cameraBloom.compensationEv,

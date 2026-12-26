@@ -146,6 +146,37 @@ describe('readProjectFacts', () => {
       expect(result.value).not.toHaveProperty('defaultScene');
     }
   });
+  it('points to nearby child or parent ForgeAX roots when run outside a game directory', async () => {
+    const outer = await realpath(await mkdtemp(resolve(tmpdir(), 'forgeax-outer-')));
+    temporary.push(outer);
+    const game = resolve(outer, 'my-game');
+    await mkdir(resolve(game, 'assets', 'scenes'), { recursive: true });
+    await writeFile(
+      resolve(game, 'forge.json'),
+      JSON.stringify({ id: 'my-game', name: 'My Game', schemaVersion: '3.0.0', roots: {} }),
+    );
+    await writeFile(resolve(game, 'package.json'), JSON.stringify({ name: '@local/my-game' }));
+
+    const fromOuter = await readProjectFacts(outer);
+    expect(fromOuter).toMatchObject({
+      ok: false,
+      error: {
+        code: 'project-manifest-unreadable',
+        hint: expect.stringContaining('reopen your coding CLI'),
+        detail: { nearbyProjects: [game] },
+      },
+    });
+
+    const fromNested = await readProjectFacts(resolve(game, 'assets', 'scenes'));
+    expect(fromNested).toMatchObject({
+      ok: false,
+      error: {
+        code: 'project-manifest-unreadable',
+        hint: expect.stringContaining(game),
+        detail: { parentProject: game },
+      },
+    });
+  });
 });
 
 describe('commandError', () => {

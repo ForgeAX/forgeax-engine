@@ -11,10 +11,12 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     [{ platform: 'windows' as const, runtime: 'browser' as const }, 'Windows'],
     [{ platform: 'linux' as const, runtime: 'browser' as const }, 'Linux'],
     [{ platform: 'unknown' as const, runtime: 'browser' as const }, 'Default'],
-  ])('keeps desktop device-default (%j) on high with capacity 3 and 2048/4-cascade shadows', (facts, expectedProfileId) => {
+  ])('keeps desktop device-default (%j) on high deferred with capacity 3 and 2048/4-cascade shadows', (facts, expectedProfileId) => {
     const plan = resolveEngineStartup({}, facts).unwrap();
     expect(plan.profileId).toBe(expectedProfileId);
     expect(plan.preset).toBe('high');
+    expect(plan.rendering.profile.renderPath).toBe('deferred');
+    expect(plan.sources['rendering.renderPath']).toBe('default-render-path.high');
     expect(plan.rendering.profile.quality?.defaultDirectionalShadowFilter).toBeUndefined();
     expect(plan.rendering.textureMipSkip).toBe(0);
     expect(plan.rendering.profile.directOutput).toBe(false);
@@ -34,6 +36,38 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
       execution: { bootstrap: 'https://example.test/bootstrap.js' },
     });
     expect(projected.execution?.diagnostics?.renderPipelineCapacity).toBe(3);
+    expect(projected.standardProfile?.renderPath).toBe('deferred');
+
+    expect(
+      resolveEngineStartup(
+        { quality: { base: { kind: 'preset', preset: 'medium' } } },
+        facts,
+      ).unwrap().rendering.profile.renderPath,
+    ).toBe('forward');
+    expect(
+      resolveEngineStartup({ quality: { base: { kind: 'preset', preset: 'low' } } }, facts).unwrap()
+        .rendering.profile.renderPath,
+    ).toBe('forward');
+    expect(
+      resolveEngineStartup(
+        { quality: { base: { kind: 'preset', preset: 'epic' } } },
+        facts,
+      ).unwrap().rendering.profile.renderPath,
+    ).toBe('deferred');
+    expect(
+      resolveEngineStartup(
+        { quality: { base: { kind: 'preset', preset: 'cinematic' } } },
+        facts,
+      ).unwrap().rendering.profile.renderPath,
+    ).toBe('deferred');
+    expect(
+      resolveEngineStartup({ renderPathByPreset: { high: 'forward' } }, facts).unwrap().rendering
+        .profile.renderPath,
+    ).toBe('forward');
+    expect(
+      resolveEngineStartup({}, { ...facts, runtime: 'wechat' }).unwrap().rendering.profile
+        .renderPath,
+    ).toBe('forward');
   });
 
   it.each([
@@ -41,7 +75,7 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     [{ platform: 'ios' as const, runtime: 'browser' as const }, 'IOS'],
     [{ platform: 'android' as const, runtime: 'native' as const }, 'Android'],
     [{ platform: 'ios' as const, runtime: 'native' as const }, 'IOS'],
-  ])('defaults mobile device-default (%j) to medium (720px, 1024/2-cascade shadows, opt-in AO, capacity 2) while allowing explicit high override', (facts, expectedProfileId) => {
+  ])('defaults mobile device-default (%j) to medium (mobile table: 720px, 1024/1-cascade, AO off, capacity 2) while separating mobile high/epic from desktop', (facts, expectedProfileId) => {
     const plan = resolveEngineStartup({}, facts).unwrap();
     expect(plan.profileId).toBe(expectedProfileId);
     expect(plan.preset).toBe('medium');
@@ -51,15 +85,23 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     expect(plan.rendering.profile.ambientOcclusion).toMatchObject({
       enabled: false,
       method: 'ssao',
+      levels: 0,
+      maxQuality: 0,
     });
     expect(plan.rendering.profile.quality).toMatchObject({
       resolutionScale: 1,
       sceneShortSide: 720,
       defaultDirectionalShadowFilter: 'pcfMobile3',
       shadowMapSize: 1024,
-      shadowCascades: 2,
+      shadowCascades: 1,
       renderPipelineCapacity: 2,
       ambientOcclusion: { quality: 'medium', resolutionScale: 0.5 },
+      postProcess: {
+        eyeAdaptationQuality: 1,
+        bloomQuality: 1,
+        ambientOcclusionLevels: 0,
+        lightShaftQuality: facts.platform === 'ios' ? 0 : 1,
+      },
     });
     const projected = projectEngineStartup(plan, {
       execution: { bootstrap: 'https://example.test/bootstrap.js' },
@@ -74,39 +116,72 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
       { quality: medium, settings: { rendering: { renderPath: 'deferred' } } },
       facts,
     ).unwrap();
-    expect(authored.rendering.profile.ambientOcclusion.enabled).toBe(true);
+    expect(authored.rendering.profile.ambientOcclusion.enabled).toBe(false);
     expect(authored.rendering.profile.quality?.defaultDirectionalShadowFilter).toBeUndefined();
     expect(projectEngineStartup(authored).standardProfile).toMatchObject({
       renderPath: 'deferred',
       quality: { sceneShortSide: 720 },
     });
 
+    // Mobile High != PC High (2 cascades, single-level 0.5x AO, bloom 2, forward)
     const explicitHigh = resolveEngineStartup(
       { quality: { base: { kind: 'preset', preset: 'high' } } },
       facts,
     ).unwrap();
     expect(explicitHigh.preset).toBe('high');
-    expect(explicitHigh.rendering.profile.ambientOcclusion.enabled).toBe(false);
+    expect(explicitHigh.rendering.profile.renderPath).toBe('forward');
+    expect(explicitHigh.rendering.profile.ambientOcclusion).toMatchObject({
+      enabled: true,
+      levels: 1,
+      maxQuality: 100,
+    });
     expect(explicitHigh.rendering.textureMipSkip).toBe(0);
     expect(explicitHigh.rendering.profile.quality).toMatchObject({
       resolutionScale: 1,
       shadowMapSize: 2048,
-      shadowCascades: 4,
+      shadowCascades: 2,
       renderPipelineCapacity: 3,
+      ambientOcclusion: { quality: 'high', resolutionScale: 0.5 },
+      postProcess: {
+        bloomQuality: 2,
+        ambientOcclusionLevels: 1,
+        lightShaftQuality: facts.platform === 'ios' ? 0 : 1,
+      },
     });
     const projectedHigh = projectEngineStartup(explicitHigh, {
       execution: { bootstrap: 'https://example.test/bootstrap.js' },
     });
     expect(projectedHigh.execution?.diagnostics?.renderPipelineCapacity).toBe(3);
+
+    // Mobile Epic != PC Epic (3 cascades, single-level 1.0x AO, bloom 3, forward)
+    const explicitEpic = resolveEngineStartup(
+      { quality: { base: { kind: 'preset', preset: 'epic' } } },
+      facts,
+    ).unwrap();
+    expect(explicitEpic.preset).toBe('epic');
+    expect(explicitEpic.rendering.profile.renderPath).toBe('forward');
+    expect(explicitEpic.rendering.profile.quality).toMatchObject({
+      shadowMapSize: 2048,
+      shadowCascades: 3,
+      ambientOcclusion: { quality: 'epic', resolutionScale: 1 },
+      postProcess: {
+        bloomQuality: 3,
+        ambientOcclusionLevels: 1,
+        lightShaftQuality: 1,
+      },
+    });
   });
 
   it.each([
     'low',
     'medium',
     'high',
+    'epic',
+    'cinematic',
   ] as const)('applies the mobile Forward AO ceiling at %s', (preset) => {
     const facts = { platform: 'android', runtime: 'native' } as const;
     const quality = { base: { kind: 'preset', preset } } as const;
+    const mobileAoActive = preset === 'high' || preset === 'epic' || preset === 'cinematic';
     for (const rendering of [
       { ambientOcclusion: { enabled: true } },
       { ambientOcclusion: { method: 'ssao' as const, radius: 1 } },
@@ -114,9 +189,11 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     ]) {
       const plan = resolveEngineStartup({ quality, settings: { rendering } }, facts).unwrap();
       const profile = plan.rendering.profile;
-      expect(profile.ambientOcclusion.enabled).toBe(preset !== 'low');
+      expect(profile.ambientOcclusion.enabled).toBe(mobileAoActive);
       expect(profile.forwardPrepass).toBe('profile' in rendering ? true : 'auto');
-      expect(profile.quality?.ambientOcclusion.resolutionScale).toBe(preset === 'high' ? 1 : 0.5);
+      expect(profile.quality?.ambientOcclusion.resolutionScale).toBe(
+        preset === 'epic' || preset === 'cinematic' ? 1 : 0.5,
+      );
     }
     const disabled = resolveEngineStartup(
       {
@@ -175,10 +252,10 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     const custom = (groups: Record<string, string>) =>
       resolveEngineStartup({ settings, quality: { base, groups } }, facts).unwrap().rendering
         .profile;
-    expect(custom({ shadows: 'low', ambientOcclusion: 'medium' })).toMatchObject({
+    expect(custom({ shadows: 'low', ambientOcclusion: 'high' })).toMatchObject({
       quality: { shadowCascades: 1, shadowMapSize: 512 },
       contactShadows: false,
-      ambientOcclusion: { enabled: true, radius: 1.5 },
+      ambientOcclusion: { enabled: true, radius: 1.5, levels: 1 },
     });
     expect(custom({ shadows: 'medium' })).toMatchObject({
       ambientOcclusion: { enabled: false },
@@ -196,7 +273,7 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     const control = createEngineConfigurationControl(config, initial, {
       apply: async () => ok(undefined),
     });
-    for (const preset of ['low', 'medium', 'low'] as const) {
+    for (const preset of ['low', 'high', 'low'] as const) {
       const plan = (
         await control.setQuality({
           base: { kind: 'preset', preset },
@@ -204,13 +281,13 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
         })
       ).unwrap();
       expect(plan.rendering.profile).toMatchObject({
-        ambientOcclusion: { enabled: preset === 'medium', radius: 1.5 },
-        contactShadows: preset === 'medium',
+        ambientOcclusion: { enabled: preset === 'high', radius: 1.5 },
+        contactShadows: preset === 'high',
       });
     }
   });
 
-  it('propagates low -> medium -> high live quality transitions ( keeping textures fixed for hot apply )', async () => {
+  it('propagates low -> high -> medium live quality transitions ( keeping textures fixed for hot apply )', async () => {
     const initial = resolveEngineStartup({}, { platform: 'android', runtime: 'browser' }).unwrap();
     const appliedPlans: Array<
       ReturnType<typeof resolveEngineStartup> extends { ok: true; value: infer V } ? V : never
@@ -247,11 +324,11 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
     ).unwrap();
     expect(high.rendering.profile.directOutput).toBe(false);
     expect(high.rendering.profile.forwardPrepass).toBe('auto');
-    expect(high.rendering.profile.ambientOcclusion.enabled).toBe(false);
+    expect(high.rendering.profile.ambientOcclusion.enabled).toBe(true);
     expect(high.rendering.profile.quality).toMatchObject({
       resolutionScale: 1,
       shadowMapSize: 2048,
-      shadowCascades: 4,
+      shadowCascades: 2,
       renderPipelineCapacity: 3,
     });
 
@@ -265,7 +342,7 @@ describe('mobile vs desktop device-default quality and preset propagation', () =
       resolutionScale: 1,
       sceneShortSide: 720,
       shadowMapSize: 1024,
-      shadowCascades: 2,
+      shadowCascades: 1,
       renderPipelineCapacity: 2,
     });
     expect(appliedPlans).toHaveLength(3);

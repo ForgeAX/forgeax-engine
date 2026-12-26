@@ -226,5 +226,9 @@ describe('generic cooked cloud renderer', () => {
     });
     const idB = await scopedMatB.cacheIdentity?.();
     expect(idB).not.toBe(idA1);
+    // A live Pack host keeps its cookers across edits to a sibling shader.
+    expect(await scopedMatA.cacheIdentity?.()).toBe(idB);
+    wgslDigest = 'sha256:aaa';
+    expect(await scopedMatA.cacheIdentity?.()).toBe(idA1);
   });
 });

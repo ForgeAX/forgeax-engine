@@ -28,7 +28,6 @@ import {
 } from '../kernel/standard-material-slots.js';
 import { LTC_TABLE_HEIGHT, LTC_TABLE_WIDTH, LTC_TABLES } from '../ltc/tables.js';
 import { standardOutputGradeMode, standardOutputProgramWgsl } from '../standard-output-source.js';
-import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 import {
   buildBloomDownsampleComputeShader,
   resolveBloomQualityLevel,
@@ -43,6 +42,7 @@ import {
   OIT_PREMULTIPLIED_FRAGMENT_ENTRY,
   registerOitCompositeShader,
 } from './features/oit-composite-feature.js';
+import { createFilmicLut } from './filmic-lut.js';
 import {
   FORWARD_DIRECTIONAL_SHADOW_PASS,
   FORWARD_SHADOW_COLOR_ENTRY,
@@ -229,7 +229,6 @@ import type {
   KernelStandardMaterialCustomBinding,
   KernelStandardMaterialInput,
   KernelStandardMeshInput,
-  KernelTonemapMode,
   StandardMaterialLayout,
   UniformPbrOitVariantKind,
   UniformPbrVariantKind,
@@ -343,6 +342,31 @@ export function resolveSupportsForwardExtras(kernel: RenderKernelExecutionTarget
   return resolveSupportsScene4Bgl(kernel);
 }
 
+export function resolveMaxColorAttachmentBytesPerSample(
+  kernel: RenderKernelExecutionTarget,
+): number | undefined {
+  const cap = kernel.maxColorAttachmentBytesPerSample;
+  if (typeof cap === 'function') {
+    const n = cap.call(kernel);
+    if (typeof n === 'number' && Number.isFinite(n) && n > 0) return n;
+  } else if (typeof cap === 'number' && Number.isFinite(cap) && cap > 0) {
+    return cap;
+  }
+  const rawLimits = (
+    kernel as {
+      readonly deviceLimits?:
+        | (() => Readonly<Record<string, number>> | undefined)
+        | Readonly<Record<string, number>>
+        | undefined;
+    }
+  ).deviceLimits;
+  const limits = typeof rawLimits === 'function' ? rawLimits.call(kernel) : rawLimits;
+  const fromLimits = limits?.maxColorAttachmentBytesPerSample;
+  return typeof fromLimits === 'number' && Number.isFinite(fromLimits) && fromLimits > 0
+    ? fromLimits
+    : undefined;
+}
+
 export function resolveSupportsExtendedLighting(kernel: RenderKernelExecutionTarget): boolean {
   if (typeof kernel.supportsExtendedLighting === 'function') {
     return kernel.supportsExtendedLighting();
@@ -422,29 +446,6 @@ export interface StandardResourceCapabilities {
   readonly rg16floatRenderable?: boolean | undefined;
   readonly rgba16floatRenderable?: boolean | undefined;
   readonly supportsStorageTexture?: boolean | undefined;
-}
-
-export function tonemapModeToCode(mode: KernelTonemapMode | undefined): number {
-  switch (mode) {
-    case 'reinhard-extended':
-      return TONEMAP_SHADER_MODE.reinhardExtended;
-    case 'none':
-      return TONEMAP_SHADER_MODE.none;
-    case 'linear':
-      return TONEMAP_SHADER_MODE.linear;
-    case 'cineon':
-      return TONEMAP_SHADER_MODE.cineon;
-    case 'agx':
-      return TONEMAP_SHADER_MODE.agx;
-    case 'neutral':
-      return TONEMAP_SHADER_MODE.neutral;
-    case 'reinhard':
-      return TONEMAP_SHADER_MODE.reinhard;
-    case 'ue-filmic':
-      return TONEMAP_SHADER_MODE.ueFilmic;
-    default:
-      return TONEMAP_SHADER_MODE.acesFilmic;
-  }
 }
 
 export const DEFAULT_SKY = [0.2, 0.22, 0.25] as const;
@@ -2186,6 +2187,35 @@ function standardPrograms(
           (directionalShadow === 'virtual' ? '-vsm' : ''),
       };
     });
+  const deferredLightingSingleLight = (
+    directionalShadow: 'virtual' | 'cascaded',
+    withSubsurface: boolean,
+  ) =>
+    lazyShader(() => {
+      if (!supported) return undefined;
+      return {
+        code: applySpecularAa(
+          buildKernelDeferredLightingWgsl({
+            directionalShadow,
+            withReflections: false,
+            withSubsurface,
+            forwardExtras: supportsForwardExtras,
+            pointShadow: supportsCubeArrayDepth,
+            ltcManualBilinear,
+            singleLightScreenMask: true,
+          }),
+        ),
+        vertexEntryPoint: 'vs_standard_deferred_single',
+        fragmentEntryPoint: `fs_standard_deferred${withSubsurface ? '_sss' : ''}`,
+        layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
+        vertexBufferLayouts: [],
+        colorTargets: [
+          { format: hdr, blendState: deferredLightingBlend },
+          ...(withSubsurface ? [{ format: hdr, blendState: deferredLightingBlend }] : []),
+        ],
+        label: `standard.deferred-lighting-single-lf${withSubsurface ? '-subsurface' : ''}${directionalShadow === 'virtual' ? '-vsm' : ''}`,
+      };
+    });
   const skyDepthStencil = {
     format: 'depth32float' as const,
     depthWriteEnabled: false,
@@ -2626,6 +2656,10 @@ function standardPrograms(
     deferredLightingVsmReflections: deferredLighting('virtual', true, false),
     deferredLightingVsmSubsurface: deferredLighting('virtual', false, true),
     deferredLightingVsmReflectionsSubsurface: deferredLighting('virtual', true, true),
+    deferredLightingSingleLight: deferredLightingSingleLight('cascaded', false),
+    deferredLightingSingleLightSubsurface: deferredLightingSingleLight('cascaded', true),
+    deferredLightingSingleLightVsm: deferredLightingSingleLight('virtual', false),
+    deferredLightingSingleLightVsmSubsurface: deferredLightingSingleLight('virtual', true),
     envBackground: screen(
       WGSL_KERNEL_ENV_BACKGROUND,
       hdr,
@@ -3103,6 +3137,7 @@ export type StandardResources = ReturnType<typeof standardPrograms> & {
   readonly defaultSpotShadowTexture: TextureId;
   readonly defaultEnvCubeTexture: TextureId;
   readonly defaultLutTexture: TextureId;
+  readonly getFilmicLut?: (() => TextureId | undefined) | undefined;
   readonly ltcLambertTexture: TextureId;
   readonly ltcGgxTexture: TextureId;
   readonly defaultPlanarReflectionTexture: TextureId;
@@ -3294,6 +3329,15 @@ export function materialCanDiscard(
   customCode: string | undefined,
 ): boolean {
   if (hasMaterialAlphaDiscard(input)) return true;
+  // A generated template may contain inactive discard branches. Per-draw
+  // fades still set OBJ_FLAG_MASKED independently in sceneObjectFlags.
+  if (
+    input.rigidOpaqueSurface &&
+    input.customShaderKey !== undefined &&
+    isPureOpaqueStandardMaterial(input)
+  ) {
+    return false;
+  }
   return (
     customCode !== undefined &&
     !customCode.includes('// @forgeax:opaque-no-discard') &&
@@ -3767,7 +3811,9 @@ export function createStandardResources(
       return rawShadowSampler ?? undefined;
     };
 
+    const filmic = createFilmicLut(assets);
     const dispose = (): void => {
+      filmic.dispose();
       programs.disposeShaders();
       assets.destroyTexture(defaultWhiteTexture);
       assets.destroyTexture(defaultFlatNormalTexture);
@@ -3796,6 +3842,7 @@ export function createStandardResources(
       defaultSpotShadowTexture,
       defaultEnvCubeTexture,
       defaultLutTexture,
+      getFilmicLut: filmic.get,
       ltcLambertTexture,
       ltcGgxTexture,
       defaultPlanarReflectionTexture,

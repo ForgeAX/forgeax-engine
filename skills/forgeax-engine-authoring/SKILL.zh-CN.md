@@ -23,7 +23,9 @@ forgeax project new <dir> --template empty
 > [!NOTE]
 > `game-3d` 自带示例场景、物理、角色、材质和 UI Pack。可按游戏目标自由保留、修改、替换或删除任意示例目录（删除目录时同步移除 `assets/world/world.pack.ts` 或 `forge.json` 里对应的 GUID 引用即可）。
 
-`forgeax project new` 会在 `onboarding.read` 中返回生成项目的 `AGENTS.md` 与本技能路径。
+`forgeax project new` 会在 `onboarding.read` 中返回生成项目的 `AGENTS.md` 与本技能路径。若在外层目录执行 `project new`，返回的 `onboarding.reopenInProjectRoot` 会提示 `cd <dir>` 并在游戏根目录重开 AI 编程工具，使 `AGENTS.md`、`CLAUDE.md` 与项目技能自动加载。
+
+**必须点明所用 ForgeAX 引擎特性**：无论是否触发了 `skye`（小天），只要一次实现或改动用到了 `@forgeax/engine` 能力（如渲染、光影、阴影、反射、雾效、体积云、水体、建模、VFX、物理、音频、UI、RHI 诊断、打包等），**必须**简明明确地点出具体用了哪些 ForgeAX 引擎特性来实现（以及与当前任务相关的关键限制），让用户清楚感知到引擎发挥了什么作用；纯玩法/引擎之外的业务逻辑不要刻意提引擎，也绝不把项目自写代码说成引擎原生能力。在会话早期的自然契机（如刚建好项目或首次讨论引擎/画面且尚未触发 `skye` 时），简短向用户介绍**一次**「小天（`Skye` / `/skye`）」，告知用户随时可以直接呼唤 ForgeAX 引擎代表把关与答疑；介绍过一次就不再重复。若用户显式呼唤 **小天 / Skye（`/skye`）**，请切换至 [`skye`](../skye/SKILL.zh-CN.md)。
 
 ### 最小 Engine 插件 + HUD 示例
 
@@ -111,7 +113,7 @@ export const hud: Plugin.Object<Record<string, never>> = {
 |:--|:--|
 | 帧循环、ECS、场景层级/路径、数学、输入、拾取 | `core`（`core.engine`、`core.types`、`core.math`、`core.plugin`、`core.ecs`、`core.scene`、`core.app`、`core.runtime`、`core.input`） |
 | Scriptable Pack、AssetRegistry、glTF/FBX/图像/网格导入、几何体、NavMesh、建模 | `assets`（`assets.pack`、`assets.runtime`、`assets.import`、`assets.gltf`、`assets.fbx`、`assets.image`、`assets.mesh-io`、`assets.geometry`、`assets.modeling`） |
-| 标准管线、光影、大气、体积云、雾效、GI、反射、PBR 材质、后处理、调试绘制、WGSL 着色器、水体、地形、VFX、3D 文字 | `rendering`（`rendering.render`、`rendering.shader`、`rendering.water`、`rendering.terrain`、`rendering.vfx`、`rendering.font`、`rendering.three`） |
+| 标准管线、光影、大气、体积云（天气预设和可编程密度场）、雾效、GI、反射、PBR 材质、后处理、调试绘制、WGSL 着色器、水体、地形、VFX、3D 文字 | `rendering`（`rendering.render`、`rendering.shader`、`rendering.water`、`rendering.terrain`、`rendering.vfx`、`rendering.font`、`rendering.three`） |
 | 物理、骨骼动画、空间音频、可移植 UI/HUD、OpenXR/WebXR | `simulation`（`simulation.physics`、`simulation.animation`、`simulation.audio`、`simulation.ui`、`simulation.xr`） |
 | 微信小游戏目标 | `platform`（`platform.wechat`） |
 | DevKit CLI、实时取帧/求值/游玩、RHI GPU 截帧与回放、CPU 性能剖析 | `tooling`（`tooling.devkit`、`tooling.rhi-debug`、`tooling.profiler`） |
@@ -122,10 +124,17 @@ export const hud: Plugin.Object<Record<string, never>> = {
 
 ## 画面检查命令
 
-- `forgeax dev look --hide-ui true --output <dir> --json`：针对已运行的 `dev start --headless true` owner 直接输出场景 PNG 到 `<dir>`（支持 `--viewports WxH,...`、`--cameras '[{name?,position,target,up?,lens?}]'` 其中 `lens.fov` 为弧度、`--view luminance` 与 `--samples '[[x,y]]'`）。
+- `forgeax dev look --hide-ui true --flat-names true --output <dir> --json`：针对已运行的 `dev start --headless true` owner 直接输出场景 PNG 到 `<dir>`（支持 `--viewports WxH,...`、`--cameras '[{name?,position,target,up?,lens?}]'` 其中 `lens.fov` 为弧度、`--view luminance` 与 `--samples '[[x,y]]'`；注意参数名为短横线 `--flat-names`，不是 `--flatNames`）。
+- **保持热态 dev owner 存活**：改完源码后直接运行 `forgeax dev look`，它会自动等待磁盘改动并原地重载（**不要**分两轮先跑 `dev reload` 再跑 `dev look`）。若 `dev start` 或 `dev look` 报启动错误，修完源码后直接跑 `forgeax dev reload` 或 `forgeax dev look` 恢复即可，**无需** `dev stop && dev start` 冷重启。
 - `--regions '[[x0,y0,x1,y1]]'` 对每张最终 PNG 返回矩形内的线性 RGB 均值、亮度均值与分位数、对比度、OKLab 色度均值和四邻域亮度残差。坐标原点为左上角，不含右、下边界。`--samples` 单独返回色调映射前的 HDR 像素与场景命中信息。
 - `forgeax asset preview --kind scene --guid <guid> --json`：不运行游戏逻辑，直接通过创作相机渲染 `SceneAsset`。
 - `forgeax project play <script> --json`：在全新运行时执行真实输入游玩脚本并应用 `dev verify` 验收门禁。
+
+## 高频创作契约提醒
+
+- `Transform` schema 字段严格为 `{ pos, quat, scale }`（无 `euler` 字段——请用 `quat.fromEuler` 或数学工具转换；数学函数参数需要 `@forgeax/engine/math` 的 branded `Quat`，`Transform.quat` 支持 `[x, y, z, w]` 元组）。
+- `new GeometryBatcher<K>()` 直接构造即可（构造函数不返回 `Result`，勿对其调用 `.unwrap()`；仅 `.addTransformed(...)` / `.addBetween(...)` / `.build()` 返回 `Result`）。
+- Deferred 管线下，`ReflectionProbe` 与次表面材质（`Materials.surface({ shadingModel: 'subsurface' })` 及 Deferred 次表面扩散）可在同一场景中直接共存。
 
 ## PluginAsset 创作
 

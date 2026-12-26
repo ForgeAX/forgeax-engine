@@ -1,7 +1,7 @@
 import { quat } from '@forgeax/engine/math';
 import { definePack } from '@forgeax/engine/pack/source';
 import {
-  ANTIALIAS_FXAA,
+  ANTIALIAS_TSR,
   BLOOM_ENABLED,
   Camera,
   DirectionalLight,
@@ -302,7 +302,7 @@ function buildCourtyardScene(): SceneAsset {
             far: 260,
           }),
           tonemap: TONEMAP_ACES_FILMIC,
-          antialias: ANTIALIAS_FXAA,
+          antialias: ANTIALIAS_TSR,
           exposure: 1.28,
           bloom: BLOOM_ENABLED,
           bloomThreshold: 1.15,
@@ -320,10 +320,9 @@ function buildCourtyardScene(): SceneAsset {
 
     keyed('env/skylight', {
       components: {
-        Name: { value: 'Night Sky Hemisphere IBL' },
+        Name: { value: 'Night Sky IBL' },
         Skylight: {
-          color: [0.16, 0.26, 0.46],
-          groundColor: [0.055, 0.075, 0.12],
+          color: [0.1075, 0.1675, 0.29],
           intensity: 0.26,
         },
       },

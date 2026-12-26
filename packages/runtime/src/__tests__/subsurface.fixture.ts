@@ -430,26 +430,18 @@ export async function verifySubsurface(
         },
       )
       .unwrap();
-    let refused: ReturnType<Renderer['draw']> | undefined;
-    for (let attempt = 0; attempt < 60; attempt++) {
+    // Deferred subsurface diffusion must coexist cleanly with active ReflectionProbe capture
+    // (probe faces render via forward capture while the main view keeps Deferred diffusion).
+    let withProbePasses: readonly string[] = [];
+    for (let attempt = 0; attempt < 8; attempt++) {
       world.update(1 / 60).unwrap();
       propagateTransforms(world).unwrap();
-      refused = renderer.draw({ source: lease });
-      if (!refused.ok) break;
-      renderValue(await refused.value.completed);
+      const receipt = renderValue(renderer.draw({ source: lease }));
+      renderValue(await receipt.completed);
+      withProbePasses = renderer.inspect().output.graphPassNames;
     }
-    expect(refused).toMatchObject({
-      ok: false,
-      error: {
-        code: 'device-operation-failed',
-        detail: {
-          cause: {
-            code: 'rhi-descriptor-invalid',
-            expected: expect.stringContaining('subsurface'),
-          },
-        },
-      },
-    });
+    expect(errors).toEqual([]);
+    expect(withProbePasses).toContain('subsurface-compose');
     world.despawn(probe).unwrap();
     errors.length = 0;
     expect((await sample(0, 1)).passes).not.toContain('subsurface-compose');

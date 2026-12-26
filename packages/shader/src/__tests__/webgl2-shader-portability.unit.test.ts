@@ -17,6 +17,8 @@ import {
 } from '../embedded-wgsl.js';
 import { buildScaledForwardSsaoResolveWgsl } from '../kernel/ao-ssr-wgsl.js';
 import {
+  buildForwardDepthPrepassCustomWgsl,
+  buildKernel4BglCustomShadowCasterWgsl,
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
   KERNEL_STANDARD_MATERIAL_UNIFORM,
   KERNEL_STANDARD_VIEW_UNIFORM,
@@ -208,7 +210,18 @@ function createLayouter(source: string, modules: ReadonlyMap<string, string>) {
   return layout;
 }
 
+// These stages specialize both their varying lists and MaterialUniform at composition time.
+const depthLayouts = [
+  { skinned: false, extraVec4Count: 0 },
+  { skinned: true, extraVec4Count: 1 },
+  { skinned: false, extraVec4Count: 1, surfaceCoverage: { timeSlot: 0 } },
+] as const;
+const shadowStages = depthLayouts.map(buildKernel4BglCustomShadowCasterWgsl);
+const prepassStages = depthLayouts.map(buildForwardDepthPrepassCustomWgsl);
+
 const composedStages: Readonly<Record<string, readonly string[]>> = {
+  'kernel/pipeline-assets/pbr/shared/deform-block.wgsl': shadowStages,
+  'kernel/pipeline-assets/shadows/forward-screen/vs-deform.wgsl': prepassStages,
   'kernel/pipeline-assets/ao/hdrp/fs-ssao-upsample.wgsl': [buildScaledForwardSsaoResolveWgsl()],
   'auto-exposure-fragment.wgsl': [AUTO_EXPOSURE_FRAGMENT_WGSL],
   'auto-exposure-meter.wgsl': [AUTO_EXPOSURE_METER_WGSL],
@@ -282,6 +295,14 @@ const KERNEL_PIPELINE_UNIFORM_HEADERS = [
 ];
 
 describe('built-in shaders on WebGL2', () => {
+  it('checks fully expanded camera and shadow depth layouts', () => {
+    for (const stage of [...prepassStages, ...shadowStages]) {
+      expect(stage).not.toMatch(/__FX_\w+__/);
+      expect(stage).toContain('var<uniform> u_view:');
+      expect(stage).toContain('var<uniform> u_mat: MaterialUniform');
+    }
+  });
+
   it('sizes duplicate type names in their defining module and follows explicit imports', () => {
     const shared = '#define_import_path fixture::shared\nstruct Params { value: vec4<f32> }';
     const unrelated =

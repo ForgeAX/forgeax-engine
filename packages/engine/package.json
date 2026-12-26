@@ -12,12 +12,14 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs"
+      "import": "./dist/index.mjs",
+      "default": "./dist/index.mjs"
     },
     "./package.json": "./package.json",
     "./*": {
       "types": "./dist/facades/*.d.ts",
-      "import": "./dist/facades/*.mjs"
+      "import": "./dist/facades/*.mjs",
+      "default": "./dist/facades/*.mjs"
     }
   },
   "main": "./dist/index.mjs",

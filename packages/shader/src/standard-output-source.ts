@@ -52,7 +52,7 @@ export const STANDARD_TONEMAP_CORE_WGSL = [
 ].join('\n');
 
 /**
- * Single-authority output gamut, tone mapping (including UE Filmic #5694 and
+ * Single-authority output gamut, tone mapping (including Filmic #5694 and
  * Reinhard Extended whitePoint #5709), sRGB codec, 3D LUT sampler, and grain hash
  * composed directly from `output-encoding.wgsl`, `tone-mapping.wgsl`, `color-lut.wgsl`,
  * and `standard-output-v2.wgsl`.
@@ -67,6 +67,9 @@ export const STANDARD_OUTPUT_CORE_WGSL = [
 /** Consolidated fragment entry points published by `standard-output-v2.wgsl`. */
 export const STANDARD_OUTPUT_V2_ENTRY_POINTS = {
   grade: 'fs_grade',
+  gradeSrgb: 'fs_grade_srgb',
+  gradeFilmicLut: 'fs_grade_filmic_lut',
+  gradeSrgbFilmic: 'fs_grade_srgb_filmic',
   gradeBloom: 'fs_grade_bloom',
   gradeLut: 'fs_grade_lut',
   gradeLutBloom: 'fs_grade_lut_bloom',
@@ -139,9 +142,7 @@ export function createNeutralStandardOutputCandidateBytes(): Uint8Array {
  * from `common.wgsl`, `output-encoding.wgsl`, `tone-mapping.wgsl`, `smaa-blend.wgsl`,
  * and `standard-output-v2.wgsl`.
  *
- * Exposes `vs_main` and all 8 consolidated fragment entry points (`fs_grade`,
- * `fs_grade_bloom`, `fs_grade_lut`, `fs_grade_lut_bloom`, `fs_encode`,
- * `fs_smaa_encode`, `fs_final`, `fs_final_fxaa`).
+ * Shares the fullscreen vertex entry across STANDARD_OUTPUT_V2_ENTRY_POINTS.
  */
 export const STANDARD_OUTPUT_V2_WGSL = [
   FULLSCREEN_TRIANGLE_WGSL,

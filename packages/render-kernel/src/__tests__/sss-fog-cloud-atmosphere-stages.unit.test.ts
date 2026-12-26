@@ -828,7 +828,7 @@ describe('Stream B3: Volumetric Fog & Autowire (E-P0-9)', () => {
     expect(preOpaqueAo).toMatchObject({
       enabled: true,
       radius: expect.closeTo(1.5, 4),
-      intensity: expect.closeTo(1.4, 4),
+      intensity: expect.closeTo(1, 4),
       bias: expect.closeTo(0.03, 4),
       power: expect.closeTo(1.8, 4),
     });
@@ -1112,6 +1112,9 @@ describe('Stream B3: Volumetric Cloud (E-P0-10)', () => {
       useDetail: false,
       skipEmpty: true,
       viewSampleCountScale: 1,
+      viewMinSamples: 2,
+      viewDistanceToMaxSamplesMeters: 15000,
+      viewTraceDownsample: 4,
       stopTransmittance: 0.01,
       viewBlueNoise: false,
       phase: [0.5, -0.2, 0.5],

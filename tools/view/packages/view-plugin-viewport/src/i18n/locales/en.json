@@ -19,8 +19,6 @@
     "lightingDirection": "Direction",
     "lightingElevation": "Elevation",
     "lightingRoll": "Roll",
-    "lightingGround": "Ground tint (linear RGB)",
-    "lightingDiffuse": "Diffuse fill (linear RGB)",
     "lightingReset": "Restore defaults",
     "lightingR": "R",
     "lightingG": "G",

@@ -88,6 +88,7 @@ const STANDARD_PARAM_DEFINES = [
   ['alphaToCoverage', 'ALPHA_TO_COVERAGE_AVAILABLE'],
   ['alphaMode', 'ALPHA_MODE_AVAILABLE'],
   ['flatShading', 'FLAT_SHADING_AVAILABLE'],
+  ['twoSidedNormalFlip', 'TWO_SIDED_NORMAL_FLIP_AVAILABLE'],
   ['shadowAlphaMode', 'SHADOW_ALPHA_MODE_AVAILABLE'],
   ['alphaHash', 'ALPHA_HASH_AVAILABLE'],
   ['triplanarSpace', 'TRIPLANAR_PROJECTION_AVAILABLE'],

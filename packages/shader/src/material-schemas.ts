@@ -17,7 +17,8 @@ export const DEFAULT_STANDARD_PBR_PARAM_SCHEMA: readonly ParamSchemaEntry[] =
     (entry) =>
       entry.name !== 'directMultiscatteringLut' &&
       entry.name !== 'planarReflection' &&
-      entry.name !== 'flatShading',
+      entry.name !== 'flatShading' &&
+      entry.name !== 'twoSidedNormalFlip',
   );
 
 /** Numeric WGSL override ID, stable across Naga symbol mangling. */

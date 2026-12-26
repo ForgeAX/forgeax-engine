@@ -1,0 +1,62 @@
+{
+  "C01": {
+    "id": "C01",
+    "title_key": "contract.C01.title",
+    "spot_id": "spot_l0_reef",
+    "fish_id": "F01",
+    "min_grade": "S",
+    "count": 2,
+    "reward_coins": 130,
+    "is_legendary": false
+  },
+  "C02": {
+    "id": "C02",
+    "title_key": "contract.C02.title",
+    "spot_id": "spot_l0_reef",
+    "fish_id": "F02",
+    "min_grade": "M",
+    "count": 1,
+    "reward_coins": 165,
+    "is_legendary": false
+  },
+  "C03": {
+    "id": "C03",
+    "title_key": "contract.C03.title",
+    "spot_id": "spot_l1_slope",
+    "fish_id": "F03",
+    "min_grade": "M",
+    "count": 1,
+    "reward_coins": 290,
+    "is_legendary": false
+  },
+  "C04": {
+    "id": "C04",
+    "title_key": "contract.C04.title",
+    "spot_id": "spot_l2_shelf",
+    "fish_id": "F05",
+    "min_grade": "L",
+    "count": 1,
+    "reward_coins": 480,
+    "is_legendary": false
+  },
+  "C05": {
+    "id": "C05",
+    "title_key": "contract.C05.title",
+    "spot_id": "spot_l2_shelf",
+    "fish_id": "F07",
+    "min_grade": "L",
+    "count": 1,
+    "reward_coins": 780,
+    "is_legendary": false
+  },
+  "C06": {
+    "id": "C06",
+    "title_key": "contract.C06.title",
+    "spot_id": "spot_l3_kuroshio",
+    "fish_id": "F08",
+    "min_grade": "XL",
+    "count": 1,
+    "reward_coins": 2400,
+    "is_legendary": true
+  }
+}

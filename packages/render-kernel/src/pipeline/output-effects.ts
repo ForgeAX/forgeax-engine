@@ -8,7 +8,6 @@ export {
   DIRECT_OUTPUT_UNIFORM_FLOATS,
   type DirectOutputUniformInput,
   type DirectOutputViewControl,
-  directOutputTonemapMode,
   directOutputViewControl,
   encodeDirectOutputColor,
   isUnorm8DisplayFormat,
@@ -33,6 +32,7 @@ export {
   type StandardOutputV2RoutePlan,
   supportsPackedSceneHdrFormat,
   TONEMAP_OUTPUT_UBO_FLOATS,
+  tonemapModeToCode,
   unpackDirectOutputFlags,
   writeWhiteBalanceRows,
 } from '@forgeax/engine-shader/kernel-srp';

@@ -4,21 +4,31 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
-import type {
-  KernelSceneSource,
-  KernelSceneSourceIncrementalInput,
-  KernelStandardRenderObjectInput,
+import {
+  type KernelSceneSource,
+  type KernelSceneSourceIncrementalInput,
+  type KernelStandardRenderObjectInput,
+  SpatialInstancePartitioner,
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Instances, MeshFilter, MeshRenderer } from '../../components/index';
 import { Materials } from '../../index';
 import { EcsSceneSource, kernelObjectTint } from '../index';
 
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
-function createHarness() {
+function instanceTransforms(count: number, offset = 0) {
+  const transforms = new Float32Array(count * 16);
+  for (let i = 0; i < count; i++) {
+    transforms.set(IDENTITY, i * 16);
+    transforms[i * 16 + 12] = offset + i;
+  }
+  return transforms;
+}
+
+function createHarness(supportsScene4Bgl = false) {
   const assets = new AssetRegistry();
   const world = new World({ assets });
   const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
@@ -27,6 +37,7 @@ function createHarness() {
   let upserts: readonly KernelStandardRenderObjectInput[] = [];
   const source = {
     namespace: 'tint',
+    supportsScene4Bgl,
     hasMesh: (key: string | number) => keys.has(key),
     ensureMesh: (input: { key: string | number }) => {
       keys.add(input.key);
@@ -59,12 +70,13 @@ function createHarness() {
           : [{ component: Instances, data: { transforms: instances } }]),
       )
       .unwrap() as EntityHandle;
-  const sync = () => {
+  const syncRows = (origin = 0) => {
     upserts = [];
-    scene.sync(world).unwrap();
-    return upserts.map((object) => object.tint);
+    scene.sync(world, { preViewTranslation: [origin, 0, 0] }).unwrap();
+    return upserts;
   };
-  return { world, scene, spawn, sync };
+  const sync = () => syncRows().map((object) => object.tint);
+  return { world, scene, spawn, sync, syncRows };
 }
 
 describe('MeshRenderer.tint on the kernel scene source', () => {
@@ -87,16 +99,13 @@ describe('MeshRenderer.tint on the kernel scene source', () => {
     scene.dispose();
   });
 
-  it('tints every instance row of an instanced entity', () => {
-    const { scene, spawn, sync } = createHarness();
-    const transforms = new Float32Array(3 * 16);
-    for (let i = 0; i < 3; i++) transforms.set(IDENTITY, i * 16);
-    spawn([0, 1, 0, 1], transforms);
-    expect(sync()).toEqual([
-      [0, 1, 0, 1],
-      [0, 1, 0, 1],
-      [0, 1, 0, 1],
-    ]);
+  it.each([false, true])('tints each instance row once with supportsScene4Bgl=%s', (enabled) => {
+    const { world, scene, spawn, sync } = createHarness(enabled);
+    const tint = [0, 1, 0, 1];
+    const entity = spawn(tint, instanceTransforms(3));
+    expect(sync()).toEqual([tint, tint, tint]);
+    world.set(entity, Instances, { transforms: instanceTransforms(2) }).unwrap();
+    expect(sync()).toEqual([tint, tint]);
     scene.dispose();
   });
 
@@ -104,5 +113,77 @@ describe('MeshRenderer.tint on the kernel scene source', () => {
     expect(kernelObjectTint(new Float32Array([1, 1, 1, 1]))).toBeUndefined();
     expect(kernelObjectTint(new Float32Array([1, 1, 1, 0]))?.[3]).toBeGreaterThan(0);
     expect(kernelObjectTint(new Float32Array([-1, Number.NaN, 2, 0.5]))).toEqual([0, 0, 2, 0.5]);
+  });
+});
+
+describe('Instance changes during kernel scene sync', () => {
+  it('keeps data-only edits beside new and re-emitted entities and drains the change query', () => {
+    const { world, scene, spawn, syncRows } = createHarness(true);
+    const positions = () =>
+      syncRows()
+        .map((row) => Number(row.worldMatrix[12]))
+        .sort((a, b) => a - b);
+    const first = spawn(undefined, instanceTransforms(2));
+    syncRows();
+    const second = spawn(undefined, instanceTransforms(1));
+    world.set(first, Instances, { transforms: instanceTransforms(2, 10) }).unwrap();
+    world.set(second, Instances, { transforms: instanceTransforms(3, 20) }).unwrap();
+    expect(positions()).toEqual([10, 11, 20, 21, 22]);
+    world.set(first, MeshRenderer, { tint: [1, 0, 0, 1] }).unwrap();
+    world.set(first, Instances, { transforms: instanceTransforms(1, 30) }).unwrap();
+    world.set(second, Instances, { transforms: instanceTransforms(2, 40) }).unwrap();
+    expect(positions()).toEqual([30, 40, 41]);
+    expect(positions()).toEqual([]);
+    world.despawn(first).unwrap();
+    syncRows();
+    spawn(undefined, instanceTransforms(2, 50));
+    expect(positions()).toEqual([50, 51]);
+    scene.dispose();
+  });
+
+  it('partitions a new batch once and still updates its existing partitions', () => {
+    const { world, scene, spawn, sync } = createHarness(true);
+    const update = vi.spyOn(SpatialInstancePartitioner.prototype, 'update');
+    try {
+      const entity = spawn(undefined, instanceTransforms(40));
+      sync();
+      expect(update).toHaveBeenCalledTimes(1);
+      const transforms = instanceTransforms(40, 5);
+      world.set(entity, Instances, { transforms }).unwrap();
+      sync();
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(update.mock.calls[1]?.[1]).toEqual(transforms);
+    } finally {
+      update.mockRestore();
+      scene.dispose();
+    }
+  });
+
+  it.each([
+    0, -18048,
+  ])('observes a later write between emission and instance change consumption at origin %i', (origin) => {
+    const { world, scene, spawn, syncRows } = createHarness(true);
+    // Hold the same origin for a second frame. Only the new entity needs structural publication.
+    syncRows(origin);
+    const entity = spawn(undefined, instanceTransforms(2));
+    const assets = scene.assets;
+    if (!assets) throw new Error('Missing asset bridge');
+    const syncAssets = assets.syncTrackedRevisions.bind(assets);
+    const spy = vi.spyOn(assets, 'syncTrackedRevisions').mockImplementationOnce((...args) => {
+      const changes = syncAssets(...args);
+      world.set(entity, Instances, { transforms: instanceTransforms(5, 10) }).unwrap();
+      return changes;
+    });
+    try {
+      expect(
+        syncRows(origin)
+          .slice(-5)
+          .map((row) => Number(row.worldMatrix[12]) - origin),
+      ).toEqual([10, 11, 12, 13, 14]);
+      expect(syncRows(origin)).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      scene.dispose();
+    }
   });
 });

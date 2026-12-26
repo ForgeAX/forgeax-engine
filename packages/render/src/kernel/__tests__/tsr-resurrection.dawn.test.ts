@@ -8,7 +8,7 @@ import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { Camera, perspective } from '../../components/camera';
+import { Camera, perspective, TONEMAP_NONE } from '../../components/camera';
 import { MeshFilter, MeshRenderer } from '../../components/index';
 import { Materials } from '../../index';
 import { KernelRenderHost } from '../kernel-render-host';
@@ -70,6 +70,7 @@ async function createScene(resurrection: boolean) {
           data: {
             ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }),
             clearColor: new Float32Array([0, 0, 0, 1]),
+            tonemap: TONEMAP_NONE,
           },
         },
       )

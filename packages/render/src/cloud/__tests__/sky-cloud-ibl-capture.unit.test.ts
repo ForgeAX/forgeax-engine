@@ -10,18 +10,24 @@ import {
   ok,
   type SamplerId,
   type ShaderProgramId,
+  SkyPass,
   type TemporalHistoryPool,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
 import {
   ATMOSPHERE_BACKGROUND_WGSL,
   ATMOSPHERE_CUBEMAP_WGSL,
+  CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL,
   RENDER_WGSL_ASSETS,
 } from '@forgeax/engine-shader';
 import { createAtmosphereSkyKernelFeature } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
-import { type CloudKernelLayer, createCloudKernelFeature } from '../kernel-feature';
-import { cloudIblCubeWgsl } from '../kernel-wgsl';
+import {
+  CLOUD_KERNEL_SHADOW_FEATURE,
+  type CloudKernelLayer,
+  createCloudKernelFeature,
+} from '../kernel-feature';
+import { CLOUD_FRAME, cloudIblCubeWgsl, cloudShadowWgsl, cloudTraceWgsl } from '../kernel-wgsl';
 
 function makeStubAssets(): KernelAssetApi {
   let nextId = 1;
@@ -56,6 +62,9 @@ function makeProceduralCloudLayer(overrides: Partial<CloudKernelLayer> = {}): Cl
     useDetail: true,
     skipEmpty: true,
     viewSampleCountScale: 1,
+    viewMinSamples: 2,
+    viewDistanceToMaxSamplesMeters: 15000,
+    viewTraceDownsample: 4,
     viewBlueNoise: false,
     stopTransmittance: 0.01,
     phase: [0.65, -0.25, 0.5],
@@ -238,5 +247,160 @@ describe('Real-time SkyLight cloud capture & atmosphere/water WGSL contracts', (
     expect(boundsFnStart).toBeGreaterThanOrEqual(0);
     const boundsFn = waterWavesSource.slice(boundsFnStart, boundsFnEnd);
     expect(boundsFn).not.toContain('!(all(worldPositionM.xz > minimum)');
+  });
+
+  it('strips secondary shadow march body cleanly when allowSecondaryMarch is false', () => {
+    expect(CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL).toContain('fn cloud_secondary_optical_depth(');
+    expect(CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL).not.toContain('cloud_shadow_segment(index, count');
+    const noSecTrace = cloudTraceWgsl('procedural', false, undefined, undefined, undefined, false);
+    const withSecTrace = cloudTraceWgsl('procedural', false, undefined, undefined, undefined, true);
+    expect(noSecTrace).not.toContain('cloud_shadow_segment(index, count');
+    expect(withSecTrace).toContain('cloud_shadow_segment(index, count');
+    expect(cloudShadowWgsl('procedural')).not.toContain('cloud_shadow_segment(index, count');
+    expect(cloudIblCubeWgsl('procedural', undefined, undefined, undefined, false)).not.toContain(
+      'cloud_shadow_segment(index, count',
+    );
+  });
+
+  it('promotes WebGL2 self-shadowing to Beer Shadow Map (even when shadowMap is omitted) without clobbering main shadow basis during IBL capture', () => {
+    const assets = makeStubAssets();
+    const feature = createCloudKernelFeature(assets, {
+      historyPool: {
+        acquire: () => ok({ read: 10 as TextureId, write: 11 as TextureId, historyValid: false }),
+      } as unknown as TemporalHistoryPool,
+      supportsMsaaDepth: false,
+      supportsCompute: false,
+    }).unwrap();
+    try {
+      // Case 1: WebGL2 selfShadow=true with NO shadowMap provided synthesizes default Beer Shadow Map.
+      feature
+        .setLayer(makeProceduralCloudLayer({ selfShadow: true, shadowMap: undefined }))
+        .unwrap();
+      expect(feature.requiresShadowPass?.()).toBe(true);
+      expect(feature.skyCapture.getSignature([0, 10, 0])).toContain('|bsm0|');
+
+      // Case 2: WebGL2 selfShadow=true with shadowMap.lighting=false & cast=true promotes lighting=true
+      // and isolates IBL shadow basis from main-view shadow basis.
+      feature
+        .setLayer(
+          makeProceduralCloudLayer({
+            selfShadow: true,
+            shadowMap: {
+              lighting: false,
+              cast: true,
+              extentMeters: 40000,
+              lightDistanceMeters: 12000,
+              depthMeters: 16000,
+              resolution: 128,
+              mapSamples: 12,
+              spatialPasses: 1,
+              biasMeters: 100,
+              strength: 1,
+              surfaceStrength: 0.7,
+            },
+          }),
+        )
+        .unwrap();
+      expect(feature.requiresShadowPass?.()).toBe(true);
+
+      let shadowPrepare:
+        | ((frame: KernelStandardPipelineFrame, resources: unknown) => void)
+        | undefined;
+      let nextHandle = 1;
+      const builder = {
+        view: (h: KernelGraphTextureHandle) => h,
+        createTexture: () => ok(nextHandle++ as unknown as KernelGraphTextureHandle),
+        importTexture: () => ok(nextHandle++ as unknown as KernelGraphTextureHandle),
+        addRasterPass: (
+          name: string,
+          desc: { prepare?: (frame: KernelStandardPipelineFrame, resources: unknown) => void },
+        ) => {
+          if (name === SkyPass.cloudShadow) shadowPrepare = desc.prepare;
+          return ok(undefined);
+        },
+      } as unknown as KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
+      feature.shadowFeature
+        .install(builder, { extras: {} } as unknown as KernelPipelineTargets)
+        .unwrap();
+      expect(shadowPrepare).toBeDefined();
+
+      const makeStubResources = (
+        onUniform?: (bytes: Uint8Array) => void,
+        boundTex?: Map<number, number>,
+      ) => ({
+        writeUniform: (bytes: Uint8Array) => {
+          onUniform?.(bytes.slice());
+          return { offset: 0, length: bytes.byteLength };
+        },
+        beginBindingSet: () => {
+          const set = {
+            bindUniformSlice: () => set,
+            bindTexture: (slot: number, id: number) => {
+              boundTex?.set(slot, id);
+              return set;
+            },
+            bindSampler: () => set,
+            finish: () => 1 as BindingSetId,
+          };
+          return set;
+        },
+        bindTexture: () => {},
+      });
+
+      const ident = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const mainCameraFrame = {
+        width: 256,
+        height: 144,
+        defaultWhiteTexture: 999 as TextureId,
+        postSampler: 1 as SamplerId,
+        camera: { view: ident, proj: ident, viewProj: ident, position: [1200, 10, -800] as const },
+      } as unknown as KernelStandardPipelineFrame;
+
+      let shadowUbo: Float32Array | undefined;
+      shadowPrepare?.(
+        mainCameraFrame,
+        makeStubResources((bytes) => {
+          shadowUbo = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+        }),
+      );
+      expect(shadowUbo?.[CLOUD_FRAME.mapSettings]).toBe(1);
+      expect(feature.skyCapture.getSignature([1200, 10, -800])).toContain('|bsm1|');
+
+      const mainShadowBeforeIbl = feature.inspect().shadow;
+      expect(mainShadowBeforeIbl).toBeDefined();
+
+      // Prepare IBL capture at a distant camera position: must bind published shadow map
+      // on slot 7 with mapSettings.x = 1, WITHOUT mutating main-view shadow basis.
+      const iblCameraFrame = {
+        ...mainCameraFrame,
+        camera: { ...mainCameraFrame.camera, position: [-9600, 10, 7400] as const },
+      } as unknown as KernelStandardPipelineFrame;
+      let iblUbo: Float32Array | undefined;
+      const iblBoundTextures = new Map<number, number>();
+      const prepared = feature.skyCapture.prepare(
+        iblCameraFrame,
+        makeStubResources((bytes) => {
+          iblUbo = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+        }, iblBoundTextures) as never,
+        {
+          transmittance: 1 as unknown as KernelGraphTextureHandle,
+          distantSkyLight: 2 as unknown as KernelGraphTextureHandle,
+          planetRadiusMeters: 6_360_000,
+          atmosphereHeightMeters: 60_000,
+        },
+      );
+      expect(prepared).toBeDefined();
+      expect(iblUbo?.[CLOUD_FRAME.mapSettings]).toBe(1);
+      expect(iblBoundTextures.get(7)).toBe(mainShadowBeforeIbl?.texture);
+      expect(iblBoundTextures.get(7)).not.toBe(999);
+
+      const mainShadowAfterIbl = feature.inspect().shadow;
+      expect(mainShadowAfterIbl?.origin).toEqual(mainShadowBeforeIbl?.origin);
+      expect(mainShadowAfterIbl?.right).toEqual(mainShadowBeforeIbl?.right);
+      expect(mainShadowAfterIbl?.up).toEqual(mainShadowBeforeIbl?.up);
+      expect(CLOUD_KERNEL_SHADOW_FEATURE).toBe('kernel.volumetric-cloud.shadow');
+    } finally {
+      feature.dispose();
+    }
   });
 });

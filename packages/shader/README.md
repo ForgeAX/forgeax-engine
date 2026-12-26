@@ -9,14 +9,26 @@ Embedded WGSL PBR/atmosphere/reflection/shadow/post-processing shaders, `forgeax
 - [PBR Materials & Surface Extensions](../render/features/pbr-materials.md) (`rendering.materials`)
 - Consumer guide: [Shader Skill](features/custom-surface-shaders.md)
 
+## Virtual shadow map caster layouts
+
+During regular virtual shadow map caster collection, adjacent rigid opaque draws share a position layout only when the current stride, position offset and format match. Each draw reads the current mesh streams. The shared descriptor keeps vertex step mode and shader location 0. Stride and offset are in bytes. A missing position attribute defaults to float32x3 at offset 0. Masked, skinned and custom adapter layouts interrupt reuse, as does starting another collection.
+
 ## Package Responsibility
 
 - Owns built-in WGSL libraries (`default-standard-pbr.wgsl`, `planar-reflection.wgsl`, `hzb-ssr-ssao-wgsl.ts`, atmosphere/fog/Lumen/VSM/water shaders) and shared DFG LUT data.
 - Ensures rigid, skinned, instanced, forward, and deferred paths share one lighting and environment-compositing implementation.
 
+## Regular virtual shadow map programs
+
+The controller and renderer bridge leave regular raster programs unresolved so consumers can replace the plan’s resolver. The standard renderer checks adjacent runs of equal layout keys before beginning a frame. If registration fails or returns zero, it discards the prepared frame and retains pending invalidations for retry. The graph uses the existing program cache.
+
 ## Optional cluster raster comparison
 
 Call `classifyClusterRasterBounds(tables)` on the decoded [static cluster tables](../pack/README.md#static-raster-bounds) before uploading bounds or allocating comparison resources. A missing table, a size mismatch or a table over the storage budget keeps the existing selected and fallback hardware draws. `available` only confirms the table size. The view, device and compiled shader still determine whether the comparison can use compute.
+
+## Cloud view sampling
+
+The cloud kernel reads its shell radius from the atmosphere parameters and uses the same ground origin in trace, shadow, sky capture and composition. Main-view budget distance and minimum steps are carried in `CloudFrame.view_sampling`. The trace grid and its depth range texture share one extent. Sky capture keeps its own sampling policy.
 
 ## Volumetric fog composition
 
@@ -40,6 +52,8 @@ The compute path without coverage or secondary reactivity stores dilated motion 
 
 ## Standard surface contract
 
+- Standard raster surfaces can use `surfaceAbsolutePositionWS(input)` for world-anchored patterns. Inline surfaces have this helper by default. Modules can import it from `forgeax_material::surface_v1`. Keep `input.positionWS` for render-space lighting and fine derivatives, since absolute coordinates retain f32 precision.
+- The helper uses the current view's translation in Standard forward, full and compact G-buffer (including temporal variants), and rigid cutout depth and shadow passes. Eligible rigid Cluster LOD draws share the surface shader. This adds no texture bindings and leaves pass eligibility unchanged. Vertex deformation inputs and ray hits are outside this raster contract.
 - Custom `surfaceModule` hooks import `SurfaceInput` / `SurfaceData` from `forgeax_material::surface_v1` and `material` from `forgeax_material::parameters`, returning linear albedo, world normal, metallic, roughness, emissive, and AO.
 
 ## Fragment color output
@@ -56,7 +70,13 @@ Built-in Standard Forward programs specialize a known zero metallic factor on bo
 
 ## Mobile Forward
 
-With a fixed sub-native scene size and spatial FXAA, grading and FXAA use the scene extent. The display pass upsamples and dithers before native UI composition. Temporal reconstruction, lens flare and direct output keep their own routes.
+For a native sRGB grade, the bound pass uniforms select a compact program only for neutral white balance, zero fringe and vignette, straight output and a supported dither policy. Both programs use the same exposure, tone curve and alpha as the general grade. Bloom, LUTs, linear intermediates and unsupported finish settings retain the general path. Camera changes take effect without rebuilding the graph.
+
+When a fixed, reduced scene is graded before spatial upscaling, the neutral sRGB Filmic path can sample a 32³ RGBA8 volume. Both the scene input and the encoded grade are 8-bit UNORM. The renderer builds the volume from the existing Filmic transform on first use and releases the 128 KiB texture at disposal. The upload needs another 128 KiB of temporary pixel data. Interpolation is approximate, especially at saturated gamut boundaries. Exposure precedes lookup. Alpha and encoding dither stay on the scene pixel grid, and explicit FXAA still runs before upscaling.
+
+The bound uniforms are checked on every prepare. The volume requires a nonnegative combined exposure at most one and no auto-exposure input. Other curves (including ACES Filmic), authored LUTs, HDR inputs, other output gamuts and unsupported grading settings keep their existing paths. A rejected volume or shader registration keeps analytic grading available.
+
+When a fixed scene-size cap reduces the render extent, standard output v2 grades at scene resolution before spatial upsampling to an 8-bit UNORM display. The scene pass dithers before the compact encoded store when dithering is enabled. FXAA runs at scene resolution only when selected. The display pass upsamples before native UI composition. Full-size output, temporal reconstruction, lens flare, linear readback and barrel distortion keep their existing routes.
 
 The Grade pass selects its curve from the tone mode packed for the current frame. The entry point, target format and known curve identify the program. Exposure, white point and effect strengths stay in uniforms. Changing the curve reuses the graph and the material programs. Unknown codes retain the dynamic shader. Encode, FXAA and Final do not request curve variants.
 
@@ -73,6 +93,8 @@ Standard material `staticSwitches.specularAa` defaults to enabled on smooth surf
 An explicit `forwardDirectionalShadowReceiver` of `'screen'` allows eligible skinned receivers. A directional mask can reuse the regular material and lighting bindings. Dedicated projected channels, a supplied 2D prefilter or a custom receiver retain their separate contract. Missing coverage keeps direct shadow evaluation. The automatic policy remains conservative for skinned scenes.
 
 ## Mobile aerial perspective
+
+Perspective backgrounds use the sky-view table when the packed observer is safely inside the atmosphere and color and depth have the same sample count (1x or 4x). Both programs test scene depth and evaluate the solar disc with transmittance. At 4x they use the same depth sample as the general path. Orthographic rays, near-boundary and orbital cameras, explicit integration, cloud shadows and 4x color with center-sample depth retain the general program. Selection follows the current view even when the graph is reused.
 
 The mobile rendering profile defaults to fast aerial perspective on Low, Medium and High. Its camera volume has 32 × 32 × 4 texels with 1, 2, 3 and 4 integration samples along successive slices. The RGB mode applies independent channel transmittance in two draws. Fast mode stores the average transmittance in alpha and composites in one draw. Explicit mode and sample settings take priority. The desktop fast volume retains 16 slices.
 

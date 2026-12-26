@@ -364,7 +364,7 @@ function validateGbufferBatchOrderDiagnostic(
       : undefined;
 }
 const LUMEN_GI_KEYS = new Set(
-  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,radiosityUpdateFactor,rcTraceBudget,reflectionsEnabled,secondaryReflectionsAllowed,rtSkinningEnabled,maxDynamicBlasUpdatesPerFrame,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
+  'mode,gather,lightingMode,surfaceCacheAtlasSize,surfaceCacheMaxCapturesPerFrame,surfaceCacheMaxLightsPerTile,radiosityEnabled,radiosityUpdateFactor,rcTraceBudget,reflectionsEnabled,secondaryReflectionsAllowed,reflectionsDownsampleFactor,spDownsampleFactor,spTracingOctahedronResolution,spNumAdaptiveProbes,rcProbeResolution,cardTexelDensityScale,cardMinResolution,cardMaxResolution,cardClipSphereRadius,directLightingUpdateFactor,radiosityProbeSpacing,radiosityHemisphereProbeResolution,shortRangeAoDownsampleFactor,shortRangeAoSliceCount,shortRangeAoBentNormal,tvGridPixelSize,tvSpatialFilter,reflMaxRoughnessForFoliage,reflFrontLayerEnable,tlasBuildMode,skeletalMeshCards,rtSkinningEnabled,maxDynamicBlasUpdatesPerFrame,giIntensity,reflectionsIntensity,raysPerProbe,maxDistance,maxReflectionRoughness,maxReflectionBounces,temporalAlpha,bounceFill,aoRadius,aoIntensity,skyColor,skyIntensity,farFieldEnabled,farFieldOcclusionOnly,farFieldMaxTraceDistance,farFieldBias,farFieldDitherScale,nearFieldSceneRadius'.split(
     ',',
   ),
 );
@@ -404,22 +404,83 @@ function isValidSurfaceCacheAtlasSize(value: unknown): boolean {
 function isValidSurfaceCacheLightsPerTile(value: unknown): boolean {
   return value === 1 || value === 2 || value === 4 || value === 8 || value === 16 || value === 32;
 }
-function validLumenScalabilityOption(key: string, value: unknown): boolean | undefined {
+function validLumenScreenProbeScalabilityOption(key: string, value: unknown): boolean | undefined {
+  switch (key) {
+    case 'spDownsampleFactor':
+      return value === 8 || value === 16 || value === 32;
+    case 'spTracingOctahedronResolution':
+      return value === 8 || value === 16;
+    case 'spNumAdaptiveProbes':
+      return value === 4 || value === 8 || value === 16;
+    case 'rcProbeResolution':
+      return value === 16 || value === 32;
+    default:
+      return undefined;
+  }
+}
+function validLumenGatherScalabilityOption(key: string, value: unknown): boolean | undefined {
   switch (key) {
     case 'radiosityUpdateFactor':
       return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 512;
+    case 'directLightingUpdateFactor':
+      return value === 32 || value === 64 || value === 128;
     case 'rcTraceBudget':
       return typeof value === 'number' && Number.isInteger(value) && value >= 8 && value <= 1024;
+    default:
+      return validLumenScreenProbeScalabilityOption(key, value);
+  }
+}
+function validLumenSurfaceScalabilityOption(key: string, value: unknown): boolean | undefined {
+  switch (key) {
+    case 'cardTexelDensityScale':
+      return isFiniteInRange(value, 1, 1000);
+    case 'cardMinResolution':
+      return value === 2 || value === 4;
+    case 'cardMaxResolution':
+      return value === 256 || value === 512;
+    case 'cardClipSphereRadius':
+      return isFiniteInRange(value, 0, 100_000);
+    case 'radiosityProbeSpacing':
+      return value === 4 || value === 8;
+    case 'radiosityHemisphereProbeResolution':
+      return value === 3 || value === 4;
+    case 'tvGridPixelSize':
+      return value === 32 || value === 64;
+    default:
+      return undefined;
+  }
+}
+function validLumenReflAndRtScalabilityOption(key: string, value: unknown): boolean | undefined {
+  switch (key) {
     case 'maxDynamicBlasUpdatesPerFrame':
       return (
         typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 1_000_000
       );
+    case 'reflectionsDownsampleFactor':
+    case 'shortRangeAoDownsampleFactor':
+    case 'shortRangeAoSliceCount':
+      return value === 1 || value === 2;
+    case 'reflMaxRoughnessForFoliage':
+      return isFiniteInRange(value, 0, 1);
+    case 'tlasBuildMode':
+      return value === 'fast-build' || value === 'fast-trace';
     case 'secondaryReflectionsAllowed':
     case 'rtSkinningEnabled':
+    case 'shortRangeAoBentNormal':
+    case 'tvSpatialFilter':
+    case 'reflFrontLayerEnable':
+    case 'skeletalMeshCards':
       return typeof value === 'boolean';
     default:
       return undefined;
   }
+}
+function validLumenScalabilityOption(key: string, value: unknown): boolean | undefined {
+  return (
+    validLumenGatherScalabilityOption(key, value) ??
+    validLumenSurfaceScalabilityOption(key, value) ??
+    validLumenReflAndRtScalabilityOption(key, value)
+  );
 }
 function validLumenSurfaceCacheOption(key: string, value: unknown): boolean | undefined {
   switch (key) {

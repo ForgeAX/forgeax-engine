@@ -1047,6 +1047,42 @@ export interface Kernel4BglCustomShadowCasterOptions {
   readonly extraGroup1BindingsWgsl?: string;
   readonly helperWgsl?: string;
   readonly vsDeformWgsl?: string;
+  readonly surfaceCoverage?: { readonly timeSlot?: number | undefined };
+}
+
+/** Share the fragment mask between the camera prepass and shadow projection. */
+export function composeCustomDepthCoverage(
+  template: string,
+  depthPass: 'prepass' | 'shadow',
+  coverage: Kernel4BglCustomShadowCasterOptions['surfaceCoverage'],
+): string {
+  const isShadowProjection = depthPass === 'shadow';
+  const alpha = coverage
+    ? PIPELINE_WGSL_ASSETS['pbr/shared/rigid-surface-alpha']
+        .replaceAll(
+          '__FX_FRAME_TIME__',
+          coverage.timeSlot === undefined ? '0.0' : `u_mat.extra[${coverage.timeSlot}].x`,
+        )
+        .replaceAll(
+          '__FX_MIP_BIAS__',
+          isShadowProjection ? '0.0' : 'clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99)',
+        )
+    : PIPELINE_WGSL_ASSETS['pbr/shared/depth-material-alpha'].replaceAll(
+        '__FX_TINT_ALPHA__',
+        isShadowProjection ? 'in.alpha_mul' : 'in.tint_a',
+      );
+  const localPos = isShadowProjection ? '' : '\n  @location(4) local_pos: vec3<f32>,';
+  const varyings = `${localPos}
+  @location(5) v_color: vec3<f32>,
+  @location(6) @interpolate(flat) obj_idx: u32,`;
+  const outputs = `${isShadowProjection ? '' : '\n  out.local_pos = local_pos;'}
+  out.v_color = select(vec3<f32>(1.0), tangent.xyz, has_vcolor);
+  out.obj_idx = s_instance_rows[inst];`;
+  return template
+    .replaceAll('__FX_DEPTH_VARYINGS__', coverage ? varyings : '')
+    .replaceAll('__FX_DEPTH_OUTPUTS__', coverage ? outputs : '')
+    .replaceAll('__FX_DEPTH_FACING__', coverage ? ', @builtin(front_facing) is_front: bool' : '')
+    .replaceAll('__FX_DEPTH_ALPHA__', alpha);
 }
 
 export function buildKernel4BglCustomShadowCasterWgsl(
@@ -1069,7 +1105,11 @@ export function buildKernel4BglCustomShadowCasterWgsl(
     vsDeformWgsl !== undefined && vsDeformWgsl.length > 0
       ? `  var local_pos = pos;\n  var local_n = normal;\n${vsDeformWgsl}\n`
       : `  let local_pos = pos;\n`;
-  return PIPELINE_WGSL_ASSETS['pbr/shared/deform-block']
+  return composeCustomDepthCoverage(
+    PIPELINE_WGSL_ASSETS['pbr/shared/deform-block'],
+    'shadow',
+    options.surfaceCoverage,
+  )
     .replaceAll('__FX_TPL_0__', String(matStruct))
     .replaceAll('__FX_TPL_1__', String(KERNEL_SCENE_OBJECT))
     .replaceAll('__FX_TPL_2__', String(extraB))

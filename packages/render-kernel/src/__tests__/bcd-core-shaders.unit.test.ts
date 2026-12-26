@@ -545,7 +545,12 @@ describe('Stream BCD Core Shaders: VS->PS, Detail Fixes, DirectOutput, WebGL2 Li
         code.replace(
           KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL,
           () =>
-            'fn kernel_light_in_range(_idx: u32, _light: SceneLightGpu, _pos: vec3<f32>) -> bool { return true; }\nfn kernel_light_modulation(_idx: u32, _light: SceneLightGpu, _pos: vec3<f32>) -> vec3<f32> { return vec3<f32>(0.5); }\nfn kernel_cloud_shadow(_l: vec3<f32>, _pos: vec3<f32>) -> f32 { return 1.0; }',
+            'fn kernel_light_in_range(_idx: u32, _light: SceneLightGpu, _pos: vec3<f32>) -> bool { return true; }\n' +
+            'fn kernel_light_is_deferred_screen_space(_idx: u32) -> bool { return false; }\n' +
+            'fn kernel_light_modifiers_only(_idx: u32, _light: SceneLightGpu, _pos: vec3<f32>) -> vec3<f32> { return vec3<f32>(1.0); }\n' +
+            'fn kernel_light_modulation(_idx: u32, _light: SceneLightGpu, _pos: vec3<f32>) -> vec3<f32> { return vec3<f32>(0.5); }\n' +
+            'fn kernel_cloud_shadow(_l: vec3<f32>, _pos: vec3<f32>) -> f32 { return 1.0; }\n' +
+            'fn kernel_light_function_uv(_idx: u32, _uv: vec2<f32>) -> vec3<f32> { return vec3<f32>(1.0); }',
         );
 
       const candidates: { readonly label: string; readonly code: string }[] = [

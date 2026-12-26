@@ -20,7 +20,11 @@ import type {
   MutableKernelPipelineTargets,
 } from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
-import { KernelSrpFeatureSuite } from '../index.js';
+import {
+  applyKernelPreViewTranslation,
+  KernelSrpFeatureSuite,
+  KernelStableViewOrigin,
+} from '../index.js';
 import {
   createSceneVelocityKernelFeature,
   SCENE_VELOCITY_EXTRA_KEY,
@@ -1016,6 +1020,28 @@ describe('TAA restoration: lazy MSAA shader, resolvedDepth sampleCount, secondar
 
     recordFrame(makeBaseCamera({ viewHistoryKey: 'cam-b', skipTemporal: true }));
     expect(taa.getLastResetReason()).toBe('discontinuity');
+
+    const origin = new KernelStableViewOrigin();
+    const distant = (x: number, skipTemporal = false) => {
+      const raw = makeBaseCamera({
+        viewHistoryKey: 'cam-b',
+        position: [x, 0, 0],
+        unjitteredViewProj: undefined,
+        skipTemporal,
+      });
+      const { camera } = applyKernelPreViewTranslation(raw, [], origin);
+      recordFrame(applyTsrJitterToCamera(camera, 1, 64, 64, 1, false));
+      return taa.getLastResetReason();
+    };
+    expect(distant(18000)).toBe('history-version-changed');
+    expect(distant(18001)).toBeUndefined();
+    expect(distant(18001)).toBeUndefined();
+    expect(distant(19000, true)).toBe('discontinuity');
+    expect(distant(19001)).toBe('history-version-changed');
+    expect(distant(19002)).toBeUndefined();
+    expect(distant(18001)).toBe('history-version-changed');
+    expect(distant(0)).toBe('history-version-changed');
+    expect(distant(0)).toBeUndefined();
 
     taa.dispose();
   });

@@ -20,7 +20,7 @@ import {
   type EcsSceneSourceOptions,
 } from '../bridge/ecs-scene-bridge';
 import * as fsync from '../bridge/feature-syncers';
-import { extractWorldViewToKernel } from '../bridge/view-extract';
+import { type ExtractedKernelWorldView, extractWorldViewToKernel } from '../bridge/view-extract';
 import type { ExtractedCloudLayer } from '../cloud/extract';
 import type { SurfaceDynamicInputStats } from '../cloud/syncer';
 import { CloudHostDriver, resolveCloudSkyRadiance } from '../cloud/syncer/host-driver';
@@ -89,6 +89,8 @@ export type KernelRenderWorldOptions = K.KernelRenderWorldBaseOptions & {
   readonly excludedEntities?: ReadonlySet<EntityHandle> | undefined;
   readonly cameraEntity?: EntityHandle | undefined;
   readonly displayCameraViews?: readonly KernelDisplayCameraView[] | undefined;
+  /** Hold a bounded render origin for a single distant ECS camera. Off by default. */
+  readonly stablePreViewTranslation?: boolean | undefined;
   /** Borrow the unjittered camera before scene sync, e.g. for a display pick capture. */
   readonly onCameraExtracted?: (camera: K.KernelStandardCameraInput) => void;
 };
@@ -133,6 +135,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   private pointsLinesEnabled = false;
   private frameNumber = 0;
   private temporalJitterFrame = 0;
+  private stableOrigin?: K.KernelStableViewOrigin;
   private constructor(
     renderer: K.KernelStandardSceneRenderer,
     kernel: K.RenderKernelExecutionTarget,
@@ -530,6 +533,23 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
   }
   private rtCullConfigBound = false;
 
+  private buildRtCullCardParams(
+    lumenRt: ReturnType<NonNullable<NonNullable<typeof this.srp.lumen>['getRtCullParams']>>,
+    lumenBudget: NonNullable<typeof this.qualityBudgets>['lumen'],
+  ) {
+    return {
+      tlasBuildMode:
+        lumenRt?.tlasBuildMode ?? lumenBudget?.tlasBuildMode ?? ('fast-build' as const),
+      skeletalMeshCards: lumenRt?.skeletalMeshCards ?? lumenBudget?.skeletalMeshCards ?? true,
+      cardTexelDensityScale:
+        lumenRt?.cardTexelDensityScale ?? lumenBudget?.cardTexelDensityScale ?? 100.0,
+      cardMinResolution: lumenRt?.cardMinResolution ?? lumenBudget?.cardMinResolution ?? 4,
+      cardMaxResolution: lumenRt?.cardMaxResolution ?? lumenBudget?.cardMaxResolution ?? 512,
+      cardClipSphereRadius:
+        lumenRt?.cardClipSphereRadius ?? lumenBudget?.cardClipSphereRadius ?? 0.0,
+    };
+  }
+
   private syncRtCullConfigForFrame(
     cameraPos: readonly [number, number, number],
     viewMatrix: ArrayLike<number> | undefined,
@@ -562,16 +582,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       rtSkinningEnabled: lumenRt?.rtSkinningEnabled ?? lumenBudget?.rtSkinningEnabled ?? true,
       maxDynamicBlasUpdatesPerFrame:
         lumenRt?.maxDynamicBlasUpdatesPerFrame ?? lumenBudget?.maxDynamicBlasUpdatesPerFrame ?? 0,
-      tlasBuildMode: lumenBudget?.tlasBuildMode ?? 'fast-build',
-      skeletalMeshCards: lumenBudget?.skeletalMeshCards ?? true,
-      ...(lumenBudget !== undefined
-        ? {
-            cardTexelDensityScale: lumenBudget.cardTexelDensityScale,
-            cardMinResolution: lumenBudget.cardMinResolution,
-            cardMaxResolution: lumenBudget.cardMaxResolution,
-            cardClipSphereRadius: lumenBudget.cardClipSphereRadius,
-          }
-        : {}),
+      ...this.buildRtCullCardParams(lumenRt, lumenBudget),
     });
     this.rtCullConfigBound = true;
   }
@@ -758,6 +769,16 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       options.outputTextureId === undefined && options.cameraEntity === undefined
         ? { width: options.width, height: options.height, format: this.outputFormat }
         : undefined,
+      {
+        deferredScreenSpaceAvailable:
+          options.renderPath === 'deferred' && options.compositeOnly !== true,
+        screenView: {
+          viewProj: view.camera.viewProj,
+          proj: view.camera.proj,
+          width: options.width,
+          height: options.height,
+        },
+      },
     );
     if (!atlas.ok) return atlas;
     this.lightModifiers?.prepare(
@@ -859,6 +880,13 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
               options.renderPath === 'deferred' &&
               typeof options.clusterLod === 'object' &&
               options.clusterLod?.twoPassOcclusion === true,
+            options.displayCameraViews?.length || this.srp.frameBatchDepth
+              ? undefined
+              : {
+                  viewProj: cam.viewProj,
+                  width: Math.max(1, Math.floor(options.width * renderScale)),
+                  height: Math.max(1, Math.floor(options.height * renderScale)),
+                },
           ),
         this.sceneVelocityGpuDriven,
         cam.skipTemporal === true,
@@ -935,18 +963,6 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     });
   }
 
-  private admitSkylightSelection(world: World): K.Result<K.EcsSkylightSelection, K.KernelError> {
-    const selection = this.envSync.selectSkylight(world);
-    if (!selection.diagnostics.conflict) return K.ok(selection);
-    this.lastSkylightDiagnostics = selection.diagnostics;
-    return K.kernelErr(
-      'kernel-pass-resource-conflict',
-      'Skylight.ambientIrradiance',
-      'zero constant irradiance in an Atmosphere scene',
-      'Clear Skylight.ambientIrradiance or remove Atmosphere before retrying.',
-      selection.diagnostics.entityKey,
-    );
-  }
   private resetOnWorldSwitch(): void {
     if (!this.lastRenderedWorld) return;
     this.autowireSync.resetTemporalHistory();
@@ -967,6 +983,61 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
       options.forwardFullDepthSsao?.enabled === true
     );
   }
+  private applyQualityCameraBudgets(view: ExtractedKernelWorldView): ExtractedKernelWorldView {
+    const budgetedCam = K.applyPostProcessQualityBudget(view.camera, this.qualityBudgets);
+    return budgetedCam === view.camera ? view : { ...view, camera: budgetedCam };
+  }
+  private prepareWorldView(
+    world: World,
+    options: KernelRenderWorldOptions,
+    selection: K.EcsSkylightSelection,
+    defaultAntialias: number | undefined,
+  ) {
+    const previousOrigin = this.stableOrigin?.generation;
+    if (this.lastRenderedWorld !== world) {
+      this.resetOnWorldSwitch();
+      this.stableOrigin?.reset();
+    }
+    // Composite views share one scene. The optional visible-surface tracker
+    // consumes absolute ECS transforms, so keep its existing camera contract.
+    const stabilize =
+      options.stablePreViewTranslation === true &&
+      this.srp.frameBatchDepth === 0 &&
+      !options.displayCameraViews?.length &&
+      !options.compositeOnly &&
+      !options.visibleSurface;
+    if (stabilize) this.stableOrigin ??= new K.KernelStableViewOrigin();
+    else this.stableOrigin?.reset();
+    this.lastRenderedWorld = world;
+    this.frameNumber += 1;
+    this.temporalJitterFrame += 1;
+    const view = this.applyQualityCameraBudgets(
+      extractWorldViewToKernel(
+        world,
+        {
+          width: options.width,
+          height: options.height,
+          skybox: options.skybox,
+          readbackTicketId: options.readbackTicketId,
+          userData: options.userData,
+          cameraEntity: options.cameraEntity,
+          contactShadows: options.contactShadows,
+          defaultDirectionalShadowFilter: this.qualityBudgets?.defaultDirectionalShadowFilter,
+          defaultAntialias,
+        },
+        selection,
+        stabilize ? this.stableOrigin : undefined,
+      ),
+    );
+    if (this.stableOrigin?.generation !== previousOrigin) {
+      // Do not combine new-basis VP with old-basis model or joint history.
+      this.ecsSource.resetVelocityHistory();
+      this.motionBlurSync.reset();
+      this.resetVisibleSurfaceHistory();
+    }
+    options.onCameraExtracted?.(view.camera);
+    return view;
+  }
   // Callers that project this method with ReturnType keep the ordinary
   // synchronous contract. A pending receipt requires an explicit opt-in.
   renderWorld(
@@ -984,32 +1055,11 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
     allowQueue = false,
   ): K.Result<K.FrameSubmitReceipt | K.PendingFrameSubmission, K.KernelError> {
     // Validate before advancing camera history, uploading or admitting GPU work.
-    const admitted = this.admitSkylightSelection(world);
-    if (!admitted.ok) return admitted;
-    const selection = admitted.value;
+    const selection = this.envSync.selectSkylight(world);
     (this.renderer as { beginObserverFrame?(): void }).beginObserverFrame?.();
     try {
-      if (this.lastRenderedWorld !== world) this.resetOnWorldSwitch();
-      this.lastRenderedWorld = world;
-      this.frameNumber += 1;
-      this.temporalJitterFrame += 1;
       const defaultAntialias = this.resolveWorldDefaultAntialias(options.defaultAntialias);
-      const view = extractWorldViewToKernel(
-        world,
-        {
-          width: options.width,
-          height: options.height,
-          skybox: options.skybox,
-          readbackTicketId: options.readbackTicketId,
-          userData: options.userData,
-          cameraEntity: options.cameraEntity,
-          contactShadows: options.contactShadows,
-          defaultDirectionalShadowFilter: this.qualityBudgets?.defaultDirectionalShadowFilter,
-          defaultAntialias,
-        },
-        selection,
-      );
-      options.onCameraExtracted?.(view.camera);
+      const view = this.prepareWorldView(world, options, selection, defaultAntialias);
       const lights = this.applyQualityShadowBudgets(
         K.resolveDirectionalShadowTargets(
           options.extraLights?.length ? [...view.lights, ...options.extraLights] : view.lights,
@@ -1048,6 +1098,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
           world,
           lights,
           resolveCloudSkyRadiance(envBinding, view.skylight),
+          this.qualityBudgets,
         );
         this.srp.atmosphere?.refreshIblIfCloudChanged?.(view.camera.position);
       }
@@ -1083,6 +1134,7 @@ export class KernelRenderHost extends K.KernelSrpHostBase<World> {
         virtualShadowMapEnabled: K.isVirtualShadowMapOptionEnabled(options.virtualShadowMap),
         forceCpuMorph: options.geometryLane === 'direct',
         preViewTranslation: view.camera.preViewTranslation,
+        stableViewOrigin: this.stableOrigin?.generation !== undefined,
       });
       if (!sr.ok) return sr;
       this.syncTerrainForFrame(world);

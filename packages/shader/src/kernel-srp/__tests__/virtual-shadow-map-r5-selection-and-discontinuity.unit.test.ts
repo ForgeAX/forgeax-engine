@@ -327,6 +327,7 @@ describe('VSM R5-04 same-frame light rotation vs camera teleport discontinuity m
           position: [camX, 2.5, 0] as const,
           viewMatrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -camX, -2.5, 0, 1]),
           projectionMatrix: new Float32Array(16),
+          viewProj: new Float32Array(16),
           viewHistoryKey: 'main',
           historyVersion,
         },

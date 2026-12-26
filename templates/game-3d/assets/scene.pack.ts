@@ -2,10 +2,8 @@ import { quat } from '@forgeax/engine/math';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { ColliderShapeValue, RigidBodyTypeValue } from '@forgeax/engine/physics';
 import {
-  ANTIALIAS_FXAA,
   perspective,
   REFLECTION_PROBE_UPDATE_ON_CHANGE,
-  TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine/render';
 import type { AssetGuid, SceneAsset, SceneEntity } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
@@ -164,9 +162,6 @@ function showcaseScene(): SceneAsset {
               fov: Math.PI / 4,
               aspect: 16 / 9,
             }),
-            // Explicit presentation style; generic Camera defaults remain neutral.
-            tonemap: TONEMAP_ACES_FILMIC,
-            antialias: ANTIALIAS_FXAA,
             clearColor: [0.08, 0.12, 0.2, 1],
           },
         },

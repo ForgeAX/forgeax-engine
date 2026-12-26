@@ -140,6 +140,7 @@ import {
   type StandardOutputV2RoutePlan,
   supportsPackedSceneHdrFormat,
   TONEMAP_OUTPUT_UBO_FLOATS,
+  tonemapModeToCode,
 } from './output-effects.js';
 import {
   resolveBackgroundPassExposure,
@@ -184,7 +185,6 @@ import {
   resolveTopologyCsmArrayLayers,
   type ShadowAtlasLayout,
   scanStandardMaterialFlags,
-  tonemapModeToCode,
   writeUnjitteredViewUniformSlice,
 } from './standard-renderer-resources.js';
 import {
@@ -203,7 +203,7 @@ import {
 } from './standard-topology-memo.js';
 
 const VIEW_UBO_BYTES = VIEW_UNIFORM_SLOT_STRIDE;
-const SHADOW_VIEW_UBO_BYTES = 208;
+const SHADOW_VIEW_UBO_BYTES = 224;
 
 export type { StandardRendererPassHost } from './standard-renderer-pass-host.js';
 export { needsForwardInDeferred };
@@ -212,6 +212,22 @@ export type PreparedStandardFrameGraph = Extract<
   ReturnType<StandardRendererPasses['prepareFrameGraph']>,
   { ok: true }
 >['value'];
+
+// Only the standard renderer has committed to the built-in resolver.
+// Controller and bridge consumers can replace it after preparing their plan.
+export function prepareStandardVsmRasterPrograms(
+  vsm: PreparedStandardFrameGraph['virtualShadowMapPlan'],
+): boolean {
+  if (!vsm?.active) return true;
+  let previousKey: string | undefined;
+  for (let i = 0; i < vsm.regularDraws.length; i++) {
+    const layout = vsm.regularDraws[i]?.rasterLayout;
+    if (!layout || layout.key === previousKey) continue;
+    if (vsm.shaders.resolveRasterShader(layout) === 0) return false;
+    previousKey = layout.key;
+  }
+  return true;
+}
 
 type PipelineFrameScratch = {
   -readonly [Key in keyof KernelStandardPipelineFrame]: KernelStandardPipelineFrame[Key];
@@ -223,6 +239,35 @@ type DeferredVisibleSurfaceShaderSet = {
   readonly skinned: ShaderProgramId;
   readonly skinnedUntextured: ShaderProgramId;
 };
+
+export function resolveEffectiveGbufferNormalMode(
+  topology: Pick<KernelStandardGraphTopology, 'compactGbuffer'>,
+  requested: KernelStandardFrameInput['gbufferNormalMode'],
+): KernelStandardFrameInput['gbufferNormalMode'] {
+  return topology.compactGbuffer === true && requested === 'view' ? 'view-packed' : requested;
+}
+
+export function resolveCompactViewInput(
+  topology: Pick<KernelStandardGraphTopology, 'compactGbuffer' | 'compactGbufferChannels'>,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+): Omit<KernelStandardFrameInput, 'objects'> {
+  const effectiveCompact = topology.compactGbuffer === true;
+  const effectiveCompactChannels = topology.compactGbufferChannels === true;
+  const effectiveNormalMode = resolveEffectiveGbufferNormalMode(topology, input.gbufferNormalMode);
+  if (
+    effectiveCompact === (input.compactGbuffer === true) &&
+    effectiveCompactChannels === (input.compactGbufferChannels === true) &&
+    effectiveNormalMode === input.gbufferNormalMode
+  ) {
+    return input;
+  }
+  return {
+    ...input,
+    compactGbuffer: effectiveCompact,
+    compactGbufferChannels: effectiveCompactChannels,
+    gbufferNormalMode: effectiveNormalMode,
+  };
+}
 
 export class StandardRendererPasses {
   private readonly host: StandardRendererPassHost;
@@ -252,7 +297,6 @@ export class StandardRendererPasses {
   ];
   private readonly fallbackFog0Scratch: [number, number, number, number] = [0, 0, 0, 0];
   private readonly fallbackFog1Scratch: [number, number, number, number] = [0.02, 0, 10, 100];
-  private readonly forwardAoConfigScratch = { radius: 0, bias: 0, intensity: 0 };
   private readonly emptyCustomShadowDraws: KernelStandardPipelineFrame['customShadowDraws'] = [];
   private readonly boundGetFallbackBiasedShader = (
     draw: KernelUniformFallbackDraw,
@@ -916,9 +960,10 @@ export class StandardRendererPasses {
     // The primary sun is shadowed even when no atlas layer is allocated.
     const forwardVsm = topology.virtualShadowMap === true && !topology.deferredPath;
     const deferredVsm = topology.virtualShadowMap === true && topology.deferredPath === true;
+    const viewInput = resolveCompactViewInput(topology, input);
     this.packViewUniformsInto(
       this.viewUniform,
-      input,
+      viewInput,
       hasShadowLight || forwardVsm,
       shadowLightIdx,
       dirCascadeCount,
@@ -1015,12 +1060,13 @@ export class StandardRendererPasses {
     this.bloomUboF32[1] = input.camera.bloom?.intensity ?? 0.65;
     this.bloomUboF32[2] = input.camera.bloom?.radius ?? 0.4;
     this.bloomUboF32[3] = this.host.bloomFormat === 'rg11b10ufloat' ? 1 : 0;
+    const tonemapCode = tonemapModeToCode(input.camera.tonemap);
     packStandardOutputV2FrameUniforms(
       input,
       width,
       height,
       this.host.bloomFormat,
-      tonemapModeToCode(input.camera.tonemap),
+      tonemapCode,
       this.bloomPrefilterUboF32,
       this.bloomBlurBank,
       this.v2GradeScratch,
@@ -1030,12 +1076,7 @@ export class StandardRendererPasses {
       preExposure,
     );
 
-    packTonemapOutputUbo(
-      this.tonemapUboF32,
-      input.camera,
-      tonemapModeToCode(input.camera.tonemap),
-      input.camera.tonemap,
-    );
+    packTonemapOutputUbo(this.tonemapUboF32, input.camera, tonemapCode, input.camera.tonemap);
 
     this.fxaaUboF32[0] = 1 / Math.max(1, width);
     this.fxaaUboF32[1] = 1 / Math.max(1, height);
@@ -1860,6 +1901,7 @@ export class StandardRendererPasses {
     };
     this.packForwardScreenShadowUniforms(input, sh, cfg, width, height, contactLight);
     this.lastForwardScreenShadowConfig = cfg;
+    this.forwardSsaoActiveThisFrame = false;
     return cfg;
   }
 
@@ -1977,7 +2019,9 @@ export class StandardRendererPasses {
       topology.deferredAo === true ||
       topology.forwardSsaoScale !== undefined ||
       topology.aoEnabled === true ||
-      topology.forwardFullDepthSsao === true
+      topology.forwardFullDepthSsao === true ||
+      topology.forwardAoLevels !== undefined ||
+      topology.forwardGtao === true
     );
   }
 
@@ -2457,6 +2501,18 @@ export class StandardRendererPasses {
     });
   }
 
+  private hasDeferredForwardOpaqueSsao(
+    input: Omit<KernelStandardFrameInput, 'objects'>,
+    directTargetOutput: boolean,
+  ): boolean {
+    if (directTargetOutput || input.deferredPath !== true || input.deferredAo?.enabled !== true) {
+      return false;
+    }
+    return !this.host.features.some(
+      (f) => f.enabled !== false && (f.name === 'kernel.ssgi' || f.name.includes('lumen')),
+    );
+  }
+
   private prepareForwardInlineSsrState(
     input: Omit<KernelStandardFrameInput, 'objects'>,
     width: number,
@@ -2469,11 +2525,13 @@ export class StandardRendererPasses {
       input.deferredPath !== true &&
       input.forwardPrepass !== false &&
       input.forwardInlineSsr?.enabled === true;
-    this.forwardSsaoActiveThisFrame =
+    const forwardSsaoActive =
       !directTargetOutput &&
       input.deferredPath !== true &&
       input.forwardPrepass !== false &&
       input.forwardFullDepthSsao?.enabled === true;
+    this.forwardSsaoActiveThisFrame =
+      forwardSsaoActive || this.hasDeferredForwardOpaqueSsao(input, directTargetOutput);
     if (!ssrEnabled) {
       if (this.forwardSsrWasEnabled) {
         this.host.historyPool.invalidate('forward.ssr.history');
@@ -2679,6 +2737,7 @@ export class StandardRendererPasses {
           rg16floatRenderable: this.host.rg16floatRenderable,
           rgba16floatRenderable: this.host.rgba16floatRenderable,
           supportsStorageTexture: this.host.supportsStorageTexture,
+          maxColorAttachmentBytesPerSample: this.host.maxColorAttachmentBytesPerSample,
           hasPlanarReflectionInline,
         },
         features,
@@ -3020,6 +3079,7 @@ export class StandardRendererPasses {
       this.host.supportsScene4Bgl,
     );
     this.populateUniformForwardFrameFieldsInto(out);
+    out.getFilmicLut = this.host.resources.getFilmicLut;
     out.getStandardOutputV2Shader = this.host.resources.getStandardOutputV2Shader;
     out.getPresentBlitMsaaShader = this.host.resources.getPresentBlitMsaaShader;
     out.getBloomDownsampleComputeShader = this.host.resources.getBloomDownsampleComputeShader;
@@ -3060,6 +3120,11 @@ export class StandardRendererPasses {
         directEnc.exposure,
         directEnc.modePlusOne - 1,
         directEnc.encodeSrgb,
+        {
+          whitePoint: input.camera.whitePoint,
+          outputColorSpace: input.camera.outputColorSpace,
+          premultipliedAlpha: input.premultipliedAlpha ?? input.camera.premultipliedAlpha,
+        },
       );
     }
     const preExp = this.preExposureController.getCurrent().preExposure;
@@ -3096,10 +3161,7 @@ export class StandardRendererPasses {
   ): KernelStandardPipelineFrame['forwardAoConfig'] {
     const config = input.forwardFullDepthSsao;
     if (config?.enabled !== true) return input.camera.ao;
-    this.forwardAoConfigScratch.radius = config.radius;
-    this.forwardAoConfigScratch.bias = config.bias;
-    this.forwardAoConfigScratch.intensity = config.intensity;
-    return this.forwardAoConfigScratch;
+    return config;
   }
 
   private configureFrameOcclusion(
@@ -3191,7 +3253,6 @@ export class StandardRendererPasses {
       envCubeTextureId: input.envCubeTextureId,
       envCubeSource: input.envCubeSource,
       envCubeTint: input.envCubeTint,
-      envCubeGroundColor: input.envCubeGroundColor,
       envCubeIntensity: input.envCubeIntensity,
       envCubeMipCount: input.envCubeMipCount,
       envCubePrefiltered: input.envCubePrefiltered,
@@ -3310,7 +3371,10 @@ export class StandardRendererPasses {
       shadowBindSet: 0,
       lights: input.lights,
       skylight: input.skylight,
-      gbufferNormalMode: input.gbufferNormalMode,
+      gbufferNormalMode: resolveEffectiveGbufferNormalMode(
+        prepared.topology,
+        input.gbufferNormalMode,
+      ),
       renderScale: prepared.topology.renderScale,
       fixedSceneScale: prepared.topology.fixedSceneScale,
       deltaSeconds: input.deltaSeconds,
@@ -3364,6 +3428,7 @@ export class StandardRendererPasses {
       standardOutputV2EncodeUboBytes: this.v2EncodeScratch.bytes,
       standardOutputV2FinalUboBytes: this.v2FinalScratch.bytes,
       hasRectAreaLights: false,
+      getFilmicLut: this.host.resources.getFilmicLut,
       getStandardOutputV2Shader: this.host.resources.getStandardOutputV2Shader,
       getPresentBlitMsaaShader: this.host.resources.getPresentBlitMsaaShader,
       getBloomDownsampleComputeShader: this.host.resources.getBloomDownsampleComputeShader,
@@ -3428,7 +3493,6 @@ export class StandardRendererPasses {
     out.envCubeTextureId = input.envCubeTextureId;
     out.envCubeSource = input.envCubeSource;
     out.envCubeTint = input.envCubeTint;
-    out.envCubeGroundColor = input.envCubeGroundColor;
     out.envCubeIntensity = input.envCubeIntensity;
     out.envCubeMipCount = input.envCubeMipCount;
     out.envCubePrefiltered = input.envCubePrefiltered;
@@ -3509,7 +3573,10 @@ export class StandardRendererPasses {
     out.motionBlur = this.activeMotionBlur;
     out.lights = input.lights;
     out.skylight = input.skylight;
-    out.gbufferNormalMode = input.gbufferNormalMode;
+    out.gbufferNormalMode = resolveEffectiveGbufferNormalMode(
+      prepared.topology,
+      input.gbufferNormalMode,
+    );
     out.renderScale = prepared.topology.renderScale;
     out.fixedSceneScale = prepared.topology.fixedSceneScale;
     const preExpState = this.preExposureController.getCurrent();

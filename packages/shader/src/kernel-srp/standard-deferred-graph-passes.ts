@@ -910,6 +910,7 @@ export function addDeferredForwardOpaquePass(
   retest = false,
   spotShadowDepth?: KernelGraphTextureHandle,
   pointShadowDepth?: KernelGraphTextureHandle,
+  deferredSsao?: KernelGraphTextureHandle,
 ): Result<void, KernelError> {
   const partition = createDeferredQueuePartition();
   const reads: KernelGraphTextureHandle[] = [];
@@ -917,6 +918,7 @@ export function addDeferredForwardOpaquePass(
   if (spotShadowDepth !== undefined) reads.push(spotShadowDepth);
   if (pointShadowDepth !== undefined) reads.push(pointShadowDepth);
   if (lightFunctionAtlas !== undefined) reads.push(lightFunctionAtlas);
+  if (deferredSsao !== undefined) reads.push(deferredSsao);
   return builder.addRasterPass(
     retest ? 'standard-deferred-forward-opaque-retest' : 'standard-deferred-forward-opaque',
     {
@@ -946,7 +948,17 @@ export function addDeferredForwardOpaquePass(
           }
         : {
             prepare(frame, res) {
-              prepareScene4BglBindings(frame, res, false, shadowDepth, undefined, undefined);
+              prepareScene4BglBindings(
+                frame,
+                res,
+                false,
+                shadowDepth,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                deferredSsao,
+              );
             },
             encode(pass, frame) {
               if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;

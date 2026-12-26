@@ -4,7 +4,7 @@
     if (u_view.ssr_proj_meta.w > 0.5 && !_is_tr_mat) {
       let _ao_dims = vec2<i32>(textureDimensions(t_ssao_mask, 0));
       let _ao_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), _ao_dims - vec2<i32>(1));
-      ao = ao * textureLoad(t_ssao_mask, _ao_px, 0).r;
+      ao = min(ao, textureLoad(t_ssao_mask, _ao_px, 0).r);
     }
   }
   var _lumen_tr_gi = vec4<f32>(0.0);

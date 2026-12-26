@@ -114,7 +114,9 @@ struct LumenUniforms {
   fog_params1: vec4<f32>,          // 688..704: x = density * pvtShift, y = heightFalloff, z = near, w = far
   fog_params2: vec4<f32>,          // 704..720: x = maxOpacity, y = skyOpacity, z = sampleHeightFog (r.Lumen.HeightFog), w = sampleHeightFogOnGI
   atmo_aerial: array<vec4<f32>, 7>,// 720..832: authoritative packAtmosphereAerialUniform layout (matches ViewUniform.atmo_aerial)
-  refl_extra: vec4<f32>,           // 832..848: x = reflDownsampleFactor (2=half, 1=full), yzw = reserved
+  refl_extra: vec4<f32>,           // 832..848: x = reflDownsampleFactor (1=full, 2=half), y = maxReflRays, z = reflMaxRoughnessForFoliage, w = reflFlags (bit0=rcRefl, bit1=secondary, bit2=skipDenoise)
+  sp_scalability: vec4<f32>,       // 848..864: x = spDownsampleFactor (8/16/32), y = spTracingOctRes (8/16), z = spNumAdaptiveProbes (4/8/16), w = spIrradianceFormat (0=SH3, 1=Oct6x6+2)
+  ao_scalability: vec4<f32>,       // 864..880: x = shortRangeAoDownsampleFactor (1/2), y = shortRangeAoSliceCount (1/2), z = shortRangeAoBentNormal (0/1), w = hzbMipCount
 };
 
 fn lumen_has_backface_diffuse(shading_model: u32) -> bool {
@@ -154,9 +156,9 @@ struct RcUniforms {
   params2: vec4<u32>,
   // x=irrBorderRes(8), y=finalOctRes(18), z=occBorderRes(18), w=irrInteriorRes(6)
   params3: vec4<f32>,
-  // x=poolH(64), y=tempPoolW(32), z=tempPoolShift(5), w=0
+  // x=poolH(64), y=tempPoolW(32), z=tempPoolShift(5), w=flags (bit0=useCachedPreExposure, bit1=enableSkyVisibility, bit2=isTvRc)
   params4: vec4<u32>,
-  // x = rcLightingEpoch, y = localChangeRcFrame, zw = 0
+  // x = rcLightingEpoch, y = localChangeRcFrame, z = bitcast<u32>(downsampleDistM), w = bitcast<u32>(cachedLightingPreExposure)
   params5: vec4<u32>,
   // xyz = affected local-light dirty world sphere center, w = radius (<= 0 when none)
   local_dirty_sphere: vec4<f32>,

@@ -2,36 +2,212 @@
 
 use super::executor_types::*;
 use super::WgpuKernelExecutor;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
+impl FrameBgOwner<'_> {
+    fn into_owned(self) -> FrameBgOwner<'static> {
+        match self {
+            Self::Render(p) => FrameBgOwner::Render(Cow::Owned(p.into_owned())),
+            Self::Compute(p) => FrameBgOwner::Compute(Cow::Owned(p.into_owned())),
+            Self::Explicit(l) => FrameBgOwner::Explicit(Cow::Owned(l.into_owned())),
+            Self::PreviousObjects(v) => FrameBgOwner::PreviousObjects(v),
+        }
+    }
+}
+
+// Resolve while borrowing the actual pipeline. Only a miss needs an owned key and
+// a device layout. Commit after releasing the pipeline borrow.
+pub(super) enum FrameBgSlot {
+    Cached(usize),
+    Created(FrameBgKey<'static>, wgpu::BindGroup),
+}
+
+impl FrameBgSlot {
+    fn resolve(
+        index: &HashMap<FrameBgKey<'static>, usize>,
+        owner: FrameBgOwner<'_>,
+        group_slot: u32,
+        entries: &[FrameBindingEntry],
+        create: impl FnOnce(&FrameBgOwner<'_>) -> Option<wgpu::BindGroup>,
+    ) -> Option<Self> {
+        let key = FrameBgKey {
+            owner,
+            group_slot,
+            entries: Cow::Borrowed(entries),
+        };
+        if let Some(&idx) = index.get(&key) {
+            return Some(Self::Cached(idx));
+        }
+        let bg = create(&key.owner)?;
+        let owned = FrameBgKey {
+            owner: key.owner.into_owned(),
+            group_slot,
+            entries: Cow::Owned(entries.to_vec()),
+        };
+        Some(Self::Created(owned, bg))
+    }
+}
+
+// Collect IDs within the existing destruction scope (cf. UE 5.9
+// FRHIResource::GatherResourcesToDelete). Compact before the next consumer,
+// including a new resource registered under a recycled ID.
+#[derive(Default)]
+pub(super) struct FrameBindingRetirements {
+    buffers: Vec<u32>,
+    textures: Vec<u32>,
+    mesh_vertices: Vec<u32>,
+    skin_joints: bool,
+    remap: Vec<usize>,
+}
+
+impl FrameBindingRetirements {
+    fn affects(&self, entry: &FrameBindingEntry) -> bool {
+        // Material slot zero is the material UBO. Other material slots and
+        // external mesh buffers can alias resources absent from the key.
+        match entry.kind {
+            BINDING_KIND_MATERIAL_SLOT => {
+                entry.offset != 0 && (!self.buffers.is_empty() || !self.textures.is_empty())
+            }
+            BINDING_KIND_SCENE_SKIN_JOINTS => self.skin_joints,
+            BINDING_KIND_MESH_VB => {
+                !self.buffers.is_empty() || self.mesh_vertices.binary_search(&entry.handle).is_ok()
+            }
+            BINDING_KIND_SCENE_RT_TEX_TABLE => !self.textures.is_empty(),
+            BINDING_KIND_BUFFER => self.buffers.binary_search(&entry.handle).is_ok(),
+            BINDING_KIND_TEXTURE | BINDING_KIND_TEMP_TEXTURE | BINDING_KIND_DYNAMIC_TEXTURE => {
+                self.textures.binary_search(&entry.handle).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    // Only between passes: pass-local indices are populated afresh before encoding.
+    fn flush<T>(&mut self, groups: &mut Vec<T>, index: &mut HashMap<FrameBgKey<'static>, usize>) {
+        if self.buffers.is_empty()
+            && self.textures.is_empty()
+            && self.mesh_vertices.is_empty()
+            && !self.skin_joints
+        {
+            return;
+        }
+        if groups.len() != index.len() {
+            // Unindexed entries have no dependency information.
+            groups.clear();
+            index.clear();
+        }
+        self.buffers.sort_unstable();
+        self.textures.sort_unstable();
+        self.mesh_vertices.sort_unstable();
+        let mut remap = std::mem::take(&mut self.remap);
+        index.retain(|key, slot| {
+            if !key.entries.iter().any(|entry| self.affects(entry)) {
+                return true;
+            }
+            if remap.is_empty() {
+                remap.resize(groups.len(), 0);
+            }
+            remap[*slot] = usize::MAX;
+            false
+        });
+        self.buffers.clear();
+        self.textures.clear();
+        self.mesh_vertices.clear();
+        self.skin_joints = false;
+        if !remap.is_empty() {
+            let mut live = 0;
+            for (old, new) in remap.iter_mut().enumerate() {
+                if *new != usize::MAX {
+                    *new = live;
+                    groups.swap(old, live);
+                    live += 1;
+                }
+            }
+            groups.truncate(live);
+            for slot in index.values_mut() {
+                *slot = remap[*slot];
+            }
+            remap.clear();
+        }
+        self.remap = remap;
+    }
+}
+
 impl WgpuKernelExecutor {
+    // The key names a mesh, while the physical slot can switch between live
+    // buffers. Coalesce mapping changes until the next stream starts.
+    pub(super) fn retire_mesh_vertex_binding(&mut self, mesh_id: u32) {
+        if !self.frame_bg_cache.is_empty() {
+            self.frame_batch
+                .binding_retirements
+                .mesh_vertices
+                .push(mesh_id);
+        }
+    }
+
+    pub(super) fn retire_resolved_vertex_bindings(&mut self, buffer_id: u32) {
+        if self.frame_bg_cache.is_empty() || self.meshes.external_vb.is_empty() {
+            return;
+        }
+        let retired = &mut self.frame_batch.binding_retirements.mesh_vertices;
+        for (&mesh_id, &id) in &self.meshes.external_vb {
+            if id == buffer_id {
+                retired.push(mesh_id);
+            }
+        }
+    }
+
+    // Joint bindings have a fixed logical slot, not a resource handle. Both
+    // retained deltas and direct uploads can replace the physical allocation.
+    pub(super) fn invalidate_frame_skin_bindings(&mut self) {
+        self.frame_batch.binding_retirements.skin_joints = true;
+        self.flush_frame_binding_retirements();
+    }
+
+    pub(super) fn flush_frame_binding_retirements(&mut self) {
+        self.frame_batch
+            .binding_retirements
+            .flush(&mut self.frame_bg_cache, &mut self.frame_bg_index);
+    }
+
+    pub(super) fn invalidate_frame_buffer_bindings(&mut self, id: u32) {
+        self.frame_batch.binding_retirements.buffers.push(id);
+        if !self.frame_batch.is_active() {
+            self.flush_frame_binding_retirements();
+        }
+    }
+
+    pub(super) fn retire_frame_texture_bindings(&mut self, id: u32) {
+        self.frame_batch.binding_retirements.textures.push(id);
+    }
+
+    pub(super) fn invalidate_frame_texture_bindings(&mut self, id: u32) {
+        self.retire_frame_texture_bindings(id);
+        if !self.frame_batch.is_active() {
+            self.flush_frame_binding_retirements();
+        }
+    }
+
     fn create_frame_bind_group(
         &self,
         layout: &wgpu::BindGroupLayout,
         group_slot: u32,
-        set_id: u32,
+        entries_spec: &[FrameBindingEntry],
         buffer_size_caps: Option<&HashMap<(u32, u32), u64>>,
     ) -> Option<wgpu::BindGroup> {
-        if set_id == 0 {
-            return None;
-        }
-        let entries_spec = self.frame_binding_sets.get(&set_id)?;
-        if entries_spec.is_empty() {
-            return None;
-        }
         // Build owned subresource views and bindless RT texture-view arrays first so they outlive
         // the `BindGroupEntry` borrows.
-        let supports_cube_array = self.supports_cube_array_depth();
+        let mut supports_cube_array = None;
         let mut owned_views: Vec<(usize, wgpu::TextureView)> = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut rt_tex_views: Option<Vec<&wgpu::TextureView>> = None;
         for (idx, e) in entries_spec.iter().enumerate() {
             if matches!(e.kind, BINDING_KIND_TEXTURE | BINDING_KIND_TEMP_TEXTURE) {
                 if let Some(tex) = self.resolve_tex(e.handle) {
-                    if let Some(view) =
-                        decode_binding_subresource_view(tex, e.offset, supports_cube_array)
-                    {
+                    let cube_array = *supports_cube_array
+                        .get_or_insert_with(|| self.supports_cube_array_depth());
+                    if let Some(view) = decode_binding_subresource_view(tex, e.offset, cube_array) {
                         owned_views.push((idx, view));
                     }
                 }
@@ -414,44 +590,44 @@ impl WgpuKernelExecutor {
         }
     }
 
-    /// Returns the persistent cache slot for `(owner_tag, group_slot, set_id)`, creating
-    /// a `wgpu::BindGroup` only on miss so steady-state frames do zero GPU bind-group creation.
-    pub(super) fn get_or_create_frame_bg_slot(
-        &mut self,
-        owner_tag: u64,
+    pub(super) fn prepare_frame_bg_slot(
+        &self,
+        owner: FrameBgOwner<'_>,
         group_slot: u32,
-        layout: &wgpu::BindGroupLayout,
         set_id: u32,
-        buffer_size_caps: Option<&HashMap<(u32, u32), u64>>,
-    ) -> Option<usize> {
+        shader_key: Option<u32>,
+    ) -> Option<FrameBgSlot> {
         if set_id == 0 {
             return None;
         }
-        let entries_spec = self.frame_binding_sets.get(&set_id)?;
-        if entries_spec.is_empty() {
+        let entries = self.frame_binding_sets.get(&set_id)?;
+        if entries.is_empty() {
             return None;
         }
-        let lookup = FrameBgKeyRef {
-            owner_tag,
-            group_slot,
-            entries: entries_spec.as_slice(),
-        };
-        if let Some(&idx) = self.frame_bg_index.get(&lookup as &dyn FrameBgKeyLookup) {
-            return Some(idx);
+        FrameBgSlot::resolve(&self.frame_bg_index, owner, group_slot, entries, |owner| {
+            let layout = match owner {
+                FrameBgOwner::Render(p) => p.get_bind_group_layout(group_slot),
+                FrameBgOwner::Compute(p) => p.get_bind_group_layout(group_slot),
+                FrameBgOwner::Explicit(l) => l.as_ref().clone(),
+                FrameBgOwner::PreviousObjects(_) => return None, // Custom G3 has a dedicated builder.
+            };
+            let caps = shader_key
+                .and_then(|key| self.shaders.get(&key))
+                .map(|shader| &shader.dynamic_uniform_sizes);
+            self.create_frame_bind_group(&layout, group_slot, entries, caps)
+        })
+    }
+
+    pub(super) fn commit_frame_bg_slot(&mut self, slot: FrameBgSlot) -> usize {
+        match slot {
+            FrameBgSlot::Cached(idx) => idx,
+            FrameBgSlot::Created(key, bg) => {
+                let idx = self.frame_bg_cache.len();
+                self.frame_bg_cache.push(bg);
+                self.frame_bg_index.insert(key, idx);
+                idx
+            }
         }
-        let entries_owned = entries_spec.clone();
-        let bg = self.create_frame_bind_group(layout, group_slot, set_id, buffer_size_caps)?;
-        let idx = self.frame_bg_cache.len();
-        self.frame_bg_cache.push(bg);
-        self.frame_bg_index.insert(
-            FrameBgKey {
-                owner_tag,
-                group_slot,
-                entries: entries_owned,
-            },
-            idx,
-        );
-        Some(idx)
     }
 
     pub(super) fn get_or_create_visible_surface_custom_g3_slot(
@@ -461,7 +637,7 @@ impl WgpuKernelExecutor {
         if set_id == 0 {
             return None;
         }
-        let entries_spec = self.frame_binding_sets.get(&set_id)?.clone();
+        let entries_spec = self.frame_binding_sets.get(&set_id)?;
         let row_entry = entries_spec
             .iter()
             .find(|e| e.slot == 0 && e.kind == BINDING_KIND_BUFFER)?;
@@ -471,9 +647,9 @@ impl WgpuKernelExecutor {
             .visible_surface_prev_obj_version();
         if cur_ver != 0 {
             let fast_key = FrameBgKey {
-                owner_tag: 0x4B_4733_0001_0000u64 | (cur_ver & 0xFFFF),
+                owner: FrameBgOwner::PreviousObjects(cur_ver),
                 group_slot: 3,
-                entries: entries_spec.clone(),
+                entries: Cow::Borrowed(entries_spec),
             };
             if let Some(&idx) = self.frame_bg_index.get(&fast_key) {
                 return Some(idx);
@@ -489,9 +665,9 @@ impl WgpuKernelExecutor {
                 row_entry.offset as u64,
             )?;
         let key = FrameBgKey {
-            owner_tag: 0x4B_4733_0001_0000u64 | (actual_ver & 0xFFFF),
+            owner: FrameBgOwner::PreviousObjects(actual_ver),
             group_slot: 3,
-            entries: entries_spec,
+            entries: Cow::Owned(entries_spec.clone()),
         };
         if let Some(&idx) = self.frame_bg_index.get(&key) {
             return Some(idx);
@@ -502,3 +678,7 @@ impl WgpuKernelExecutor {
         Some(idx)
     }
 }
+
+#[cfg(test)]
+#[path = "__tests__/frame_bindings.rs"]
+mod tests;

@@ -215,7 +215,7 @@ describe('KernelRenderHost Wave 6 parity (ViewportOutput, 2D Sprites, Custom WGS
       // Verify AutoExposure decoupling:
       // 1. Non-photometric views (gi-history) bypass AE and stay un-clipped red/orange.
       // 2. Photometric views (lighting-only) consume adapted AE from real lit HDR.
-      host.enableAutoExposure({ mode: 'ue-eye-adaptation', rangeEv: [-10, 8], fallback: 32 });
+      host.enableAutoExposure({ mode: 'auto', rangeEv: [-10, 8], fallback: 32 });
       const giHistAutoPx = await renderMode('gi-history', 618);
       const [ghaR, ghaG, ghaB] = samplePixel(giHistAutoPx, 128, 64, 64);
       expect(ghaR).toBeGreaterThan(180);

@@ -18,7 +18,7 @@ fn fs_main(input: CloudVertex) -> @location(0) vec4f {
     // opaque surface against the shell before sampling it.
     let ray = cloud_view_ray(input.uv);
     visible = cloud_shell_interval(cloud_planet_position(ray.origin), ray.direction,
-      CLOUD_PLANET_RADIUS_METERS, cloud.layer.x, cloud.layer.y, cloud.layer.z, cloud.layer.w,
+      cloud_radius_meters(), cloud.layer.x, cloud.layer.y, cloud.layer.z, cloud.layer.w,
       true, 0.0, scene_meters).x >= 0.0;
   }
   if visible {

@@ -173,7 +173,7 @@ async function main() {
   world
     .spawn({
       component: Skylight,
-      data: { equirect: sky, intensity: 0.85, ambientIrradiance: [0.16, 0.2, 0.23] },
+      data: { equirect: sky, intensity: 0.85 },
     })
     .unwrap();
   const sun = world

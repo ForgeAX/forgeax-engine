@@ -91,7 +91,7 @@ function landscape(world, assets) {
     world
       .spawn({
         component: Skylight,
-        data: { color: [0.78, 0.87, 1], groundColor: [0.54, 0.5, 0.42], intensity: 0.67 },
+        data: { color: [0.66, 0.685, 0.71], intensity: 0.67 },
       })
       .unwrap();
     const camera = world

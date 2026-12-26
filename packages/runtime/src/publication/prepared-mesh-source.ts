@@ -165,9 +165,11 @@ export interface PreparedExtractContext {
   readonly visibility?: VisibilitySnapshot | undefined;
   readonly instanceCollections?: unknown;
 }
-const ATMOSPHERE_SAMPLED_TEXTURES = 24,
-  EXTENDED_LIGHTING_SAMPLED_TEXTURES = 23;
-const STANDARD_PBR_SAMPLED_TEXTURES = 21;
+/** Monotone sampled-texture thresholds matching `VARIANT_PERMUTATION_RULES` (21 <= 23 <= 24). */
+export const MATERIAL_SHADER_PROJECTOR_MIN_SAMPLED_TEXTURES = 21;
+export const MATERIAL_SHADER_EXTENDED_LIGHTING_MIN_SAMPLED_TEXTURES = 23;
+export const MATERIAL_SHADER_ATMOSPHERE_MIN_SAMPLED_TEXTURES = 24;
+
 const ownedContextKeys = new WeakMap<MaterialCookRasterContext, string>();
 export function renderMaterialContextKey(context: MaterialCookRasterContext): string {
   return ownedContextKeys.get(context) ?? materialProgramContextKey(context);
@@ -186,11 +188,11 @@ export function renderMaterialContext(
   const maxTex = limits?.maxSampledTexturesPerShaderStage;
   const capability: MaterialCookRasterContext['capability'] = !caps.storageBuffer
     ? 'uniform-fallback'
-    : maxTex === undefined || maxTex >= ATMOSPHERE_SAMPLED_TEXTURES
+    : maxTex === undefined || maxTex >= MATERIAL_SHADER_ATMOSPHERE_MIN_SAMPLED_TEXTURES
       ? 'storage-buffer-atmosphere'
-      : maxTex >= EXTENDED_LIGHTING_SAMPLED_TEXTURES
+      : maxTex >= MATERIAL_SHADER_EXTENDED_LIGHTING_MIN_SAMPLED_TEXTURES
         ? 'storage-buffer'
-        : maxTex >= STANDARD_PBR_SAMPLED_TEXTURES
+        : maxTex >= MATERIAL_SHADER_PROJECTOR_MIN_SAMPLED_TEXTURES
           ? 'storage-buffer-projector'
           : 'storage-buffer-minimum';
   const materialContext = Object.freeze<MaterialCookRasterContext>({

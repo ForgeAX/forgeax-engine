@@ -76,6 +76,11 @@ export interface EcsMeshSyncStats {
   readonly packedVertexBytes: number;
   readonly uploadedVertexBytes: number;
   readonly uploadedIndexBytes: number;
+  /** Vertex-color and UV1 companion meshes. Each counter is a subset of its total above. */
+  readonly companionFullUploads: number;
+  readonly companionPackedVertexBytes: number;
+  readonly companionUploadedVertexBytes: number;
+  readonly companionUploadedIndexBytes: number;
   readonly rangeWriteCount: number;
   readonly lastFallbackReason: MeshSyncFallbackReason | undefined;
 }

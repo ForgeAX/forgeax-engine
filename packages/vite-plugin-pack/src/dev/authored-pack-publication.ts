@@ -38,7 +38,10 @@ import {
   type PackInstanceResolution,
   type ScanSourceDeclaration,
 } from '@forgeax/engine-pack/scanner';
-import { projectDirectPackJson } from '@forgeax/engine-pack/source';
+import {
+  projectDirectPackJson,
+  projectScriptablePackRuntimeOutputs,
+} from '@forgeax/engine-pack/source';
 import {
   createScriptablePackModuleExecutorPool,
   createScriptablePackSourceSnapshot,
@@ -86,6 +89,11 @@ export interface PublishedAuthoredPackRecord {
   readonly cookerIdentities: Readonly<Record<string, string | undefined>>;
   readonly cookerScopes: Readonly<Record<string, readonly string[]>>;
   readonly cookerScopeIdentities: Readonly<Record<string, string | undefined>>;
+  readonly runtimeOutputs: readonly {
+    readonly guid: string;
+    readonly sourceKey: string;
+    readonly kind: string;
+  }[];
   readonly sceneComponents: unknown;
 }
 
@@ -707,6 +715,9 @@ function indexPreviousOwnersByGuid(
     for (const output of record.publication.outputs) {
       owners.set(output.guid.toLowerCase(), displayPath);
     }
+    for (const output of record.runtimeOutputs) {
+      owners.set(output.guid.toLowerCase(), displayPath);
+    }
   }
   return owners;
 }
@@ -814,6 +825,11 @@ function collectCleanPackContext(
   for (const record of activeClean.values()) {
     for (const output of record.stagedOutputs) cleanStagedOutputs.push(output);
     for (const output of record.publication.outputs) {
+      const guid = output.guid.toLowerCase();
+      cleanAvailableGuids.add(guid);
+      cleanAvailableKinds.set(guid, output.kind);
+    }
+    for (const output of record.runtimeOutputs) {
       const guid = output.guid.toLowerCase();
       cleanAvailableGuids.add(guid);
       cleanAvailableKinds.set(guid, output.kind);
@@ -993,6 +1009,12 @@ function findBrokenCleanReferencePacks(
       dirtyOutputKinds.set(output.guid.toLowerCase(), output.kind);
     }
   }
+  for (const input of packInputs) {
+    if (!dirtySet.has(input.displaySourcePath) || input.subjectPackageId !== undefined) continue;
+    for (const output of projectScriptablePackRuntimeOutputs(input.definition)) {
+      dirtyOutputKinds.set(output.guid.toLowerCase(), output.kind);
+    }
+  }
   const broken: ScriptablePackInput[] = [];
   for (const input of packInputs) {
     const cached = cleanRecords.get(input.displaySourcePath);
@@ -1047,6 +1069,10 @@ async function createPublishedPackRecord(
     cookerIdentities: cookerEvidence.cookerIdentities,
     cookerScopes: cookerEvidence.cookerScopes,
     cookerScopeIdentities: cookerEvidence.cookerScopeIdentities,
+    runtimeOutputs:
+      input.subjectPackageId === undefined
+        ? projectScriptablePackRuntimeOutputs(input.definition)
+        : [],
     sceneComponents: input.definition.sceneComponents,
   };
 }

@@ -12,6 +12,10 @@ mod coordinate_space_tests;
 #[path = "uniform_array_tests.rs"]
 mod uniform_array_tests;
 
+#[cfg(all(test, feature = "wgsl-in"))]
+#[path = "float_array_compose_tests.rs"]
+mod float_array_compose_tests;
+
 /// Writer responsible for all code generation.
 #[expect(missing_debug_implementations, reason = "would be way too verbose?")]
 pub struct Writer<'a, W> {
@@ -1003,7 +1007,9 @@ impl<'a, W: Write> Writer<'a, W> {
         for (fun_handle, expr) in func.expressions.iter() {
             let expr_info = &info[fun_handle];
             let min_ref_count = func.expressions[fun_handle].bake_ref_count();
-            if min_ref_count <= expr_info.ref_count {
+            if min_ref_count <= expr_info.ref_count
+                || (expr_info.ref_count > 0 && self.should_write_array_compose_elementwise(expr))
+            {
                 self.need_bake_expressions.insert(fun_handle);
             }
 
@@ -1811,7 +1817,7 @@ impl<'a, W: Write> Writer<'a, W> {
 
                     if let Some(name) = expr_name {
                         write!(self.out, "{level}")?;
-                        self.write_named_expr(handle, name, handle, ctx)?;
+                        self.write_named_expr(handle, name, handle, level, ctx)?;
                     }
                 }
             }
@@ -2195,7 +2201,7 @@ impl<'a, W: Write> Writer<'a, W> {
                 let result_name = Baked(result).to_string();
                 write!(self.out, "{level}")?;
                 // Expressions cannot have side effects, so just writing the expression here is fine.
-                self.write_named_expr(pointer, result_name, result, ctx)?;
+                self.write_named_expr(pointer, result_name, result, level, ctx)?;
 
                 self.write_control_barrier(crate::Barrier::WORK_GROUP, level)?;
             }
@@ -4530,6 +4536,37 @@ impl<'a, W: Write> Writer<'a, W> {
         matches!(ctx.expressions[image], crate::Expression::GlobalVariable(global) if self.plain_depth_images.contains(&global))
     }
 
+    fn is_float_array_element(&self, ty: Handle<crate::Type>) -> bool {
+        match self.module.types[ty].inner {
+            TypeInner::Scalar(scalar)
+            | TypeInner::Vector { scalar, .. }
+            | TypeInner::Matrix { scalar, .. } => scalar.kind == crate::ScalarKind::Float,
+            TypeInner::Array { base, .. } => self.is_float_array_element(base),
+            TypeInner::Struct { ref members, .. } => members
+                .iter()
+                .any(|member| self.is_float_array_element(member.ty)),
+            _ => false,
+        }
+    }
+
+    fn should_write_array_compose_elementwise(&self, expr: &crate::Expression) -> bool {
+        if !self
+            .options
+            .writer_flags
+            .contains(WriterFlags::ELEMENTWISE_FLOAT_ARRAY_COMPOSE)
+        {
+            return false;
+        }
+        if let crate::Expression::Compose { ty, ref components } = *expr {
+            if !components.is_empty() {
+                if let TypeInner::Array { base, .. } = self.module.types[ty].inner {
+                    return self.is_float_array_element(base);
+                }
+            }
+        }
+        false
+    }
+
     fn write_named_expr(
         &mut self,
         handle: Handle<crate::Expression>,
@@ -4537,6 +4574,7 @@ impl<'a, W: Write> Writer<'a, W> {
         // The expression which is being named.
         // Generally, this is the same as handle, except in WorkGroupUniformLoad
         named: Handle<crate::Expression>,
+        level: back::Level,
         ctx: &back::FunctionCtx,
     ) -> BackendResult {
         match ctx.info[named].ty {
@@ -4559,6 +4597,18 @@ impl<'a, W: Write> Writer<'a, W> {
         write!(self.out, " {name}")?;
         if let TypeInner::Array { base, size, .. } = *resolved {
             self.write_array_size(base, size)?;
+        }
+        if self.should_write_array_compose_elementwise(&ctx.expressions[handle]) {
+            if let crate::Expression::Compose { ref components, .. } = ctx.expressions[handle] {
+                writeln!(self.out, ";")?;
+                for (index, &component) in components.iter().enumerate() {
+                    write!(self.out, "{level}{name}[{index}] = ")?;
+                    self.write_expr(component, ctx)?;
+                    writeln!(self.out, ";")?;
+                }
+                self.named_expressions.insert(named, name);
+                return Ok(());
+            }
         }
         write!(self.out, " = ")?;
         self.write_expr(handle, ctx)?;

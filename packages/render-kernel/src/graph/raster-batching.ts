@@ -159,10 +159,7 @@ function canEndBatch<Frame>(pass: KernelGraphRasterPassDesc<Frame>): boolean {
     pass.when === undefined ||
     (pass.allowEarlyWhen === true &&
       pass.depthAttachment === undefined &&
-      pass.colorAttachments.length > 0 &&
-      pass.colorAttachments.every(
-        (color) => color.resolveTarget === undefined && (color.storeOp ?? 'store') === 'store',
-      ))
+      pass.colorAttachments.length > 0)
   );
 }
 
@@ -178,7 +175,7 @@ function consecutiveAttachments<Frame>(
   ) {
     return undefined;
   }
-  let checkPlacement = false;
+  let checkPlacement = next.when !== undefined;
   for (let i = 0; i < previous.colorAttachments.length; i++) {
     const a = previous.colorAttachments[i];
     const b = next.colorAttachments[i];
@@ -266,6 +263,36 @@ const NO_RASTER_BATCHES: readonly undefined[] = Object.freeze([]);
 
 type RasterPlacedEntry<Frame> = Extract<PlacedGraphPass<Frame>, { kind: 'raster' }>;
 
+// A conditional tail may share an unconditional resolve only if both outcomes publish
+// the same subresource and preserve the same samples. Check after resolve placement:
+// an intermediate resolve can have been elided by a subsequent unconditional writer.
+function canJoinPlacedColors<Frame>(
+  previous: RasterPlacedEntry<Frame>,
+  next: RasterPlacedEntry<Frame>,
+): boolean {
+  const conditional = next.desc.when !== undefined;
+  return previous.placedColorAttachments.every((a, index) => {
+    if (a.storeOp !== 'store') return false;
+    if (!conditional) return a.resolveTarget === undefined;
+    const b = next.placedColorAttachments[index];
+    if (!b) return false;
+    // For two automatic stores the last use can discard private samples even
+    // when the tail draw is skipped. Never override an explicit store.
+    if (
+      b.storeOp !== a.storeOp &&
+      !(a.requestedStoreOp === 'auto' && b.requestedStoreOp === 'auto')
+    )
+      return false;
+    if (!a.resolveTarget || !b.resolveTarget) return a.resolveTarget === b.resolveTarget;
+    if (unwrapTextureHandle(a.resolveTarget).origin !== 'transient') return false;
+    const key = staticColorSubresourceKey(a.resolveTarget, a.mipLevel, a.arrayLayer);
+    return (
+      key !== undefined &&
+      key === staticColorSubresourceKey(b.resolveTarget, b.mipLevel, b.arrayLayer)
+    );
+  });
+}
+
 function batchFromRange<Frame>(
   passes: readonly PlacedGraphPass<Frame>[],
   first: number,
@@ -347,15 +374,8 @@ export function planRasterBatches<Frame>(
       let final = initial;
       let last = first;
       while (last + 1 < candidate.end) {
-        if (
-          candidate.checkPlacement &&
-          final.placedColorAttachments.some(
-            (attachment) =>
-              attachment.resolveTarget !== undefined || attachment.storeOp !== 'store',
-          )
-        ) {
-          break;
-        }
+        const next = passes[last + 1] as RasterPlacedEntry<Frame>;
+        if (candidate.checkPlacement && !canJoinPlacedColors(final, next)) break;
         if (last === first) {
           reads.clear();
           attachments.clear();
@@ -369,7 +389,6 @@ export function planRasterBatches<Frame>(
             break;
           }
         }
-        const next = passes[last + 1] as RasterPlacedEntry<Frame>;
         if (!admitRasterUses(next.desc, next.placedColorAttachments, attachments, reads)) break;
         final = next;
         last++;

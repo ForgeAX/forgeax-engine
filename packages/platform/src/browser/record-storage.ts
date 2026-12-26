@@ -1,3 +1,4 @@
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import {
   createFileStore,
   createRecordStore,
@@ -280,7 +281,7 @@ export function createBrowserFileStore(projectId: string, purpose: string) {
     async create(_byteLength, signal) {
       const root = await directory();
       signal.throwIfAborted();
-      const id = crypto.randomUUID();
+      const id = createRandomUuid();
       const file = await root.getFileHandle(id, { create: true });
       try {
         if (typeof file.createWritable !== 'function') throw new StorageError('unavailable');
@@ -442,7 +443,7 @@ export function serveTauriStorage(name: string): () => Promise<void> {
 
 function requestFromHost(name: string, request: TauriRequest): Promise<Bytes> {
   const channel = new BroadcastChannel(name);
-  const id = crypto.randomUUID();
+  const id = createRandomUuid();
   return new Promise((resolve, reject) => {
     const finish = () => {
       clearTimeout(timeout);
@@ -495,11 +496,11 @@ export function createTauriRecordStore(
       }
       const bytes = legacy === undefined ? undefined : (await legacy.read(key, signal)).unwrap();
       if (bytes === undefined) return undefined;
-      return execute({ ...record, operation: 'import', bytes, nonce: crypto.randomUUID() }, signal);
+      return execute({ ...record, operation: 'import', bytes, nonce: createRandomUuid() }, signal);
     },
     async replace(key, bytes, signal) {
       await execute(
-        { space, operation: 'replace', key: name(key), nonce: crypto.randomUUID(), bytes },
+        { space, operation: 'replace', key: name(key), nonce: createRandomUuid(), bytes },
         signal,
       );
     },
@@ -524,7 +525,7 @@ export function createTauriFileStore(channel?: string) {
         space: 'files' as const,
         key: ref.id,
         size: ref.byteLength,
-        nonce: crypto.randomUUID(),
+        nonce: createRandomUuid(),
       };
       await execute({ ...request, operation: 'open' }, signal);
       return {
@@ -546,7 +547,7 @@ export function createTauriFileStore(channel?: string) {
       };
     },
     async create(byteLength, signal) {
-      const id = crypto.randomUUID();
+      const id = createRandomUuid();
       const request = { space: 'files' as const, key: id, size: byteLength };
       await execute({ ...request, operation: 'begin' }, signal);
       return {

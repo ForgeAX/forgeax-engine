@@ -124,8 +124,8 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       'Case-insensitive substring search across public @forgeax/engine exports, interface members, and module augmentations.',
     ),
     wgsl: described(
-      string,
-      'Inspect public Engine WGSL struct/function contracts (e.g. SurfaceInput,SurfaceData, SingleLayerWaterSurfaceInput, or list).',
+      { type: ['string', 'boolean'] },
+      'Inspect or search public Engine WGSL struct/function contracts (e.g. --wgsl SurfaceInput,SurfaceData, --wgsl list, or --search Surface --wgsl).',
     ),
     limit: described(
       integer,

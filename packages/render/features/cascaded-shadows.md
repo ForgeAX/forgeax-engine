@@ -24,7 +24,7 @@ world
       direction: [-0.45, -0.85, -0.25],
       useTemperature: true,
       temperature: 5600,
-      intensity: 3.0,
+      intensity: 10.0,
       castShadow: true,
       // Optional soft-penumbra override (omitting shadowFilter uses auto: pcfMobile3 on mobile Forward, pcfVogel elsewhere)
       shadowFilter: DirectionalShadowFilterValue.pcssHigh,
@@ -55,7 +55,7 @@ world
     component: DirectionalLight,
     data: {
       direction: [-0.45, -0.25, -0.85],
-      intensity: 4.0,
+      intensity: 10.0,
       castShadow: true,
       lightShaftOcclusion: true,
       occlusionMaskDarkness: 0.05,
@@ -77,6 +77,7 @@ world
 | `color` (all lights) | **Linear RGB** `[1, 1, 1]` | Scene-linear, NOT sRGB. Raw sRGB ratios like `[1, 0.56, 0.18]` look pale cream-yellow instead of warm orange; use `useTemperature` + `temperature` or `srgbToLinear('#ff9238')` (`[1, 0.29, 0.04]`). |
 | `useTemperature` / `temperature` | `false` / `6500` K (`[1000, 15000]`) | UE 5.9 Planckian blackbody tint multiplied with `color` on `DirectionalLight`, `PointLight`, `SpotLight`, and `RectAreaLight` (`2200–2700` K warm tungsten/lanterns, `6500` K neutral D65, `7500–9000` K cool moonlight) |
 | `DirectionalLight.direction` | World-space travel vector (fallback `[0, -1, 0]`) | Normalized travel direction from light toward scene. Any explicit non-zero `direction` is authoritative even if `Transform` is attached; when omitted/zero, a rotated `Transform` aims along world `-Z`, while an identity or absent `Transform` falls back straight down `[0, -1, 0]`. |
+| `DirectionalLight.intensity` | Lux (`10.0` daylight baseline) | Physical outdoor sunlight uses `10.0` lux with `Atmosphere`, `Skylight`, and `CAMERA_EXPOSURE_MODE_AUTO` (`0.18` middle grey, `+1.0 EV` default bias). |
 | `DirectionalLight.castShadow` | `false` | First shadow-casting directional light is the sole CSM sun and drives `Atmosphere` |
 | `DirectionalLight.shadowFilter` / `shadowAngularRadius` / `maxPenumbraTexels` | `auto` / `0.00465` / `32` | `DirectionalShadowFilterValue` (`pcfMobile3`, `pcf3`, `pcfSoft`, `pcfVogel`, `pcssMedium`, `pcssHigh`); `shadowAngularRadius` and `maxPenumbraTexels` apply only to `pcssMedium`/`pcssHigh` |
 | `DirectionalLight.lightShaftOcclusion` / `occlusionMaskDarkness` / `occlusionDepthRange` | `false` / `0.05` (`[0, 1]`) / `1000` m (`[0, 1e7]`) | Pre-TAA scattering occlusion mask (`StandardProfile.lightShafts.enabled` defaults to `true`); values closer to `0` darken occluded atmosphere/fog shafts more strongly, while `1` disables darkening |

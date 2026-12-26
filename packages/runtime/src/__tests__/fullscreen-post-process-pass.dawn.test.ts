@@ -30,6 +30,7 @@ import {
   MeshFilter,
   MeshRenderer,
   MotionBlur,
+  TONEMAP_NONE,
 } from '@forgeax/engine-render';
 import { validateGraphTargetCaptureReadback } from '@forgeax/engine-render/internal';
 import type {
@@ -721,6 +722,7 @@ describe('feat-20260604 M2 w10: FullscreenPostProcessPass dawn tests', () => {
         .set(camera, Camera, {
           antialias: ANTIALIAS_FXAA,
           clearColor: [linear, linear, linear, 1],
+          tonemap: TONEMAP_NONE,
         })
         .unwrap();
       world.update(1 / 60).unwrap();
@@ -780,6 +782,7 @@ describe('feat-20260604 M2 w10: FullscreenPostProcessPass dawn tests', () => {
         .set(camera, Camera, {
           antialias: ANTIALIAS_FXAA,
           clearColor: [linear, linear, linear, 1],
+          tonemap: TONEMAP_NONE,
         })
         .unwrap();
       world.update(1 / 60).unwrap();

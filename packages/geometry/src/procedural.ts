@@ -10,6 +10,7 @@ import { FACTORY_FLOATS_PER_VERTEX, meshFromInterleaved } from './box';
 import { geometryError } from './contour';
 import { cross, dot, normalizeVec, sub } from './deformation-math';
 import { writeQuadGrid } from './grid-indices';
+import { recomputeNormals } from './mesh-ops';
 import type { ProfileSweepOptions } from './profile-sweep';
 
 export interface Vec2Point {
@@ -706,15 +707,73 @@ export function createSweepGeometry(
   return meshFromInterleaved(new Float32Array(vertices), new Uint32Array(indices));
 }
 
-/** Revolve a (radius, height) profile around the Y axis. */
-export function createRevolutionGeometry(
+/** Options for `createRevolutionGeometry`. */
+export interface RevolutionGeometryOptions {
+  /**
+   * Optional azimuthal modulation evaluated at `(theta in [0, 2*PI), v in [0, 1])`.
+   * Returns `[rScale, yOffset]` where `rScale` is a finite non-negative radial multiplier
+   * and `yOffset` is a finite vertical offset in meters.
+   */
+  readonly modulate?: (theta: number, v: number) => readonly [rScale: number, yOffset: number];
+  /** Optional crease threshold in radians (`[0, Math.PI]`) forwarded to `recomputeNormals`. */
+  readonly creaseAngleRad?: number;
+  /**
+   * When `true`, inspects the generated radial orientation and automatically flips winding
+   * outward so top-to-bottom profiles never produce inverted normals (default `false`).
+   */
+  readonly outwardWinding?: boolean;
+  /** Optional positive `[uScale, vScale]` UV multiplier (default `[1, 1]`). */
+  readonly uvScale?: readonly [number, number];
+}
+
+function validateRevolutionOptions(options: RevolutionGeometryOptions): Result<
+  {
+    readonly uScale: number;
+    readonly vScale: number;
+    readonly creaseAngleRad: number | undefined;
+    readonly outwardWinding: boolean;
+    readonly modulate:
+      | ((theta: number, v: number) => readonly [rScale: number, yOffset: number])
+      | undefined;
+  },
+  AssetError
+> {
+  if (options.modulate !== undefined && typeof options.modulate !== 'function') {
+    return invalid('modulate', 'must be a function');
+  }
+  if (
+    options.creaseAngleRad !== undefined &&
+    (!Number.isFinite(options.creaseAngleRad) ||
+      options.creaseAngleRad < 0 ||
+      options.creaseAngleRad > Math.PI)
+  ) {
+    return invalid('creaseAngleRad', 'must be finite and in [0, Math.PI]');
+  }
+  const uvScale = options.uvScale ?? [1, 1];
+  if (
+    uvScale.length !== 2 ||
+    !Number.isFinite(uvScale[0]) ||
+    uvScale[0] <= 0 ||
+    !Number.isFinite(uvScale[1]) ||
+    uvScale[1] <= 0
+  ) {
+    return invalid('uvScale', 'must be two finite positive numbers [uScale, vScale]');
+  }
+  return ok({
+    uScale: uvScale[0],
+    vScale: uvScale[1],
+    creaseAngleRad: options.creaseAngleRad,
+    outwardWinding: options.outwardWinding === true,
+    modulate: options.modulate,
+  });
+}
+
+function cleanRevolutionProfile(
   profile: readonly Vec2Point[],
-  radialSegments = 24,
-): Result<MeshAsset, AssetError> {
-  const segments = radialSegments | 0;
-  if (profile.length < 2 || profile.some((point) => !finitePoint(point) || point.x < 0))
+): Result<readonly Vec2Point[], AssetError> {
+  if (profile.length < 2 || profile.some((point) => !finitePoint(point) || point.x < 0)) {
     return invalid('profile', 'needs at least two finite points with non-negative radius');
-  if (segments < 3) return invalid('radialSegments', 'must be at least 3');
+  }
   // Deduplicate consecutive coincident points (matching createShape2D().getPoints())
   // so zero-area ring strips are avoided while valid closed lathe profiles
   // (profile[0] === profile[n - 1]) remain supported.
@@ -726,11 +785,60 @@ export function createRevolutionGeometry(
       cleaned.push(point);
     }
   }
-  if (cleaned.length < 2)
+  if (cleaned.length < 2) {
     return invalid('profile', 'needs at least two distinct finite points with non-negative radius');
+  }
   const first = cleaned[0] as Vec2Point;
-  if (!cleaned.some((point) => point.y !== first.y))
+  if (!cleaned.some((point) => point.y !== first.y)) {
     return invalid('profile', 'must span a non-zero height');
+  }
+  return ok(cleaned);
+}
+
+function computeRevolutionRadialScore(vertices: readonly number[], indices: Uint32Array): number {
+  let score = 0;
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = (indices[i] as number) * FACTORY_FLOATS_PER_VERTEX;
+    const b = (indices[i + 1] as number) * FACTORY_FLOATS_PER_VERTEX;
+    const c = (indices[i + 2] as number) * FACTORY_FLOATS_PER_VERTEX;
+    const ax = vertices[a] as number;
+    const ay = vertices[a + 1] as number;
+    const az = vertices[a + 2] as number;
+    const abx = (vertices[b] as number) - ax;
+    const aby = (vertices[b + 1] as number) - ay;
+    const abz = (vertices[b + 2] as number) - az;
+    const acx = (vertices[c] as number) - ax;
+    const acy = (vertices[c + 1] as number) - ay;
+    const acz = (vertices[c + 2] as number) - az;
+    const fnx = aby * acz - abz * acy;
+    const fnz = abx * acy - aby * acx;
+    const mx = (ax + (vertices[b] as number) + (vertices[c] as number)) / 3;
+    const mz = (az + (vertices[b + 2] as number) + (vertices[c + 2] as number)) / 3;
+    score += fnx * mx + fnz * mz;
+  }
+  return score;
+}
+
+function flipRevolutionWindingAndNormals(vertices: number[], indices: Uint32Array): void {
+  for (let i = 0; i < indices.length; i += 3) {
+    const tmp = indices[i + 1] as number;
+    indices[i + 1] = indices[i + 2] as number;
+    indices[i + 2] = tmp;
+  }
+  for (let i = 0; i < vertices.length; i += FACTORY_FLOATS_PER_VERTEX) {
+    vertices[i + 3] = -(vertices[i + 3] as number);
+    vertices[i + 4] = -(vertices[i + 4] as number);
+    vertices[i + 5] = -(vertices[i + 5] as number);
+  }
+}
+
+function emitRevolutionVertices(
+  cleaned: readonly Vec2Point[],
+  segments: number,
+  uScale: number,
+  vScale: number,
+  modulate: ((theta: number, v: number) => readonly [rScale: number, yOffset: number]) | undefined,
+): Result<number[], AssetError> {
   const vertices: number[] = [];
   for (let row = 0; row < cleaned.length; row++) {
     const point = cleaned[row] as Vec2Point;
@@ -744,20 +852,94 @@ export function createRevolutionGeometry(
       dy = point.y - previous.y;
       normalLength = Math.hypot(dy, dr) || 1;
     }
+    const v = row / (cleaned.length - 1);
     for (let column = 0; column <= segments; column++) {
       const u = column / segments;
-      const angle = u * Math.PI * 2;
+      const seamAngle = ((column % segments) / segments) * Math.PI * 2;
+      const angle = modulate !== undefined ? seamAngle : u * Math.PI * 2;
+      let radius = point.x;
+      let y = point.y;
+      if (modulate !== undefined) {
+        const mod = modulate(seamAngle, v);
+        if (
+          mod.length !== 2 ||
+          !Number.isFinite(mod[0]) ||
+          mod[0] < 0 ||
+          !Number.isFinite(mod[1])
+        ) {
+          return invalid(
+            'modulate',
+            'must return [rScale, yOffset] with finite rScale >= 0 and finite yOffset',
+          );
+        }
+        radius = point.x * mod[0];
+        y = point.y + mod[1];
+      }
       const c = Math.cos(angle);
       const s = Math.sin(angle);
       pushVertex(
         vertices,
-        [point.x * c, point.y, point.x * s],
+        [radius * c, y, radius * s],
         [(c * dy) / normalLength, -dr / normalLength, (s * dy) / normalLength],
-        [u, row / (cleaned.length - 1)],
+        [u * uScale, v * vScale],
       );
     }
   }
+  return ok(vertices);
+}
+
+/**
+ * Revolve a `(radius, height)` profile around the Y axis, with optional
+ * azimuthal modulation (`modulate`), crease threshold (`creaseAngleRad`),
+ * automatic outward winding (`outwardWinding`), and UV scaling (`uvScale`).
+ */
+export function createRevolutionGeometry(
+  profile: readonly Vec2Point[],
+  radialSegments = 24,
+  options: RevolutionGeometryOptions = {},
+): Result<MeshAsset, AssetError> {
+  const segments = radialSegments | 0;
+  if (segments < 3) return invalid('radialSegments', 'must be at least 3');
+  const cleanedRes = cleanRevolutionProfile(profile);
+  if (!cleanedRes.ok) return cleanedRes;
+  const cleaned = cleanedRes.value;
+
+  const optsRes = validateRevolutionOptions(options);
+  if (!optsRes.ok) return optsRes;
+  const opts = optsRes.value;
+
+  const vertsRes = emitRevolutionVertices(
+    cleaned,
+    segments,
+    opts.uScale,
+    opts.vScale,
+    opts.modulate,
+  );
+  if (!vertsRes.ok) return vertsRes;
+  const vertices = vertsRes.value;
+
   const indices = new Uint32Array((cleaned.length - 1) * segments * 6);
   writeQuadGrid(indices, segments, cleaned.length - 1);
-  return meshFromInterleaved(new Float32Array(vertices), indices);
+
+  if (opts.outwardWinding) {
+    const score = computeRevolutionRadialScore(vertices, indices);
+    const inverted =
+      Math.abs(score) > 1e-12
+        ? score < 0
+        : (cleaned[cleaned.length - 1] as Vec2Point).y < (cleaned[0] as Vec2Point).y;
+    if (inverted) {
+      flipRevolutionWindingAndNormals(vertices, indices);
+    }
+  }
+
+  const baseRes = meshFromInterleaved(new Float32Array(vertices), indices);
+  if (!baseRes.ok) return baseRes;
+
+  if (opts.modulate !== undefined || opts.creaseAngleRad !== undefined) {
+    return recomputeNormals(
+      baseRes.value,
+      opts.creaseAngleRad !== undefined ? { creaseAngleRad: opts.creaseAngleRad } : {},
+    );
+  }
+  return baseRes;
 }

@@ -33,6 +33,14 @@ import {
 } from '../pipeline/features/oit-composite-feature.js';
 import type { ProjectedDecalDrawInput } from '../pipeline/features/projected-decal-feature.js';
 import { resolveDirectionalShadowFilter } from './contracts/camera-and-components.js';
+import {
+  clampAmbientOcclusionIntensity,
+  DEFAULT_AMBIENT_OCCLUSION_METHOD,
+  resolveAmbientOcclusionEffectiveQuality,
+  resolveAmbientOcclusionPassCount,
+  resolveAmbientOcclusionShaderLevel,
+  SSAO_DEFAULT_BIAS,
+} from './contracts/ssao-config.js';
 import { KernelEcsDeformationSync } from './deformation-passes.js';
 import type { EcsEnvFrameBinding } from './env-sync.js';
 import {
@@ -1008,21 +1016,92 @@ const xlatePlane = (
   p[2],
   p[3] - (p[0] * t[0] + p[1] * t[1] + p[2] * t[2]),
 ];
+const PRE_VIEW_DISTANCE = 16_384;
+const ORIGIN_GRID = 64;
+const MAX_EYE_OFFSET = 256;
+const snapTranslation = (x: number) => -Math.round(x / ORIGIN_GRID) * ORIGIN_GRID || 0;
+
+/** One optional anchor per host. Never retain a World, camera or frame. */
+export class KernelStableViewOrigin {
+  private anchor:
+    | {
+        readonly key: string;
+        readonly version: number;
+        readonly translation: readonly [number, number, number];
+      }
+    | undefined;
+  // ECS Camera.historyVersion is u32. Keep translated histories disjoint from
+  // those values without allocating a new history slot per origin.
+  private epoch = 2 ** 32;
+
+  get generation(): number | undefined {
+    return this.anchor && this.epoch;
+  }
+
+  reset(): void {
+    this.anchor = undefined;
+  }
+
+  resolve(cam: KernelStandardCameraInput, distance: number) {
+    const key = cam.viewHistoryKey;
+    const version = cam.historyVersion ?? 0;
+    const a = this.anchor;
+    const prev = a && a.key === key && a.version === version ? a.translation : undefined;
+    // Enter at the ordinary threshold. A narrow return band prevents thrashing
+    // there, and the distance to the held anchor bounds precision on all axes.
+    if (
+      !key ||
+      !cam.view ||
+      !cam.proj ||
+      // The optional motion-blur bounds pass still projects absolute ECS matrices.
+      cam.motionBlur !== undefined ||
+      !Number.isFinite(distance) ||
+      distance <= PRE_VIEW_DISTANCE - (prev ? ORIGIN_GRID : 0)
+    ) {
+      this.reset();
+      return undefined;
+    }
+    const [x, y, z] = cam.position;
+    if (prev && Math.hypot(x + prev[0], y + prev[1], z + prev[2]) <= MAX_EYE_OFFSET) return prev;
+    this.anchor = {
+      key,
+      version,
+      translation: [snapTranslation(x), snapTranslation(y), snapTranslation(z)],
+    };
+    this.epoch++;
+    return this.anchor.translation;
+  }
+}
+
 export function applyKernelPreViewTranslation(
   cam: KernelStandardCameraInput,
   lights: readonly KernelStandardLightInput[],
+  stableOrigin?: KernelStableViewOrigin,
 ): { camera: KernelStandardCameraInput; lights: readonly KernelStandardLightInput[] } {
   const [cx, cy, cz] = [cam.position[0] ?? 0, cam.position[1] ?? 0, cam.position[2] ?? 0];
-  if (Math.hypot(cx, cy, cz) <= 16_384 || !cam.view || !cam.proj) return { camera: cam, lights };
-  const pvt: readonly [number, number, number] = [-cx, -cy, -cz];
+  const distance = Math.hypot(cx, cy, cz);
+  const anchor = stableOrigin?.resolve(cam, distance);
+  if ((!anchor && distance <= PRE_VIEW_DISTANCE) || !cam.view || !cam.proj)
+    return { camera: cam, lights };
+  const pvt: readonly [number, number, number] = anchor ?? [-cx, -cy, -cz];
+  const position: readonly [number, number, number] = anchor
+    ? [cx + anchor[0], cy + anchor[1], cz + anchor[2]]
+    : [0, 0, 0];
   const tv = new Float32Array(cam.view);
-  tv[12] = 0;
-  tv[13] = 0;
-  tv[14] = 0;
+  if (anchor) {
+    // Rebuild -R * residual before rounding. Subtracting two large f32 view
+    // translations would lose the sub-metre camera motion we want to keep.
+    const [x, y, z] = position;
+    for (let i = 0; i < 3; i++)
+      tv[12 + i] = -((tv[i] ?? 0) * x + (tv[i + 4] ?? 0) * y + (tv[i + 8] ?? 0) * z);
+  } else {
+    tv[12] = tv[13] = tv[14] = 0;
+  }
   return {
     camera: {
       ...cam,
-      position: [0, 0, 0],
+      position,
+      ...(anchor ? { historyVersion: stableOrigin?.generation } : {}),
       view: tv,
       viewProj: kernelMat4Multiply(cam.proj, tv, new Float32Array(16)),
       preViewTranslation: pvt,
@@ -1485,56 +1564,6 @@ export function buildSpotLightKernelInput(
       : {}),
   };
 }
-function hasPositiveRgb(v: ArrayLike<number> | undefined): v is ArrayLike<number> {
-  return Boolean(v && ((v[0] ?? 0) > 0 || (v[1] ?? 0) > 0 || (v[2] ?? 0) > 0));
-}
-export function decodeKernelSkylightInput(
-  s: {
-    readonly equirect?: unknown;
-    readonly color: ArrayLike<number>;
-    readonly groundColor?: ArrayLike<number> | undefined;
-    readonly ambientIrradiance?: ArrayLike<number> | undefined;
-    readonly intensity: number;
-  },
-  hasAtmosphere = false,
-) {
-  const [gc, amb] = [s.groundColor, s.ambientIrradiance];
-  // Physical atmosphere sky and constant ambientIrradiance fill are strictly mutually exclusive
-  // from scene extraction through render input to shader: never fold ambientIrradiance into
-  // skyColor/groundColor when Atmosphere is active (even when intensity == 0 or unbound).
-  if (hasAtmosphere) {
-    return { skyColor: [0, 0, 0] as const, groundColor: [0, 0, 0] as const, intensity: 0 };
-  }
-  if (Number(s.equirect) > 0) {
-    if (hasPositiveRgb(amb)) {
-      const rgb = [
-        Number(amb[0]) / Math.PI,
-        Number(amb[1]) / Math.PI,
-        Number(amb[2]) / Math.PI,
-      ] as const;
-      return { skyColor: rgb, groundColor: rgb, intensity: 1 };
-    }
-    return { skyColor: [0, 0, 0] as const, intensity: 0 };
-  }
-  const hasG = hasPositiveRgb(gc);
-  if (hasPositiveRgb(amb)) {
-    const eff = s.intensity > 0 ? s.intensity : 1;
-    const div = Math.PI * eff;
-    const [ar, ag, ab] = [Number(amb[0]) / div, Number(amb[1]) / div, Number(amb[2]) / div];
-    const base = s.intensity > 0 ? v3Arr(s.color, 0, 0, 0) : ([0, 0, 0] as const);
-    const gBase = hasG && s.intensity > 0 ? v3Arr(gc, 0, 0, 0) : base;
-    return {
-      skyColor: [base[0] + ar, base[1] + ag, base[2] + ab] as const,
-      groundColor: [gBase[0] + ar, gBase[1] + ag, gBase[2] + ab] as const,
-      intensity: eff,
-    };
-  }
-  return {
-    skyColor: v3Arr(s.color, 1, 1, 1),
-    ...(hasG ? { groundColor: v3Arr(gc, 0, 0, 0) } : {}),
-    intensity: s.intensity,
-  };
-}
 export function buildEmptyReflectionStatus() {
   return {
     planarActive: false,
@@ -1729,34 +1758,66 @@ export function buildProjectedDecalDrawInput(
     roughnessUv: extractDecalSlotUv(vals.roughnessTexture),
   };
 }
+function buildSharedPreAoConfig(
+  preAo:
+    | {
+        readonly enabled?: boolean | undefined;
+        readonly method?: 'ssao' | 'gtao' | undefined;
+        readonly radius: number;
+        readonly bias?: number | undefined;
+        readonly intensity: number;
+        readonly power?: number | undefined;
+        readonly fadeDistance?: number | undefined;
+        readonly fadeRadius?: number | undefined;
+        readonly quality?: number | undefined;
+      }
+    | undefined,
+) {
+  if (preAo?.enabled !== true) return undefined;
+  const effectiveQuality = resolveAmbientOcclusionEffectiveQuality(preAo.quality, 100);
+  const qualityPermutation = resolveAmbientOcclusionShaderLevel(effectiveQuality);
+  const levels = resolveAmbientOcclusionPassCount(effectiveQuality);
+  return {
+    enabled: true as const,
+    method: preAo.method ?? DEFAULT_AMBIENT_OCCLUSION_METHOD,
+    radius: preAo.radius,
+    bias: preAo.bias ?? SSAO_DEFAULT_BIAS,
+    intensity: clampAmbientOcclusionIntensity(preAo.intensity),
+    ...(preAo.power !== undefined ? { power: preAo.power } : {}),
+    ...(preAo.fadeDistance !== undefined ? { fadeDistance: preAo.fadeDistance } : {}),
+    ...(preAo.fadeRadius !== undefined ? { fadeRadius: preAo.fadeRadius } : {}),
+    qualityPermutation,
+    levels,
+  };
+}
+
 function resolveCompositeAoFields(
   options: Record<string, unknown>,
   preAo:
     | {
         readonly enabled?: boolean | undefined;
+        readonly method?: 'ssao' | 'gtao' | undefined;
         readonly radius: number;
         readonly bias?: number | undefined;
         readonly intensity: number;
+        readonly power?: number | undefined;
+        readonly fadeDistance?: number | undefined;
+        readonly fadeRadius?: number | undefined;
+        readonly quality?: number | undefined;
       }
     | undefined,
   fwdPreDisabled: boolean,
   supportsForwardExtras: boolean,
 ) {
+  const sharedPreAo = buildSharedPreAoConfig(preAo);
+  const isDeferred = options.renderPath === 'deferred';
   const fwdAo =
     options.forwardFullDepthSsao ??
-    (preAo?.enabled && options.renderPath !== 'deferred' && !fwdPreDisabled && supportsForwardExtras
-      ? {
-          enabled: true,
-          radius: preAo.radius,
-          bias: preAo.bias ?? 0.025,
-          intensity: preAo.intensity,
-        }
+    (sharedPreAo !== undefined && !isDeferred && !fwdPreDisabled && supportsForwardExtras
+      ? sharedPreAo
       : undefined);
   const defAo =
-    options.deferredAo ??
-    (preAo?.enabled && options.renderPath === 'deferred'
-      ? { enabled: true, method: 'gtao' as const, radius: preAo.radius, intensity: preAo.intensity }
-      : undefined);
+    options.deferredAo ?? (sharedPreAo !== undefined && isDeferred ? sharedPreAo : undefined);
   return {
     ...(fwdAo ? { forwardFullDepthSsao: fwdAo } : {}),
     ...(defAo ? { deferredAo: defAo } : {}),
@@ -2157,7 +2218,7 @@ export function buildFallbackKernelCamera(
     position: [0, 0, 5],
     clearColor: sawDisabled ? [0, 0, 0, 1] : defClear,
     exposure: 1,
-    tonemap: 'aces',
+    tonemap: 'filmic',
   };
 }
 export function buildSelectedViewFromCamera(cam: KernelStandardCameraInput) {
@@ -2532,9 +2593,7 @@ export type KernelRenderWorldBaseOptions = Readonly<Record<'width' | 'height', n
         readonly historyVersion?: number | undefined;
       })
     | undefined;
-  readonly forwardFullDepthSsao?:
-    | (Readonly<Record<'radius' | 'bias' | 'intensity', number>> & { readonly enabled: boolean })
-    | undefined;
+  readonly forwardFullDepthSsao?: KernelStandardFrameInput['forwardFullDepthSsao'] | undefined;
   readonly deferredSsr?:
     | {
         readonly enabled: boolean;
@@ -2619,13 +2678,12 @@ export function buildCameraBasePostInput(
   h: number,
   bloomEnabledCode: number,
   autoCode: number,
-  autoUeCode: number,
 ): Record<string, unknown> {
   const [post, out] = [cam.postProcessing !== false, {} as Record<string, unknown>];
   applyBloomPostField(out, post, cam, bloomEnabledCode);
-  if (cam.exposureMode === autoCode || cam.exposureMode === autoUeCode) {
+  if (cam.exposureMode === autoCode) {
     out.autoExposure = {
-      mode: cam.exposureMode === autoUeCode ? 'ue-eye-adaptation' : 'auto',
+      mode: 'auto',
       fallback: cam.exposure > 0 ? cam.exposure : 1,
       compensationEv: fin(cam.compensationEv, 0) ?? 0,
       rangeEv: [cam.rangeEv?.[0] ?? -8, cam.rangeEv?.[1] ?? 8],
@@ -3545,7 +3603,7 @@ function resolveCpuInstanceRowTint(
   return [baseTint[0] * cr, baseTint[1] * cg, baseTint[2] * cb, baseTint[3]];
 }
 
-export function appendBridgeSubmeshUpserts(params: {
+interface BridgeSubmeshUpserts {
   readonly rowIds: KernelRowIdAllocator;
   readonly eNum: number;
   readonly effMesh: KernelResourceKey;
@@ -3575,7 +3633,24 @@ export function appendBridgeSubmeshUpserts(params: {
     | ((subIdx: number) => readonly KernelResourceKey[] | undefined)
     | undefined;
   readonly upserts: import('@forgeax/engine-shader/kernel-srp').KernelStandardRenderObjectInput[];
-}): number {
+}
+function alternateInstanceMaterials(params: BridgeSubmeshUpserts, rowWorlds: Float32Array[]) {
+  if (params.nonSurface || !params.resolveMirroredMatKeys || !params.cpuInst) return undefined;
+  const opposite = !params.baseMirrored;
+  if (!rowWorlds.some((world) => isMirroredWorldMatrix(world) === opposite)) return undefined;
+  return params.resolveMirroredMatKeys(opposite);
+}
+function instancePassMaterial(
+  pass: number,
+  key: KernelResourceKey,
+  mirror: KernelResourceKey | undefined,
+  world: Float32Array,
+  baseMirrored: boolean | undefined,
+) {
+  if (pass !== 0 || mirror === undefined) return key;
+  return isMirroredWorldMatrix(world) === Boolean(baseMirrored) ? key : mirror;
+}
+export function appendBridgeSubmeshUpserts(params: BridgeSubmeshUpserts): number {
   const { eNum, skin, nextChunks } = params;
   const hasSkin = skin.skinSlot > 0 || skin.skinKey !== undefined;
   const skinFields = buildSkinObjectFields(hasSkin, skin);
@@ -3586,32 +3661,28 @@ export function appendBridgeSubmeshUpserts(params: {
   const culled = params.frustumCulled && !hasSkin && !params.hasGpuOverride;
   const renderOrder = Math.max(0, Math.min(65535, Math.trunc(params.layerValue) + 32768));
   const layerMask = params.renderLayers >>> 0 || 1;
-  let altMats: readonly KernelResourceKey[] | undefined;
-  const pickRowMat = (s: number, rowWorld: Float32Array, baseMk: KernelResourceKey) => {
-    if (params.nonSurface || !params.resolveMirroredMatKeys || params.cpuInst === undefined)
-      return baseMk;
-    if (isMirroredWorldMatrix(rowWorld) === Boolean(params.baseMirrored)) return baseMk;
-    altMats ??= params.resolveMirroredMatKeys(!params.baseMirrored);
-    return altMats[s] ?? baseMk;
-  };
+  const altMats = alternateInstanceMaterials(params, rowWorlds);
   const instColors = resolveCpuInstanceColors(params.cpuInst, params.instanceColors, nextChunks);
   let emitted = 0;
   for (let s = 0; s < params.matKeys.length; s++) {
     const mk = params.matKeys[s];
-    if (!mk) continue;
+    // Keep the chunk-to-row mapping dense while a mirror variant is pending.
+    if (!mk || altMats?.[s] === 0) continue;
     const slotCast = params.castShadow && (params.slotCastsShadow?.(s) ?? true);
     const passMks = [mk, ...(params.resolveExtraPassMatKeys?.(s) ?? [])];
     const subMeshKey = params.resolveSubmeshMeshKey?.(s) ?? params.effMesh;
+    if (subMeshKey === 0) continue;
     for (let p = 0; p < passMks.length; p++) {
       const pMk = passMks[p];
       if (!pMk) continue;
       for (let c = 0; c < nextChunks; c++) {
         const rw = rowWorlds[c] as Float32Array;
+        const materialKey = instancePassMaterial(p, pMk, altMats?.[s], rw, params.baseMirrored);
         params.upserts.push({
           entityId: params.rowIds.ensure(eNum, emitted, c),
           meshKey: subMeshKey,
           submeshIndex: s,
-          materialKey: p === 0 ? pickRowMat(s, rw, pMk) : pMk,
+          materialKey,
           worldMatrix: rw,
           visible: true,
           castShadow: p === 0 && slotCast,

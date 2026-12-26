@@ -10,6 +10,7 @@ import {
   workerFrame,
 } from '../src/__tests__/tsr-host.fixture';
 import { resolveEngineStartup } from '../src/configuration';
+import { syncRendererStartupProfileForBackend } from '../src/configuration-apply';
 import type { RenderWorkerOutput } from '../src/execution/render-worker-protocol';
 import { SourceRenderWorker } from '../src/execution/source-render-worker';
 
@@ -44,6 +45,7 @@ it('matches local TSR through a dedicated Render Worker on every submitted frame
       standardProfile: startup.rendering.profile,
     })
   ).unwrap();
+  syncRendererStartupProfileForBackend(renderer, startup);
   // Keep five detached RGB references (240 KiB), never two live GPU renderers.
   const reference: Float32Array[] = [];
   try {

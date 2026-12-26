@@ -12,7 +12,7 @@ import {
   ANTIALIAS_TSR,
   BLOOM_DISABLED,
   BLOOM_ENABLED,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera,
   DirectionalLight,
@@ -194,9 +194,7 @@ export function buildGameTsrScene(opts: {
         data: {
           ...perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 40 }),
           antialias: opts.antialias ?? ANTIALIAS_TSR,
-          exposureMode: opts.autoExposure
-            ? CAMERA_EXPOSURE_MODE_AUTO_UE
-            : CAMERA_EXPOSURE_MODE_MANUAL,
+          exposureMode: opts.autoExposure ? CAMERA_EXPOSURE_MODE_AUTO : CAMERA_EXPOSURE_MODE_MANUAL,
           exposure: 1.0,
           bloom: opts.bloomEnabled ? BLOOM_ENABLED : BLOOM_DISABLED,
           bloomIntensity: 0.6,

@@ -2,7 +2,7 @@
 
 use crate::types::{
     NativeBlendComponent, NativeBlendState, NativeCustomMaterialBinding,
-    NativeMeshVertexStreamDesc, NativeShaderProgramDesc,
+    NativeMeshVertexStreamDesc, NativeShaderProgramDesc, NativeVertexAttribute,
 };
 use forgeax_render_kernel_core::planner::{
     PHYS_BEGIN_COMPUTE_PASS, PHYS_BEGIN_RENDER_PASS, PHYS_COPY_BUFFER, PHYS_COPY_TEXTURE,
@@ -203,26 +203,22 @@ impl PendingReadback {
 pub(super) type ReadbackMapStatus =
     std::sync::Arc<std::sync::Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
 
-pub(super) fn split_vertex_stream_layout_key(streams: &[NativeMeshVertexStreamDesc]) -> String {
-    let mut key = String::with_capacity(streams.len() * 32);
-    for (s, st) in streams.iter().enumerate() {
-        if s > 0 {
-            key.push('|');
-        }
-        key.push_str(&st.array_stride.to_string());
-        key.push(':');
-        for (a, at) in st.attributes.iter().enumerate() {
-            if a > 0 {
-                key.push(',');
-            }
-            key.push_str(&at.shader_location.to_string());
-            key.push('@');
-            key.push_str(&at.offset.to_string());
-            key.push(':');
-            key.push_str(&at.format);
-        }
-    }
-    key
+// Shader-local buckets isolate the PSO words and attachment state. Within a
+// bucket, compare the actual vertex declarations by value. Buffer offsets and
+// byte lengths change with mesh allocation and do not belong to a pipeline.
+pub(super) type SplitPassKey = ([u32; 4], u32, Option<wgpu::TextureFormat>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SelectedVertexStream {
+    pub(super) slot: u32,
+    pub(super) stride: u64,
+    pub(super) attributes: Vec<NativeVertexAttribute>,
+}
+
+pub(super) struct SplitPipeline {
+    pub(super) colors: Vec<wgpu::TextureFormat>,
+    pub(super) layout: Vec<SelectedVertexStream>,
+    pub(super) entry: PsoEntry,
 }
 
 pub(super) fn align4_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
@@ -304,16 +300,7 @@ pub(crate) struct NativeShader {
     pub(super) fullscreen_pipeline_msaa: Option<wgpu::RenderPipeline>,
     pub(super) fullscreen_pipelines_fmt:
         HashMap<(u32, Vec<wgpu::TextureFormat>, Option<wgpu::TextureFormat>), wgpu::RenderPipeline>,
-    pub(super) split_pso_variants: HashMap<
-        (
-            [u32; 4],
-            u32,
-            Vec<wgpu::TextureFormat>,
-            Option<wgpu::TextureFormat>,
-            String,
-        ),
-        PsoEntry,
-    >,
+    pub(super) split_pso_variants: HashMap<SplitPassKey, Vec<SplitPipeline>>,
     pub(crate) compute_pipeline: Option<wgpu::ComputePipeline>,
 }
 
@@ -987,89 +974,22 @@ pub(super) struct FrameBindingEntry {
     pub(super) offset: u32,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct FrameBgKey {
-    pub(super) owner_tag: u64,
+// Automatic layouts are exclusive to a pipeline, including variants of the
+// same shader compiled for different attachments. Borrow the resolved handle
+// for lookup and retain its identity only on insertion (never a pointer tag).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum FrameBgOwner<'a> {
+    Render(std::borrow::Cow<'a, wgpu::RenderPipeline>),
+    Compute(std::borrow::Cow<'a, wgpu::ComputePipeline>),
+    Explicit(std::borrow::Cow<'a, wgpu::BindGroupLayout>),
+    PreviousObjects(u64),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct FrameBgKey<'a> {
+    pub(super) owner: FrameBgOwner<'a>,
     pub(super) group_slot: u32,
-    pub(super) entries: Vec<FrameBindingEntry>,
-}
-
-pub(super) struct FrameBgKeyRef<'a> {
-    pub(super) owner_tag: u64,
-    pub(super) group_slot: u32,
-    pub(super) entries: &'a [FrameBindingEntry],
-}
-
-pub(super) trait FrameBgKeyLookup {
-    fn owner_tag(&self) -> u64;
-    fn group_slot(&self) -> u32;
-    fn entries(&self) -> &[FrameBindingEntry];
-}
-
-impl FrameBgKeyLookup for FrameBgKey {
-    #[inline]
-    fn owner_tag(&self) -> u64 {
-        self.owner_tag
-    }
-    #[inline]
-    fn group_slot(&self) -> u32 {
-        self.group_slot
-    }
-    #[inline]
-    fn entries(&self) -> &[FrameBindingEntry] {
-        self.entries.as_slice()
-    }
-}
-
-impl FrameBgKeyLookup for FrameBgKeyRef<'_> {
-    #[inline]
-    fn owner_tag(&self) -> u64 {
-        self.owner_tag
-    }
-    #[inline]
-    fn group_slot(&self) -> u32 {
-        self.group_slot
-    }
-    #[inline]
-    fn entries(&self) -> &[FrameBindingEntry] {
-        self.entries
-    }
-}
-
-impl std::hash::Hash for FrameBgKey {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.owner_tag.hash(state);
-        self.group_slot.hash(state);
-        self.entries.as_slice().hash(state);
-    }
-}
-
-impl std::hash::Hash for dyn FrameBgKeyLookup + '_ {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.owner_tag().hash(state);
-        self.group_slot().hash(state);
-        self.entries().hash(state);
-    }
-}
-
-impl PartialEq for dyn FrameBgKeyLookup + '_ {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.owner_tag() == other.owner_tag()
-            && self.group_slot() == other.group_slot()
-            && self.entries() == other.entries()
-    }
-}
-
-impl Eq for dyn FrameBgKeyLookup + '_ {}
-
-impl<'a> std::borrow::Borrow<dyn FrameBgKeyLookup + 'a> for FrameBgKey {
-    #[inline]
-    fn borrow(&self) -> &(dyn FrameBgKeyLookup + 'a) {
-        self
-    }
+    pub(super) entries: std::borrow::Cow<'a, [FrameBindingEntry]>,
 }
 
 pub(super) const MAX_DENSE_SLOT: usize = 65_536;

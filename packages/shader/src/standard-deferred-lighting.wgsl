@@ -23,7 +23,7 @@
 #import forgeax_pbr::standard_lighting::{SkylightUniforms, StandardEnvironment, sampleStandardDiffuseIrradiance, evaluateStandardEnvironmentFromRadiance, sampleStandardReflectionRadiance, evaluateStandardDirectSplit, prepareSubsurfaceSolar}
 #import forgeax_pbr::pmrem::{samplePmremArrayLayer}
 #import forgeax_pbr::ibl_sampling::{box_project, environmentDfg, environmentSingleScatteringFromDfg, environmentReflectionDirection}
-#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion}
+#import forgeax_pbr::ibl_shared::{standardSpecularOcclusion, standardAoMultiBounce}
 
 @group(1) @binding(0) var normalRoughness : texture_2d<u32>;
 @group(1) @binding(1) var albedoMetallic : texture_2d<u32>;
@@ -260,7 +260,7 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   let packedNormal = surface.packedNormal;
   let receiveShadows = (context.x & STANDARD_GBUFFER_NO_RECEIVE_BIT) == 0u;
   let screenAo = deferredScreenOcclusion(in.position.xy);
-  let ao = response.a * screenAo;
+  let ao = min(response.a, screenAo);
   let nDotV = max(dot(normal, direction), 0.0);
   let specularAo = standardSpecularOcclusion(nDotV, ao, roughness);
   var shadow = 1.0;
@@ -318,7 +318,8 @@ fn shadeDeferredSurface(in : FullscreenOutput, surface : DeferredSurface, enviro
   );
   // Add radiance to geometry-owned SceneColor; attachment blending preserves
   // its emissive and opacity without sampling the active color attachment.
-  let diffuse = environment.diffuse * ao;
+  let diffuseAo = standardAoMultiBounce(ao, albedo.rgb);
+  let diffuse = environment.diffuse * diffuseAo;
   let sceneDiffuse = select(diffuse, vec3<f32>(0.0), diffuseToSubsurface);
   let subsurface = select(vec3<f32>(0.0), diffuse + direct.diffuse, diffuseToSubsurface);
   let specular = environment.specular * specularAo;

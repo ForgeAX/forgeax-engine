@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
+  ANTIALIAS_MSAA_FXAA,
   Atmosphere,
   Camera,
   DirectionalLight,
@@ -20,6 +21,7 @@ import {
 import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
+import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
@@ -61,7 +63,7 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
         { component: MeshRenderer, data: { materials: [surface] } },
       )
       .unwrap();
-    world
+    const camera = world
       .spawn(
         { component: Transform, data: { pos: [0, 800, 0] } },
         {
@@ -321,6 +323,35 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
     await capture('forward', false, false, 'pcf');
     await verifyChangingAtmosphere('forward');
     await verifyChangingAtmosphere('deferred');
+    // Force complete depth, return to automatic opaque depth and compare the
+    // resolved HDR scene on both sides of a subpixel silhouette change.
+    world.set(camera, Camera, { antialias: ANTIALIAS_MSAA_FXAA }).unwrap();
+    async function sampleMsaa(forwardPrepass: true | 'auto') {
+      renderer
+        .setProfile({
+          ...original,
+          renderPath: 'forward',
+          forwardPrepass,
+          atmosphere: { aerialPerspectiveQuality: 'fast' },
+          ambientOcclusion: { enabled: false },
+        })
+        .unwrap();
+      world.update(1 / 60).unwrap();
+      propagateTransforms(world).unwrap();
+      const frame = await drawReadyFrame(renderer, { source }, ['linear-hdr']);
+      const observation = (await renderer.observe(frame, { include: ['linear-hdr'] })).unwrap();
+      const hdr = observation.observations?.find((value) => value.domain === 'linear-hdr');
+      if (!hdr) throw new Error('Missing resolved MSAA scene color');
+      return hdr.bytes.slice();
+    }
+    // Let the prior deferred view's lighting update settle before comparing paths.
+    await sampleMsaa(true);
+    const seeded = await sampleMsaa(true);
+    expect(equalBytes(await sampleMsaa('auto'), seeded)).toBe(true);
+    world.set(camera, Transform, { pos: [37, 800, 0] }).unwrap();
+    const moved = await sampleMsaa('auto');
+    expect(equalBytes(moved, seeded)).toBe(false);
+    expect(equalBytes(await sampleMsaa(true), moved)).toBe(true);
     source.dispose();
   } catch (error) {
     console.error(

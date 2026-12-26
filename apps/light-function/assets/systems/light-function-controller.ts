@@ -141,6 +141,9 @@ export interface LightFunctionControllerHandle {
   readonly setAtlasSettings: (patch: {
     readonly enabled?: boolean;
     readonly format?: LightFunctionAtlasFormat;
+    readonly slotResolution?: number;
+    readonly supersample?: boolean;
+    readonly deferredUsesAtlas?: boolean;
     readonly debugPreview?: boolean;
   }) => void;
   readonly setRenderPath: (renderPath: CourtyardRenderPath) => void;
@@ -368,33 +371,26 @@ export async function installLightFunctionController(
   const matE7 = await loadAsset(guidText(LF_MATERIAL_REFS.orthogonalGrid), 'material');
 
   // Bind live RT2D RenderFeature texture source onto L_C2 when L_C2 carries LightFunction.
-  let matC2Live: AssetHandle<'material'> | undefined = matC2Parent;
+  // Update the loaded cooked material handle in place so its cooked shader projection stays bound.
+  const matC2Live: AssetHandle<'material'> | undefined = matC2Parent;
   if (
     lightLC2 !== undefined &&
     world.hasComponent(lightLC2, LightFunction) &&
     clampSamplerHandle !== undefined &&
-    matC2Parent !== undefined
+    matC2Live !== undefined
   ) {
-    const baseRead = assets.read(matC2Parent);
-    if (baseRead.ok) {
-      const base = baseRead.value as MaterialAsset;
-      const liveRes = assets.create({
-        ...base,
-        values: {
-          ...base.values,
-          gain: DEFAULT_COURTYARD_LIGHTS_STATE.C2.gain,
-          rippleTex: {
-            source: renderFeatureTextureSource(RT2D_RIPPLE_TARGET_NAME),
-            sampler: clampSamplerHandle,
-          },
+    const updated = assets.update(matC2Live, {
+      values: {
+        gain: DEFAULT_COURTYARD_LIGHTS_STATE.C2.gain,
+        rippleTex: {
+          source: renderFeatureTextureSource(RT2D_RIPPLE_TARGET_NAME),
+          sampler: clampSamplerHandle,
         },
-      } satisfies MaterialAsset);
-      if (liveRes.ok) {
-        loadedHandles.push(liveRes.value);
-        matC2Live = liveRes.value;
-        handleMeta.set(liveRes.value, { label: 'C2 RT2D', groupId: 'C2' });
-        world.set(lightLC2, LightFunction, { material: liveRes.value }).unwrap();
-      }
+      },
+    });
+    if (updated.ok) {
+      handleMeta.set(matC2Live, { label: 'C2 RT2D', groupId: 'C2' });
+      world.set(lightLC2, LightFunction, { material: matC2Live }).unwrap();
     }
   }
 
@@ -1146,6 +1142,9 @@ export async function installLightFunctionController(
       uniqueSlots: stats.uniqueSlots,
       deduplicatedCount: stats.deduplicatedCount,
       evictedCount: stats.evictedCount,
+      screenSpaceCount: stats.screenSpaceCount,
+      supersample: settings.supersample,
+      deferredUsesAtlas: settings.deferredUsesAtlas,
       degraded: stats.degraded,
       debugPreview: settings.debugPreview,
       slotLabels,
@@ -1157,6 +1156,11 @@ export async function installLightFunctionController(
       setLightFunctionAtlasSettings(world, {
         ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
         ...(patch.format === undefined ? {} : { format: patch.format }),
+        ...(patch.slotResolution === undefined ? {} : { slotResolution: patch.slotResolution }),
+        ...(patch.supersample === undefined ? {} : { supersample: patch.supersample }),
+        ...(patch.deferredUsesAtlas === undefined
+          ? {}
+          : { deferredUsesAtlas: patch.deferredUsesAtlas }),
         ...(patch.debugPreview === undefined ? {} : { debugPreview: patch.debugPreview }),
         debugPreviewLayout: DEFAULT_PIP_LAYOUT,
       });

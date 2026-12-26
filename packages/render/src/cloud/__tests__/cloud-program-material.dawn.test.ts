@@ -5,6 +5,10 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
+import {
+  type RenderQualityLevel,
+  resolveRenderQualityBudgets,
+} from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -154,6 +158,20 @@ async function createScene() {
     world,
     material,
     instanceOf,
+    volumeQuality(volumetrics: RenderQualityLevel) {
+      host.setQualityBudgets(
+        resolveRenderQualityBudgets({
+          volumetrics,
+          resolution: 'high',
+          shadows: 'high',
+          ambientOcclusion: 'high',
+          reflections: 'high',
+          globalIllumination: 'off',
+          textures: 'high',
+          shading: 'high',
+        }),
+      );
+    },
     cloud: () => host.getSubsystemsStatus().volumetricCloud,
     async frames(count: number): Promise<Uint8Array> {
       for (let index = 1; index < count; index++)
@@ -186,6 +204,104 @@ async function createScene() {
 }
 
 describe('cooked program cloud material on the kernel render host [dawn]', () => {
+  it('uses the visible path length, sample floor and reference distance in the GPU loop', async () => {
+    const scene = await createScene();
+    try {
+      const layer = scene.world
+        .spawn({
+          component: VolumetricCloudLayer,
+          data: {
+            material: scene.material,
+            materialInstance: scene.instanceOf({}) as never,
+            bottomMeters: 0,
+            thicknessMeters: 1000,
+            traceLimitMeters: 350,
+            stopTransmittance: 0,
+            diagnosticMode: 2,
+            diagnosticPixelX: 64,
+            diagnosticPixelY: 48,
+            castCloudShadows: false,
+            selfShadow: false,
+          },
+        })
+        .unwrap();
+      for (const [minimum, distance, downsample, expected] of [
+        [2, 15000, 4, 2],
+        [16, 15000, 4, 16],
+        [2, 600, 4, 56],
+        [2, 600, 2, 56],
+        [2, 15000, 4, 2],
+      ] as const) {
+        scene.world
+          .set(layer, VolumetricCloudLayer, {
+            viewMinSamples: minimum,
+            viewDistanceToMaxSamplesMeters: distance,
+            viewTraceDownsample: downsample,
+          })
+          .unwrap();
+        const counts = await scene.probe();
+        expect([...counts.subarray(0, 3)]).toEqual([expected, expected, expected]);
+        expect(scene.cloud().feature?.traceSize).toEqual([SIZE / downsample, SIZE / downsample]);
+      }
+    } finally {
+      scene.dispose();
+    }
+  });
+
+  it('applies live volume tiers to a 350 metre ray without overwriting its author settings', async () => {
+    const scene = await createScene();
+    try {
+      const owner = scene.world
+        .spawn({
+          component: VolumetricCloudLayer,
+          data: {
+            material: scene.material,
+            materialInstance: scene.instanceOf({}) as never,
+            bottomMeters: 0,
+            thicknessMeters: 1000,
+            traceLimitMeters: 350,
+            viewBlueNoise: false,
+            stopTransmittance: 0,
+            viewSampleCountScale: 8,
+            diagnosticMode: 2,
+            diagnosticPixelX: 64,
+            diagnosticPixelY: 48,
+            castCloudShadows: true,
+            shadowResolution: 32,
+            selfShadow: false,
+          },
+        })
+        .unwrap();
+      for (const [tier, expected] of [
+        ['low', 0],
+        ['medium', 10],
+        ['high', 17],
+        ['low', 0],
+        ['high', 17],
+      ] as const) {
+        scene.volumeQuality(tier);
+        if (expected === 0) {
+          await scene.frames(1);
+          expect(scene.cloud().active).toBe(false);
+          expect(scene.cloud().feature?.probe).toBeUndefined();
+          expect(scene.cloud().feature?.shadow).toBeUndefined();
+        } else {
+          const counts = await scene.probe();
+          expect([...counts.subarray(0, 3)]).toEqual([expected, expected, expected]);
+        }
+      }
+      scene.world
+        .set(owner, VolumetricCloudLayer, { viewDistanceToMaxSamplesMeters: 15000 })
+        .unwrap();
+      scene.volumeQuality('medium');
+      expect((await scene.probe())[0]).toBe(17);
+      scene.world.set(owner, VolumetricCloudLayer, { viewDistanceToMaxSamplesMeters: 0 }).unwrap();
+      expect((await scene.probe())[0]).toBe(10);
+    } finally {
+      scene.dispose();
+    }
+  });
+
   it('traces the authored medium, follows its parameters and selects its switch variant', async () => {
     const scene = await createScene();
     try {

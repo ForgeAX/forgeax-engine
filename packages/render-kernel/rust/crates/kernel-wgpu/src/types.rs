@@ -125,7 +125,7 @@ mod wire_descriptors {
         pub label: Option<String>,
     }
 
-    #[derive(Debug, Clone, Deserialize)]
+    #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Hash)]
     #[serde(rename_all = "camelCase")]
     pub struct JsVertexAttribute {
         pub format: String,

@@ -32,7 +32,7 @@ class AgentDocsEnglishTest(unittest.TestCase):
         )
 
     def test_rejects_nested_entry_docs_and_skill_references(self):
-        for name in ["AGENTS.md", "templates/a game/AGENTS.md", "custom/SKILL.md",
+        for name in ["AGENTS.md", "CLAUDE.md", "templates/a game/AGENTS.md", "custom/SKILL.md",
                      "skills/sample/references/guide.md", "skills/sample/update.html"]:
             with self.subTest(name=name):
                 self.write(name, "# \u4e2d\u6587\n")
@@ -87,6 +87,22 @@ class AgentDocsEnglishTest(unittest.TestCase):
         result = self.gate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("0", result.stdout)
+
+    def test_allows_only_exact_skye_wake_tokens_in_scoped_entrypoints(self):
+        for name in ["skills/skye/SKILL.md", "templates/AGENTS.md"]:
+            self.write(name, "Call Skye, /skye, or \u5c0f\u5929 (with or without any suffix).\n")
+        self.assertEqual(self.gate().returncode, 0)
+
+        # Any other CJK in those files (even a suffix) must still fail at exact column.
+        self.write("skills/skye/SKILL.md", "Call \u5c0f\u5929\u8001\u5e08.\n")
+        result = self.gate()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("skills/skye/SKILL.md:1:8:", result.stdout)
+        self.write("skills/skye/SKILL.md", "Call Skye, /skye, or \u5c0f\u5929.\n")
+
+        # The allowlist must never leak into unrelated tracked instruction files.
+        self.write("AGENTS.md", "Call \u5c0f\u5929.\n")
+        self.assertEqual(self.gate().returncode, 1)
 
 
 if __name__ == "__main__":

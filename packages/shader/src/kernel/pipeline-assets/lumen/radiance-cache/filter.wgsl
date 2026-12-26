@@ -54,9 +54,13 @@ fn cs_main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-  let quad_idx = wid.x;
+  let oct_res_u = max(u_rc.params0.w, 8u);
+  let oct_res = i32(oct_res_u);
+  let tiles_per_axis = max(oct_res_u / 8u, 1u);
+  let tiles_per_probe = tiles_per_axis * tiles_per_axis;
+  let tile_idx = wid.x;
   let trace_idx = wid.y;
-  if (trace_idx >= u_rc.params1.z || quad_idx >= 4u) {
+  if (trace_idx >= u_rc.params1.z || tile_idx >= tiles_per_probe) {
     return;
   }
   let entry = rc_trace_list[trace_idx];
@@ -67,8 +71,9 @@ fn cs_main(
     return;
   }
 
-  let oct_res = i32(u_rc.params0.w); // 16
-  let oct_coord = vec2<i32>(i32(quad_idx & 1u) * 8 + i32(lid.x), i32(quad_idx >> 1u) * 8 + i32(lid.y));
+  let tile_x = i32(tile_idx % tiles_per_axis);
+  let tile_y = i32(tile_idx / tiles_per_axis);
+  let oct_coord = vec2<i32>(tile_x * 8 + i32(lid.x), tile_y * 8 + i32(lid.y));
   let pool_base = rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w) * oct_res;
   let temp_base = rc_pool_coord(temp_slot, u_rc.params4.y, u_rc.params4.z) * oct_res;
 
@@ -91,7 +96,7 @@ fn cs_main(
   let c_hit_t = c.a;
   let c_hit_pos = probe_pos + rd * c_hit_t;
   let max_dist = min(max(u_lumen.cam_pos_maxdist.w, spacing * 24.0), 250.0);
-  let is_sky = c_hit_t >= max_dist * 0.92;
+  let is_sky = c_hit_t >= 50000.0 || c_hit_t >= max_dist * 0.92;
 
   var rad_sum = c.rgb;
   var w_sum = 1.0;
@@ -143,7 +148,7 @@ fn cs_main(
     if (is_sky) {
       let n_base = rc_pool_coord(n_idx, u_rc.params2.z, u_rc.params2.w) * oct_res;
       let ns = textureLoad(t_rc_raw_rad, n_base + oct_coord, 0);
-      if (ns.a >= max_dist * 0.85) {
+      if (ns.a >= 50000.0 || ns.a >= max_dist * 0.85) {
         rad_sum += ns.rgb * 0.5;
         w_sum += 0.5;
       }
@@ -174,15 +179,19 @@ fn cs_main(
 
   var final_rad = rad_sum / w_sum;
   var final_hit_t = c_hit_t;
-  // UE 5.9.0 LumenRadianceCache.usf:1026-1035: Sparse Radiance Cache temporal accumulation (MaxFramesAccumulated = 4).
+  // UE 5.9.0 LumenRadianceCache.usf:1026-1035: Sparse Radiance Cache temporal accumulation
+  // (MaxFramesAccumulated = 4 for opaque RC, 1 for dedicated TV RC to avoid double temporal lag).
+  let raw_max_frames = (u_rc.params4.w >> 8u) & 0xffu;
+  let is_tv_rc = (u_rc.params4.w & 4u) != 0u;
+  let max_frames_u = select(raw_max_frames, select(4u, 1u, is_tv_rc), raw_max_frames == 0u);
   let stale_epoch = (rc_epoch != 0u) && (rc_meta[probe_idx].reserved.y != rc_epoch);
   let accum_cnt = select(rc_meta[probe_idx].reserved.x, 0u, stale_epoch);
-  if (accum_cnt > 0u) {
-    let final_oct_res = i32(round(u_rc.params3.y)); // 18 (16 + 2 border)
+  if (accum_cnt > 0u && max_frames_u > 1u) {
+    let final_oct_res = i32(round(u_rc.params3.y)); // octRes + 2 border (10 / 18 / 34)
     let prev_base = rc_pool_coord(probe_idx, u_rc.params2.z, u_rc.params2.w) * final_oct_res;
     let prev_s = textureLoad(t_rc_final_rad_prev, prev_base + oct_coord + vec2<i32>(1, 1), 0);
     if (prev_s.a > 0.0005) {
-      let alpha = 1.0 / min(f32(accum_cnt) + 1.0, 4.0);
+      let alpha = 1.0 / min(f32(accum_cnt) + 1.0, f32(max_frames_u));
       final_rad = mix(max(prev_s.rgb, vec3<f32>(0.0)), final_rad, alpha);
       final_hit_t = mix(prev_s.a, final_hit_t, alpha);
     }

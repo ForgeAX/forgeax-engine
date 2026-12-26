@@ -1,6 +1,7 @@
 import {
   CLOUD_KERNEL_PRELUDE_WGSL,
   CLOUD_KERNEL_REFERENCE_MEDIUM_WGSL,
+  CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL,
   CLOUD_KERNEL_TRACE_WGSL,
   RENDER_WGSL_ASSETS,
 } from '@forgeax/engine-shader';
@@ -59,7 +60,9 @@ export const CLOUD_FRAME = {
   fogColorDensity: 164,
   /** `vec4f`: x heightFalloff (or linear near), y maxOpacity (negative for linear), z aerialFadeEnabled, w fogEnabled. */
   fogHeightOpacity: 168,
-  floats: 172,
+  /** Main view only. x is budget distance in meters, y is the minimum count. */
+  viewSampling: 172,
+  floats: 176,
 } as const;
 
 const CLOUD_FRAME_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/frame'];
@@ -105,7 +108,11 @@ const CLOUD_KERNEL_ATMOSPHERE_STUB_PATTERN =
 const CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/kernel-real-atmosphere'];
 
 /** Shared program text: frame uniform, the selected medium and the production kernels. */
-function cloudProgramWgsl(medium: CloudKernelMedium, programWgsl: string | undefined): string {
+function cloudProgramWgsl(
+  medium: CloudKernelMedium,
+  programWgsl: string | undefined,
+  allowSecondaryMarch = true,
+): string {
   const prelude = CLOUD_KERNEL_PRELUDE_WGSL.replace(
     CLOUD_KERNEL_ATMOSPHERE_STUB_PATTERN,
     CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL,
@@ -118,11 +125,12 @@ function cloudProgramWgsl(medium: CloudKernelMedium, programWgsl: string | undef
         : medium === 'analytic'
           ? ANALYTIC_MEDIUM_WGSL
           : PROCEDURAL_MEDIUM_WGSL;
+  const baseTrace = allowSecondaryMarch
+    ? CLOUD_KERNEL_TRACE_WGSL
+    : CLOUD_KERNEL_TRACE_NO_SECONDARY_WGSL;
   // Media without cooked textures keep one binding shape by naming the body lane as 2D.
   const kernels =
-    medium === 'sampled'
-      ? CLOUD_KERNEL_TRACE_WGSL
-      : CLOUD_KERNEL_TRACE_WGSL.replaceAll('texture_3d<f32>', 'texture_2d<f32>');
+    medium === 'sampled' ? baseTrace : baseTrace.replaceAll('texture_3d<f32>', 'texture_2d<f32>');
   return [prelude, CLOUD_FRAME_WGSL, mediumWgsl, kernels].join('\n');
 }
 
@@ -154,9 +162,10 @@ export function cloudTraceWgsl(
   programWgsl?: string,
   programTextures?: readonly CloudKernelProgramTextureBinding[],
   programSamplerName?: string,
+  allowSecondaryMarch = true,
 ): string {
   return RENDER_WGSL_ASSETS['cloud/kernel/msaa-depth-resolve']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
+    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, allowSecondaryMarch)))
     .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)))
     .replaceAll('__FX_RTPL_2__', String(mediumBindingsWgsl(medium, 2)))
     .replaceAll('__FX_RTPL_3__', String(TRACE_RAY_WGSL))
@@ -181,9 +190,10 @@ export function cloudProbeWgsl(
   programWgsl?: string,
   programTextures?: readonly CloudKernelProgramTextureBinding[],
   programSamplerName?: string,
+  allowSecondaryMarch = true,
 ): string {
   return RENDER_WGSL_ASSETS['cloud/kernel/single-sample-depth-resolve']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
+    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, allowSecondaryMarch)))
     .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)))
     .replaceAll('__FX_RTPL_2__', String(mediumBindingsWgsl(medium, 2)))
     .replaceAll('__FX_RTPL_3__', String(TRACE_RAY_WGSL))
@@ -216,7 +226,7 @@ export function cloudShadowWgsl(
   programSamplerName?: string,
 ): string {
   return RENDER_WGSL_ASSETS['cloud/kernel/medium']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
+    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, false)))
     .replaceAll('__FX_RTPL_1__', String(mediumBindingsWgsl(medium, 1)))
     .replaceAll(
       '__FX_RTPL_2__',
@@ -238,6 +248,7 @@ export function cloudIblCubeWgsl(
   programWgsl?: string,
   programTextures?: readonly CloudKernelProgramTextureBinding[],
   programSamplerName?: string,
+  allowSecondaryMarch = true,
 ): string {
   const probeAtmo = RENDER_WGSL_ASSETS['cloud/kernel/probe-atmo-bindings'];
   const traceRay = TRACE_RAY_WGSL.replace(
@@ -250,7 +261,7 @@ export function cloudIblCubeWgsl(
     )
     .replace('sample, t_pattern, t_pattern)', 'sample, t_atmo_transmittance, t_atmo_distant_sky)');
   return RENDER_WGSL_ASSETS['cloud/kernel/ibl-cube']
-    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
+    .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl, allowSecondaryMarch)))
     .replaceAll('__FX_RTPL_1__', String(mediumBindingsWgsl(medium, 2)))
     .replaceAll('__FX_RTPL_2__', String(traceRay))
     .replaceAll(

@@ -141,18 +141,17 @@ const TERRAIN_WEIGHTS_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl';
 const TERRAIN_IDS_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl';
 const TERRAIN_WEIGHTS_CARD_SHADER_KEY = 'ecs.terrain:baked-weights-4bgl:card';
 const TERRAIN_IDS_CARD_SHADER_KEY = 'ecs.terrain:baked-ids-4bgl:card';
-const TERRAIN_DEFAULT_WHITE_KEY = 'ecs.terrain:default-white';
 const TERRAIN_DEFAULT_DETAIL_KEY = 'ecs.terrain:default-detail';
 const TERRAIN_DEFAULT_WEIGHT_KEY = 'ecs.terrain:default-weight';
 const TERRAIN_BAKED_EXTRA_VEC4_COUNT = 4;
 
-const TERRAIN_BAKED_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
+// Declare only the textures Terrain actually samples (6 fragment textures total: control
+// weight/ID map @1, detail map @3, and 4 baked layer arrays @7..@10) so Group 1 + Group 2
+// (up to 8 on 16-texture WebGPU devices) fits within the 16-texture spec baseline.
+export const TERRAIN_BAKED_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
   { binding: 1, visibility: 'fragment', kind: 'texture-2d' },
   { binding: 2, visibility: 'fragment', kind: 'sampler-filtering' },
   { binding: 3, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 4, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 5, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 6, visibility: 'fragment', kind: 'texture-2d' },
   { binding: 7, visibility: 'fragment', kind: 'texture-2d-array' },
   { binding: 8, visibility: 'fragment', kind: 'texture-2d-array' },
   { binding: 9, visibility: 'fragment', kind: 'texture-2d-array' },
@@ -270,12 +269,12 @@ const TERRAIN_WEIGHTS_FS_SURFACE_WGSL = /* wgsl */ `
   emissive = _trn_em;
 `;
 
-function buildTerrainBakedWeights4BglShader(forwardExtras = true) {
+export function buildTerrainBakedWeights4BglShader(forwardExtras = true) {
   return buildKernel4BglCustomSurfaceProgram({
     skinned: false,
     forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
+    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
     fsSurfaceWgsl: TERRAIN_WEIGHTS_FS_SURFACE_WGSL,
   });
@@ -285,7 +284,7 @@ function buildTerrainBakedWeightsCardCaptureShader() {
   return buildKernel4BglCustomCardCaptureWgsl({
     skinned: false,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
+    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
     fsSurfaceWgsl: TERRAIN_WEIGHTS_FS_SURFACE_WGSL,
   });
@@ -360,12 +359,12 @@ const TERRAIN_IDS_FS_SURFACE_WGSL = /* wgsl */ `
   emissive = _trn_em;
 `;
 
-function buildTerrainBakedIds4BglShader(forwardExtras = true) {
+export function buildTerrainBakedIds4BglShader(forwardExtras = true) {
   return buildKernel4BglCustomSurfaceProgram({
     skinned: false,
     forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
+    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
     fsSurfaceWgsl: TERRAIN_IDS_FS_SURFACE_WGSL,
   });
@@ -375,7 +374,7 @@ function buildTerrainBakedIdsCardCaptureShader() {
   return buildKernel4BglCustomCardCaptureWgsl({
     skinned: false,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
-    extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
+    customGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
     fsSurfaceWgsl: TERRAIN_IDS_FS_SURFACE_WGSL,
   });
@@ -1471,13 +1470,6 @@ export class EcsTerrainSync {
 
   private ensureShadersAndDefaults(): boolean {
     if (this.shadersRegistered) return true;
-    const whiteOk = this.source.ensureTexture({
-      key: TERRAIN_DEFAULT_WHITE_KEY,
-      width: 1,
-      height: 1,
-      data: new Uint8Array([255, 255, 255, 255]),
-      srgb: false,
-    }).ok;
     const detailOk = this.source.ensureTexture({
       key: TERRAIN_DEFAULT_DETAIL_KEY,
       width: 1,
@@ -1492,7 +1484,7 @@ export class EcsTerrainSync {
       data: new Uint8Array([255, 0, 0, 0]),
       srgb: false,
     }).ok;
-    if (!whiteOk || !detailOk || !weightOk) return false;
+    if (!detailOk || !weightOk) return false;
 
     if (this.supportsScene4Bgl) {
       const forwardExtras =
@@ -1977,9 +1969,6 @@ export class EcsTerrainSync {
         roughness: 0.85,
         baseColorTextureKey: weightTexKey,
         normalTextureKey: detail.key,
-        metallicRoughnessTextureKey: TERRAIN_DEFAULT_WHITE_KEY,
-        emissiveTextureKey: TERRAIN_DEFAULT_WHITE_KEY,
-        occlusionTextureKey: TERRAIN_DEFAULT_WHITE_KEY,
         customShaderKey: isIds ? TERRAIN_IDS_SHADER_KEY : TERRAIN_WEIGHTS_SHADER_KEY,
         customCardCaptureShaderKey: isIds
           ? TERRAIN_IDS_CARD_SHADER_KEY

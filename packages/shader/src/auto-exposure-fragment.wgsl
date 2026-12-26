@@ -30,15 +30,8 @@
   let origin = vec2<u32>(tileIndex % tileColumns, tileIndex / tileColumns) * vec2<u32>(16u);
   let quartet = u32(position.x);
   let firstBin = quartet * 4u;
-  // Physical metering populates only its 64 UE bins. Publish the untouched
-  // upper bins as exact zeros without gathering the classified tile.
-  let physical = parameters.adaptation.x == 1.0;
-  if (physical && firstBin >= UE_HISTOGRAM_SIZE) { return vec4<u32>(0u); }
-  // A legacy tile has at most 256 records of weight <= 3. Pack two
-  // quartets per output only when a reduction will expand them afterwards.
-  let packedTile = !physical && (grid.x > 16u || grid.y > 16u);
-  if (packedTile && quartet >= 32u) { return vec4<u32>(0u); }
-  let recordCount = select(1u, 4u, physical);
+  // 64-bin physical histogram populates only bins 0..63; publish upper bins as zeros.
+  if (firstBin >= HISTOGRAM_SIZE) { return vec4<u32>(0u); }
   let scale = exposureSampleScale(grid);
   var counts = vec4<u32>(0u);
   for (var y = 0u; y < 16u; y++) {
@@ -46,15 +39,7 @@
       let samplePixel = origin + vec2<u32>(x, y);
       if (any(samplePixel >= grid)) { continue; }
       let records = textureLoad(classified, vec2<i32>(samplePixel), 0);
-      if (packedTile) {
-        let bin = records.x & 255u;
-        let lane = bin & 3u;
-        if ((bin & 127u) / 4u == quartet) {
-          counts[lane] += (records.x >> 8u) << select(0u, 16u, bin >= 128u);
-        }
-        continue;
-      }
-      for (var lane = 0u; lane < recordCount; lane++) {
+      for (var lane = 0u; lane < 4u; lane++) {
         let value = exposureBinWeights(records[lane], scale);
         if (value.x >= firstBin && value.x < firstBin + 4u) {
           counts[value.x - firstBin] += value.y;
@@ -69,29 +54,23 @@
   return counts;
 }
 
-fn reduceExposureRows(position: vec4<f32>, packed: bool) -> vec4<u32> {
+fn reduceExposureRows(position: vec4<f32>) -> vec4<u32> {
   let size = textureDimensions(histogram, 0);
   let first = u32(position.y) * 16u;
   var counts = vec4<u32>(0u);
+  let column = u32(position.x);
   for (var row = first; row < min(first + 16u, size.y); row++) {
-    let quartet = u32(position.x);
-    let column = select(quartet, quartet % 32u, packed);
-    let value = textureLoad(histogram, vec2<i32>(i32(column), i32(row)), 0);
-    if (packed) {
-      counts += (value >> vec4u(select(0u, 16u, quartet >= 32u))) & vec4u(65535u);
-    } else {
-      counts += value;
-    }
+    counts += textureLoad(histogram, vec2<i32>(i32(column), i32(row)), 0);
   }
   return counts;
 }
 
 @fragment fn auto_exposure_reduce_tiles(@builtin(position) position: vec4<f32>) -> @location(0) vec4<u32> {
-  return reduceExposureRows(position, parameters.adaptation.x != 1.0);
+  return reduceExposureRows(position);
 }
 
 @fragment fn auto_exposure_reduce_histogram(@builtin(position) position: vec4<f32>) -> @location(0) vec4<u32> {
-  return reduceExposureRows(position, false);
+  return reduceExposureRows(position);
 }
 
 @fragment fn auto_exposure_adapt_fragment() -> @location(0) vec4<f32> {

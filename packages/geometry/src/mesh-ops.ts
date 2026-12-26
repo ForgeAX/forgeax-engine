@@ -255,11 +255,15 @@ function copyAndReflectIndices(
   return indices;
 }
 
-/** Ergonomic translation / rotation / scale descriptor accepted by `transformGeometry`. */
+/** Ergonomic translation / rotation / scale descriptor accepted by `transformGeometry`, `GeometryBatcher.addTransformed`, and `InstanceBatcher.add`. */
 export interface GeometryTransformTRS {
   readonly pos?: readonly [number, number, number];
+  /** Alias for `pos` (directly accepts `SurfaceFrameTrs`, `PlacementFrameTrs`, and `BranchAnchorTrs`). */
+  readonly position?: readonly [number, number, number];
   readonly quat?: readonly [number, number, number, number];
-  /** Intrinsic Euler rotation in radians (mutually exclusive with `quat`). */
+  /** Alias for `quat` (directly accepts `SurfaceFrameTrs`, `PlacementFrameTrs`, and `BranchAnchorTrs`). */
+  readonly rotation?: readonly [number, number, number, number];
+  /** Intrinsic Euler rotation in radians (mutually exclusive with `quat` / `rotation`). */
   readonly euler?: readonly [number, number, number];
   /** Intrinsic Euler rotation order when `euler` is provided (default `'XYZ'`). */
   readonly eulerOrder?: EulerOrder;
@@ -312,15 +316,23 @@ function validateFiniteTuple3(
 }
 
 function parseTrsRotation(trs: GeometryTransformTRS): Result<Quat, AssetError> {
-  if (trs.quat !== undefined && trs.euler !== undefined) {
+  if (trs.quat !== undefined && trs.rotation !== undefined) {
     return err(
-      geometryError('transform', 'provide either quat or euler, not both', {
+      geometryError('transform', 'provide either quat or rotation, not both', {
         operation: 'transformGeometry',
       }),
     );
   }
-  if (trs.quat !== undefined) {
-    const q = trs.quat;
+  const quatInput = trs.quat ?? trs.rotation;
+  if (quatInput !== undefined && trs.euler !== undefined) {
+    return err(
+      geometryError('transform', 'provide either quat/rotation or euler, not both', {
+        operation: 'transformGeometry',
+      }),
+    );
+  }
+  if (quatInput !== undefined) {
+    const q = quatInput;
     if (
       q.length !== 4 ||
       !Number.isFinite(q[0]) ||
@@ -381,9 +393,17 @@ function parseTrsScale(
 }
 
 export function composeTrsMatrix(trs: GeometryTransformTRS): Result<Mat4, AssetError> {
+  if (trs.pos !== undefined && trs.position !== undefined) {
+    return err(
+      geometryError('transform', 'provide either pos or position, not both', {
+        operation: 'transformGeometry',
+      }),
+    );
+  }
+  const posInput = trs.pos ?? trs.position;
   const posRes =
-    trs.pos !== undefined
-      ? validateFiniteTuple3(trs.pos, 'pos', 'transformGeometry')
+    posInput !== undefined
+      ? validateFiniteTuple3(posInput, 'pos', 'transformGeometry')
       : ok([0, 0, 0] as const);
   if (!posRes.ok) return posRes;
   const rotRes = parseTrsRotation(trs);

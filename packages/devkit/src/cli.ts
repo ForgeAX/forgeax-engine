@@ -199,6 +199,20 @@ if (rawArgs[0] === '--__forgeax-backend') {
       process.stdout.write(`${formatApiInspectOutput(value)}\n`);
     } else if (value !== undefined) {
       process.stdout.write(`${JSON.stringify(value)}\n`);
+      if (result.command === 'project new' && value !== null && typeof value === 'object') {
+        const onboarding = Reflect.get(value, 'onboarding');
+        const reopen =
+          onboarding !== null && typeof onboarding === 'object'
+            ? Reflect.get(onboarding, 'reopenInProjectRoot')
+            : undefined;
+        if (
+          reopen !== null &&
+          typeof reopen === 'object' &&
+          typeof Reflect.get(reopen, 'hint') === 'string'
+        ) {
+          process.stderr.write(`[forgeax] ${String(Reflect.get(reopen, 'hint'))}\n`);
+        }
+      }
       if (result.omitted !== undefined)
         process.stderr.write(
           `[forgeax] summarized ${result.omitted.fields.join(', ')}; rerun with ${result.omitted.flag} for the full value\n`,

@@ -298,7 +298,7 @@ __FX_TPL_22__
     mix(1.0, screen_vis.a, saturate(u_view_skylight.flags.z)),
     u_view_skylight.flags.y > 0.5 && u_view_skylight.flags.z > 0.0,
   );
-  let eff_ao = ao * screen_ao;
+  let eff_ao = min(ao, screen_ao);
   var ambient: vec3<f32>;
   if (u_view.env_meta.x > 0.0) {
     let ibl_scale = u_view.env_meta.x * u_mat.normal_extra.z;

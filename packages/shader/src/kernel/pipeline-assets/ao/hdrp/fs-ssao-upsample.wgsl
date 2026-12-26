@@ -12,23 +12,33 @@ fn ssaoCorner(pixel: vec2i, last: vec2i) -> vec2f {
 @fragment
 fn fs_ssao_upsample(in: SsaoVsOut) -> @location(0) f32 {
   let size = vec2i(textureDimensions(scaledAo));
-  let origin = in.uv * vec2f(size) - 0.5;
-  let base = vec2i(floor(origin));
-  let f = fract(origin);
-  let a = ssaoCorner(base, size - 1);
-  let b = ssaoCorner(base + vec2i(1, 0), size - 1);
-  let c = ssaoCorner(base + vec2i(0, 1), size - 1);
-  let d = ssaoCorner(base + vec2i(1, 1), size - 1);
-  var weights = vec4f(1.0 - f.x, f.x, 1.0 - f.x, f.x) * vec4f(1.0 - f.y, 1.0 - f.y, f.y, f.y);
-  let near = min(min(a.y, b.y), min(c.y, d.y));
-  let far = max(max(a.y, b.y), max(c.y, d.y));
-  // UE mobile four-tap mode keeps bilinear weights on a smooth depth footprint.
-  if (far > near * 1.02) {
-    let depth = textureLoad(hdr_depth, vec2i(in.position.xy), 0);
-    if (depth <= 0.0) { return 1.0; }
-    let center = -screenSsaoPosition(in.uv, depth).z;
-    let depths = vec4f(a.y, b.y, c.y, d.y);
-    weights /= abs(depths - vec4f(center)) + 0.0001;
+  let last = size - vec2i(1);
+  let depth = textureLoad(hdr_depth, vec2i(in.position.xy), 0);
+  if (depth <= 0.0) { return 1.0; }
+  let centerZ = -screenSsaoPosition(in.uv, depth).z;
+  let depthTol = max(centerZ * 0.04, 0.02);
+  let pos = in.uv * vec2f(size);
+  let base = vec2i(floor(pos));
+  let f = fract(pos);
+  // 5-tap weights [1-f, 1, 1, 1, f] have constant sum 4, exact centroid (base + f),
+  // and exact DFT zeros at both period 4 (4x4 Bayer rotation) and period 2.
+  var wx = array<f32, 5>(1.0 - f.x, 1.0, 1.0, 1.0, f.x);
+  var wy = array<f32, 5>(1.0 - f.y, 1.0, 1.0, 1.0, f.y);
+  var sum = 0.0;
+  var weightSum = 0.0;
+  for (var dy = -2; dy <= 2; dy = dy + 1) {
+    let sy = wy[dy + 2];
+    for (var dx = -2; dx <= 2; dx = dx + 1) {
+      let tap = ssaoCorner(base + vec2i(dx, dy), last);
+      let dz = abs(tap.y - centerZ);
+      let wDepth = exp(-dz / depthTol);
+      let w = wx[dx + 2] * sy * wDepth;
+      sum += tap.x * w;
+      weightSum += w;
+    }
   }
-  return dot(weights, vec4f(a.x, b.x, c.x, d.x)) / dot(weights, vec4f(1.0));
+  if (weightSum <= 1e-6) {
+    return ssaoCorner(base, last).x;
+  }
+  return sum / weightSum;
 }

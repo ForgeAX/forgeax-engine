@@ -1,36 +1,50 @@
-//! UE 5.8.1-aligned adaptive multi-card builder (`MeshCardBuild`) for Lumen Surface Cache.
+//! UE 5.9.0-aligned adaptive multi-card builder (`MeshCardBuild`) for Lumen Surface Cache.
 //!
-//! Projects mesh triangles into the 6 canonical axis-aligned card frames (`CARD_AXIS_FRAMES`)
-//! onto a compact `16x16x24` `(u, v, depth)` voxel grid using a single reusable `CardBuildScratch`
-//! buffer (zero per-direction heap allocations), peels self-occluded depth layers along each
-//! projection ray, merges non-occluding same-layer clusters under the exact Reverse-Z ortho
-//! near-plane clipping invariant, and adaptively selects up to `SC_MAX_CARDS_PER_MESH` (32)
-//! cards per submesh.
-//!
-//! Convex / unoccluded meshes exit early with `<= 6` cards (1 per populated direction); concave
-//! or merged multi-layer meshes add interior depth-layer cards until every direction reaches
-//! `>= 97%` surface-area coverage or marginal clusters drop below `1.2%` of directional area.
+//! Aligns with UE 5.9.0 `MeshCardRepresentationUtilities.cpp:259-688, 865-960` and
+//! `LumenMeshCards.cpp:17, 134, 880-935`:
+//! - **Adaptive Voxel Resolution**: extent-adaptive grid targeting `~0.20m` voxels up to
+//!   `32x32x32` (`SC_MAX_VOXEL_GRID_DIM = 32`) using a single reusable `CardBuildScratch`
+//!   buffer (zero per-direction heap allocations).
+//! - **Hemisphere Visibility Interior-Face Culling**: builds a compact 4 KiB 3D occupancy bitset
+//!   and area-weighted normal grid per submesh, running a fast 32-ray stratified hemisphere 3D DDA
+//!   raycast per surfel to discard trapped interior surfels (`NumHits > 0.8 * N && NumBackFaceHits > 0.2 * N`)
+//!   and weight retained surfels by `Coverage * (Visibility + 1.0)`.
+//! - **Foliage / Mostly-Two-Sided Box Fallback (`bMostlyTwoSided`)**: emits 6 clean bounding-box
+//!   cards (`SetCardsFromBounds`) instead of depth-peeling noisy interior leaf clusters.
+//! - **`MeshCardsMinSize` Face Culling**: provides UE's `0.10m` (`0.01 m^2`) projected face area
+//!   culling predicate with `0.2x` (`0.002 m^2`) emissive relaxation.
 
-use crate::surface_cache::{shuffle_card_axes, CARD_AXIS_FRAMES};
+use crate::surface_cache::{shuffle_card_axes, shuffle_card_axes_abs, CARD_AXIS_FRAMES};
 use forgeax_render_kernel_core::scene::SubmeshRange;
 
 /// Hard hardware ceiling matching the 32-bit `CardLookup[6]` bitmask in `GpuMeshCards`.
 pub const SC_MAX_CARDS_PER_MESH: usize = 32;
 
-const GRID_U: usize = 16;
-const GRID_V: usize = 16;
-const GRID_D: usize = 24;
-const GRID_UV: usize = GRID_U * GRID_V;
-const GRID_TOTAL: usize = GRID_UV * GRID_D;
+/// Target voxel size in meters (`0.20m`, within UE 5.9.0 `0.15m–0.25m` runtime card-build budget).
+pub const SC_TARGET_VOXEL_SIZE_M: f32 = 0.20;
+/// Maximum adaptive voxel grid dimension along any axis (`32x32x32` = `32768` voxels).
+pub const SC_MAX_VOXEL_GRID_DIM: usize = 32;
+
+/// UE 5.9.0 `r.LumenScene.SurfaceCache.MeshCardsMinSize = 10.0 cm` (`0.10 m`, `LumenMeshCards.cpp:17`).
+pub const SC_MESH_CARDS_MIN_SIZE_M: f32 = 0.10;
+/// UE 5.9.0 emissive face area relaxation (`0.2x`, `LumenMeshCards.cpp:134`).
+pub const SC_MESH_CARDS_EMISSIVE_AREA_SCALE: f32 = 0.2;
+
+const MAX_GRID_UV: usize = SC_MAX_VOXEL_GRID_DIM * SC_MAX_VOXEL_GRID_DIM; // 1024
+const MAX_GRID_TOTAL: usize = MAX_GRID_UV * SC_MAX_VOXEL_GRID_DIM; // 32768 (fits in u16)
+const OCC_WORDS: usize = MAX_GRID_TOTAL / 64; // 512 u64s = 4 KiB
+const UV_MASK_WORDS: usize = MAX_GRID_UV / 64; // 16 u64s = 128 B
+
+/// UE 5.9.0 `NumRayDirectionsOverHemisphere = 32` (`MeshCardRepresentationUtilities.cpp:705`).
+const NUM_HEMISPHERE_RAYS: usize = 32;
+/// UE 5.9.0 `ComputeSurfelVisibility` discard thresholds (`MeshCardRepresentationUtilities.cpp:337-339`).
+const SURFEL_VIS_MIN_HIT_FRACTION: f32 = 0.8;
+const SURFEL_VIS_MIN_BACKFACE_FRACTION: f32 = 0.2;
 
 /// Minimum normal alignment (`dot(face_normal, card_axis_z)`) for a triangle to contribute to a
 /// card projection direction. `1/sqrt(3) = 0.577 > 0.25`, so every non-degenerate triangle
 /// contributes to at least one direction and grazing faces blend cleanly across adjacent axes.
 const MIN_NORMAL_DOT: f32 = 0.25;
-
-/// Minimum empty depth slices between two occupied runs in the same `(u, v)` column to classify
-/// the back run as a distinct self-occluded depth layer (`2 / 24 = 8.3%` of box depth).
-const MIN_OCCLUSION_GAP_SLICES: usize = 2;
 
 /// Minimum fraction of a direction's area that must be occluded behind front geometry before
 /// splitting a direction into multiple depth-layer cards.
@@ -65,38 +79,125 @@ pub struct MeshCardBuildTemplate {
     pub cards: Vec<CardTemplateEntry>,
 }
 
+/// UE 5.9.0 `MeshCardRepresentation::SetCardsFromBounds` (`MeshCardRepresentation.cpp:151-189`):
+/// emits 6 clean axis-aligned bounding-box cards covering `(local_min, local_max)`.
+pub fn build_cards_from_bounds(local_min: [f32; 3], local_max: [f32; 3]) -> Vec<CardTemplateEntry> {
+    CARD_AXIS_FRAMES
+        .iter()
+        .map(|frame| CardTemplateEntry {
+            dir_index: frame.dir_index as u8,
+            is_split_layer: false,
+            local_min,
+            local_max,
+        })
+        .collect()
+}
+
+/// UE 5.9.0 `LumenMeshCards::GetCardMinSurfaceArea` (`LumenMeshCards.cpp:129-134`), in `m^2`:
+/// `0.10m * 0.10m = 0.01 m^2` for standard surfaces, relaxed by `0.2x` (`0.002 m^2`) for emissive.
+#[inline]
+pub fn card_min_surface_area_m2(is_emissive_light_source: bool) -> f32 {
+    let base = SC_MESH_CARDS_MIN_SIZE_M * SC_MESH_CARDS_MIN_SIZE_M;
+    if is_emissive_light_source {
+        base * SC_MESH_CARDS_EMISSIVE_AREA_SCALE
+    } else {
+        base
+    }
+}
+
+/// UE 5.9.0 `MeshCardCullTest` (`LumenMeshCards.cpp:880-895`): returns `true` when the card's
+/// projected world-space face area exceeds `card_min_surface_area_m2(is_emissive_light_source)`.
+#[inline]
+pub fn card_passes_min_size_cull(
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+    dir_index: u8,
+    world_scale: [f32; 3],
+    is_emissive_light_source: bool,
+) -> bool {
+    let frame = &CARD_AXIS_FRAMES[(dir_index as usize).min(5)];
+    let scaled_size = [
+        (local_max[0] - local_min[0]).abs() * world_scale[0].abs(),
+        (local_max[1] - local_min[1]).abs() * world_scale[1].abs(),
+        (local_max[2] - local_min[2]).abs() * world_scale[2].abs(),
+    ];
+    let card_size = shuffle_card_axes_abs(scaled_size, frame.packed_axes);
+    let face_area = card_size[0] * card_size[1];
+    face_area > card_min_surface_area_m2(is_emissive_light_source)
+}
+
+/// UE 5.9.0 extent-adaptive voxel grid dimensions (`MeshCardRepresentationUtilities.cpp:544-565`).
+/// Targets `SC_TARGET_VOXEL_SIZE_M` (`0.20m`) voxels up to `SC_MAX_VOXEL_GRID_DIM` (`32x32x32`).
+/// Returns `([vx, vy, vz], voxel_size_m)`.
+pub fn compute_adaptive_voxel_grid(local_min: [f32; 3], local_max: [f32; 3]) -> ([usize; 3], f32) {
+    let size = [
+        (local_max[0] - local_min[0]).abs(),
+        (local_max[1] - local_min[1]).abs(),
+        (local_max[2] - local_min[2]).abs(),
+    ];
+    let max_extent = size[0].max(size[1]).max(size[2]);
+    if max_extent <= 1e-4 || !max_extent.is_finite() {
+        return ([1, 1, 1], SC_TARGET_VOXEL_SIZE_M);
+    }
+    let max_voxels_f = SC_MAX_VOXEL_GRID_DIM as f32;
+    let max_size_in_voxels = (max_extent / SC_TARGET_VOXEL_SIZE_M + 0.5)
+        .floor()
+        .clamp(1.0, max_voxels_f);
+    let voxel_size = SC_TARGET_VOXEL_SIZE_M.max(max_extent / max_size_in_voxels);
+    let dims = [
+        ((size[0] / voxel_size).round() as usize).clamp(1, SC_MAX_VOXEL_GRID_DIM),
+        ((size[1] / voxel_size).round() as usize).clamp(1, SC_MAX_VOXEL_GRID_DIM),
+        ((size[2] / voxel_size).round() as usize).clamp(1, SC_MAX_VOXEL_GRID_DIM),
+    ];
+    (dims, voxel_size)
+}
+
 #[derive(Clone, Debug)]
 struct DirCluster {
     dir_index: u8,
     is_split_layer: bool,
     area: f32,
+    weighted_area: f32,
     local_min: [f32; 3],
     local_max: [f32; 3],
-    uv_mask: [u64; 4],
+    uv_mask: [u64; UV_MASK_WORDS],
     d_min: u8,
     d_max: u8,
     /// Per-(u,v) minimum occupied depth slice inside this cluster (`255` = unoccupied).
-    uv_front_d: [u8; GRID_UV],
+    uv_front_d: Vec<u8>,
 }
 
 impl DirCluster {
-    fn new(dir_index: u8, is_split_layer: bool) -> Self {
+    fn new(dir_index: u8, is_split_layer: bool, grid_uv: usize) -> Self {
         Self {
             dir_index,
             is_split_layer,
             area: 0.0,
+            weighted_area: 0.0,
             local_min: [f32::INFINITY; 3],
             local_max: [f32::NEG_INFINITY; 3],
-            uv_mask: [0u64; 4],
+            uv_mask: [0u64; UV_MASK_WORDS],
             d_min: u8::MAX,
             d_max: 0,
-            uv_front_d: [u8::MAX; GRID_UV],
+            uv_front_d: vec![u8::MAX; grid_uv],
         }
     }
 
     #[inline]
-    fn add_cell(&mut self, u: usize, v: usize, d: usize, area: f32, mn: [f32; 3], mx: [f32; 3]) {
+    #[allow(clippy::too_many_arguments)]
+    fn add_cell(
+        &mut self,
+        u: usize,
+        v: usize,
+        d: usize,
+        grid_u: usize,
+        area: f32,
+        weighted_area: f32,
+        mn: [f32; 3],
+        mx: [f32; 3],
+    ) {
         self.area += area;
+        self.weighted_area += weighted_area;
         for a in 0..3 {
             if mn[a] < self.local_min[a] {
                 self.local_min[a] = mn[a];
@@ -105,7 +206,7 @@ impl DirCluster {
                 self.local_max[a] = mx[a];
             }
         }
-        let uv = u + v * GRID_U;
+        let uv = u + v * grid_u;
         self.uv_mask[uv >> 6] |= 1u64 << (uv & 63);
         let d_u8 = d as u8;
         if d_u8 < self.d_min {
@@ -123,7 +224,7 @@ impl DirCluster {
         let mut inter = 0u32;
         let mut cnt_a = 0u32;
         let mut cnt_b = 0u32;
-        for i in 0..4 {
+        for i in 0..UV_MASK_WORDS {
             inter += (self.uv_mask[i] & other.uv_mask[i]).count_ones();
             cnt_a += self.uv_mask[i].count_ones();
             cnt_b += other.uv_mask[i].count_ones();
@@ -134,6 +235,7 @@ impl DirCluster {
 
     fn merge_from(&mut self, other: &Self) {
         self.area += other.area;
+        self.weighted_area += other.weighted_area;
         for a in 0..3 {
             if other.local_min[a] < self.local_min[a] {
                 self.local_min[a] = other.local_min[a];
@@ -142,12 +244,13 @@ impl DirCluster {
                 self.local_max[a] = other.local_max[a];
             }
         }
-        for i in 0..4 {
+        for i in 0..UV_MASK_WORDS {
             self.uv_mask[i] |= other.uv_mask[i];
         }
         self.d_min = self.d_min.min(other.d_min);
         self.d_max = self.d_max.max(other.d_max);
-        for uv in 0..GRID_UV {
+        let n = self.uv_front_d.len().min(other.uv_front_d.len());
+        for uv in 0..n {
             if other.uv_front_d[uv] < self.uv_front_d[uv] {
                 self.uv_front_d[uv] = other.uv_front_d[uv];
             }
@@ -155,17 +258,25 @@ impl DirCluster {
     }
 }
 
-/// Reusable workspace for adaptive card building (`~230 KiB`, allocated once per hydration batch).
+/// Reusable workspace for adaptive card building (allocated once per hydration batch; dirty-list
+/// reset keeps per-mesh work strictly O(occupied voxels)).
 pub struct CardBuildScratch {
     area: Vec<f32>,
+    weighted_area: Vec<f32>,
     min_pos: Vec<[f32; 3]>,
     max_pos: Vec<[f32; 3]>,
     layer: Vec<u8>,
     visited: Vec<u8>,
     dirty_cells: Vec<u16>,
-    col_depth_mask: [u32; GRID_UV],
+    col_depth_mask: [u32; MAX_GRID_UV],
     bfs_queue: Vec<u16>,
     tri_cache: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32)>,
+    /// Compact 4 KiB 3D occupancy bitset for hemisphere visibility interior-face culling.
+    occ_bits: [u64; OCC_WORDS],
+    /// Per-voxel area-weighted outward surface normal for back-face hit detection.
+    occ_normal: Vec<[f32; 3]>,
+    occ_dirty_voxels: Vec<u16>,
+    hemi_dirs: [[f32; 3]; NUM_HEMISPHERE_RAYS],
 }
 
 impl Default for CardBuildScratch {
@@ -174,38 +285,109 @@ impl Default for CardBuildScratch {
     }
 }
 
+fn generate_stratified_hemisphere_dirs() -> [[f32; 3]; NUM_HEMISPHERE_RAYS] {
+    // 4 elevation strata x 8 azimuth strata = 32 uniform hemisphere directions (+Z up).
+    let mut dirs = [[0.0f32; 3]; NUM_HEMISPHERE_RAYS];
+    let rings = 4usize;
+    let sectors = 8usize;
+    let mut idx = 0usize;
+    for r in 0..rings {
+        let cos_theta = (r as f32 + 0.5) / (rings as f32);
+        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+        for s in 0..sectors {
+            let jitter = (r as f32) * 0.25;
+            let phi = ((s as f32 + 0.5 + jitter) / (sectors as f32)) * std::f32::consts::TAU;
+            let (sp, cp) = phi.sin_cos();
+            dirs[idx] = [sin_theta * cp, sin_theta * sp, cos_theta];
+            idx += 1;
+        }
+    }
+    dirs
+}
+
 impl CardBuildScratch {
     pub fn new() -> Self {
         Self {
-            area: vec![0.0; GRID_TOTAL],
-            min_pos: vec![[f32::INFINITY; 3]; GRID_TOTAL],
-            max_pos: vec![[f32::NEG_INFINITY; 3]; GRID_TOTAL],
-            layer: vec![0u8; GRID_TOTAL],
-            visited: vec![0u8; GRID_TOTAL],
-            dirty_cells: Vec::with_capacity(1024),
-            col_depth_mask: [0u32; GRID_UV],
-            bfs_queue: Vec::with_capacity(1024),
+            area: vec![0.0; MAX_GRID_TOTAL],
+            weighted_area: vec![0.0; MAX_GRID_TOTAL],
+            min_pos: vec![[f32::INFINITY; 3]; MAX_GRID_TOTAL],
+            max_pos: vec![[f32::NEG_INFINITY; 3]; MAX_GRID_TOTAL],
+            layer: vec![0u8; MAX_GRID_TOTAL],
+            visited: vec![0u8; MAX_GRID_TOTAL],
+            dirty_cells: Vec::with_capacity(2048),
+            col_depth_mask: [0u32; MAX_GRID_UV],
+            bfs_queue: Vec::with_capacity(2048),
             tri_cache: Vec::new(),
+            occ_bits: [0u64; OCC_WORDS],
+            occ_normal: vec![[0.0; 3]; MAX_GRID_TOTAL],
+            occ_dirty_voxels: Vec::with_capacity(2048),
+            hemi_dirs: generate_stratified_hemisphere_dirs(),
         }
     }
 
-    fn reset_grid(&mut self) {
+    fn reset_grid(&mut self, grid_uv: usize) {
         for &cell_idx in &self.dirty_cells {
             let i = cell_idx as usize;
             self.area[i] = 0.0;
+            self.weighted_area[i] = 0.0;
             self.min_pos[i] = [f32::INFINITY; 3];
             self.max_pos[i] = [f32::NEG_INFINITY; 3];
             self.layer[i] = 0;
             self.visited[i] = 0;
         }
         self.dirty_cells.clear();
-        self.col_depth_mask.fill(0);
+        self.col_depth_mask[..grid_uv.min(MAX_GRID_UV)].fill(0);
+    }
+
+    fn reset_occ_grid(&mut self) {
+        for &vidx in &self.occ_dirty_voxels {
+            let i = vidx as usize;
+            self.occ_bits[i >> 6] &= !(1u64 << (i & 63));
+            self.occ_normal[i] = [0.0; 3];
+        }
+        self.occ_dirty_voxels.clear();
     }
 
     #[inline]
-    fn stamp_cell(&mut self, u: usize, v: usize, d: usize, w_area: f32, mn: [f32; 3], mx: [f32; 3]) {
-        let uv = u + v * GRID_U;
-        let idx = uv * GRID_D + d;
+    fn stamp_occ_voxel(&mut self, ix: usize, iy: usize, iz: usize, dims: [usize; 3], wn: [f32; 3]) {
+        let idx = ix + (iy + iz * dims[1]) * dims[0];
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if (self.occ_bits[word] & bit) == 0 {
+            self.occ_bits[word] |= bit;
+            self.occ_dirty_voxels.push(idx as u16);
+        }
+        let n = &mut self.occ_normal[idx];
+        n[0] += wn[0];
+        n[1] += wn[1];
+        n[2] += wn[2];
+    }
+
+    #[inline]
+    fn occ_is_set(&self, ix: usize, iy: usize, iz: usize, dims: [usize; 3]) -> Option<usize> {
+        let idx = ix + (iy + iz * dims[1]) * dims[0];
+        if (self.occ_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_cell(
+        &mut self,
+        u: usize,
+        v: usize,
+        d: usize,
+        grid_u: usize,
+        grid_d: usize,
+        w_area: f32,
+        mn: [f32; 3],
+        mx: [f32; 3],
+    ) {
+        let uv = u + v * grid_u;
+        let idx = uv * grid_d + d;
         if self.area[idx] == 0.0 {
             self.dirty_cells.push(idx as u16);
             self.min_pos[idx] = mn;
@@ -246,6 +428,21 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Frisvad orthonormal tangent basis matching UE 5.9.0 `GetTangentBasisFrisvad`.
+#[inline]
+fn tangent_basis_frisvad(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    if n[2] < -0.999999 {
+        ([0.0, -1.0, 0.0], [-1.0, 0.0, 0.0])
+    } else {
+        let a = 1.0 / (1.0 + n[2]);
+        let b = -n[0] * n[1] * a;
+        (
+            [1.0 - n[0] * n[0] * a, b, -n[0]],
+            [b, 1.0 - n[1] * n[1] * a, -n[1]],
+        )
+    }
+}
+
 #[inline]
 fn read_pos(vb_slice: &[u8], pos_offset: usize, pos_stride: usize, vi: usize) -> Option<[f32; 3]> {
     let base = pos_offset.checked_add(vi.checked_mul(pos_stride)?)?;
@@ -268,20 +465,256 @@ fn coord_to_cell(v: f32, grid: usize) -> usize {
     clamped.min(grid - 1)
 }
 
+/// Conservatively rasterizes all triangles in `scratch.tri_cache` into the compact 3D voxel
+/// occupancy + outward-normal grid so closed shells are watertight for hemisphere visibility rays.
+fn build_3d_occupancy_grid(
+    scratch: &mut CardBuildScratch,
+    bmin: [f32; 3],
+    inv_cell: [f32; 3],
+    dims: [usize; 3],
+) {
+    scratch.reset_occ_grid();
+    let tri_count = scratch.tri_cache.len();
+    for ti in 0..tri_count {
+        let (p0, p1, p2, un, tri_area) = scratch.tri_cache[ti];
+        let q0 = [
+            (p0[0] - bmin[0]) * inv_cell[0],
+            (p0[1] - bmin[1]) * inv_cell[1],
+            (p0[2] - bmin[2]) * inv_cell[2],
+        ];
+        let q1 = [
+            (p1[0] - bmin[0]) * inv_cell[0],
+            (p1[1] - bmin[1]) * inv_cell[1],
+            (p1[2] - bmin[2]) * inv_cell[2],
+        ];
+        let q2 = [
+            (p2[0] - bmin[0]) * inv_cell[0],
+            (p2[1] - bmin[1]) * inv_cell[1],
+            (p2[2] - bmin[2]) * inv_cell[2],
+        ];
+        let wn = [un[0] * tri_area, un[1] * tri_area, un[2] * tri_area];
+
+        // Choose dominant normal axis for 2D conservative projection.
+        let ax = un[0].abs();
+        let ay = un[1].abs();
+        let az = un[2].abs();
+        let (dom, au, av) = if ax >= ay && ax >= az {
+            (0usize, 1usize, 2usize)
+        } else if ay >= az {
+            (1usize, 0usize, 2usize)
+        } else {
+            (2usize, 0usize, 1usize)
+        };
+
+        let clamp_idx = |val: f32, d: usize| -> usize {
+            (val.floor() as isize).clamp(0, d as isize - 1) as usize
+        };
+        let u_min = clamp_idx(q0[au].min(q1[au]).min(q2[au]), dims[au]);
+        let u_max = clamp_idx(q0[au].max(q1[au]).max(q2[au]), dims[au]);
+        let v_min = clamp_idx(q0[av].min(q1[av]).min(q2[av]), dims[av]);
+        let v_max = clamp_idx(q0[av].max(q1[av]).max(q2[av]), dims[av]);
+
+        if u_min == u_max && v_min == v_max {
+            let mut c = [0usize; 3];
+            c[au] = u_min;
+            c[av] = v_min;
+            c[dom] = clamp_idx((q0[dom] + q1[dom] + q2[dom]) * (1.0 / 3.0), dims[dom]);
+            scratch.stamp_occ_voxel(c[0], c[1], c[2], dims, wn);
+            continue;
+        }
+
+        let e01_u = q1[au] - q0[au];
+        let e01_v = q1[av] - q0[av];
+        let e02_u = q2[au] - q0[au];
+        let e02_v = q2[av] - q0[av];
+        let det = e01_u * e02_v - e01_v * e02_u;
+        let inv_det = if det.abs() > 1e-8 { 1.0 / det } else { 0.0 };
+        let span = ((u_max - u_min + 1) * (v_max - v_min + 1)) as f32;
+        let cell_wn = [wn[0] / span, wn[1] / span, wn[2] / span];
+        let mut stamped = false;
+
+        for iv in v_min..=v_max {
+            let vc = iv as f32 + 0.5;
+            for iu in u_min..=u_max {
+                let uc = iu as f32 + 0.5;
+                let (b1, b2) = if inv_det != 0.0 {
+                    let du = uc - q0[au];
+                    let dv = vc - q0[av];
+                    let w1 = (du * e02_v - dv * e02_u) * inv_det;
+                    let w2 = (e01_u * dv - e01_v * du) * inv_det;
+                    if w1 < -0.2 || w2 < -0.2 || (w1 + w2) > 1.2 {
+                        continue;
+                    }
+                    let c1 = w1.clamp(0.0, 1.0);
+                    let c2 = w2.clamp(0.0, 1.0 - c1);
+                    (c1, c2)
+                } else {
+                    (1.0 / 3.0, 1.0 / 3.0)
+                };
+                let b0 = 1.0 - b1 - b2;
+                let qd = b0 * q0[dom] + b1 * q1[dom] + b2 * q2[dom];
+                let mut c = [0usize; 3];
+                c[au] = iu;
+                c[av] = iv;
+                c[dom] = clamp_idx(qd, dims[dom]);
+                scratch.stamp_occ_voxel(c[0], c[1], c[2], dims, cell_wn);
+                stamped = true;
+            }
+        }
+        if !stamped {
+            for q in [q0, q1, q2] {
+                scratch.stamp_occ_voxel(
+                    clamp_idx(q[0], dims[0]),
+                    clamp_idx(q[1], dims[1]),
+                    clamp_idx(q[2], dims[2]),
+                    dims,
+                    cell_wn,
+                );
+            }
+        }
+    }
+}
+
+/// Evaluates UE 5.9.0 `ComputeSurfelVisibility` (`MeshCardRepresentationUtilities.cpp:259-345`)
+/// via a fast 3D DDA traversal across 32 stratified hemisphere directions over the compact voxel
+/// occupancy bitset.
+///
+/// Returns `(valid, visibility)` where `valid == false` discards trapped interior surfels
+/// (`NumHits > 0.8 * N && NumBackFaceHits > 0.2 * N`) and `visibility in [0.0, 1.0]` weights
+/// retained surfels by `Coverage * (Visibility + 1.0)`.
+fn compute_surfel_visibility(
+    scratch: &CardBuildScratch,
+    surface_pos: [f32; 3],
+    surfel_normal: [f32; 3],
+    bmin: [f32; 3],
+    inv_cell: [f32; 3],
+    dims: [usize; 3],
+) -> (bool, f32) {
+    if dims[0] <= 2 && dims[1] <= 2 && dims[2] <= 2 {
+        return (true, 1.0);
+    }
+    let org_vox = [
+        (surface_pos[0] - bmin[0]) * inv_cell[0],
+        (surface_pos[1] - bmin[1]) * inv_cell[1],
+        (surface_pos[2] - bmin[2]) * inv_cell[2],
+    ];
+    let self_vox = [
+        (org_vox[0].floor() as isize).clamp(0, dims[0] as isize - 1),
+        (org_vox[1].floor() as isize).clamp(0, dims[1] as isize - 1),
+        (org_vox[2].floor() as isize).clamp(0, dims[2] as isize - 1),
+    ];
+    // Step slightly past the surfel's own voxel plane along the surface normal so flat exterior
+    // faces never self-intersect on grazing hemisphere rays.
+    let start_vox = [
+        org_vox[0] + surfel_normal[0] * 1.05,
+        org_vox[1] + surfel_normal[1] * 1.05,
+        org_vox[2] + surfel_normal[2] * 1.05,
+    ];
+    let dim_i = [dims[0] as isize, dims[1] as isize, dims[2] as isize];
+    let (tb_x, tb_y) = tangent_basis_frisvad(surfel_normal);
+    let max_steps = dims[0] + dims[1] + dims[2] + 2;
+
+    let mut num_hits = 0u32;
+    let mut num_back_face_hits = 0u32;
+
+    for hdir in &scratch.hemi_dirs {
+        let ray_dir = [
+            tb_x[0] * hdir[0] + tb_y[0] * hdir[1] + surfel_normal[0] * hdir[2],
+            tb_x[1] * hdir[0] + tb_y[1] * hdir[1] + surfel_normal[1] * hdir[2],
+            tb_x[2] * hdir[0] + tb_y[2] * hdir[1] + surfel_normal[2] * hdir[2],
+        ];
+        // Map ray direction into voxel space so DDA steps correspond to true local-space rays.
+        let rdv_raw = [
+            ray_dir[0] * inv_cell[0],
+            ray_dir[1] * inv_cell[1],
+            ray_dir[2] * inv_cell[2],
+        ];
+        let rdv_len = dot3(rdv_raw, rdv_raw).sqrt();
+        if rdv_len <= 1e-8 {
+            continue;
+        }
+        let rdv = [rdv_raw[0] / rdv_len, rdv_raw[1] / rdv_len, rdv_raw[2] / rdv_len];
+
+        // If the shifted origin is already outside the voxel AABB moving away, ray escapes cleanly.
+        let mut ix = start_vox[0].floor() as isize;
+        let mut iy = start_vox[1].floor() as isize;
+        let mut iz = start_vox[2].floor() as isize;
+        if ix < 0 || ix >= dim_i[0] || iy < 0 || iy >= dim_i[1] || iz < 0 || iz >= dim_i[2] {
+            continue;
+        }
+
+        let mut step = [0isize; 3];
+        let mut t_max = [f32::INFINITY; 3];
+        let mut t_delta = [f32::INFINITY; 3];
+        let cur = [ix, iy, iz];
+        for a in 0..3 {
+            if rdv[a] > 1e-6 {
+                step[a] = 1;
+                t_delta[a] = 1.0 / rdv[a];
+                t_max[a] = ((cur[a] + 1) as f32 - start_vox[a]) * t_delta[a];
+            } else if rdv[a] < -1e-6 {
+                step[a] = -1;
+                t_delta[a] = -1.0 / rdv[a];
+                t_max[a] = (start_vox[a] - cur[a] as f32) * t_delta[a];
+            }
+        }
+
+        for _ in 0..max_steps {
+            if ix < 0 || ix >= dim_i[0] || iy < 0 || iy >= dim_i[1] || iz < 0 || iz >= dim_i[2] {
+                break;
+            }
+            if [ix, iy, iz] != self_vox {
+                if let Some(vidx) =
+                    scratch.occ_is_set(ix as usize, iy as usize, iz as usize, dims)
+                {
+                    num_hits += 1;
+                    let hit_n = scratch.occ_normal[vidx];
+                    if dot3(ray_dir, hit_n) > 0.0 {
+                        num_back_face_hits += 1;
+                    }
+                    break;
+                }
+            }
+            if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+                ix += step[0];
+                t_max[0] += t_delta[0];
+            } else if t_max[1] <= t_max[2] {
+                iy += step[1];
+                t_max[1] += t_delta[1];
+            } else {
+                iz += step[2];
+                t_max[2] += t_delta[2];
+            }
+        }
+    }
+
+    let n = NUM_HEMISPHERE_RAYS as f32;
+    let inside_geometry = (num_hits as f32) > SURFEL_VIS_MIN_HIT_FRACTION * n
+        && (num_back_face_hits as f32) > SURFEL_VIS_MIN_BACKFACE_FRACTION * n;
+    let visibility = ((NUM_HEMISPHERE_RAYS as u32).saturating_sub(num_hits) as f32) / n;
+    (!inside_geometry, visibility)
+}
+
 /// Checks whether merging `a` and `b` preserves the Reverse-Z ortho near-plane non-occlusion
 /// invariant: no occupied cell in `col_depth_mask` at any `(u, v)` of `a` or `b` may lie
 /// strictly in front of that cluster's surface while remaining behind `merged_d_min`.
-fn can_merge_without_occlusion(a: &DirCluster, b: &DirCluster, col_depth_mask: &[u32; GRID_UV]) -> bool {
+fn can_merge_without_occlusion(
+    a: &DirCluster,
+    b: &DirCluster,
+    col_depth_mask: &[u32],
+    grid_uv: usize,
+    grid_d: usize,
+) -> bool {
     if a.uv_overlap_ratio(b) > 0.05 {
         return false;
     }
     let merged_d_min = a.d_min.min(b.d_min);
     let merged_d_max = a.d_max.max(b.d_max);
     // Avoid merging clusters across vast depth spans that would swallow unrelated interior space.
-    if (merged_d_max - merged_d_min) > (GRID_D as u8 / 2) && a.is_split_layer {
+    if (merged_d_max - merged_d_min) > ((grid_d as u8 / 2).max(1)) && a.is_split_layer {
         return false;
     }
-    for uv in 0..GRID_UV {
+    for (uv, &col_mask) in col_depth_mask.iter().enumerate().take(grid_uv) {
         let front_d = a.uv_front_d[uv].min(b.uv_front_d[uv]);
         if front_d == u8::MAX || front_d <= merged_d_min {
             continue;
@@ -289,7 +722,7 @@ fn can_merge_without_occlusion(a: &DirCluster, b: &DirCluster, col_depth_mask: &
         // Check if any occupied slice exists in [merged_d_min, front_d - 1] at this (u, v) column.
         let mask_below_front = (1u32 << front_d) - 1;
         let mask_below_min = (1u32 << merged_d_min) - 1;
-        let in_slab_in_front = col_depth_mask[uv] & (mask_below_front & !mask_below_min);
+        let in_slab_in_front = col_mask & (mask_below_front & !mask_below_min);
         if in_slab_in_front != 0 {
             return false;
         }
@@ -297,14 +730,35 @@ fn can_merge_without_occlusion(a: &DirCluster, b: &DirCluster, col_depth_mask: &
     true
 }
 
-/// Builds per-direction candidate clusters from the triangles cached in `scratch.tri_cache`.
+/// Maps 3D voxel dimensions `[vx, vy, vz]` into per-direction `(grid_u, grid_v, grid_d)`.
+#[inline]
+fn direction_grid_dims(dims: [usize; 3], dir_idx: usize) -> (usize, usize, usize) {
+    match dir_idx / 2 {
+        // ±X: X_card = ±Z, Y_card = +Y, Z_card = ±X
+        0 => (dims[2], dims[1], dims[0]),
+        // ±Y: X_card = +X, Y_card = ±Z, Z_card = ±Y
+        1 => (dims[0], dims[2], dims[1]),
+        // ±Z: X_card = ±X, Y_card = +Y, Z_card = ±Z
+        _ => (dims[0], dims[1], dims[2]),
+    }
+}
+
+/// Builds per-direction candidate clusters from the triangles cached in `scratch.tri_cache`,
+/// applying hemisphere visibility interior-face culling and adaptive voxel resolution.
+#[allow(clippy::too_many_arguments)]
 fn build_direction_clusters(
     scratch: &mut CardBuildScratch,
     dir_idx: usize,
+    bmin: [f32; 3],
     box_center: [f32; 3],
     box_extent: [f32; 3],
+    inv_cell: [f32; 3],
+    dims: [usize; 3],
 ) -> (f32, Vec<DirCluster>) {
-    scratch.reset_grid();
+    let (grid_u, grid_v, grid_d) = direction_grid_dims(dims, dir_idx);
+    let grid_uv = grid_u * grid_v;
+    scratch.reset_grid(grid_uv);
+
     let frame = &CARD_AXIS_FRAMES[dir_idx];
     let dir_n = frame.axis_z;
     let card_ext = [
@@ -317,8 +771,6 @@ fn build_direction_clusters(
     let inv_2ez = 0.5 / card_ext[2];
 
     let mut dir_total_area = 0.0f32;
-    let mut dir_min = [f32::INFINITY; 3];
-    let mut dir_max = [f32::NEG_INFINITY; 3];
 
     let tri_count = scratch.tri_cache.len();
     for ti in 0..tri_count {
@@ -340,14 +792,6 @@ fn build_direction_clusters(
             p0[1].max(p1[1]).max(p2[1]),
             p0[2].max(p1[2]).max(p2[2]),
         ];
-        for a in 0..3 {
-            if tri_mn[a] < dir_min[a] {
-                dir_min[a] = tri_mn[a];
-            }
-            if tri_mx[a] > dir_max[a] {
-                dir_max[a] = tri_mx[a];
-            }
-        }
 
         let map_pt = |p: [f32; 3]| -> [f32; 3] {
             let c = shuffle_card_axes(sub3(p, box_center), frame.packed_axes);
@@ -361,14 +805,14 @@ fn build_direction_clusters(
         let q1 = map_pt(p1);
         let q2 = map_pt(p2);
 
-        let u_min = coord_to_cell(q0[0].min(q1[0]).min(q2[0]), GRID_U);
-        let u_max = coord_to_cell(q0[0].max(q1[0]).max(q2[0]), GRID_U);
-        let v_min = coord_to_cell(q0[1].min(q1[1]).min(q2[1]), GRID_V);
-        let v_max = coord_to_cell(q0[1].max(q1[1]).max(q2[1]), GRID_V);
+        let u_min = coord_to_cell(q0[0].min(q1[0]).min(q2[0]), grid_u);
+        let u_max = coord_to_cell(q0[0].max(q1[0]).max(q2[0]), grid_u);
+        let v_min = coord_to_cell(q0[1].min(q1[1]).min(q2[1]), grid_v);
+        let v_max = coord_to_cell(q0[1].max(q1[1]).max(q2[1]), grid_v);
 
         if u_min == u_max && v_min == v_max {
-            let d = coord_to_cell((q0[2] + q1[2] + q2[2]) * (1.0 / 3.0), GRID_D);
-            scratch.stamp_cell(u_min, v_min, d, w_area, tri_mn, tri_mx);
+            let d = coord_to_cell((q0[2] + q1[2] + q2[2]) * (1.0 / 3.0), grid_d);
+            scratch.stamp_cell(u_min, v_min, d, grid_u, grid_d, w_area, tri_mn, tri_mx);
         } else {
             // Rasterize multi-cell triangles across their covered (u, v) cells so large walls/floors
             // accurately populate occlusion columns and depth layers.
@@ -380,13 +824,13 @@ fn build_direction_clusters(
             let inv_det = if det.abs() > 1e-8 { 1.0 / det } else { 0.0 };
             let span_count = ((u_max - u_min + 1) * (v_max - v_min + 1)) as f32;
             let per_cell_area = w_area / span_count;
-            let centroid_d = coord_to_cell((q0[2] + q1[2] + q2[2]) * (1.0 / 3.0), GRID_D);
+            let centroid_d = coord_to_cell((q0[2] + q1[2] + q2[2]) * (1.0 / 3.0), grid_d);
             let mut stamped_any = false;
 
             for v in v_min..=v_max {
-                let vc = (v as f32 + 0.5) / GRID_V as f32;
+                let vc = (v as f32 + 0.5) / grid_v as f32;
                 for u in u_min..=u_max {
-                    let uc = (u as f32 + 0.5) / GRID_U as f32;
+                    let uc = (u as f32 + 0.5) / grid_u as f32;
                     let (b1, b2) = if inv_det != 0.0 {
                         let du = uc - q0[0];
                         let dv = vc - q0[1];
@@ -404,20 +848,20 @@ fn build_direction_clusters(
                     };
                     let b0 = 1.0 - b1 - b2;
                     let d_val = b0 * q0[2] + b1 * q1[2] + b2 * q2[2];
-                    let d = coord_to_cell(d_val, GRID_D);
+                    let d = coord_to_cell(d_val, grid_d);
                     let pt = [
                         b0 * p0[0] + b1 * p1[0] + b2 * p2[0],
                         b0 * p0[1] + b1 * p1[1] + b2 * p2[1],
                         b0 * p0[2] + b1 * p1[2] + b2 * p2[2],
                     ];
-                    scratch.stamp_cell(u, v, d, per_cell_area, pt, pt);
+                    scratch.stamp_cell(u, v, d, grid_u, grid_d, per_cell_area, pt, pt);
                     stamped_any = true;
                 }
             }
             if !stamped_any {
                 let u_c = (u_min + u_max) / 2;
                 let v_c = (v_min + v_max) / 2;
-                scratch.stamp_cell(u_c, v_c, centroid_d, w_area, tri_mn, tri_mx);
+                scratch.stamp_cell(u_c, v_c, centroid_d, grid_u, grid_d, w_area, tri_mn, tri_mx);
             }
         }
     }
@@ -426,10 +870,62 @@ fn build_direction_clusters(
         return (0.0, Vec::new());
     }
 
+    // UE 5.9.0 Hemisphere Visibility Interior-Face Culling (`ComputeSurfelVisibility`):
+    // discard trapped interior surfels (NumHits > 0.8*N && NumBackFaceHits > 0.2*N),
+    // weight surviving surfels by `area * (visibility + 1.0)`, and rebuild `col_depth_mask`
+    // and tight bounds from surviving exterior/valid surfels only.
+    scratch.col_depth_mask[..grid_uv].fill(0);
+    let mut valid_total_area = 0.0f32;
+    let mut valid_weighted_area = 0.0f32;
+    let mut valid_min = [f32::INFINITY; 3];
+    let mut valid_max = [f32::NEG_INFINITY; 3];
+    let dirty_len = scratch.dirty_cells.len();
+    for di in 0..dirty_len {
+        let idx = scratch.dirty_cells[di] as usize;
+        let cell_area = scratch.area[idx];
+        if cell_area <= 0.0 {
+            continue;
+        }
+        let mn = scratch.min_pos[idx];
+        let mx = scratch.max_pos[idx];
+        let surf_pos = [
+            0.5 * (mn[0] + mx[0]),
+            0.5 * (mn[1] + mx[1]),
+            0.5 * (mn[2] + mx[2]),
+        ];
+        let (valid, visibility) =
+            compute_surfel_visibility(scratch, surf_pos, dir_n, bmin, inv_cell, dims);
+        if !valid {
+            scratch.area[idx] = 0.0;
+            scratch.weighted_area[idx] = 0.0;
+            continue;
+        }
+        let w_cov = cell_area * (visibility + 1.0);
+        scratch.weighted_area[idx] = w_cov;
+        valid_total_area += cell_area;
+        valid_weighted_area += w_cov;
+        for a in 0..3 {
+            if mn[a] < valid_min[a] {
+                valid_min[a] = mn[a];
+            }
+            if mx[a] > valid_max[a] {
+                valid_max[a] = mx[a];
+            }
+        }
+        let uv = idx / grid_d;
+        let d = idx % grid_d;
+        scratch.col_depth_mask[uv] |= 1u32 << d;
+    }
+
+    if valid_total_area <= 1e-8 {
+        return (0.0, Vec::new());
+    }
+
     // Peel depth layers per (u, v) column and measure total occluded area.
+    let min_gap_slices = if grid_d >= 16 { 2usize } else { 1usize };
     let mut occluded_area = 0.0f32;
     let mut max_layer = 0u8;
-    for uv in 0..GRID_UV {
+    for uv in 0..grid_uv {
         let mask = scratch.col_depth_mask[uv];
         if mask == 0 {
             continue;
@@ -437,10 +933,10 @@ fn build_direction_clusters(
         let mut cur_layer = 0u8;
         let mut gap_slices = 0usize;
         let mut seen_any = false;
-        let base = uv * GRID_D;
-        for d in 0..GRID_D {
+        let base = uv * grid_d;
+        for d in 0..grid_d {
             if (mask & (1u32 << d)) != 0 {
-                if seen_any && gap_slices >= MIN_OCCLUSION_GAP_SLICES {
+                if seen_any && gap_slices >= min_gap_slices {
                     cur_layer = cur_layer.saturating_add(1);
                     if cur_layer > max_layer {
                         max_layer = cur_layer;
@@ -459,26 +955,26 @@ fn build_direction_clusters(
     }
 
     // Occlusion-gated early exit: unoccluded / convex directions need only 1 tight outer card.
-    if max_layer == 0 || occluded_area < dir_total_area * MIN_OCCLUDED_AREA_RATIO {
-        let mut single = DirCluster::new(dir_idx as u8, false);
-        single.area = dir_total_area;
-        single.local_min = dir_min;
-        single.local_max = dir_max;
+    if max_layer == 0 || occluded_area < valid_total_area * MIN_OCCLUDED_AREA_RATIO {
+        let mut single = DirCluster::new(dir_idx as u8, false, 0);
+        single.area = valid_total_area;
+        single.weighted_area = valid_weighted_area;
+        single.local_min = valid_min;
+        single.local_max = valid_max;
         single.d_min = 0;
-        single.d_max = (GRID_D - 1) as u8;
-        return (dir_total_area, vec![single]);
+        single.d_max = (grid_d - 1) as u8;
+        return (valid_total_area, vec![single]);
     }
 
     // Extract connected components per depth layer using reusable BFS queue.
     let mut raw_clusters: Vec<(u8, DirCluster)> = Vec::new();
-    let dirty_len = scratch.dirty_cells.len();
     for di in 0..dirty_len {
         let start_idx = scratch.dirty_cells[di] as usize;
         if scratch.visited[start_idx] != 0 || scratch.area[start_idx] <= 0.0 {
             continue;
         }
         let seed_layer = scratch.layer[start_idx];
-        let mut cluster = DirCluster::new(dir_idx as u8, seed_layer > 0);
+        let mut cluster = DirCluster::new(dir_idx as u8, seed_layer > 0, grid_uv);
         scratch.visited[start_idx] = 1;
         scratch.bfs_queue.clear();
         scratch.bfs_queue.push(start_idx as u16);
@@ -487,28 +983,30 @@ fn build_direction_clusters(
         while head < scratch.bfs_queue.len() {
             let cur = scratch.bfs_queue[head] as usize;
             head += 1;
-            let uv = cur / GRID_D;
-            let d = cur % GRID_D;
-            let u = uv % GRID_U;
-            let v = uv / GRID_U;
+            let uv = cur / grid_d;
+            let d = cur % grid_d;
+            let u = uv % grid_u;
+            let v = uv / grid_u;
             cluster.add_cell(
                 u,
                 v,
                 d,
+                grid_u,
                 scratch.area[cur],
+                scratch.weighted_area[cur],
                 scratch.min_pos[cur],
                 scratch.max_pos[cur],
             );
 
             let u0 = u.saturating_sub(1);
-            let u1 = (u + 1).min(GRID_U - 1);
+            let u1 = (u + 1).min(grid_u - 1);
             let v0 = v.saturating_sub(1);
-            let v1 = (v + 1).min(GRID_V - 1);
+            let v1 = (v + 1).min(grid_v - 1);
             let d0 = d.saturating_sub(2);
-            let d1 = (d + 2).min(GRID_D - 1);
+            let d1 = (d + 2).min(grid_d - 1);
             for nv in v0..=v1 {
                 for nu in u0..=u1 {
-                    let nbase = (nu + nv * GRID_U) * GRID_D;
+                    let nbase = (nu + nv * grid_u) * grid_d;
                     for nd in d0..=d1 {
                         let nidx = nbase + nd;
                         if scratch.visited[nidx] == 0
@@ -541,14 +1039,20 @@ fn build_direction_clusters(
         }
     }
 
-    // Greedily merge non-occluding interior clusters (largest first) under the exact Reverse-Z
-    // ortho near-plane clipping invariant.
-    interior.sort_unstable_by(|a, b| b.area.total_cmp(&a.area));
+    // Greedily merge non-occluding interior clusters (highest weighted coverage first) under the
+    // exact Reverse-Z ortho near-plane clipping invariant.
+    interior.sort_unstable_by(|a, b| b.weighted_area.total_cmp(&a.weighted_area));
     let mut merged_interior: Vec<DirCluster> = Vec::new();
     for cand in interior {
         let mut merged_into = false;
         for existing in &mut merged_interior {
-            if can_merge_without_occlusion(existing, &cand, &scratch.col_depth_mask) {
+            if can_merge_without_occlusion(
+                existing,
+                &cand,
+                &scratch.col_depth_mask[..grid_uv],
+                grid_uv,
+                grid_d,
+            ) {
                 existing.merge_from(&cand);
                 merged_into = true;
                 break;
@@ -565,10 +1069,11 @@ fn build_direction_clusters(
         out.push(l0);
     }
     out.extend(merged_interior);
-    (dir_total_area, out)
+    (valid_total_area, out)
 }
 
 /// Builds one adaptive `MeshCardBuildTemplate` for a single triangle range (submesh or full mesh).
+#[allow(clippy::too_many_arguments)]
 fn build_single_range_template(
     scratch: &mut CardBuildScratch,
     vb_slice: &[u8],
@@ -577,6 +1082,7 @@ fn build_single_range_template(
     pos_stride: usize,
     indices: Option<&[u32]>,
     submesh: Option<&SubmeshRange>,
+    mostly_two_sided: bool,
 ) -> MeshCardBuildTemplate {
     scratch.tri_cache.clear();
     let mut bmin = [f32::INFINITY; 3];
@@ -695,6 +1201,17 @@ fn build_single_range_template(
         };
     }
 
+    // UE 5.9.0 `MeshCardRepresentationUtilities.cpp:912`: two-sided foliage / mostly-two-sided
+    // meshes revert to 6 clean bounding-box projection cards (`SetCardsFromBounds`) instead of
+    // depth-peeling noisy interior leaf clusters.
+    if mostly_two_sided {
+        return MeshCardBuildTemplate {
+            local_bounds: (bmin, bmax),
+            has_geometry: true,
+            cards: build_cards_from_bounds(bmin, bmax),
+        };
+    }
+
     let box_center = [
         0.5 * (bmin[0] + bmax[0]),
         0.5 * (bmin[1] + bmax[1]),
@@ -706,6 +1223,15 @@ fn build_single_range_template(
         (0.5 * (bmax[2] - bmin[2])).max(1e-4),
     ];
 
+    // Build shared 3D occupancy + outward-normal grid once per submesh for hemisphere visibility.
+    let (dims, _voxel_size) = compute_adaptive_voxel_grid(bmin, bmax);
+    let inv_cell = [
+        (dims[0] as f32) / (bmax[0] - bmin[0]).abs().max(1e-4),
+        (dims[1] as f32) / (bmax[1] - bmin[1]).abs().max(1e-4),
+        (dims[2] as f32) / (bmax[2] - bmin[2]).abs().max(1e-4),
+    ];
+    build_3d_occupancy_grid(scratch, bmin, inv_cell, dims);
+
     let mut dir_totals = [0.0f32; 6];
     let mut dir_covered = [0.0f32; 6];
     let mut selected: Vec<CardTemplateEntry> = Vec::with_capacity(12);
@@ -713,7 +1239,7 @@ fn build_single_range_template(
 
     for d in 0..6 {
         let (total_a, mut clusters) =
-            build_direction_clusters(scratch, d, box_center, box_extent);
+            build_direction_clusters(scratch, d, bmin, box_center, box_extent, inv_cell, dims);
         dir_totals[d] = total_a;
         if clusters.is_empty() {
             continue;
@@ -722,7 +1248,7 @@ fn build_single_range_template(
         clusters.sort_unstable_by(|a, b| {
             a.is_split_layer
                 .cmp(&b.is_split_layer)
-                .then_with(|| b.area.total_cmp(&a.area))
+                .then_with(|| b.weighted_area.total_cmp(&a.weighted_area))
         });
         let primary = clusters.remove(0);
         dir_covered[d] += primary.area;
@@ -735,10 +1261,10 @@ fn build_single_range_template(
         extra_candidates.extend(clusters);
     }
 
-    // Adaptively add occluded interior depth-layer cards in descending area order until each
-    // direction reaches >= 97% coverage, marginal clusters fall below 1.2% of directional area,
-    // or the 32-card hardware bitmask ceiling is reached.
-    extra_candidates.sort_unstable_by(|a, b| b.area.total_cmp(&a.area));
+    // Adaptively add occluded interior depth-layer cards in descending weighted-coverage order
+    // (`Coverage * (Visibility + 1.0)`) until each direction reaches >= 97% coverage, marginal
+    // clusters fall below 1.2% of directional area, or the 32-card hardware ceiling is reached.
+    extra_candidates.sort_unstable_by(|a, b| b.weighted_area.total_cmp(&a.weighted_area));
     for cand in extra_candidates {
         if selected.len() >= SC_MAX_CARDS_PER_MESH {
             break;
@@ -772,7 +1298,9 @@ fn build_single_range_template(
 
 /// Builds adaptive multi-card templates for every submesh of a mesh (or a single 1-element list
 /// when `submeshes` is empty), reusing one `CardBuildScratch` across the entire batch.
-pub fn build_mesh_card_templates(
+/// When `mostly_two_sided` is true (e.g. foliage), emits 6 clean bounding-box cards per submesh.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mesh_card_templates_with_options(
     scratch: &mut CardBuildScratch,
     vb_slice: &[u8],
     vertex_count: u32,
@@ -780,6 +1308,7 @@ pub fn build_mesh_card_templates(
     pos_stride: u64,
     indices: Option<&[u32]>,
     submeshes: &[SubmeshRange],
+    mostly_two_sided: bool,
 ) -> Vec<MeshCardBuildTemplate> {
     if vertex_count == 0 || pos_stride < 12 {
         return Vec::new();
@@ -795,6 +1324,7 @@ pub fn build_mesh_card_templates(
             p_stride,
             indices,
             None,
+            mostly_two_sided,
         )];
     }
     let mut out = Vec::with_capacity(submeshes.len());
@@ -807,9 +1337,32 @@ pub fn build_mesh_card_templates(
             p_stride,
             indices,
             Some(sm),
+            mostly_two_sided,
         ));
     }
     out
+}
+
+/// Builds adaptive multi-card templates for every submesh of a mesh (standard single-sided mode).
+pub fn build_mesh_card_templates(
+    scratch: &mut CardBuildScratch,
+    vb_slice: &[u8],
+    vertex_count: u32,
+    pos_offset: u64,
+    pos_stride: u64,
+    indices: Option<&[u32]>,
+    submeshes: &[SubmeshRange],
+) -> Vec<MeshCardBuildTemplate> {
+    build_mesh_card_templates_with_options(
+        scratch,
+        vb_slice,
+        vertex_count,
+        pos_offset,
+        pos_stride,
+        indices,
+        submeshes,
+        false,
+    )
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ import type {
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { MeshFilter, MeshRenderer } from '../../components/index';
 import { Materials, Visibility, VisibilityStateValue } from '../../index';
 import { EcsSceneSource } from '../index';
@@ -77,7 +77,7 @@ function createHarness() {
     const prepared = scene.prepareEntityResources(world, entity);
     return { prepared, created };
   };
-  return { world, scene, spawnDisabled, sync, prepare, assets, requests };
+  return { world, scene, spawnDisabled, sync, prepare, assets, requests, source };
 }
 
 it('uploads a prepared Disabled entity before its first row and nothing after', () => {
@@ -222,6 +222,31 @@ it('honors explicit exclusion and refreshes changed material bindings only while
     const visible = sync();
     expect(visible.upserts).toBe(1);
     expect(visible.created).toHaveLength(1);
+  } finally {
+    scene.dispose();
+  }
+});
+
+it('reports a refused material and retries an invisible prewarm without requiring another edit', () => {
+  const { world, scene, source, spawnDisabled, sync, requests, prepare } = createHarness();
+  try {
+    const member = spawnDisabled();
+    const gate = vi.spyOn(source, 'ensureMaterial').mockReturnValue({ ok: false } as never);
+    expect(prepare(member).prepared).toBe(false);
+    world.removeComponent(member, Disabled).unwrap();
+    world
+      .addComponent(member, { component: Visibility, data: { state: VisibilityStateValue.hidden } })
+      .unwrap();
+    world.set(member, MeshRenderer, { preparePipelines: true }).unwrap();
+    expect(sync().upserts).toBe(0);
+    expect(requests).toHaveLength(0);
+    gate.mockRestore();
+    expect(sync().upserts).toBe(0);
+    expect(requests).toHaveLength(1);
+    expect(sync()).toEqual({ created: [], upserts: 0 });
+    expect(requests).toHaveLength(1);
+    world.removeComponent(member, Visibility).unwrap();
+    expect(sync()).toEqual({ created: [], upserts: 1 });
   } finally {
     scene.dispose();
   }

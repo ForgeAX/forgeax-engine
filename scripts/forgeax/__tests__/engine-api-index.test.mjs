@@ -45,6 +45,12 @@ test('renders source signatures, component fields and gotcha references', () => 
   assert.match(scene, /`Transform \{ pos: array<f32, 3> = \[0, 0, 0\]; \.\.\. \}` component/);
 });
 
+test('the render reference reports the native Filmic default', () => {
+  const render = files['api/render.md'];
+  assert.ok(render.includes('`Camera.tonemap` defaults to `TONEMAP_FILMIC`'));
+  assert.doesNotMatch(render, /tonemap: TONEMAP_(?:AGX|ACES_FILMIC)\b/);
+});
+
 test('lists Camera exposure and every Atmosphere field', () => {
   const index = Object.values(files).join('\n');
   assert.match(
@@ -129,6 +135,13 @@ test('splits the reference into a directory and small domain files it links', ()
     '`ReflectionProbe {',
     '`ScreenSpaceReflection {',
     '`VolumetricCloudLayer {',
+    'viewDistanceToMaxSamplesMeters: f32 = 0;',
+    'viewMinSamples: u32 = 2;',
+    'viewTraceDownsample: u32 = 4;',
+    'shadowDistanceMeters: f32 = 15000;',
+    '`Materials.volume {',
+    'cloudMaterialKind',
+    'evaluateCloudMedium',
     '`Instances { transforms:',
   ])
     assert.ok(files['api/render.md'].includes(snippet), `api/render.md missing ${snippet}`);

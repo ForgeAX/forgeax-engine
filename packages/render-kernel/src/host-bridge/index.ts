@@ -12,6 +12,7 @@ export * from './gpu-texture-sync.js';
 export * from './host-base.js';
 export * from './light-function-atlas.js';
 export * from './light-function-atlas-allocator.js';
+export * from './light-function-screen.js';
 export * from './light-modifiers.js';
 export * from './material-admission.js';
 export * from './material-variants-sync.js';

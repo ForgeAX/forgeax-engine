@@ -213,7 +213,7 @@ impl WgpuKernelExecutor {
                 usize::from(s.fullscreen_pipeline.is_some())
                     + usize::from(s.fullscreen_pipeline_msaa.is_some())
                     + s.fullscreen_pipelines_fmt.len()
-                    + s.split_pso_variants.len()
+                    + s.split_pso_variants.values().map(Vec::len).sum::<usize>()
                     + usize::from(s.compute_pipeline.is_some())
             })
             .sum();

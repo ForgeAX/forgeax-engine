@@ -11,6 +11,9 @@ export function isLightFunctionAtlasFormat(value: unknown): value is LightFuncti
 /** Prefix for cooked Light Function Atlas bake pass names (`light-function-bake:<format>`). */
 export const LIGHT_FUNCTION_BAKE_PASS_PREFIX = 'light-function-bake:' as const;
 
+/** Canonical cooked MaterialPass name for full-resolution screen-space Deferred Light Function evaluation (UE Path A). */
+export const LIGHT_FUNCTION_SCREEN_PASS_NAME = 'light-function-screen' as const;
+
 /** Canonical cooked MaterialPass name for one Light Function Atlas format variant. */
 export function lightFunctionBakePassName(
   format: LightFunctionAtlasFormat,
@@ -32,6 +35,12 @@ export function isLightFunctionUvMode(value: unknown): value is LightFunctionUvM
  */
 export interface MaterialLightFunctionDeclaration {
   readonly module: string;
+  /**
+   * When `false`, routes Deferred lights using this material to full-resolution
+   * screen-space evaluation (`light-function-screen`) instead of the 2D Atlas
+   * (UE `bIsLightFunctionAtlasCompatible == false`). Defaults to `true`.
+   */
+  readonly atlasCompatible?: boolean | undefined;
 }
 
 /** Runtime shape guard used by pack, asset, and catalog boundaries. */
@@ -39,5 +48,9 @@ export function isMaterialLightFunctionDeclaration(
   value: unknown,
 ): value is MaterialLightFunctionDeclaration {
   if (!isRecord(value)) return false;
-  return Object.keys(value).every((key) => key === 'module') && isNonEmptyString(value.module);
+  if (!Object.keys(value).every((key) => key === 'module' || key === 'atlasCompatible')) {
+    return false;
+  }
+  if (!isNonEmptyString(value.module)) return false;
+  return value.atlasCompatible === undefined || typeof value.atlasCompatible === 'boolean';
 }

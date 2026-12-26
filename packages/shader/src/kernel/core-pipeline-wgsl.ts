@@ -1,3 +1,4 @@
+import { stripWgslComments } from '@forgeax/engine-types';
 import {
   forwardSsrGuard,
   linkForwardPass,
@@ -31,6 +32,7 @@ import {
 import {
   ALPHA_HASH_WGSL,
   BLOOM_FILTER_WGSL,
+  MATERIAL_OUTPUT_ALPHA_WGSL,
   SCENE_TEMPORAL_WGSL,
   SINGLE_LAYER_MEDIUM_MSAA_PAIRED_WGSL,
   SPECULAR_AA_WGSL,
@@ -263,6 +265,10 @@ export interface Kernel4BglCustomSurfaceOptions {
   readonly nonMetal?: boolean | undefined;
   /** When true, omits built-in alpha-cutoff, alpha-hash, LOD coverage, and material clip-plane discards while preserving explicit discards in custom hooks. */
   readonly skipAlphaClip?: boolean | undefined;
+  /** Rigid deferred cutouts use opacity for coverage only, as in the forward pass. */
+  readonly opaqueAfterCoverage?: boolean;
+  /** Read linear tint and diffuse fraction from the rigid Surface V1 hook in compact deferred. */
+  readonly surfaceDiffuseTransmission?: boolean;
   /** Optional WGSL struct/helper preamble emitted immediately before `@fragment`. */
   readonly fsOutputPreambleWgsl?: string | undefined;
   /** Optional custom `@fragment` return type replacing `@location(0) vec4<f32>`. */
@@ -2758,6 +2764,7 @@ function buildDeferredGbufferOutputs(
   compact: boolean,
   compactChannels: boolean,
   withTemporal: boolean,
+  surfaceDiffuseTransmission: boolean,
 ): {
   readonly outStructWgsl: string;
   readonly unlitOutWgsl: string;
@@ -2785,7 +2792,19 @@ function buildDeferredGbufferOutputs(
     out.gbuffer_d = 0u;${chZero}${tempZero}`,
       litPackWgsl: PIPELINE_WGSL_ASSETS['core/lit-pack-subsurface']
         .replaceAll('__FX_TPL_0__', String(chLit))
-        .replaceAll('__FX_TPL_1__', String(tempLit)),
+        .replaceAll('__FX_TPL_1__', String(tempLit))
+        .replaceAll(
+          '__FX_TPL_2__',
+          surfaceDiffuseTransmission
+            ? /* wgsl */ ` else if (_model_code == 0u) {
+      let dt = encodeStandardDiffuseTransmission(_fx_surf.diffuseTransmission, true);
+      if ((dt >> 24u) != 0u) {
+        shading_model = COMPACT_TWO_SIDED_FOLIAGE;
+        custom_d = dt;
+      }
+    }`
+            : '',
+        ),
     };
   }
   const tempField = withTemporal ? '\n  @location(6) temporal: vec4<f32>,' : '';
@@ -2889,7 +2908,12 @@ function deferredGbufferShader(
         : kernelPbrBindings(skinned);
   const { textureSamplingBlock, normalPerturbBlock, biasedHelperWgsl, perturbHelperWgsl } =
     buildDeferredGbufferSurfaceBlocks(untextured);
-  const baseOutputs = buildDeferredGbufferOutputs(compact, compactChannels, withTemporal);
+  const baseOutputs = buildDeferredGbufferOutputs(
+    compact,
+    compactChannels,
+    withTemporal,
+    custom?.surfaceDiffuseTransmission === true,
+  );
   const outStructWgsl = lumenFillOnly
     ? compact
       ? `struct DeferredGBufferOut {\n  @location(0) gbuffer_a: u32,\n  @location(1) gbuffer_b: u32,\n  @location(2) gbuffer_c: u32,\n  @location(3) gbuffer_d: u32,\n};`
@@ -2909,6 +2933,7 @@ function deferredGbufferShader(
   // and both alpha tests. Built-in unlit draws keep their early return.
   const surfaceInputs = PIPELINE_WGSL_ASSETS['core/passes/deferred-surface-inputs'];
   const hook = custom?.fsSurfaceWgsl ?? '';
+  const opaqueAfterCoverage = custom?.opaqueAfterCoverage === true;
   let result = PIPELINE_WGSL_ASSETS['core/passes/temporal-cfg']
     .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
     .replaceAll('__FX_TPL_1__', String(temporalCfg.structsWgsl))
@@ -2924,7 +2949,12 @@ function deferredGbufferShader(
     .replaceAll('__FX_TPL_8__', String(KERNEL_WGSL_HDR_GUARD))
     .replaceAll('__FX_TPL_9__', String(kernelWgslApplyFog('u_view', 'apply_view_fog', true)))
     .replaceAll('__FX_TPL_10__', String(KERNEL_WGSL_SPECULAR_AA))
-    .replaceAll('__FX_TPL_11__', String(KERNEL_WGSL_ALPHA_HASH))
+    .replaceAll(
+      '__FX_TPL_11__',
+      opaqueAfterCoverage
+        ? `${KERNEL_WGSL_ALPHA_HASH}\n${MATERIAL_OUTPUT_ALPHA_WGSL}`
+        : KERNEL_WGSL_ALPHA_HASH,
+    )
     .replaceAll('__FX_TPL_12__', String(KERNEL_MATERIAL_CLIP_HELPER))
     .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_LOD_COVERAGE))
     .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_STANDARD_GBUFFER))
@@ -2938,6 +2968,16 @@ function deferredGbufferShader(
     .replaceAll('__FX_TPL_22__', String(temporalCfg.packWgsl))
     .replaceAll('__FX_TPL_23__', String(unlitOutWgsl))
     .replaceAll('__FX_TPL_24__', hook ? `${surfaceInputs}\n${hook}` : '')
+    .replaceAll(
+      '__FX_DEFERRED_OUTPUT_ALPHA__',
+      opaqueAfterCoverage
+        ? /* wgsl */ `
+  // Only a hard mask. Preserve transparent, hashed, A2C and explicit no-blending output.
+  if ((mat_flags & (1u | 2u | 256u | 512u | 2048u)) == 2u) {
+    alpha = materialOutputAlpha(alpha, 1.0);
+  }`
+        : '',
+    )
     .replaceAll('__FX_DEFERRED_LIT_INPUTS__', hook ? '' : surfaceInputs)
     .replaceAll('__FX_TPL_25__', String(litPackWgsl));
   if (lumenFillOnly) {
@@ -3140,6 +3180,22 @@ export function stripUnsupportedPointShadowCubeArrayWgsl(code: string): string {
 const INLINE_SSR_FULL_WGSL = kernelWgslInlineSsrHelper('s_env_cube');
 const SSR_LINEAR_DEPTH_ONLY_WGSL = PIPELINE_WGSL_ASSETS['core/passes/inline-ssr-helper'];
 
+function stripForwardExtrasScreenAo(code: string): string {
+  if (!code.includes('t_ssao_mask') || !code.includes('@binding(19)')) return code;
+  // WGSL comment removal preserves source offsets, including nested block comments.
+  const mask = /@group\(2\)\s*@binding\(19\)\s*var\s+t_ssao_mask\s*:[^;]+;\n?/.exec(
+    stripWgslComments(code),
+  );
+  if (!mask) return code;
+  const stripped = code.slice(0, mask.index) + code.slice(mask.index + mask[0].length);
+  // The opaque permutation has no transparency guard. Match only the generated
+  // AO block that reads binding 19, without spanning adjacent lighting blocks.
+  return stripped.replace(
+    /if\s*\(u_view\.ssr_proj_meta\.w\s*>\s*0\.5(?:\s*&&\s*(?:!is_transparent|!_is_tr_mat|\(mat_flags\s*&\s*1u\)\s*==\s*0u))?\s*\)\s*\{[^{}]*?\bao\s*=\s*(?:ao\s*\*|min\(\s*ao\s*,)\s*textureLoad\(t_ssao_mask,[^;]+;\s*\}/g,
+    '',
+  );
+}
+
 export function stripUnsupportedForwardExtrasWgsl(code: string): string {
   if (
     !code.includes('t_ssr_history') &&
@@ -3185,15 +3241,10 @@ export function stripUnsupportedForwardExtrasWgsl(code: string): string {
   next = next
     .replace(/@group\(2\)\s*@binding\(17\)\s*var\s+t_hzb\s*:[^;]+;\n?/g, '')
     .replace(/@group\(2\)\s*@binding\(18\)\s*var\s+t_ssr_history\s*:[^;]+;\n?/g, '')
-    .replace(/@group\(2\)\s*@binding\(19\)\s*var\s+t_ssao_mask\s*:[^;]+;\n?/g, '')
     .replace(/@group\(2\)\s*@binding\(30\)\s*var\s+t_volumetric_fog\s*:[^;]+;\n?/g, '')
-    .replace(
-      /if\s*\(u_view\.ssr_proj_meta\.w\s*>\s*0\.5\s*&&\s*(?:!is_transparent|!_is_tr_mat|\(mat_flags\s*&\s*1u\)\s*==\s*0u)\)\s*\{[\s\S]*?ao\s*=\s*ao\s*\*\s*textureLoad\(t_ssao_mask,[^;]+;\s*\}/g,
-      '',
-    )
     .replace(
       /var\s+ssr_hit\s*=\s*vec4<f32>\(0\.0\);[\s\S]*?ssr_hit\s*=\s*vec4<f32>\(_?raw_ssr\.rgb[\s\S]*?;\s*\}/g,
       'let ssr_hit = vec4<f32>(0.0);',
     );
-  return next;
+  return stripForwardExtrasScreenAo(next);
 }

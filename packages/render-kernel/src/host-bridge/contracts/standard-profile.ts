@@ -143,6 +143,27 @@ export type StandardLumenHwrtGi = {
   readonly rcTraceBudget?: number | undefined;
   readonly reflectionsEnabled?: boolean | undefined;
   readonly secondaryReflectionsAllowed?: boolean | undefined;
+  readonly reflectionsDownsampleFactor?: 1 | 2 | undefined;
+  readonly spDownsampleFactor?: 8 | 16 | 32 | undefined;
+  readonly spTracingOctahedronResolution?: 8 | 16 | undefined;
+  readonly spNumAdaptiveProbes?: 4 | 8 | 16 | undefined;
+  readonly rcProbeResolution?: 16 | 32 | undefined;
+  readonly cardTexelDensityScale?: number | undefined;
+  readonly cardMinResolution?: 2 | 4 | undefined;
+  readonly cardMaxResolution?: 256 | 512 | undefined;
+  readonly cardClipSphereRadius?: number | undefined;
+  readonly directLightingUpdateFactor?: 32 | 64 | 128 | undefined;
+  readonly radiosityProbeSpacing?: 4 | 8 | undefined;
+  readonly radiosityHemisphereProbeResolution?: 3 | 4 | undefined;
+  readonly shortRangeAoDownsampleFactor?: 1 | 2 | undefined;
+  readonly shortRangeAoSliceCount?: 1 | 2 | undefined;
+  readonly shortRangeAoBentNormal?: boolean | undefined;
+  readonly tvGridPixelSize?: 32 | 64 | undefined;
+  readonly tvSpatialFilter?: boolean | undefined;
+  readonly reflMaxRoughnessForFoliage?: number | undefined;
+  readonly reflFrontLayerEnable?: boolean | undefined;
+  readonly tlasBuildMode?: 'fast-build' | 'fast-trace' | undefined;
+  readonly skeletalMeshCards?: boolean | undefined;
   readonly rtSkinningEnabled?: boolean | undefined;
   readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
   readonly raysPerProbe?: 1 | 2 | 3 | 4 | undefined;
@@ -325,6 +346,27 @@ const LUMEN_FORWARDED_KEYS = [
   'rcTraceBudget',
   'reflectionsEnabled',
   'secondaryReflectionsAllowed',
+  'reflectionsDownsampleFactor',
+  'spDownsampleFactor',
+  'spTracingOctahedronResolution',
+  'spNumAdaptiveProbes',
+  'rcProbeResolution',
+  'cardTexelDensityScale',
+  'cardMinResolution',
+  'cardMaxResolution',
+  'cardClipSphereRadius',
+  'directLightingUpdateFactor',
+  'radiosityProbeSpacing',
+  'radiosityHemisphereProbeResolution',
+  'shortRangeAoDownsampleFactor',
+  'shortRangeAoSliceCount',
+  'shortRangeAoBentNormal',
+  'tvGridPixelSize',
+  'tvSpatialFilter',
+  'reflMaxRoughnessForFoliage',
+  'reflFrontLayerEnable',
+  'tlasBuildMode',
+  'skeletalMeshCards',
   'rtSkinningEnabled',
   'maxDynamicBlasUpdatesPerFrame',
   'giIntensity',

@@ -12,14 +12,14 @@ import {
 } from '@forgeax/engine/platform-native';
 import {
   Atmosphere,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera as CameraComponent,
   DirectionalLight,
   isViewportOutputMode,
   renderComponentsPlugin,
   Skylight,
-  TONEMAP_UE_FILMIC,
+  TONEMAP_FILMIC,
   VIEWPORT_OUTPUT_MODES,
 } from '@forgeax/engine-render';
 import { KernelRenderHost } from '@forgeax/engine-render/kernel';
@@ -337,19 +337,19 @@ function applyCameraExposure(world, cameraEntity, state) {
       .set(cameraEntity, CameraComponent, {
         exposureMode: CAMERA_EXPOSURE_MODE_MANUAL,
         exposure: exp.multiplier,
-        tonemap: TONEMAP_UE_FILMIC,
+        tonemap: TONEMAP_FILMIC,
       })
       .unwrap();
     return;
   }
   world
     .set(cameraEntity, CameraComponent, {
-      exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
+      exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
       exposure: exp.fallback,
       compensationEv: exp.compensationEv,
       rangeEv: [-6.0, 9.0],
       rates: [3.0, 2.0],
-      tonemap: TONEMAP_UE_FILMIC,
+      tonemap: TONEMAP_FILMIC,
     })
     .unwrap();
 }

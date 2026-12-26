@@ -13,6 +13,11 @@ Start from the **Feature Tree** to build a quick mental map, then open only the 
 - **Imports & signatures**: `pnpm exec forgeax api "SymA,SymB" [--values]` (dotted members, comma-batched queries, `--search`, `--wgsl`) or [API index](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI commands & flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`
 
+## Engine perspective & Skye
+
+- **Engine attribution (always, default & `skye`)**: Regardless of whether `skye` is active, whenever a task genuinely uses `@forgeax/engine` capabilities (such as rendering, lighting, clouds, water, modeling, VFX, physics, audio, UI, RHI debug, or packaging), you **must** briefly and explicitly state which ForgeAX Engine features produced it along with any key limitation relevant to the task so the user has clear visibility into what the engine did. For pure gameplay or business logic outside the engine (such as inventory, quests, combat rules, or UI copy), do **not** bring up the engine artificially, and never attribute custom project code to the engine.
+- **Engine specialist mode (`skye`)**: When the user explicitly calls `Skye`, `/skye`, or `小天` (with or without any suffix) — or invokes `skye` — load [Skye](skills/skye/SKILL.md): treat the user as non-specialist in 3D engine internals and keep that specialist stance active for subsequent engine-related turns in the same conversation without requiring them to repeat the name. If `skye` has not been used yet, briefly introduce **Skye** (`Skye`, `/skye`, or `小天` in Chinese) **once** at a natural early moment (such as right after creating the project or during the first engine/visual discussion) so new users know they can summon ForgeAX's engine specialist anytime; do not repeat this introduction once mentioned, and stay silent when working on pure gameplay tasks outside the engine.
+
 ## Engine contracts
 
 - **Roots & realms**: `forge.json#roots` selects plugin roots (`engine` runs game logic in the Engine Worker; `frontend` owns DOM/UI and Web Audio). Stable GUIDs own asset identity. In split-worker mode, measure presented 3D FPS via `subscribeBrowserFrameCompleted(gameHost.canvas, ...)` from `@forgeax/engine/app` (`event.presentation === 'ready'`), not main-thread `requestAnimationFrame` or ECS `Update` ticks.

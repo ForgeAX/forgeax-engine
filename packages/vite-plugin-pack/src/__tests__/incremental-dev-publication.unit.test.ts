@@ -348,4 +348,139 @@ export default {
       await plugin.closeBundle();
     }
   }, 60_000);
+
+  it('preserves clean packs declared runtime outputs across incremental hot reloads and still catches removed runtime outputs', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'forgeax-incremental-runtime-out-')));
+    tempDirs.push(root);
+
+    const projectDir = join(root, 'assets');
+    await mkdir(projectDir, { recursive: true });
+
+    const geometryBuilds = join(root, 'geometry-builds.log');
+    const sceneBuilds = join(root, 'scene-builds.log');
+
+    const geometryPackageId = mustPackageId('019fb7ce-3300-7000-8000-000000000000');
+    const scenePackageId = mustPackageId('019fb7ce-3400-7000-8000-000000000000');
+    const ironSphereGuid = AssetGuid.format(
+      AssetGuid.derive(geometryPackageId, 'mesh/iron-sphere'),
+    );
+    const groundGuid = AssetGuid.format(AssetGuid.derive(geometryPackageId, 'mesh/ground'));
+
+    const geometryPackPath = join(projectDir, 'geometry.pack.ts');
+    const scenePackPath = join(projectDir, 'scene.pack.ts');
+
+    const writeGeometry = async (withRuntimeOutput: boolean) => {
+      await writeFile(
+        geometryPackPath,
+        `import { appendFileSync } from 'node:fs';
+export function generateIronSphere() {
+  return { ok: true, value: {} };
+}
+export default {
+  schemaVersion: '2.0.0',
+  packageId: new Uint8Array(${JSON.stringify([...geometryPackageId])}),
+  ${
+    withRuntimeOutput
+      ? `runtime: {
+    export: 'generateIronSphere',
+    outputs: { 'mesh/iron-sphere': 'mesh' },
+    dependencies: [],
+  },`
+      : ''
+  }
+  build() {
+    appendFileSync(${JSON.stringify(geometryBuilds)}, 'build\\n');
+    return {
+      ok: true,
+      value: {
+        'mesh/ground': { kind: 'sampler', magFilter: 'linear' },
+      },
+    };
+  },
+};`,
+      );
+    };
+
+    const writeScene = async (filterMode: 'linear' | 'nearest') => {
+      await writeFile(
+        scenePackPath,
+        `import { appendFileSync } from 'node:fs';
+export default {
+  schemaVersion: '2.0.0',
+  packageId: new Uint8Array(${JSON.stringify([...scenePackageId])}),
+  build() {
+    appendFileSync(${JSON.stringify(sceneBuilds)}, 'build\\n');
+    return {
+      ok: true,
+      value: {
+        'scene/params': { kind: 'sampler', magFilter: ${JSON.stringify(filterMode)} },
+        'scene/showcase': {
+          kind: 'scene',
+          entities: {
+            ground: {
+              components: {
+                MeshFilter: { assetHandle: ${JSON.stringify(groundGuid)} },
+              },
+            },
+            sphere: {
+              components: {
+                MeshFilter: { assetHandle: ${JSON.stringify(ironSphereGuid)} },
+              },
+            },
+          },
+        },
+      },
+    };
+  },
+};`,
+      );
+    };
+
+    await writeGeometry(true);
+    await writeScene('linear');
+
+    const binding = createStandaloneRuntimeAssetBinding('incremental-runtime-out-test');
+    const plugin = createPluginPackInternal({
+      roots: [projectDir],
+      watch: false,
+      runtimeBinding: binding,
+      ddc: {
+        buildCacheRoot: join(root, 'build-cache'),
+        identityRoot: root,
+        projectDdcRoot: join(root, 'project-ddc'),
+      },
+    });
+    plugin.configureServer({ middlewares: { use() {} }, ws: { send() {} } });
+
+    try {
+      await plugin.ready();
+      expect(await readCount(geometryBuilds)).toBe(1);
+      expect(await readCount(sceneBuilds)).toBe(1);
+      expect(
+        plugin.catalogSnapshot().find((row) => row.sourceKey === 'scene/showcase')?.refs,
+      ).toContain(ironSphereGuid);
+
+      // Edit ONLY scene.pack.ts; geometry.pack.ts stays clean
+      // and its declared runtime output (mesh/iron-sphere) must stay resolvable in worklist.
+      await writeScene('nearest');
+      const published = await plugin.rebuildCatalogInPlace([scenePackPath]);
+      expect(published).toBe(true);
+      expect(await readCount(geometryBuilds)).toBe(1);
+      expect(await readCount(sceneBuilds)).toBe(2);
+
+      // Reverse safety check: removing the declared runtime output from geometry.pack.ts
+      // while scene.pack.ts stays untouched must still fail reference validation.
+      await writeGeometry(false);
+      const publishedAfterRemoval = await plugin.rebuildCatalogInPlace([geometryPackPath]);
+      expect(publishedAfterRemoval).toBe(false);
+      const degradedBinding = plugin.runtimeBinding();
+      expect(degradedBinding?.status).toBe('degraded');
+      expect(JSON.stringify(degradedBinding?.diagnostics)).toContain(
+        'pack-output-reference-missing',
+      );
+      expect(JSON.stringify(degradedBinding?.diagnostics)).toContain(ironSphereGuid);
+    } finally {
+      await plugin.closeBundle();
+    }
+  }, 60_000);
 });

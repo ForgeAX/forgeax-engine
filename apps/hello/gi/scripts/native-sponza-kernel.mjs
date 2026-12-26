@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Native Hardware Ray-Traced Sponza runner on `@forgeax/engine-render-kernel`
 // (`NativeRenderKernel` + `KernelRenderHost` + `LumenHwrt` + `AtmosphereSky` + `TSR` +
-// `GPU Histogram Auto-Exposure` + `UE Filmic` + `Texel-Snapped CSM` + `Blitz UI HUD`).
+// `GPU Histogram Auto-Exposure` + `Filmic` + `Texel-Snapped CSM` + `Blitz UI HUD`).
 //
 // Runs Khronos Sponza directly on the dedicated Rust wgpu 30 render thread with single-authority
 // `SceneAccelerationState` (BLAS/TLAS + async BLAS compaction + 208B SceneRtInstance + face normals)
@@ -22,13 +22,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { World } from '@forgeax/engine-ecs';
 import {
   Atmosphere,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera as CameraComponent,
   DirectionalLight,
   isViewportOutputMode,
+  readLightFunctionAtlasStats,
+  setLightFunctionAtlasSettings,
   Skylight,
-  TONEMAP_UE_FILMIC,
+  TONEMAP_FILMIC,
   VIEWPORT_OUTPUT_MODES,
 } from '@forgeax/engine-render';
 import { KernelRenderHost } from '@forgeax/engine-render/kernel';
@@ -128,6 +130,13 @@ const r1GlassInit = initialOnOff('glass', option('glass', round1AllInit ? 'on' :
 const r1ClearcoatInit = initialOnOff('clearcoat', option('clearcoat', round1AllInit ? 'on' : 'off'));
 const r1FogInit = initialOnOff('fog', option('fog', round1AllInit ? 'on' : 'off'));
 const r1IesLightInit = initialOnOff('ies-light', option('ies-light', round1AllInit ? 'on' : 'off'));
+const lfSlotResArg = option('lf-slot-res', '');
+const lfSlotResInit = lfSlotResArg ? Math.max(32, Number(lfSlotResArg) | 0) : undefined;
+const lfSupersampleInit = initialOnOff('lf-supersample', option('lf-supersample', 'off'));
+const lfDeferredAtlasInit = initialOnOff('lf-deferred-atlas', option('lf-deferred-atlas', 'on'));
+const sunPresetNameInit = option('sun-preset', '').trim().toLowerCase();
+const camOriginArg = option('cam-origin', '');
+const camTargetArg = option('cam-target', '');
 const tsrScaleArg = option('tsr-scale', headless ? '1.0' : 'auto');
 const tsrAutoInit = tsrScaleArg === 'auto';
 const tsrScaleInit = tsrAutoInit
@@ -254,20 +263,20 @@ function applyCameraExposure(world, cameraEntity, state) {
       .set(cameraEntity, CameraComponent, {
         exposureMode: CAMERA_EXPOSURE_MODE_MANUAL,
         exposure: exp.multiplier,
-        tonemap: TONEMAP_UE_FILMIC,
+        tonemap: TONEMAP_FILMIC,
       })
       .unwrap();
     return;
   }
   world
     .set(cameraEntity, CameraComponent, {
-      exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
+      exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
       exposure: exp.fallback,
       compensationEv: exp.compensationEv,
       // Cover sunlit noon through twilight/sunrise while keeping pitch-dark midnight genuinely dark.
       rangeEv: [-6.0, 9.0],
       rates: [3.0, 2.0],
-      tonemap: TONEMAP_UE_FILMIC,
+      tonemap: TONEMAP_FILMIC,
     })
     .unwrap();
 }
@@ -1020,7 +1029,7 @@ function buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSav
     height: state.curHeight,
     tsrScale: state.tsrScale,
     tsrPercent: Math.round(state.tsrScale * 100),
-    tonemap: 'ue-filmic',
+    tonemap: 'filmic',
     autoExposure: state.automaticExposure ? 'ue-eye-adaptation' : 'manual',
     exposureEv: state.exposureEv,
     uiEnabled,
@@ -1404,6 +1413,41 @@ async function runFrameLoop(ctx, cameraTransform, startup, aliveDuringStartup, o
   return { readbackSaved, rhiCaptureInfo, frameTimesMs, totalStartMs };
 }
 
+function parseVec3Option(raw) {
+  if (!raw) return undefined;
+  const parts = raw.split(',').map((v) => Number(v.trim()));
+  if (parts.length !== 3 || !parts.every((n) => Number.isFinite(n))) return undefined;
+  return /** @type {[number, number, number]} */ (parts);
+}
+
+function applyInitialLightFunctionAndViewOverrides(world, state) {
+  if (lfSlotResInit !== undefined || lfSupersampleInit || !lfDeferredAtlasInit) {
+    setLightFunctionAtlasSettings(world, {
+      ...(lfSlotResInit !== undefined ? { slotResolution: lfSlotResInit } : {}),
+      supersample: lfSupersampleInit,
+      deferredUsesAtlas: lfDeferredAtlasInit,
+    });
+  }
+  if (sunPresetNameInit) {
+    const idx = SUN_PRESETS.findIndex((p) => p.name.toLowerCase() === sunPresetNameInit);
+    if (idx >= 0) {
+      state.sunCycle = false;
+      state.sunPresetIdx = idx;
+      state.sunPhase = SUN_PRESETS[idx].phase;
+    }
+  }
+  const customOrigin = parseVec3Option(camOriginArg);
+  const customTarget = parseVec3Option(camTargetArg);
+  if (customOrigin && customTarget) {
+    state.roam = createRoamCamera({
+      origin: customOrigin,
+      target: customTarget,
+      up: [0, 1, 0],
+      verticalFov: 1.05,
+    });
+  }
+}
+
 function applyInitialPresetState(state, lumenHandle) {
   const preset = initialPresetInit ? SPONZA_SCENE_PRESETS[initialPresetInit] : undefined;
   if (!preset) return;
@@ -1454,6 +1498,7 @@ async function main() {
       state.cameraViewId = vp.id;
       state.roam = createRoamCamera(vp.pose);
     }
+    applyInitialLightFunctionAndViewOverrides(loaded.world, state);
     const orbs = createSponzaOrbController(loaded.world, loaded.assets);
     orbs.setCastShadow(state.lightShadows);
     orbs.setIndirectIntensity(state.indirectIntensity);
@@ -1526,14 +1571,18 @@ async function main() {
   startup?.dispose();
   kernel.flush();
   const finalStats = kernel.getThreadStats().unwrap();
-  const summary = buildSummary(
-    finalStats,
-    frameTimesMs,
-    totalStartMs,
-    state,
-    readbackSaved,
-    rhiCaptureInfo,
-  );
+  const lfStats = readLightFunctionAtlasStats(world);
+  const summary = {
+    ...buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSaved, rhiCaptureInfo),
+    lightFunctionAtlas: {
+      slotResolution: lfStats.slotResolution,
+      supersample: lfStats.supersample,
+      deferredUsesAtlas: lfStats.deferredUsesAtlas,
+      activeLights: lfStats.activeLights,
+      uniqueSlots: lfStats.uniqueSlots,
+      screenSpaceCount: lfStats.screenSpaceCount,
+    },
+  };
   await writeFile(resolve(outDir, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
   console.log(`[sponza-kernel] summary=${JSON.stringify(summary)}`);
   debugUi?.dispose();

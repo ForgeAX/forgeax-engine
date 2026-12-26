@@ -10,7 +10,7 @@ Start with the owning per-feature docs (registered in [schemas/engine-features.j
 - [Cluster LOD and streamed geometry](features/cluster-lod.md) (`rendering.cluster-lod`)
 - [Direct Lights & Cascaded Shadows](features/cascaded-shadows.md) (`rendering.lighting.shadows`)
 - [Physical Atmosphere & Skylight IBL](features/atmosphere-sky.md) (`rendering.lighting.atmosphere`)
-- [Volumetric Clouds](features/volumetric-clouds.md) (`rendering.lighting.volumetric-clouds`)
+- [Volumetric Clouds](features/volumetric-clouds.md) (`rendering.render.lighting.volumetric-clouds`) covers `Materials.volume.cloud`, the WGSL medium interface, layer geometry, volumetrics quality, view budgets and trace resolution.
 - [Height Fog & Volumetric Fog](features/fog-and-volumetric-fog.md) (`rendering.lighting.fog`)
 - [Planar Reflections](features/planar-reflection.md) (`rendering.reflections.planar`)
 - [Screen-Space Reflections (SSR)](features/screen-space-reflection.md) (`rendering.reflections.ssr`)
@@ -35,6 +35,14 @@ Set both `SpotLight.castShadow` and `SpotLight.castVolumetricShadow` to true to 
 ## Pipeline & Extensibility Contracts
 
 The ECS asset bridge copies one current record per synchronous read from the built-in registry. Material reads preserve the admitted shader projection and resolve texture handles separately. These consumer-owned copies do not reserve a fixed snapshot of the dependency tree. Registry storage and fixed snapshots still share the configured byte limit. Custom snapshot providers keep their own read and disposal semantics.
+
+For a hidden entity, use `host.prepareEntityResources(world, entity)`. Before spawning, use `host.ecsSource.assets?.prepareMeshForMaterial(world, meshHandle, materialHandle) === true` for a rigid mesh with one explicit surface. Use the active World and keep both handles alive until use or cancellation. A false result allows a retry. Preparation registers resources without allocating an entity or compiling a draw pipeline.
+
+On split-stream devices, a static colored triangle list drawn only by a packed-color surface can upload just that layout, including its embedded cluster hierarchy. A later ordinary consumer or an explicit `ensureMesh(world, meshHandle)` adds the base layout. Mixed sections, skinned geometry, morph targets, discrete LOD chains, streamed roots and packed tangent frames retain base registration. Replacing a companion-only revision rebuilds its drawn stream. Once the base is resident it can also receive range writes.
+
+`host.ecsSource.assets?.getMeshSyncStats()` reports cumulative mesh transfers accepted by the ECS asset bridge since the last `resetMeshSyncStats()`. Measure across preparation and activation together. `fullUploads` counts the base mesh and each newly admitted vertex-color or UV1 companion separately. Vertex bytes follow the selected split or interleaved stream. An aliased vertex array contributes upload bytes and zero packed bytes. Each transferred index buffer contributes its own bytes.
+
+`companionFullUploads`, `companionPackedVertexBytes`, `companionUploadedVertexBytes` and `companionUploadedIndexBytes` are already included in the corresponding totals. Cache hits and rejected uploads add nothing. A successful upload still counts if cluster registration fails and the mesh is immediately retired. Recreating a retired companion counts as a new upload. Range updates retain their own update and write counts. These counters exclude instance payloads, velocity buffers and driver allocations.
 
 ### RenderFeature: the producer seam
 
@@ -182,9 +190,11 @@ The ECS asset bridge copies one current record per synchronous read from the bui
 
 - Lighting, fog, bloom, and reflections evaluate in linear HDR radiance prior to per-camera exposure and tone mapping; see [Post-Processing feature doc](features/post-processing.md).
 
-### Three r184 post-processing comparison
+### Camera output
 
-- Camera exposure, ACES tone mapping, bloom thresholds, and AA behavior are calibrated against physically based linear HDR baselines rather than post-tonemap sRGB hacks.
+`TONEMAP_FILMIC` is the native default. Camera curve IDs do not encode quality or output gamut.
+An explicit `TONEMAP_NONE` bypasses the curve. The renderer still converts to the destination color space.
+The [Three.js adapter](../three/features/three-compatibility.md#tone-mapping) translates the renderer's own constants.
 
 The internal `render/internal/host-data` entry exposes mobile device observations and
 defaults to the App and Runtime hosts. The Android backend policy and quality

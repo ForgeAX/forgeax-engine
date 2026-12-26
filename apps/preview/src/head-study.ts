@@ -63,7 +63,7 @@ export async function prepareScannedHead(
   app.world
     .spawn({
       component: Skylight,
-      data: { color: [1, 1, 1], intensity: 0.2, ambientIrradiance: [0.2, 0.2, 0.2] },
+      data: { color: [1, 1, 1], intensity: 0.263662 },
     })
     .unwrap();
   const shadowStudy = lighting === 'shadow-band';

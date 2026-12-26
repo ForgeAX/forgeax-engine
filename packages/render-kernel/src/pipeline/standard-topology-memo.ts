@@ -169,7 +169,22 @@ function serializeBackgroundAndDeferredInput(
         boolBit(dao.spatialFilter === true, 2) |
         boolBit(dao.temporalFilter === true, 3) |
         boolBit(dao.useNormals === true, 4);
-  const daoSig = dao === undefined ? '' : `${daoFlags}:${dao.method ?? ''}:${dao.execution ?? ''}`;
+  const daoSig =
+    dao === undefined
+      ? ''
+      : `${daoFlags}:${dao.method ?? ''}:${dao.execution ?? ''}:${dao.levels ?? ''}`;
+  const fao = input.forwardFullDepthSsao;
+  const faoFlags =
+    fao === undefined
+      ? 0
+      : boolBit(fao.enabled, 0) |
+        boolBit(fao.downsample === true, 1) |
+        boolBit(fao.spatialFilter !== false, 2) |
+        boolBit(fao.temporalFilter !== false, 3);
+  const faoSig =
+    fao === undefined
+      ? ''
+      : `${faoFlags}:${fao.method ?? ''}:${fao.execution ?? ''}:${fao.levels ?? ''}`;
   const featFlags =
     boolBit(input.skylight?.irradianceOnly === true, 0) |
     boolBit(input.backgroundCubePrefiltered === true, 1) |
@@ -184,6 +199,7 @@ function serializeBackgroundAndDeferredInput(
     input.backgroundCubeMipCount ?? '',
     input.backgroundIntensity ?? '',
     daoSig,
+    faoSig,
   ].join('|');
 }
 

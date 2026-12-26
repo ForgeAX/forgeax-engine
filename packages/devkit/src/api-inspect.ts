@@ -130,6 +130,22 @@ async function dispatchApiInspectQuery(
   );
 }
 
+function resolveWgslQuery(
+  options: ApiInspectOptions,
+): { readonly query: string; readonly search: boolean } | undefined {
+  if (options.wgsl === undefined || options.wgsl === false) return undefined;
+  if (typeof options.wgsl === 'string') {
+    const trimmed = options.wgsl.trim();
+    if (trimmed === 'false') return undefined;
+    if (trimmed.length > 0 && trimmed !== 'true') return { query: trimmed, search: false };
+  }
+  const searchPattern = options.search?.trim();
+  if (searchPattern && searchPattern.length > 0) return { query: searchPattern, search: true };
+  const queryPattern = options.query?.trim();
+  if (queryPattern && queryPattern.length > 0) return { query: queryPattern, search: false };
+  return { query: 'list', search: false };
+}
+
 export async function apiInspectCommand(
   options: ApiInspectOptions = {},
 ): Promise<CommandResult<unknown>> {
@@ -144,8 +160,9 @@ export async function apiInspectCommand(
     );
   }
   const limit = Math.max(1, Math.min(200, options.limit ?? DEFAULT_LIMIT));
-  if (options.wgsl !== undefined) {
-    return queryWgslContracts(options.wgsl, enginePkgPath, limit);
+  const wgslQuery = resolveWgslQuery(options);
+  if (wgslQuery !== undefined) {
+    return queryWgslContracts(wgslQuery.query, enginePkgPath, limit, { search: wgslQuery.search });
   }
 
   const { engineVersion, facades: allFacades } = collectFacades(enginePkgPath);
@@ -255,7 +272,21 @@ export function shouldUseApiFastPath(argv: readonly string[]): boolean {
   return true;
 }
 
-const STRING_VALUE_FLAGS = new Set(['--root', '--query', '--facade', '--search', '--wgsl']);
+function parseOptionalWgslFlag(
+  inline: string | undefined,
+  next: string | undefined,
+): {
+  readonly value: string | boolean;
+  readonly consumedNext: boolean;
+} {
+  const raw = inline ?? (next !== undefined && !next.startsWith('--') ? next : undefined);
+  const consumedNext = inline === undefined && raw !== undefined;
+  if (raw === undefined || raw === 'true') return { value: true, consumedNext };
+  if (raw === 'false') return { value: false, consumedNext };
+  return { value: raw, consumedNext };
+}
+
+const STRING_VALUE_FLAGS = new Set(['--root', '--query', '--facade', '--search']);
 
 function applyApiFlag(
   flag: string,
@@ -270,6 +301,11 @@ function applyApiFlag(
   if (flag === '--values' || flag === '--docs' || flag === '--expand') {
     const parsed = parseBoolFlag(flag, inline, next);
     options[flag.slice(2)] = parsed.value;
+    return { consumedNext: parsed.consumedNext };
+  }
+  if (flag === '--wgsl') {
+    const parsed = parseOptionalWgslFlag(inline, next);
+    options.wgsl = parsed.value;
     return { consumedNext: parsed.consumedNext };
   }
   if (STRING_VALUE_FLAGS.has(flag)) {

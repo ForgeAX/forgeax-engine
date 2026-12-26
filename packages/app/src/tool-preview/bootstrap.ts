@@ -16,6 +16,7 @@ import {
   type ToolTiming,
 } from '@forgeax/engine-tool-runtime';
 import { encodeBase64, err, ok, type Result, sha256Async } from '@forgeax/engine-types';
+import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import { createApp } from '../browser';
 import { attachBrowserGpuDeviceRecorder } from '../host-adapter';
 import type { App, BundlerOptions, CreateAppOptions } from '../types';
@@ -596,7 +597,7 @@ export async function createToolPreviewHost(
   options: ToolPreviewHostOptions,
 ): Promise<Result<ToolPreviewHost, ToolPreviewHostError>> {
   const recipe = createToolPreviewRecipe(options.recipe);
-  const runId = options.runId ?? `preview-${crypto.randomUUID()}`;
+  const runId = options.runId ?? `preview-${createRandomUuid()}`;
   const acquired = acquirePreviewCanvas(options, recipe);
   if (!acquired.ok) return acquired;
   const { canvas, ownsCanvas } = acquired.value;

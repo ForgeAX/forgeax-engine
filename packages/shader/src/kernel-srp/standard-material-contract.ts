@@ -240,6 +240,63 @@ export function resolveStandardMaterialTextureTier(
   };
 }
 
+/**
+ * Single-source-of-truth Group 2 (`bgl_mesh_scene`) fragment sampled-texture budget mirroring
+ * `packages/render-kernel/rust/crates/kernel-wgpu/src/scene_gpu_layouts.rs::mesh_scene_layout_entries`:
+ * - Base layout: 7 textures (dir shadow, env PMREM, BRDF LUT, spot shadow, LTC Lambert/GGX,
+ *   planar reflection) + 1 optional point shadow cube array = 8.
+ * - `forward_extras` (`maxSampledTextures >= 20`): +5 textures (HZB, SSR history, SSAO mask,
+ *   probe PMREM array, volumetric fog 3D).
+ * - `extended_lighting` (`!isGl && maxSampledTextures >= 28 && maxStorageBuffers >= 8 &&
+ *   maxTextureArrayLayers >= 32`): +4 textures (light function atlas, IES, cookie, cloud shadow).
+ */
+export const SCENE_GROUP2_FRAGMENT_TEXTURE_BUDGET = Object.freeze({
+  baseTextures: 7,
+  pointShadowTextures: 1,
+  forwardExtrasTextures: 5,
+  extendedLightingTextures: 4,
+  forwardExtrasMinSampledTextures: 20,
+  extendedLightingMinSampledTextures: 28,
+  extendedLightingMinStorageBuffers: 8,
+  extendedLightingMinArrayLayers: 32,
+});
+
+export interface SceneGroup2TextureBudgetInput {
+  readonly maxSampledTexturesPerShaderStage?: number | undefined;
+  readonly maxStorageBuffersPerShaderStage?: number | undefined;
+  readonly maxTextureArrayLayers?: number | undefined;
+  readonly supportsForwardExtras?: boolean | undefined;
+  readonly supportsExtendedLighting?: boolean | undefined;
+  readonly supportsCubeArrayDepth?: boolean | undefined;
+  readonly isGl?: boolean | undefined;
+}
+
+export function resolveSceneGroup2FragmentSampledTextureCount(
+  input: SceneGroup2TextureBudgetInput,
+): number {
+  const B = SCENE_GROUP2_FRAGMENT_TEXTURE_BUDGET;
+  const maxSampled = input.maxSampledTexturesPerShaderStage;
+  const pointShadow = input.supportsCubeArrayDepth !== false;
+  const forwardExtras =
+    input.supportsForwardExtras ??
+    (maxSampled !== undefined && maxSampled >= B.forwardExtrasMinSampledTextures);
+  const extendedLighting =
+    input.supportsExtendedLighting ??
+    (input.isGl !== true &&
+      maxSampled !== undefined &&
+      maxSampled >= B.extendedLightingMinSampledTextures &&
+      (input.maxStorageBuffersPerShaderStage === undefined ||
+        input.maxStorageBuffersPerShaderStage >= B.extendedLightingMinStorageBuffers) &&
+      (input.maxTextureArrayLayers === undefined ||
+        input.maxTextureArrayLayers >= B.extendedLightingMinArrayLayers));
+  return (
+    B.baseTextures +
+    (pointShadow ? B.pointShadowTextures : 0) +
+    (forwardExtras ? B.forwardExtrasTextures : 0) +
+    (extendedLighting ? B.extendedLightingTextures : 0)
+  );
+}
+
 export function buildTier1CustomMaterialLayout(
   activeSlots: readonly number[],
   maxSampledTexturesPerStage = 16,

@@ -48,6 +48,7 @@ export async function runtimeProgramIdentity(manifestPath: string): Promise<stri
     );
     const directory = resolve(dirname(manifestPath), 'dist');
     const files = (await readdir(directory, { recursive: true }))
+      .map((path) => path.replaceAll('\\', '/'))
       .filter((path) => /\.(?:mjs|js)$/.test(path))
       .sort();
     for (const file of files) {

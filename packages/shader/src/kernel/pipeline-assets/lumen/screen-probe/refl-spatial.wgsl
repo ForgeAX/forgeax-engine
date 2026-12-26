@@ -65,10 +65,13 @@ fn refl_spatial_pixel(p: vec2<i32>) {
   let np = clamp(vec2<i32>(uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
   let raw_n4 = textureLoad(t_normal, np, 0);
   var roughness = clamp(raw_n4.w, 0.04, 1.0);
+  var is_foliage = false;
   if (has_mr) {
     let mrp = clamp(vec2<i32>(uv * vec2<f32>(mr_dims)), vec2<i32>(0), mr_dims - vec2<i32>(1));
     roughness = clamp(textureLoad(t_metal_rough, mrp, 0).g, 0.04, 1.0);
-    if (u32(max(raw_n4.w, 0.0) + 0.5) == 4u) {
+    let shading_model = u32(max(raw_n4.w, 0.0) + 0.5);
+    is_foliage = shading_model == LUMEN_SM_TWO_SIDED_FOLIAGE;
+    if (shading_model == LUMEN_SM_CLEAR_COAT) {
       let aux_dims = vec2<i32>(textureDimensions(t_shading_aux, 0));
       if (aux_dims.x > 1 || aux_dims.y > 1) {
         let aux_p = clamp(vec2<i32>(uv * vec2<f32>(aux_dims)), vec2<i32>(0), aux_dims - vec2<i32>(1));
@@ -79,11 +82,19 @@ fn refl_spatial_pixel(p: vec2<i32>) {
       }
     }
   }
-  let max_rough = max(u_lumen.refl_params.y, 0.08);
+  let base_max_rough = max(u_lumen.refl_params.y, 0.08);
+  let refl_max_rough_foliage = select(
+    min(base_max_rough, max(u_lumen.refl_extra.z, 0.0)),
+    base_max_rough,
+    u_lumen.refl_extra.x < 0.5 && u_lumen.refl_extra.z <= 0.0,
+  );
+  let max_rough = select(base_max_rough, refl_max_rough_foliage, is_foliage);
   let downsample_factor = select(u32(u_lumen.refl_extra.x + 0.5), 2u, u_lumen.refl_extra.x < 0.5);
+  let skip_denoise = (u32(max(u_lumen.refl_extra.w, 0.0) + 0.5) & 4u) != 0u;
   let is_full_res_mirror = (downsample_factor == 1u) && (roughness <= 0.05);
   let kernel_radius = 8.0 * saturate(roughness * 8.0);
   let needs_filter =
+    !skip_denoise &&
     !is_full_res_mirror &&
     (roughness < max_rough) &&
     (kernel_radius > 1.0) &&

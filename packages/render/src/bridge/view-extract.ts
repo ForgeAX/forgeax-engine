@@ -81,17 +81,6 @@ export function resolveEntityWorldMatrix(
   chainScratch.length = 0;
   return out;
 }
-const TONEMAP_MAP: Readonly<Record<number, K.KernelTonemapMode>> = {
-  [camC.TONEMAP_UE_FILMIC]: 'ue-filmic',
-  [camC.TONEMAP_AGX]: 'agx',
-  [camC.TONEMAP_REINHARD_EXTENDED]: 'reinhard-extended',
-  [camC.TONEMAP_REINHARD]: 'reinhard',
-  [camC.TONEMAP_CINEON]: 'cineon',
-  [camC.TONEMAP_NEUTRAL]: 'neutral',
-  [camC.TONEMAP_LINEAR]: 'linear',
-  [camC.TONEMAP_NONE]: 'none',
-  [camC.TONEMAP_ACES_FILMIC]: 'aces',
-};
 const rc = <T extends { readonly name: string }>(w: World, c: T): T =>
   (w.components.resolve(c.name) as T | undefined) ?? c;
 const fin = (v: unknown, fb?: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
@@ -158,7 +147,6 @@ function extractLensAndPost(
     h,
     camC.BLOOM_ENABLED,
     camC.CAMERA_EXPOSURE_MODE_AUTO,
-    camC.CAMERA_EXPOSURE_MODE_AUTO_UE,
   );
   if (cam.postProcessing !== false) {
     const local = readCamComp<comp.LocalExposureData>(
@@ -189,6 +177,12 @@ function extractLensAndPost(
     out.lensFlare = { ...lfRes.value, tint: v3(lfRes.value.tint, 1, 1, 1) };
   return out as Partial<K.KernelStandardCameraInput>;
 }
+function resolveCameraClearColor(
+  cc: camC.CameraData['clearColor'],
+  defClear: readonly [number, number, number, number],
+): readonly [number, number, number, number] {
+  return cc && cc.length >= 4 ? [cc[0] ?? 0, cc[1] ?? 0, cc[2] ?? 0, cc[3] ?? 1] : defClear;
+}
 function buildCameraInputFromRow(
   world: World,
   row: { readonly entity: EntityHandle; get<C>(c: C): unknown },
@@ -212,9 +206,7 @@ function buildCameraInputFromRow(
     aspect,
     hasCameraView,
   );
-  const cc = cam.clearColor;
-  const clearColor: readonly [number, number, number, number] =
-    cc && cc.length >= 4 ? [cc[0] ?? 0, cc[1] ?? 0, cc[2] ?? 0, cc[3] ?? 1] : defClear;
+  const clearColor = resolveCameraClearColor(cam.clearColor, defClear);
   const clipObj = K.buildCameraClipPlanesInput(
     comp.extractClippingPlanes(
       readCamComp(world, row, effectsSource, rc(world, comp.ClippingPlanes)) as never,
@@ -223,6 +215,7 @@ function buildCameraInputFromRow(
   const validWp =
     typeof cam.whitePoint === 'number' && Number.isFinite(cam.whitePoint) && cam.whitePoint > 0;
   const resolvedAa = camC.resolveCameraAntialias(cam.antialias, defaultAntialias);
+  const curve = camC.tonemapFromF32(cam.tonemap ?? camC.TONEMAP_FILMIC);
   return {
     viewProj: K.kernelMat4Multiply(optics.proj, view, new Float32Array(16)),
     view,
@@ -231,7 +224,7 @@ function buildCameraInputFromRow(
     clearColor,
     exposure: post.autoExposure ? 1 : cam.exposure > 0 ? cam.exposure : 1,
     ...(validWp ? { whitePoint: cam.whitePoint } : {}),
-    tonemap: TONEMAP_MAP[cam.tonemap] ?? 'aces',
+    tonemap: curve === 'aces-filmic' ? 'aces' : curve,
     ...(cam.postProcessing === false ? { postProcessing: false } : {}),
     cullMask: cam.cullMask >>> 0 || 0xffff_ffff,
     ...clipObj,
@@ -406,6 +399,13 @@ function extractLights(
       axisX,
       axisY,
       cosOuter: light.outerConeCos,
+      range: light.kind === 'rect' ? light.rectRange : light.range,
+      ...(light.kind === 'rect'
+        ? {
+            rectWidth: (light.range ?? 1) * 2,
+            rectHeight: (light.rectHalfHeight?.[3] ?? 0.5) * 2,
+          }
+        : {}),
       lightFunction: lf,
     });
   };
@@ -585,6 +585,7 @@ export function extractWorldViewToKernel(
   world: World,
   options: ExtractWorldToKernelOptions,
   selection = K.selectKernelSkylight(world, comp),
+  stableOrigin?: K.KernelStableViewOrigin,
 ): ExtractedKernelWorldView {
   const [width, height] = [Math.max(1, options.width | 0), Math.max(1, options.height | 0)];
   const baseCam = extractCamera(
@@ -600,7 +601,7 @@ export function extractWorldViewToKernel(
       ? baseCam
       : { ...baseCam, contactShadows: options.contactShadows };
   const raw = extractLights(world, cam.position, options.defaultDirectionalShadowFilter);
-  const { camera, lights } = K.applyKernelPreViewTranslation(cam, raw.lights);
+  const { camera, lights } = K.applyKernelPreViewTranslation(cam, raw.lights, stableOrigin);
   const { skylight } = selection;
   const fog = extractFog(world);
   return {

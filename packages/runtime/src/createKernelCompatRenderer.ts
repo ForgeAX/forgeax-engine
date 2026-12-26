@@ -1030,7 +1030,7 @@ export async function createKernelCompatRenderer(
       return ['standard-forward-ssao', 'kernel.gtao.ao'];
     }
     if (name === 'ssao-raw') return ['kernel.gtao.raw'];
-    if (name === 'gtao-resolve') return ['standard-deferred-ssao'];
+    if (name === 'gtao-resolve') return ['standard-deferred-ssao', 'standard-forward-ssao'];
     if (name === 'gbuffer-normal-roughness') {
       return ['standard-gbuffer-normal-packed', 'standard-gbuf-normal', 'gbuf-normal'];
     }
@@ -2044,6 +2044,7 @@ export async function createKernelCompatRenderer(
       isForwardStandardPath,
       useForwardInlineSsr,
       useForwardFullDepthSsao,
+      inlineForwardAoActive,
     };
   };
 
@@ -2104,43 +2105,43 @@ export async function createKernelCompatRenderer(
     return version;
   };
 
+  const buildScreenAoSubmitPayload = (
+    resolved: ReturnType<typeof readEffectiveAmbientOcclusion>,
+  ) => ({
+    enabled: true as const,
+    method: resolved.method,
+    radius: resolved.radius,
+    intensity: resolved.intensity,
+    power: resolved.power,
+    bias: resolved.bias,
+    fadeDistance: resolved.fadeDistance,
+    fadeRadius: resolved.fadeRadius,
+    radiusInWorldSpace: resolved.radiusInWorldSpace,
+    mipBlend: resolved.mipBlend,
+    mipScale: resolved.mipScale,
+    mipThreshold: resolved.mipThreshold,
+    mipLevelFactor: resolved.mipLevelFactor,
+    levels: resolved.levels,
+    qualityPermutation: resolved.qualityPermutation,
+    spatialFilter: resolved.spatialFilter,
+    temporalFilter: resolved.temporalFilter,
+    downsample: resolved.downsample,
+    useNormals: resolved.useNormals,
+    execution: gtaoState.executionOverride,
+    falloffEnd: resolved.falloffEnd,
+    thicknessBlend: resolved.thicknessBlend,
+    numAngles: resolved.numAngles,
+    filterWidth: resolved.filterWidth,
+    temporalBlendWeight: resolved.temporalBlendWeight,
+  });
+
   const buildDeferredAoSubmitOption = (renderTargetWorld: World, isDeferred: boolean) => {
     if (!isDeferred || !isAmbientOcclusionActive(renderTargetWorld, currentProfile, gtaoState)) {
       return undefined;
     }
     const resolved = readEffectiveAmbientOcclusion(renderTargetWorld, currentProfile);
-    const radius =
-      resolved.ecsAo !== undefined &&
-      typeof resolved.ecsAo.radius === 'number' &&
-      Number.isFinite(resolved.ecsAo.radius)
-        ? resolved.ecsAo.radius
-        : typeof currentProfile.ambientOcclusion?.radius === 'number' &&
-            Number.isFinite(currentProfile.ambientOcclusion.radius)
-          ? currentProfile.ambientOcclusion.radius
-          : 2.0;
-    const q = resolved.quality;
-    const qualityPermutation = q <= 20 ? 0 : q <= 45 ? 1 : q <= 70 ? 2 : q <= 90 ? 3 : 4;
-    return {
-      enabled: true,
-      method: resolved.method,
-      radius,
-      intensity: resolved.intensity,
-      spatialFilter: resolved.spatialFilter,
-      temporalFilter: currentProfile.ambientOcclusion?.gtao?.temporalFilter,
-      downsample: currentProfile.ambientOcclusion?.gtao?.downsample,
-      useNormals: currentProfile.ambientOcclusion?.gtao?.useNormals,
-      execution: gtaoState.executionOverride,
-      power: currentProfile.ambientOcclusion?.power,
-      bias: currentProfile.ambientOcclusion?.bias,
-      fadeDistance: currentProfile.ambientOcclusion?.fadeDistance,
-      fadeRadius: currentProfile.ambientOcclusion?.fadeRadius,
-      falloffEnd: currentProfile.ambientOcclusion?.gtao?.falloffEnd,
-      thicknessBlend: currentProfile.ambientOcclusion?.gtao?.thicknessBlend,
-      numAngles: currentProfile.ambientOcclusion?.gtao?.numAngles,
-      filterWidth: currentProfile.ambientOcclusion?.gtao?.filterWidth,
-      temporalBlendWeight: currentProfile.ambientOcclusion?.gtao?.temporalBlendWeight,
-      qualityPermutation,
-    };
+    if (!resolved.allowed) return undefined;
+    return buildScreenAoSubmitPayload(resolved);
   };
 
   const beginDrawHitCapture = (
@@ -2192,9 +2193,9 @@ export async function createKernelCompatRenderer(
     return {
       enabled: true,
       ambientOcclusion: forwardState.forwardAoActive,
-      aoRadius: forwardState.forwardAoResolved?.radius ?? 0.5,
-      aoBias: forwardState.forwardAoResolved?.bias,
-      aoIntensity: forwardState.forwardAoResolved?.intensity ?? 1.0,
+      aoRadius: forwardState.forwardAoResolved?.radius ?? 2.0,
+      aoBias: forwardState.forwardAoResolved?.bias ?? 3.0,
+      aoIntensity: forwardState.forwardAoResolved?.intensity ?? 0.5,
       aoStrength: worldHasIndirectAmbientSource(renderTargetWorld) ? 1.0 : 0.0,
       gatherSpot:
         (currentProfile as { readonly forwardShadowSpotFilter?: string })
@@ -2392,15 +2393,14 @@ export async function createKernelCompatRenderer(
   const buildForwardFullDepthSsaoOption = (
     forwardState: ReturnType<typeof resolveForwardAndGtaoState>,
   ) => {
-    if (!forwardState.useForwardFullDepthSsao || forwardState.forwardAoResolved === undefined) {
+    if (
+      (!forwardState.useForwardFullDepthSsao && !forwardState.inlineForwardAoActive) ||
+      forwardState.forwardAoResolved === undefined ||
+      !forwardState.forwardAoResolved.allowed
+    ) {
       return undefined;
     }
-    return {
-      enabled: true,
-      radius: forwardState.forwardAoResolved.radius,
-      bias: forwardState.forwardAoResolved.bias,
-      intensity: forwardState.forwardAoResolved.intensity,
-    };
+    return buildScreenAoSubmitPayload(forwardState.forwardAoResolved);
   };
 
   const buildCompactGbufferOptions = (renderTargetWorld: World, isDeferred: boolean) => {
@@ -3714,6 +3714,8 @@ export async function createKernelCompatRenderer(
         outputColorSpaceReport,
         deviceCaps: kernelRenderer.kernelDeviceCaps,
         deviceLimits: kernelRenderer.kernelDeviceCaps?.limits,
+        adapterInfo: kernelRenderer.adapterInfo,
+        isSoftwareAdapter: kernelRenderer.isSoftwareAdapter,
         viewportOutput,
         profile: currentProfile,
         features: installedFeatures.map((f) => f.identity),

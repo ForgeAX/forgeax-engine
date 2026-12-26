@@ -1,0 +1,86 @@
+{
+  "default": {
+    "id": "default",
+    "beacon_hover_m": 0.32,
+    "npc_beacon_hover_m": 1.95,
+    "water_beacon_hover_m": 0.32,
+    "beacon_scale": 0.48,
+    "beacon_bob_m": 0.13,
+    "beacon_bob_hz": 0.78,
+    "max_ring_radius_m": 1.1,
+    "ground_arrow_count": 5,
+    "ground_arrow_offset_m": 2.8,
+    "ground_arrow_spacing_m": 2.5,
+    "ground_arrow_min_distance_m": 1.25,
+    "ground_arrow_scale": [
+      0.72,
+      1,
+      0.72
+    ],
+    "ground_arrow_height_m": 0.025,
+    "route_grid_m": 0.6,
+    "route_probe_m": 0.22,
+    "route_margin_m": 6.0,
+    "route_max_nodes": 3200,
+    "route_refresh_seconds": 0.55,
+    "route_move_refresh_m": 0.8,
+    "walk_arrow_color": [
+      0.94,
+      0.73,
+      0.36,
+      1
+    ],
+    "walk_arrow_emissive": [
+      0.82,
+      0.54,
+      0.2
+    ],
+    "walk_ring_color": [
+      0.96,
+      0.78,
+      0.42,
+      0.65
+    ],
+    "walk_ring_emissive": [
+      0.46,
+      0.3,
+      0.1
+    ],
+    "cast_arrow_color": [
+      0.32,
+      0.84,
+      0.79,
+      1
+    ],
+    "cast_arrow_emissive": [
+      0.2,
+      0.67,
+      0.62
+    ],
+    "cast_ring_color": [
+      0.32,
+      0.84,
+      0.79,
+      0.84
+    ],
+    "cast_ring_emissive": [
+      0.2,
+      0.67,
+      0.62
+    ],
+    "ground_arrow_end_clearance_m": 0.65,
+    "ground_height_probe_m": 0.23,
+    "ground_max_step_m": 0.24,
+    "walk_ground_color": [
+      0.91,
+      0.7,
+      0.34,
+      0.78
+    ],
+    "walk_ground_emissive": [
+      0.42,
+      0.27,
+      0.08
+    ]
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "default": {
+    "id": "default",
+    "zone": {
+      "extent_m": [
+        8192,
+        8192
+      ],
+      "tile_size_m": 8,
+      "tessellation_factor": 4,
+      "lod_scale": 1.7,
+      "water_info_resolution": 1024,
+      "local_extent_m": [
+        1024,
+        100,
+        1024
+      ],
+      "far_extent_m": [
+        20000,
+        20000
+      ],
+      "ocean_extent_m": [
+        32768,
+        32768
+      ],
+      "fixed_depth_m": 60,
+      "wave_mask_depth_m": 8,
+      "shape_dilation_m": 1,
+      "base_height_m": 0
+    },
+    "spectrum": {
+      "seed": 1337,
+      "count": 16,
+      "randomness": 0.8,
+      "wavelengthMinM": 1.3,
+      "wavelengthMaxM": 19,
+      "wavelengthFalloff": 2,
+      "amplitudeMinM": 0.01,
+      "amplitudeMaxM": 0.28,
+      "amplitudeFalloff": 2.5,
+      "windAngleDegrees": 35,
+      "directionAngularSpreadDegrees": 65,
+      "largeWaveSteepness": 0.0625,
+      "smallWaveSteepness": 0.03,
+      "steepnessFalloff": 1
+    },
+    "optics": {
+      "absorptionDistanceM": [
+        3.85,
+        11.76,
+        22.22
+      ],
+      "scatteringColor": [
+        0.18,
+        0.57,
+        1.0
+      ],
+      "scatteringScalePerM": 0.028,
+      "waterRoughness": 0.12,
+      "waterFresnelRoughness": 0.1,
+      "waterSpecular": 0.23,
+      "nearWaterScaleM": 5.12,
+      "nearNormalStrength": 0.25,
+      "distantWaterScaleM": 35.0,
+      "distantNormalStrength": 0.3,
+      "foamOpacity": 0.8
+    },
+    "normal_resolution": 512,
+    "noise_resolution": 128,
+    "wave_update_step": 0.05,
+    "hull_exclusion": {
+      "sections": 10,
+      "width_inset_m": 0.035,
+      "bottom_m": -0.6,
+      "top_m": 0.88,
+      "end_inset_m": 0.03
+    }
+  }
+}

@@ -14,7 +14,12 @@ import {
   type Result,
   type TextureFormat,
 } from '@forgeax/engine-types';
-import { BLOOM_QUALITY_HIGH, BLOOM_QUALITY_LOW, BLOOM_QUALITY_MEDIUM } from '../../core-index.js';
+import {
+  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  BLOOM_QUALITY_HIGH,
+  BLOOM_QUALITY_LOW,
+  BLOOM_QUALITY_MEDIUM,
+} from '../../core-index.js';
 import { createGpuUiRaster as createKernelGpuUiRaster, type UiRetire } from '../ui-raster.js';
 import type { Antialias } from './color-space.js';
 import {
@@ -106,15 +111,15 @@ export const CAMERA_PROJECTION_ORTHOGRAPHIC = 1;
 export const CAMERA_PROJECTION_ASYMMETRIC_FOV = 2;
 export type CameraExposure =
   | { readonly kind: 'manual'; readonly multiplier: number }
-  | (Readonly<Record<'fallback' | 'compensationEv', number>> & {
+  | {
       readonly kind: 'auto';
-      readonly adaptation?: 'ue-eye-adaptation';
+      readonly fallback: number;
+      readonly compensationEv?: number;
       readonly rangeEv: readonly [min: number, max: number];
       readonly rates: readonly [up: number, down: number];
-    });
+    };
 export const CAMERA_EXPOSURE_MODE_MANUAL = 0;
 export const CAMERA_EXPOSURE_MODE_AUTO = 1;
-export const CAMERA_EXPOSURE_MODE_AUTO_UE = 2;
 export const CAMERA_TEMPERATURE_MIN = 1000;
 export const CAMERA_TEMPERATURE_MAX = 40000;
 export const CAMERA_TINT_MIN = -1;
@@ -162,6 +167,33 @@ export function createCameraError<Code extends CameraErrorCode>(
 ): CameraError<Code> {
   return new CameraError(code, field, actualValue(actual), expected, hint);
 }
+function validateAutoCameraExposure(
+  exposure: Extract<CameraExposure, { readonly kind: 'auto' }>,
+): CameraExposure {
+  const compensationEv = exposure.compensationEv ?? AUTO_EXPOSURE_DEFAULT_BIAS_EV;
+  const [min, max] = exposure.rangeEv;
+  const [up, down] = exposure.rates;
+  if (
+    !(Number.isFinite(exposure.fallback) && exposure.fallback > 0) ||
+    !Number.isFinite(compensationEv) ||
+    !Number.isFinite(min) ||
+    !Number.isFinite(max) ||
+    min > max ||
+    !Number.isFinite(up) ||
+    !Number.isFinite(down) ||
+    up < 0 ||
+    down < 0
+  ) {
+    throw createCameraError(
+      'camera-exposure-invalid',
+      'auto',
+      JSON.stringify(exposure),
+      'finite fallback/compensation, an ordered range, and non-negative rates',
+      'inspect fallback, compensationEv, rangeEv, and rates before rebuilding the camera',
+    );
+  }
+  return exposure.compensationEv === undefined ? { ...exposure, compensationEv } : exposure;
+}
 export function validateCameraExposure(exposure: CameraExposure): CameraExposure {
   if (typeof exposure !== 'object' || exposure === null) {
     throw createCameraError(
@@ -185,37 +217,7 @@ export function validateCameraExposure(exposure: CameraExposure): CameraExposure
     return exposure;
   }
   if (exposure.kind === 'auto') {
-    if (exposure.adaptation !== undefined && exposure.adaptation !== 'ue-eye-adaptation') {
-      throw createCameraError(
-        'camera-exposure-invalid',
-        'adaptation',
-        exposure.adaptation,
-        'ue-eye-adaptation when specified',
-        'choose the supported eye adaptation profile',
-      );
-    }
-    const [min, max] = exposure.rangeEv;
-    const [up, down] = exposure.rates;
-    if (
-      !(Number.isFinite(exposure.fallback) && exposure.fallback > 0) ||
-      !Number.isFinite(exposure.compensationEv) ||
-      !Number.isFinite(min) ||
-      !Number.isFinite(max) ||
-      min > max ||
-      !Number.isFinite(up) ||
-      !Number.isFinite(down) ||
-      up < 0 ||
-      down < 0
-    ) {
-      throw createCameraError(
-        'camera-exposure-invalid',
-        'auto',
-        JSON.stringify(exposure),
-        'finite fallback/compensation, an ordered range, and non-negative rates',
-        'inspect fallback, compensationEv, rangeEv, and rates before rebuilding the camera',
-      );
-    }
-    return exposure;
+    return validateAutoCameraExposure(exposure);
   }
   throw createCameraError(
     'camera-exposure-invalid',
@@ -273,6 +275,7 @@ export function cameraProjectionFromF32(value: number): CameraProjection {
   return 'perspective';
 }
 export type Tonemap =
+  | 'filmic'
   | 'none'
   | 'reinhard-extended'
   | 'reinhard'
@@ -280,9 +283,10 @@ export type Tonemap =
   | 'cineon'
   | 'aces-filmic'
   | 'agx'
-  | 'neutral'
-  | 'ue-filmic';
+  | 'neutral';
+export const TONEMAP_FILMIC = TONEMAP_SHADER_MODE.filmic;
 export const TONEMAP_NONE = TONEMAP_SHADER_MODE.none;
+// Existing authored curve codes are independent of Three.js renderer constants.
 export const TONEMAP_REINHARD_EXTENDED = TONEMAP_SHADER_MODE.reinhardExtended;
 export const TONEMAP_REINHARD = TONEMAP_SHADER_MODE.reinhard;
 export const TONEMAP_LINEAR = TONEMAP_SHADER_MODE.linear;
@@ -290,8 +294,8 @@ export const TONEMAP_CINEON = TONEMAP_SHADER_MODE.cineon;
 export const TONEMAP_ACES_FILMIC = TONEMAP_SHADER_MODE.acesFilmic;
 export const TONEMAP_AGX = TONEMAP_SHADER_MODE.agx;
 export const TONEMAP_NEUTRAL = TONEMAP_SHADER_MODE.neutral;
-export const TONEMAP_UE_FILMIC = TONEMAP_SHADER_MODE.ueFilmic;
 const U32_TO_TONEMAP = new Map<number, Tonemap>([
+  [TONEMAP_FILMIC, 'filmic'],
   [TONEMAP_NONE, 'none'],
   [TONEMAP_REINHARD_EXTENDED, 'reinhard-extended'],
   [TONEMAP_REINHARD, 'reinhard'],
@@ -300,7 +304,6 @@ const U32_TO_TONEMAP = new Map<number, Tonemap>([
   [TONEMAP_ACES_FILMIC, 'aces-filmic'],
   [TONEMAP_AGX, 'agx'],
   [TONEMAP_NEUTRAL, 'neutral'],
-  [TONEMAP_UE_FILMIC, 'ue-filmic'],
 ]);
 export function tonemapFromF32(value: number): Tonemap {
   return U32_TO_TONEMAP.get(value) ?? 'none';
@@ -436,11 +439,9 @@ export function cameraExposureFromColumns(input: CameraExposureColumnInput): Cam
   if (input.exposureMode === CAMERA_EXPOSURE_MODE_MANUAL) {
     return validateCameraExposure({ kind: 'manual', multiplier: input.exposure });
   }
-  const ue = input.exposureMode === CAMERA_EXPOSURE_MODE_AUTO_UE;
-  if (input.exposureMode === CAMERA_EXPOSURE_MODE_AUTO || ue) {
+  if (input.exposureMode === CAMERA_EXPOSURE_MODE_AUTO) {
     return validateCameraExposure({
       kind: 'auto',
-      ...(ue ? { adaptation: 'ue-eye-adaptation' } : {}),
       fallback: input.exposure,
       compensationEv: input.compensationEv,
       rangeEv: [input.rangeEv[0] ?? -8, input.rangeEv[1] ?? 8],
@@ -451,7 +452,7 @@ export function cameraExposureFromColumns(input: CameraExposureColumnInput): Cam
     'camera-exposure-mode-invalid',
     'exposureMode',
     input.exposureMode,
-    `${CAMERA_EXPOSURE_MODE_MANUAL}, ${CAMERA_EXPOSURE_MODE_AUTO} or ${CAMERA_EXPOSURE_MODE_AUTO_UE}`,
+    `${CAMERA_EXPOSURE_MODE_MANUAL} or ${CAMERA_EXPOSURE_MODE_AUTO}`,
     'set Camera.exposureMode to the manual or auto encoding',
   );
 }
@@ -467,12 +468,9 @@ export function cameraExposureColumns(exposure: CameraExposure): CameraExposureC
     };
   }
   return {
-    exposureMode:
-      checked.adaptation === 'ue-eye-adaptation'
-        ? CAMERA_EXPOSURE_MODE_AUTO_UE
-        : CAMERA_EXPOSURE_MODE_AUTO,
+    exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
     exposure: checked.fallback,
-    compensationEv: checked.compensationEv,
+    compensationEv: checked.compensationEv ?? AUTO_EXPOSURE_DEFAULT_BIAS_EV,
     rangeEv: new Float32Array(checked.rangeEv),
     rates: new Float32Array(checked.rates),
   };
@@ -1807,9 +1805,10 @@ export const LIGHT_FUNCTION_UV_MODE_VALUE = Object.freeze({
   repeat: 0,
   clamp: 1,
 } as const);
-export const LIGHT_FUNCTION_ATLAS_SLOT_RESOLUTIONS = [64, 128, 256] as const;
-export type LightFunctionAtlasSlotResolution =
-  (typeof LIGHT_FUNCTION_ATLAS_SLOT_RESOLUTIONS)[number];
+export const LIGHT_FUNCTION_ATLAS_SLOT_RESOLUTION_MIN = 32;
+export const LIGHT_FUNCTION_ATLAS_MAX_ATLAS_RESOLUTION = 32768;
+export const LIGHT_FUNCTION_ATLAS_SLOT_RESOLUTIONS = [32, 64, 128, 256, 512, 1024] as const;
+export type LightFunctionAtlasSlotResolution = number;
 export const LIGHT_FUNCTION_ATLAS_EDGE_SIZE_MIN = 2;
 export const LIGHT_FUNCTION_ATLAS_EDGE_SIZE_MAX = 16;
 export const LIGHT_FUNCTION_DEFAULT_FADE_DISTANCE = 1000;
@@ -1825,7 +1824,7 @@ export const DEFAULT_LIGHT_FUNCTION_ATLAS_DEBUG_PREVIEW_LAYOUT: LightFunctionAtl
     gridOpacity: 0.45,
   });
 export type LightFunctionAtlasSettingsData = Readonly<
-  Record<'enabled' | 'debugPreview', boolean>
+  Record<'enabled' | 'debugPreview' | 'supersample' | 'deferredUsesAtlas', boolean>
 > & {
   readonly format: LightFunctionAtlasFormat;
   readonly edgeSize: number;
@@ -1837,11 +1836,13 @@ export const DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS: LightFunctionAtlasSettingsDa
   format: 'rgba8unorm',
   edgeSize: 4,
   slotResolution: 128,
+  supersample: false,
+  deferredUsesAtlas: true,
   debugPreview: false,
   debugPreviewLayout: DEFAULT_LIGHT_FUNCTION_ATLAS_DEBUG_PREVIEW_LAYOUT,
 });
 export type LightFunctionAtlasSettingsPatch = {
-  readonly [K in 'enabled' | 'debugPreview']?: boolean;
+  readonly [K in 'enabled' | 'debugPreview' | 'supersample' | 'deferredUsesAtlas']?: boolean;
 } & {
   readonly format?: LightFunctionAtlasFormat;
   readonly edgeSize?: number;
@@ -1872,9 +1873,18 @@ export function normalizeLightFunctionAtlasSettings(
       LIGHT_FUNCTION_ATLAS_EDGE_SIZE_MAX,
     ),
   );
-  const sr = input.slotResolution;
-  const slotResolution: LightFunctionAtlasSlotResolution =
-    sr === 64 || sr === 128 || sr === 256 ? sr : base.slotResolution;
+  const maxSlotRes = Math.floor(LIGHT_FUNCTION_ATLAS_MAX_ATLAS_RESOLUTION / edgeSize);
+  const slotResolution: LightFunctionAtlasSlotResolution = Math.round(
+    clampLfFinite(
+      input.slotResolution,
+      base.slotResolution,
+      LIGHT_FUNCTION_ATLAS_SLOT_RESOLUTION_MIN,
+      maxSlotRes,
+    ),
+  );
+  const supersample = typeof input.supersample === 'boolean' ? input.supersample : base.supersample;
+  const deferredUsesAtlas =
+    typeof input.deferredUsesAtlas === 'boolean' ? input.deferredUsesAtlas : base.deferredUsesAtlas;
   const debugPreview =
     typeof input.debugPreview === 'boolean' ? input.debugPreview : base.debugPreview;
   const [baseLayout, inLayout] = [base.debugPreviewLayout, input.debugPreviewLayout];
@@ -1892,6 +1902,8 @@ export function normalizeLightFunctionAtlasSettings(
     format,
     edgeSize,
     slotResolution,
+    supersample,
+    deferredUsesAtlas,
     debugPreview,
     debugPreviewLayout,
   });
@@ -1911,8 +1923,11 @@ export interface LightFunctionAtlasStatsData {
   readonly uniqueSlots: number;
   readonly deduplicatedCount: number;
   readonly evictedCount: number;
+  readonly screenSpaceCount: number;
   readonly degraded: boolean;
   readonly enabled: boolean;
+  readonly supersample: boolean;
+  readonly deferredUsesAtlas: boolean;
   readonly format: LightFunctionAtlasFormat;
   readonly edgeSize: number;
   readonly slotResolution: LightFunctionAtlasSlotResolution;
@@ -1926,8 +1941,11 @@ export const EMPTY_LIGHT_FUNCTION_ATLAS_STATS: LightFunctionAtlasStatsData = Obj
   uniqueSlots: 0,
   deduplicatedCount: 0,
   evictedCount: 0,
+  screenSpaceCount: 0,
   degraded: false,
   enabled: true,
+  supersample: false,
+  deferredUsesAtlas: true,
   format: DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.format,
   edgeSize: DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.edgeSize,
   slotResolution: DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS.slotResolution,

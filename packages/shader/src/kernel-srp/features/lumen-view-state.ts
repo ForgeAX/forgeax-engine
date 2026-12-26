@@ -11,7 +11,10 @@ import {
   resetSparseRcState,
   type SparseRcResources,
 } from './lumen-sparse-rc-passes.js';
-import type { TranslucencyVolumeResources } from './lumen-translucency-volume-passes.js';
+import {
+  finishTranslucencyVolumeRcFrame,
+  type TranslucencyVolumeResources,
+} from './lumen-translucency-volume-passes.js';
 
 /** UE 5.9.0 `LUMEN_MAX_VIEWS = 4` (`Lumen.h` / `LumenSceneRendering.cpp:3294`). */
 export const LUMEN_MAX_VIEWS = 4;
@@ -152,6 +155,9 @@ export function resetLumenViewStateHistory(view: LumenViewState): void {
   }
   if (view.tvState !== undefined) {
     view.tvState.historyValid = false;
+    if (view.tvState.dedicatedRc !== undefined) {
+      resetSparseRcState(view.tvState.dedicatedRc.state);
+    }
   }
 }
 
@@ -167,6 +173,9 @@ export function commitLumenViewStateSubmitted(view: LumenViewState): boolean {
   if (view.pendingRcFinish && view.rcState !== undefined) {
     finishSparseRcFrame(view.rcState.state);
   }
+  if (view.pendingRcFinish && view.tvState !== undefined) {
+    finishTranslucencyVolumeRcFrame(view.tvState);
+  }
   view.frameIndex += 1;
   view.hasPendingFrame = false;
   view.pendingRcFinish = false;
@@ -179,6 +188,9 @@ export function discardLumenViewStatePrepared(view: LumenViewState): void {
   view.pendingRcFinish = false;
   if (view.rcState !== undefined) {
     view.rcState.state.frameCompleted = false;
+  }
+  if (view.tvState?.dedicatedRc !== undefined) {
+    view.tvState.dedicatedRc.state.frameCompleted = false;
   }
 }
 
@@ -238,6 +250,25 @@ export class LumenViewStateRegistry {
     for (const view of this.views.values()) {
       if (view.viewKey === primaryViewKey || !view.hasPrevVp) continue;
       out.push([view.prevCamPos[0], view.prevCamPos[1], view.prevCamPos[2]]);
+      if (out.length >= cap) break;
+    }
+    return out;
+  }
+
+  /**
+   * Returns up to `maxViews - 1` secondary active view-projection matrices (excluding `primaryViewKey`)
+   * for UE 5.9.0 multi-view Surface Cache frustum prioritization (`LUMEN_MAX_VIEWS = 4`).
+   */
+  collectExtraViewFrustums(
+    primaryViewKey: string,
+    maxViews = LUMEN_MAX_VIEWS,
+  ): readonly Float32Array[] {
+    if (this.views.size <= 1 || maxViews <= 1) return [];
+    const cap = Math.min(LUMEN_MAX_VIEWS, Math.max(1, maxViews)) - 1;
+    const out: Float32Array[] = [];
+    for (const view of this.views.values()) {
+      if (view.viewKey === primaryViewKey || !view.hasPrevVp) continue;
+      out.push(view.prevUnjitteredVp);
       if (out.length >= cap) break;
     }
     return out;

@@ -98,7 +98,7 @@ forgeax dev start
 
 To try upcoming changes, install the development channel with `npm install -g @forgeax/engine@next`.
 
-For a visual workspace, run `forgeax project view --json` in the project and open the returned URL. Project creation installs the Agent guide and skills.
+For a visual workspace, run `forgeax project view --json` in the project and open the returned URL. Project creation installs `AGENTS.md`, `CLAUDE.md`, and project-local skills — open your AI coding CLI (Claude Code, Codex, Antigravity, etc.) **inside `my-game/`** so rules and skills load automatically. Call `Skye` (`/skye`) whenever you want a direct, plain-language engine representative to diagnose your project or advise on engine capabilities and limits.
 
 To reproduce a specific setup, install the exact version from its release notes.
 See the [Engine package guide](packages/engine/README.md#create-a-project) for

@@ -1194,8 +1194,8 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
           [
             ...new Set(
               [...this.getModuleIds()]
-                .filter((id) => id.startsWith('/'))
-                .map((id) => id.split('?')[0] ?? id),
+                .map((id) => id.split('?')[0] ?? id)
+                .filter((id) => isAbsolute(id)),
             ),
           ]
             .sort()

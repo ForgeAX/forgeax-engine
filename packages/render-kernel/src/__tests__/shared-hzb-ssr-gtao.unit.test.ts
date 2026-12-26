@@ -798,7 +798,15 @@ describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)
     expect(preCompiled.inspect().passes.map((p) => p.name)).toEqual([
       'seed-inputs',
       'hzb-seed',
+      'hzb-reduce-1',
+      'hzb-reduce-1-publish',
+      'hzb-reduce-2',
+      'hzb-reduce-3',
+      'hzb-reduce-3-publish',
+      'ssao-setup-half',
+      'ssao-half',
       'ssao-calc',
+      'ssao-smooth',
     ]);
     aoShaders.dispose();
   });
@@ -882,41 +890,89 @@ describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)
         ['gtao-calc', 'raster'],
         ['gtao-spatial', 'raster'],
         ['gtao-temporal', 'raster'],
-        ['gtao-resolve', 'raster'],
+        ['gtao-resolve', 'copy-texture'],
       ]);
 
-      // Deferred raster SSAO also runs on non-compute WebGL2!
-      const ssaoBuilder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const d2 = ssaoBuilder
+      // Downsampled GTAO uses depth-aware bilateral raster upsample (`gtao-resolve`).
+      const dsBuilder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+      const dsD = dsBuilder
         .createTexture('scene-depth', { format: 'depth32float', width: 32, height: 32 })
         .unwrap();
-      const n2 = ssaoBuilder
-        .createTexture('gbuffer-a', { format: 'r32uint', width: 32, height: 32 })
+      const dsAo = dsBuilder
+        .createTexture('forward-gtao', { format: 'r8unorm', width: 32, height: 32 })
         .unwrap();
-      const ao2 = ssaoBuilder
-        .createTexture('deferred-ao', { format: 'r8unorm', width: 32, height: 32 })
-        .unwrap();
-      seedTestTargets(ssaoBuilder, [n2], d2);
-      const hzb2 = addKernelDepthPyramidPasses(ssaoBuilder, {
-        depth: d2,
+      seedTestTargets(dsBuilder, [], dsD);
+      const dsHzb = addKernelDepthPyramidPasses(dsBuilder, {
+        depth: dsD,
         width: 32,
         height: 32,
-        mipLevelLimit: 1,
+        mipLevelLimit: 4,
         supportsCompute: false,
         shaders: hzbShaders,
       }).unwrap();
-      addKernelDeferredSsaoPasses(ssaoBuilder, {
-        mainDepth: d2,
-        normalPacked: n2,
-        destination: ao2,
-        hzb: hzb2,
+      addKernelDeferredGtaoPasses(dsBuilder, {
+        mainDepth: dsD,
+        destination: dsAo,
+        hzb: dsHzb,
         width: 32,
         height: 32,
-        compactGbuffer: true,
+        downsample: true,
+        useNormals: false,
+        useCompute: false,
+        historyPool,
         shaders: aoShaders,
       }).unwrap();
-      const ssaoCompiled = ssaoBuilder.compile({ surfaceSize: { width: 32, height: 32 } }).unwrap();
-      expect(ssaoCompiled.inspect().passes.map((p) => p.name)).toEqual([
+      const dsPasses = dsBuilder
+        .compile({ surfaceSize: { width: 32, height: 32 } })
+        .unwrap()
+        .inspect()
+        .passes.filter((p) => p.name.startsWith('gtao-'));
+      expect(dsPasses.map((p) => [p.name, p.kind])).toEqual([
+        ['gtao-calc', 'raster'],
+        ['gtao-spatial', 'raster'],
+        ['gtao-temporal', 'raster'],
+        ['gtao-resolve', 'raster'],
+      ]);
+
+      // Deferred raster SSAO also runs on non-compute WebGL2 and honors `levels` (1/2/3)!
+      const buildDeferredSsaoPasses = (levels?: 1 | 2 | 3) => {
+        const ssaoBuilder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+        const d2 = ssaoBuilder
+          .createTexture('scene-depth', { format: 'depth32float', width: 32, height: 32 })
+          .unwrap();
+        const n2 = ssaoBuilder
+          .createTexture('gbuffer-a', { format: 'r32uint', width: 32, height: 32 })
+          .unwrap();
+        const ao2 = ssaoBuilder
+          .createTexture('deferred-ao', { format: 'r8unorm', width: 32, height: 32 })
+          .unwrap();
+        seedTestTargets(ssaoBuilder, [n2], d2);
+        const hzb2 = addKernelDepthPyramidPasses(ssaoBuilder, {
+          depth: d2,
+          width: 32,
+          height: 32,
+          mipLevelLimit: 1,
+          supportsCompute: false,
+          shaders: hzbShaders,
+        }).unwrap();
+        addKernelDeferredSsaoPasses(ssaoBuilder, {
+          mainDepth: d2,
+          normalPacked: n2,
+          destination: ao2,
+          hzb: hzb2,
+          width: 32,
+          height: 32,
+          levels,
+          compactGbuffer: true,
+          shaders: aoShaders,
+        }).unwrap();
+        return ssaoBuilder
+          .compile({ surfaceSize: { width: 32, height: 32 } })
+          .unwrap()
+          .inspect()
+          .passes.map((p) => p.name);
+      };
+      expect(buildDeferredSsaoPasses(undefined)).toEqual([
         'seed-inputs',
         'hzb-seed',
         'ssao-setup-half',
@@ -924,6 +980,21 @@ describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)
         'ssao-quarter',
         'ssao-half',
         'ssao-calc',
+        'ssao-smooth',
+      ]);
+      expect(buildDeferredSsaoPasses(2)).toEqual([
+        'seed-inputs',
+        'hzb-seed',
+        'ssao-setup-half',
+        'ssao-half',
+        'ssao-calc',
+        'ssao-smooth',
+      ]);
+      expect(buildDeferredSsaoPasses(1)).toEqual([
+        'seed-inputs',
+        'hzb-seed',
+        'ssao-calc',
+        'ssao-smooth',
       ]);
       aoShaders.dispose();
     } finally {

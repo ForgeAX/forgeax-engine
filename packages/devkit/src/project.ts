@@ -1,11 +1,11 @@
-import { readFile, realpath } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { access, readdir, readFile, realpath } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { GameProjectSchema } from '@forgeax/engine-devkit/project';
 import { resolveAssetLibraries } from './asset-libraries.js';
 import { isMissingPathError } from './filesystem-path.js';
 import { isValidStartupTimeoutMs } from './startup-budget.js';
 import type { CommandError, CommandResult, ProjectFacts } from './types.js';
-import { completeCommand, failCommand } from './types.js';
+import { completeCommand, failCommand, shellArgument } from './types.js';
 
 async function readJson(path: string): Promise<unknown> {
   return JSON.parse(await readFile(path, 'utf8')) as unknown;
@@ -135,6 +135,50 @@ export function resolveProjectDirectory(rootInput = process.cwd()): Promise<stri
   return realpath(requestedRoot).catch(() => requestedRoot);
 }
 
+const SKIPPED_SCAN_DIRS = new Set(['node_modules', 'dist', 'artifacts']);
+
+async function hasForgeManifest(directory: string): Promise<boolean> {
+  try {
+    await access(resolve(directory, 'forge.json'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function discoverNearbyForgeProjects(root: string): Promise<{
+  readonly parentProject?: string;
+  readonly nearbyProjects: readonly string[];
+}> {
+  let parentProject: string | undefined;
+  let cursor = dirname(root);
+  for (let depth = 0; depth < 6 && cursor !== dirname(cursor); depth += 1) {
+    if (await hasForgeManifest(cursor)) {
+      parentProject = cursor;
+      break;
+    }
+    cursor = dirname(cursor);
+  }
+  const nearbyProjects: string[] = [];
+  try {
+    const entries = await readdir(root, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || SKIPPED_SCAN_DIRS.has(entry.name))
+        continue;
+      const candidate = resolve(root, entry.name);
+      if (await hasForgeManifest(candidate)) nearbyProjects.push(candidate);
+      if (nearbyProjects.length >= 10) break;
+    }
+  } catch {
+    // Ignore unreadable directories; primary manifest error remains authoritative.
+  }
+  nearbyProjects.sort();
+  return {
+    ...(parentProject === undefined ? {} : { parentProject }),
+    nearbyProjects,
+  };
+}
+
 export async function readProjectFacts(
   rootInput = process.cwd(),
 ): Promise<CommandResult<ProjectFacts>> {
@@ -147,11 +191,32 @@ export async function readProjectFacts(
       readJson(resolve(root, 'package.json')),
     ]);
   } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    if (isMissingPathError(cause) && !(await hasForgeManifest(root))) {
+      const { parentProject, nearbyProjects } = await discoverNearbyForgeProjects(root);
+      if (nearbyProjects.length > 0) {
+        const first = nearbyProjects[0] as string;
+        return failCommand(
+          'project-manifest-unreadable',
+          'readable forge.json and package.json files',
+          `No forge.json in ${root}. Found ForgeAX project(s) nearby: ${nearbyProjects.join(', ')}. Run "cd ${shellArgument(first)}" and reopen your coding CLI inside the game root so project rules and skills load automatically.`,
+          { root, reason, nearbyProjects },
+        );
+      }
+      if (parentProject !== undefined) {
+        return failCommand(
+          'project-manifest-unreadable',
+          'readable forge.json and package.json files',
+          `No forge.json in ${root}. Found parent ForgeAX game root at ${parentProject}. Run from ${parentProject} (or pass --root ${shellArgument(parentProject)}).`,
+          { root, reason, parentProject },
+        );
+      }
+    }
     return failCommand(
       'project-manifest-unreadable',
       'readable forge.json and package.json files',
       'Run the command from a ForgeAX game root or pass its directory.',
-      { root, reason: cause instanceof Error ? cause.message : String(cause) },
+      { root, reason },
     );
   }
   if (forgeValue === null || typeof forgeValue !== 'object')

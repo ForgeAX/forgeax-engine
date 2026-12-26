@@ -3,7 +3,7 @@ export interface ApiInspectOptions {
   readonly query?: string;
   readonly facade?: string;
   readonly search?: string;
-  readonly wgsl?: string;
+  readonly wgsl?: string | boolean;
   readonly limit?: number;
   readonly values?: boolean;
   readonly docs?: boolean;

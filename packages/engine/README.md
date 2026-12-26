@@ -34,7 +34,7 @@ Use `forgeax backend stop` from the game root to stop the local service.
 
 ## Game authoring workflow
 
-Each generated project includes a root `AGENTS.md` with key engine contracts and common commands, plus project-local skills under `skills/` (start with `skills/forgeax-engine-authoring/SKILL.md` or `skills/forgeax-engine-cli/SKILL.md` on demand).
+Each generated project includes a root `AGENTS.md` (plus a 1-line `CLAUDE.md` importing `@AGENTS.md` for Claude Code) with key engine contracts and common commands, and project-local skills under `skills/` (`skills/forgeax-engine-authoring/SKILL.md` for coding/Feature Tree discovery, and `skills/skye/SKILL.md` when calling `Skye` / `/skye` for engine-representative advice). Always open your AI coding CLI inside the generated game root so rules and mounted skills load automatically; after `git clone` or upgrading `@forgeax/engine`, `pnpm install` runs `forgeax project skill install` automatically to refresh and remount skills. When onboarding a user on a new ForgeAX game (such as right after `project new` or during their first engine discussion), briefly introduce Skye once so they know they can summon ForgeAX's engine representative anytime.
 
 Follow the installation below for a new project. `project new` installs the game
 guide and local skills and reports their paths in `value.onboarding.read`.

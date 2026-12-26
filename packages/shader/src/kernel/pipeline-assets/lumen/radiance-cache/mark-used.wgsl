@@ -9,6 +9,9 @@ __FX_TPL_0__
 @group(0) @binding(2) var t_depth: texture_depth_2d;
 @group(0) @binding(3) var t_normal: texture_2d<f32>;
 @group(0) @binding(4) var<storage, read_write> rc_indir_curr: array<u32>;
+@group(0) @binding(5) var<storage, read> sp_probe_hdr0: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> sp_probe_hdr1: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> sp_ctrl: array<u32>;
 
 fn mark_trilinear_corners(pos: vec3<f32>, clipmap: u32) -> f32 {
   let res = i32(u_rc.params0.x);
@@ -68,7 +71,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let grid_w = u32(max(u_lumen.probe_grid.x, 1.0));
   let grid_h = u32(max(u_lumen.probe_grid.y, 1.0));
-  if (gid.x >= grid_w || gid.y >= grid_h) {
+  let atlas_h = max(u32(u_lumen.rc_origin0.x + 0.5), grid_h);
+  let sp_mode = u32(u_lumen.gi_params.z + 0.5) == 2u;
+  if (gid.x >= grid_w || gid.y >= select(grid_h, atlas_h, sp_mode)) {
     return;
   }
 
@@ -91,18 +96,38 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
+  // UE 5.9.0 MarkRadianceProbesUsedByScreenProbesCS: when Screen Probe placement has run
+  // (Uniform + Adaptive), mark Radiance Cache cells directly from placed probe positions.
+  if (sp_mode) {
+    let uniform_count = grid_w * grid_h;
+    let max_adaptive = u32(u_lumen.rc_origin0.y + 0.5);
+    let total_probes = uniform_count + min(sp_ctrl[1], max_adaptive);
+    let probe_idx = gid.y * grid_w + gid.x;
+    if (probe_idx < total_probes && probe_idx < arrayLength(&sp_probe_hdr0)) {
+      let h1 = sp_probe_hdr1[probe_idx];
+      if (h1.w >= 0.5) {
+        let wp = sp_probe_hdr0[probe_idx].xyz;
+        let wn = normalize(h1.xyz);
+        mark_world_surface(wp, wn);
+      }
+    }
+    return;
+  }
+
   let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
   let n_dims = vec2<i32>(textureDimensions(t_normal, 0));
   let n_mode = u32(u_lumen.screen_frame.w + 0.5);
-  let tile_origin = vec2<i32>(gid.xy) * 16;
+  let tile_size = max(1, i32(u_lumen.sp_scalability.x + 0.5));
+  let tile_origin = vec2<i32>(gid.xy) * tile_size;
+  let q1 = max(1, tile_size >> 2);
+  let q3 = max(q1, (tile_size * 3) >> 2);
 
-  // Sample 2x2 sub-points inside each 16x16 tile so thin pillars, arches, and depth edges
-  // reliably mark both foreground and background Radiance Cache cells.
+  // Irradiance-field fallback: sample 2x2 sub-points inside each tile.
   let sub_offs = array<vec2<i32>, 4>(
-    vec2<i32>(4, 4),
-    vec2<i32>(12, 4),
-    vec2<i32>(4, 12),
-    vec2<i32>(12, 12),
+    vec2<i32>(q1, q1),
+    vec2<i32>(q3, q1),
+    vec2<i32>(q1, q3),
+    vec2<i32>(q3, q3),
   );
   for (var k = 0; k < 4; k = k + 1) {
     let px = clamp(tile_origin + sub_offs[k], vec2<i32>(0), d_dims - vec2<i32>(1));

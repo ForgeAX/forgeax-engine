@@ -16,7 +16,7 @@ struct DepthMaskVsOut {
   @location(0) uv: vec2<f32>,
   @location(1) world_pos: vec3<f32>,
   @location(2) @interpolate(flat) tint_a: f32,
-  @location(3) v_alpha: f32,
+  @location(3) v_alpha: f32,__FX_DEPTH_VARYINGS__
 };
 
 __FX_TPL_5____FX_TPL_6__
@@ -42,27 +42,16 @@ fn vs_depth_masked(
   let has_tint = obj.params0.w > 0.0;
   out.tint_a = select(1.0, obj.params0.a, has_tint);
   let has_vcolor = tangent.w > 1.5;
-  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);
+  out.v_alpha = select(1.0, select(1.0, saturate(tangent.w - 3.0), tangent.w >= 2.5), has_vcolor);__FX_DEPTH_OUTPUTS__
   return out;
 }
 
 @fragment
-fn fs_depth_masked(in: DepthMaskVsOut) {
+fn fs_depth_masked(in: DepthMaskVsOut__FX_DEPTH_FACING__) {
   let mat_uv = transform_mat_uv(in.uv);
   let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
-  let tex = textureSample(t_albedo, s_albedo, sample_uv);
-  let occ_tex_raw = textureSample(t_occlusion, s_albedo, sample_uv);
-  let alpha_ch = (mat_flags >> 16u) & 3u;
-  let ind_alpha = select(
-    select(occ_tex_raw.r, occ_tex_raw.g, alpha_ch == 1u),
-    select(occ_tex_raw.b, occ_tex_raw.a, alpha_ch == 3u),
-    alpha_ch >= 2u,
-  );
-  let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
-  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = saturate(eff_tex_a * u_mat.albedo.a * in.tint_a * v_a);
-  if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
+__FX_DEPTH_ALPHA__
+  if ((mat_flags & 2u) != 0u && alpha <= alpha_cutoff) {
     discard;
   }
 __FX_TPL_12__

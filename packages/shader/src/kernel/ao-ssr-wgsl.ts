@@ -2,6 +2,8 @@ import { GTAO_SLICE_INTEGRAL_WGSL } from '../embedded-wgsl.js';
 import {
   buildForwardSsaoUpsampleWgsl,
   DEPTH_PYRAMID_SEED_MSAA_COMPUTE_WGSL,
+  HDRP_SCREEN_SSAO_COARSE_WGSL,
+  HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL,
   HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL,
   SSR_COMPOSE_WGSL,
   SSR_REFLECTION_MIP_COMPUTE_WGSL,
@@ -79,19 +81,36 @@ function buildScreenSsaoFullDepthWgsl(): string {
 
 export const HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL = buildScreenSsaoFullDepthWgsl();
 
-// The scaled pass shares reconstruction, sampling and response with full-size SSAO.
+// The scaled and device-HZB passes share reconstruction, sampling and response with full-size SSAO.
 export type ForwardSsaoHzbEncoding = 'view' | 'device';
+
+function applyForwardSsaoHzbEncoding(wgsl: string, encoding: ForwardSsaoHzbEncoding): string {
+  return encoding === 'device'
+    ? wgsl.replace(
+        'let delta = screenSsaoPositionAtDistance(uv, distance) - center;',
+        'let delta = screenSsaoPosition(uv, distance) - center;',
+      )
+    : wgsl;
+}
+
+export function buildFullDepthForwardSsaoWgsl(encoding: ForwardSsaoHzbEncoding = 'view'): string {
+  return applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL, encoding);
+}
+
+export function buildFullDepthForwardSsaoUpsampleWgsl(
+  encoding: ForwardSsaoHzbEncoding = 'view',
+): string {
+  return applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL, encoding);
+}
+
+export function buildCoarseForwardSsaoWgsl(encoding: ForwardSsaoHzbEncoding = 'view'): string {
+  return applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_COARSE_WGSL, encoding);
+}
 
 export function buildScaledForwardSsaoWgsl(encoding: ForwardSsaoHzbEncoding = 'view'): string {
   // Inline SSR shares a reverse-Z pyramid. Only its taps need unprojection.
   // The center and packed bilateral weights stay in positive view distance.
-  const source =
-    encoding === 'device'
-      ? HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL.replace(
-          'let delta = screenSsaoPositionAtDistance(uv, distance) - center;',
-          'let delta = screenSsaoPosition(uv, distance) - center;',
-        )
-      : HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL;
+  const source = applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL, encoding);
   return `${source}\n${PIPELINE_WGSL_ASSETS['ao/hdrp/fs-ssao-scaled-depth']}`;
 }
 

@@ -11,6 +11,7 @@ import {
   MeshFilter,
   MeshRenderer,
   perspective,
+  TONEMAP_NONE,
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '../../index';
@@ -32,7 +33,10 @@ it('excludes the occupied view depth from analytical height fog as the receiver 
         { component: Transform, data: { pos: Float32Array.of(0, 0, 0) } },
         {
           component: Camera,
-          data: perspective({ fov: Math.PI / 2, aspect: 1, near: 0.1, far: 100 }),
+          data: {
+            ...perspective({ fov: Math.PI / 2, aspect: 1, near: 0.1, far: 100 }),
+            tonemap: TONEMAP_NONE,
+          },
         },
       )
       .unwrap();
@@ -166,7 +170,10 @@ it('keeps the 60 m plane fixed in view depth for moving opaque receivers at the 
         { component: Transform, data: { pos: Float32Array.of(0, 0, 0) } },
         {
           component: Camera,
-          data: perspective({ fov: Math.PI / 2, aspect: 1, near: 0.1, far: 250 }),
+          data: {
+            ...perspective({ fov: Math.PI / 2, aspect: 1, near: 0.1, far: 250 }),
+            tonemap: TONEMAP_NONE,
+          },
         },
       )
       .unwrap();

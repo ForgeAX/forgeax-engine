@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ATMOSPHERE_CUBEMAP_WGSL } from '../atmosphere-source.js';
 import { buildKernelDeferredLightingWgsl } from '../kernel/index.js';
 import { createAtmosphereSkyKernelFeature } from '../kernel-srp/features/atmosphere-sky-feature.js';
 import type {
@@ -109,6 +110,26 @@ describe('UE 5.9 Two-Sided Foliage & glTF diffuse-transmission shader contracts'
     expect(defWgsl).toContain('let _back_n_rot = -n_rot;');
     expect(defWgsl).toContain('direct_trans = direct_trans + trans_albedo * back_irr * ao;');
   });
+
+  it('preserves authored/bent vertex normals across backfaces when twoSidedNormalFlip is false', () => {
+    const flipped = buildStandardMaterial4BglWgsl({
+      shadingModel: 'two-sided-foliage',
+      diffuseTransmission: 0.55,
+      pass: 'forward',
+    }).wgsl;
+    expect(flipped).toContain('let eff_front = is_front != ((raw_mat_flags & 4096u) != 0u);');
+
+    for (const pass of ['forward', 'deferred-gbuffer-full', 'deferred-gbuffer-compact'] as const) {
+      const preserved = buildStandardMaterial4BglWgsl({
+        shadingModel: 'two-sided-foliage',
+        diffuseTransmission: 0.55,
+        twoSidedNormalFlip: false,
+        pass,
+      }).wgsl;
+      expect(preserved).toContain('let eff_front = true;');
+      expect(preserved).not.toContain('let eff_front = is_front');
+    }
+  });
 });
 
 describe('Atmosphere + Skylight IBL SH & GGX PMREM pipeline', () => {
@@ -192,11 +213,14 @@ describe('Atmosphere + Skylight IBL SH & GGX PMREM pipeline', () => {
     }
   });
 
-  it('preserves full RGB OuterSpaceIlluminance and UE 5.9 sunlit lower-hemisphere ground bounce in SkyLight capture', () => {
+  it('uses scalar solar luminance for upper Rayleigh sky and UE 5.9 GI-aware sunlit ground bounce in SkyLight capture', () => {
+    expect(ATMOSPHERE_CUBEMAP_WGSL).toContain('atmosphere_sun_luminance(view.lightColor)');
+    expect(ATMOSPHERE_CUBEMAP_WGSL).not.toContain('SKY_IBL_CAPTURE_GAIN');
+
     const assets = makeStubAssets();
     const atmo = createAtmosphereSkyKernelFeature(assets, {
       supportsCompute: true,
-      groundColor: [0.25, 0.04, 0.01],
+      groundColor: [0.392, 0.054, 0.011],
     }).unwrap();
     try {
       atmo.syncIbl?.(true, 'golden-hour-sig');
@@ -265,27 +289,39 @@ describe('Atmosphere + Skylight IBL SH & GGX PMREM pipeline', () => {
             },
           ],
           envCubeTint: [0.314, 0.456, 1.0],
-          envCubeGroundColor: [0.392, 0.054, 0.011],
           postSampler: 1,
           ...overrides,
         }) as unknown as KernelStandardPipelineFrame;
 
-      // Golden-hour sun (~21.7° elevation, direction from light toward scene has y = -0.37):
+      // Golden-hour sun (~21.7° elevation, direction from light toward scene has y = -0.37) without GI:
       face0Prepare?.(makeFrame([0.58, -0.37, 0.725]), stubRes);
       expect(capturedUbo).toBeDefined();
-      // Full RGB OuterSpaceIlluminance * tint (NOT scalar luminance * tint):
-      expect(capturedUbo?.[20]).toBeCloseTo(1.43 * 9.2 * 0.314, 2);
-      expect(capturedUbo?.[21]).toBeCloseTo(0.92 * 9.2 * 0.456, 2);
-      expect(capturedUbo?.[22]).toBeCloseTo(0.52 * 9.2 * 1.0, 2);
-      // Warm sunlit terracotta lower-hemisphere bounce in view.groundSolar (uniformly tinted & dimmer than sky):
+      // Raw OuterSpaceIlluminance RGB stays in view.lightColor (shader applies atmosphere_sun_luminance
+      // to upper Rayleigh sky), while Skylight.color tint is carried in view.ssrParams (floats 236..239):
+      expect(capturedUbo?.[20]).toBeCloseTo(1.43 * 9.2, 2);
+      expect(capturedUbo?.[21]).toBeCloseTo(0.92 * 9.2, 2);
+      expect(capturedUbo?.[22]).toBeCloseTo(0.52 * 9.2, 2);
+      expect(capturedUbo?.[236]).toBeCloseTo(0.314, 3);
+      expect(capturedUbo?.[237]).toBeCloseTo(0.456, 3);
+      expect(capturedUbo?.[238]).toBeCloseTo(1.0, 3);
+      expect(capturedUbo?.[239]).toBe(1);
+      // Lower-hemisphere bounce (0.08 direct, 0.28 sky) stays subordinate to the upper sky zenith:
+      expect(capturedUbo?.[324]).toBeCloseTo(0.28, 4);
       expect(capturedUbo?.[347]).toBe(1);
       expect(capturedUbo?.[344]).toBeGreaterThan(0.005);
-      expect(capturedUbo?.[344]).toBeLessThan(0.03);
+      expect(capturedUbo?.[344]).toBeLessThan(0.04);
       expect(
         (capturedUbo?.[344] ?? 0) / Math.max(capturedUbo?.[346] ?? 1e-6, 1e-6),
       ).toBeGreaterThan(10);
-      // Skylight.groundColor overrides atmosphere ground albedo for capture only:
+      const nonGiBounceR = capturedUbo?.[344] ?? 0;
+      // The capture and the visible atmosphere share the same ground albedo.
       expect(capturedUbo?.[292 + 16]).toBeCloseTo(0.392, 3);
+
+      // With Lumen GI active, lower-hemisphere bounce stays at (0.08 direct, 0.28 sky) to avoid double-bounce:
+      face0Prepare?.(makeFrame([0.58, -0.37, 0.725], { lumenOpaqueIndirectActive: true }), stubRes);
+      expect(capturedUbo?.[324]).toBeCloseTo(0.28, 4);
+      expect(capturedUbo?.[347]).toBe(1);
+      expect(capturedUbo?.[344]).toBeCloseTo(nonGiBounceR, 4);
 
       // Night sun below horizon (direction toward scene y = +0.3 -> sun elevation < 0):
       face0Prepare?.(makeFrame([0, 0.3, 0.95]), stubRes);

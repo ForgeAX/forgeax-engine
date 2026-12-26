@@ -7,6 +7,7 @@ import type {
   KernelStandardCameraInput,
   KernelStandardLightInput,
   KernelStandardSceneRenderer,
+  RenderQualityBudgets,
   Result,
   TemporalHistoryPool,
   TextureId,
@@ -31,9 +32,7 @@ import {
  * Matches UE 5.9 `VolumetricCloud.usf:738` (`GetSkySHDiffuseSimple(float3(0, 0, 0))`) and
  * `ReflectionEnvironment.cpp:740-768`: when `SkyAtmosphere` is absent, clouds sample the
  * rotation-invariant isotropic SH L0 DC luminance (`sh[c*4+3] + sh[(3+c)*4+2] / 3`) from
- * the bound Skylight equirect/cubemap (plus any additive `ambientIrradiance / PI` decoded
- * onto `skylight` for a specified-equirect Skylight), falling back to hemisphere Skylight
- * average radiance when no cubemap SH is bound.
+ * the bound Skylight cubemap. A solid sky supplies the same radiance in all directions.
  */
 export function resolveCloudSkyRadiance(
   envBinding:
@@ -56,17 +55,10 @@ export function resolveCloudSkyRadiance(
   const cubeIntensity = envBinding?.envCubeIntensity ?? 0;
   if (shDc !== undefined && cubeIntensity > 0) {
     const tint = envBinding?.envCubeTint ?? [1, 1, 1];
-    const addAmb =
-      envBinding?.envCubeSource === 'specified-equirect' &&
-      skylight !== undefined &&
-      (skylight.intensity ?? 0) > 0 &&
-      skylight.skyColor !== undefined;
-    const ambScale = addAmb ? (skylight.intensity ?? 0) : 0;
-    const ambColor = addAmb ? skylight.skyColor : undefined;
     return [
-      shDc[0] * tint[0] * cubeIntensity + (ambColor?.[0] ?? 0) * ambScale,
-      shDc[1] * tint[1] * cubeIntensity + (ambColor?.[1] ?? 0) * ambScale,
-      shDc[2] * tint[2] * cubeIntensity + (ambColor?.[2] ?? 0) * ambScale,
+      shDc[0] * tint[0] * cubeIntensity,
+      shDc[1] * tint[1] * cubeIntensity,
+      shDc[2] * tint[2] * cubeIntensity,
     ];
   }
   const intensity = skylight?.intensity ?? 0;
@@ -184,6 +176,9 @@ function buildPublishedCloudComponentData(
     thicknessMeters: cloudLayer.thicknessMeters,
     entryLimitMeters: cloudLayer.entryLimitMeters,
     traceLimitMeters: cloudLayer.traceLimitMeters,
+    viewMinSamples: cloudLayer.viewMinSamples,
+    viewDistanceToMaxSamplesMeters: cloudLayer.viewDistanceToMaxSamplesMeters,
+    viewTraceDownsample: cloudLayer.viewTraceDownsample,
     extinctionOverridePerMeter:
       cloudLayer.status === 'program'
         ? (cloudLayer.extinctionOverridePerMeter ?? -1)
@@ -241,6 +236,7 @@ export class CloudHostDriver {
       hdrFormat: this.hooks.hdrFormat,
       historyPool: this.hooks.ensureHistoryPool(),
       supportsMsaaDepth: this.hooks.renderer.supportsScene4Bgl,
+      onGraphInvalidate: () => this.hooks.renderer.invalidateFeatureGraph(),
     });
     if (!created.ok) return created;
     const handle = created.value;
@@ -346,6 +342,7 @@ export class CloudHostDriver {
     world: World,
     lights: readonly KernelStandardLightInput[],
     skylightColor: readonly [number, number, number] | undefined,
+    quality?: RenderQualityBudgets,
   ): void {
     const curStatus = this.status();
     if (
@@ -365,6 +362,7 @@ export class CloudHostDriver {
         setFeatureEnabled: (n, e) => this.hooks.setFeatureEnabled(n, e),
         resolveCloudTexture: (w, h) => this.resolveTexture(w, h),
         surfaceCloudShadow: this.hooks.renderer.supportsExtendedLighting,
+        quality,
       },
       {
         towardSun: [-d[0], -d[1], -d[2]] as const,

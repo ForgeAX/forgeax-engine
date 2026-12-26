@@ -32,9 +32,16 @@ import { kernelMat4Invert } from '../math.js';
 import type { TemporalHistoryPool, TemporalHistorySlot } from '../temporal-history.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 import {
+  addSparseRcGraphPasses,
+  createSparseRcResources,
+  destroySparseRcResources,
+  finishSparseRcFrame,
   getSparseRcCurrIndirId,
+  packAndUploadSparseRcUniforms,
+  resetSparseRcState,
   type SparseRcGraphHandles,
   type SparseRcResources,
+  type SparseRcShaders,
 } from './lumen-sparse-rc-passes.js';
 
 export const LUMEN_TV_GRID_PIXEL_SIZE = 64;
@@ -48,10 +55,27 @@ export const LUMEN_TV_Z_SCALE =
 export const LUMEN_TV_SPATIAL_SAMPLE_COUNT = 3;
 export const LUMEN_TV_SPATIAL_STD_DEV = 5.0;
 export const LUMEN_TV_HISTORY_WEIGHT = 0.9;
-export const LUMEN_TV_RC_CLIPMAP_BIAS = 1;
+/** UE 5.9.0 `r.Lumen.TranslucencyVolume.ShareRadianceCacheWithOpaque.ClipmapBias = 3` (Low tier). */
+export const LUMEN_TV_RC_CLIPMAP_BIAS = 3;
 export const LUMEN_TV_DEPTH_OFFSET = 0.5;
 export const LUMEN_TV_DEPTH_OFFSET_THRESHOLD = 1.0;
 export const LUMEN_TV_MAX_RAY_DIRECTIONS = 8;
+
+// UE 5.9.0 Dedicated Translucency Volume Radiance Cache defaults
+// (`LumenTranslucencyVolumeLighting.cpp:157-260`, `BaseScalability.ini:390,438,486,535`).
+export const LUMEN_TV_DEDICATED_RC_CLIPMAP_RES = 24;
+export const LUMEN_TV_DEDICATED_RC_NUM_CLIPMAPS = 4;
+export const LUMEN_TV_DEDICATED_RC_PROBE_RESOLUTION = 8 as const;
+export const LUMEN_TV_DEDICATED_RC_MAX_PROBES = 2048; // 64x32 pool
+export const LUMEN_TV_DEDICATED_RC_TRACE_BUDGET = 100;
+export const LUMEN_TV_DEDICATED_RC_MAX_FRAMES_ACCUMULATED = 1; // zero double temporal lag
+export const LUMEN_TV_DEDICATED_RC_CLIPMAP_WORLD_EXTENT = 25.0; // UE 2500 cm = 25 m
+export const LUMEN_TV_DEDICATED_RC_SPACINGS: readonly [number, number, number, number] = [
+  (LUMEN_TV_DEDICATED_RC_CLIPMAP_WORLD_EXTENT * 2) / LUMEN_TV_DEDICATED_RC_CLIPMAP_RES,
+  (LUMEN_TV_DEDICATED_RC_CLIPMAP_WORLD_EXTENT * 4) / LUMEN_TV_DEDICATED_RC_CLIPMAP_RES,
+  (LUMEN_TV_DEDICATED_RC_CLIPMAP_WORLD_EXTENT * 8) / LUMEN_TV_DEDICATED_RC_CLIPMAP_RES,
+  (LUMEN_TV_DEDICATED_RC_CLIPMAP_WORLD_EXTENT * 16) / LUMEN_TV_DEDICATED_RC_CLIPMAP_RES,
+];
 
 const UNIFORM_STORAGE_BUF = 0x40 | 0x80 | 0x08; // UNIFORM | STORAGE | COPY_DST
 const TEX_3D_USAGE = 0x04 | 0x08 | 0x01 | 0x02; // TEXTURE | STORAGE | COPY_SRC | COPY_DST
@@ -74,6 +98,16 @@ export interface TranslucencyVolumeResources {
   readonly dummy2d: TextureId;
   /** False when this view's TV instance borrows compiled shaders from a shared registry/primary view. */
   readonly ownsShaders?: boolean | undefined;
+  /**
+   * UE 5.9.0 `r.Lumen.TranslucencyVolume.ShareRadianceCacheWithOpaque`:
+   * `false` on High/Epic/Cine when a dedicated TV Radiance Cache is provided/created;
+   * `true` on Low (or fallback when no dedicated TV RC is available, using `ClipmapBias = 3`).
+   */
+  shareRadianceCacheWithOpaque: boolean;
+  /** Dedicated lightweight 24^3 x 4, 8x8, 2048-probe TV Radiance Cache (when not sharing opaque RC). */
+  readonly dedicatedRc: SparseRcResources | undefined;
+  /** True when `createTranslucencyVolumeResources` allocated `dedicatedRc` and owns its disposal. */
+  readonly ownsDedicatedRc?: boolean | undefined;
   /** UE 5.9.0 `r.Lumen.TranslucencyVolume.GridPixelSize` (`32` high/ultra, `64` low/med, `128` fallback). */
   gridPixelSize: number;
   /** UE 5.9.0 `r.Lumen.TranslucencyVolume.SpatialFilter` (`false` low, `true` med/high/ultra). */
@@ -187,6 +221,40 @@ function registerTvShaders(
   return ok(out);
 }
 
+/**
+ * Create a dedicated lightweight UE 5.9.0 Translucency Volume Radiance Cache
+ * (`24^3 x 4` clipmaps, `8x8` probe oct, `2048` probes [64x32 pool], `traceBudget = 100`,
+ * `maxFramesAccumulated = 1` to eliminate double temporal lag with TV temporal reprojection).
+ */
+export function createTranslucencyVolumeRadianceCacheResources(
+  assets: KernelAssetApi,
+  name: string,
+  options?: {
+    readonly sharedShaders?: SparseRcShaders | undefined;
+    readonly maxProbes?: number | undefined;
+    readonly traceBudget?: number | undefined;
+    readonly maxFramesAccumulated?: number | undefined;
+  },
+): Result<SparseRcResources, KernelError> {
+  return createSparseRcResources(
+    assets,
+    `${name}.tv-rc`,
+    options?.maxProbes ?? LUMEN_TV_DEDICATED_RC_MAX_PROBES,
+    options?.traceBudget ?? LUMEN_TV_DEDICATED_RC_TRACE_BUDGET,
+    {
+      clipmapRes: LUMEN_TV_DEDICATED_RC_CLIPMAP_RES,
+      numClipmaps: LUMEN_TV_DEDICATED_RC_NUM_CLIPMAPS,
+      clipmapSpacings: LUMEN_TV_DEDICATED_RC_SPACINGS,
+      probeResolution: LUMEN_TV_DEDICATED_RC_PROBE_RESOLUTION,
+      maxFramesAccumulated:
+        options?.maxFramesAccumulated ?? LUMEN_TV_DEDICATED_RC_MAX_FRAMES_ACCUMULATED,
+      enableSkyVisibility: false,
+      isTvRc: true,
+      sharedShaders: options?.sharedShaders,
+    },
+  );
+}
+
 export function createTranslucencyVolumeResources(
   assets: KernelAssetApi,
   name: string,
@@ -194,6 +262,18 @@ export function createTranslucencyVolumeResources(
     readonly gridPixelSize?: 32 | 64 | 128 | undefined;
     readonly spatialFilter?: boolean | undefined;
     readonly sharedShaders?: TranslucencyVolumeShaders | undefined;
+    /**
+     * UE 5.9.0 `r.Lumen.TranslucencyVolume.ShareRadianceCacheWithOpaque`:
+     * - `false`: uses `dedicatedRc` (or auto-allocates one reusing `sharedRcShaders`).
+     * - `true`: shares opaque RC with `LUMEN_TV_RC_CLIPMAP_BIAS = 3`.
+     * - `undefined`: defaults to `false` if `dedicatedRc` is provided, else safe fallback `true`.
+     */
+    readonly shareRadianceCacheWithOpaque?: boolean | undefined;
+    readonly dedicatedRc?: SparseRcResources | undefined;
+    readonly sharedRcShaders?: SparseRcShaders | undefined;
+    readonly tvRcMaxProbes?: number | undefined;
+    readonly tvRcTraceBudget?: number | undefined;
+    readonly tvRcMaxFramesAccumulated?: number | undefined;
   },
 ): Result<TranslucencyVolumeResources, KernelError> {
   const ownsShaders = options?.sharedShaders === undefined;
@@ -210,12 +290,37 @@ export function createTranslucencyVolumeResources(
     for (const id of Object.values(shaders)) assets.destroyShaderProgram(id);
   };
 
+  let dedicatedRc: SparseRcResources | undefined = options?.dedicatedRc;
+  let ownsDedicatedRc = false;
+  const shareRadianceCacheWithOpaque =
+    options?.shareRadianceCacheWithOpaque ?? dedicatedRc === undefined;
+  if (!shareRadianceCacheWithOpaque && dedicatedRc === undefined) {
+    const tvRcRes = createTranslucencyVolumeRadianceCacheResources(assets, name, {
+      sharedShaders: options?.sharedRcShaders,
+      maxProbes: options?.tvRcMaxProbes,
+      traceBudget: options?.tvRcTraceBudget,
+      maxFramesAccumulated: options?.tvRcMaxFramesAccumulated,
+    });
+    if (!tvRcRes.ok) {
+      destroyShaders();
+      return tvRcRes;
+    }
+    dedicatedRc = tvRcRes.value;
+    ownsDedicatedRc = true;
+  }
+  const destroyDedicatedRc = () => {
+    if (ownsDedicatedRc && dedicatedRc !== undefined) {
+      destroySparseRcResources(assets, dedicatedRc);
+    }
+  };
+
   const uboRes = assets.createBuffer({
     size: 256,
     usage: UNIFORM_STORAGE_BUF,
     label: `${name}.tv-ubo`,
   });
   if (!uboRes.ok) {
+    destroyDedicatedRc();
     destroyShaders();
     return uboRes;
   }
@@ -234,6 +339,7 @@ export function createTranslucencyVolumeResources(
   );
   if (!dummy3dRes.ok) {
     assets.destroyBuffer(uboRes.value);
+    destroyDedicatedRc();
     destroyShaders();
     return dummy3dRes;
   }
@@ -251,6 +357,7 @@ export function createTranslucencyVolumeResources(
   if (!dummy2dRes.ok) {
     assets.destroyTexture(dummy3dRes.value);
     assets.destroyBuffer(uboRes.value);
+    destroyDedicatedRc();
     destroyShaders();
     return dummy2dRes;
   }
@@ -263,6 +370,9 @@ export function createTranslucencyVolumeResources(
     dummy3d: dummy3dRes.value,
     dummy2d: dummy2dRes.value,
     ownsShaders,
+    shareRadianceCacheWithOpaque: shareRadianceCacheWithOpaque || dedicatedRc === undefined,
+    dedicatedRc,
+    ownsDedicatedRc,
     gridPixelSize: options?.gridPixelSize ?? LUMEN_TV_GRID_PIXEL_SIZE,
     spatialFilterEnabled: options?.spatialFilter ?? true,
     gridW: 0,
@@ -315,6 +425,16 @@ export function invalidateTranslucencyVolumeHistory(
   tv.historyValid = false;
   historyPool.invalidate(`${prefix}.tv-hist0`);
   historyPool.invalidate(`${prefix}.tv-hist1`);
+  if (tv.dedicatedRc !== undefined) {
+    resetSparseRcState(tv.dedicatedRc.state);
+  }
+}
+
+/** Advance dedicated TV Radiance Cache ping-pong/origin history at frame end. */
+export function finishTranslucencyVolumeRcFrame(tv: TranslucencyVolumeResources): void {
+  if (tv.dedicatedRc !== undefined) {
+    finishSparseRcFrame(tv.dedicatedRc.state);
+  }
 }
 
 export function destroyTranslucencyVolumeResources(
@@ -333,6 +453,9 @@ export function destroyTranslucencyVolumeResources(
   assets.destroyTexture(tv.dummy2d);
   assets.destroyTexture(tv.dummy3d);
   assets.destroyBuffer(tv.ubo);
+  if (tv.ownsDedicatedRc && tv.dedicatedRc !== undefined) {
+    destroySparseRcResources(assets, tv.dedicatedRc);
+  }
   if (tv.ownsShaders !== false) {
     for (const id of Object.values(tv.shaders)) assets.destroyShaderProgram(id);
   }
@@ -468,7 +591,12 @@ export function packAndUploadTranslucencyVolumeUniforms(
   prevUnjitteredVp: Float32Array,
   frameIndex: number,
   active: boolean,
+  shareRadianceCacheWithOpaque?: boolean,
 ): void {
+  if (shareRadianceCacheWithOpaque !== undefined) {
+    tv.shareRadianceCacheWithOpaque = shareRadianceCacheWithOpaque || tv.dedicatedRc === undefined;
+  }
+  const useDedicatedRc = !tv.shareRadianceCacheWithOpaque && tv.dedicatedRc !== undefined;
   const unjitVp = frame.camera.unjitteredViewProj ?? frame.camera.viewProj;
   kernelMat4Invert(unjitVp, tv.invVpScratch);
   const f = tv.uboF32;
@@ -497,11 +625,38 @@ export function packAndUploadTranslucencyVolumeUniforms(
   f[49] = LUMEN_TV_DEPTH_OFFSET_THRESHOLD;
   f[50] = LUMEN_TV_HISTORY_WEIGHT;
   f[51] = tv.historyValid ? 1.0 : 0.0;
-  u[52] = LUMEN_TV_RC_CLIPMAP_BIAS;
+  // UE 5.9.0 LumenTranslucencyVolumeLighting.cpp:344: ClipmapBias = 0 for dedicated TV RC, 3 when sharing opaque RC.
+  u[52] = useDedicatedRc ? 0 : LUMEN_TV_RC_CLIPMAP_BIAS;
   u[53] = frameIndex >>> 0;
   u[54] = active ? 1 : 0;
-  u[55] = 0;
+  u[55] = useDedicatedRc ? 1 : 0;
   assets.writeBuffer(tv.ubo, 0, tv.uboBytes);
+}
+
+/** Upload uniforms for `tv.dedicatedRc` when dedicated Translucency Volume RC is active. */
+export function packAndUploadTranslucencyVolumeRcUniforms(
+  assets: KernelAssetApi,
+  tv: TranslucencyVolumeResources,
+  camPos: readonly [number, number, number],
+  active: boolean,
+  globalLightingEpoch = 0,
+  localChangeRcFrame = 0,
+  localDirtySphere: readonly [number, number, number, number] = [0, 0, 0, 0],
+  localJumpActive = false,
+  cachedLightingPreExposure?: number,
+): void {
+  if (tv.dedicatedRc === undefined) return;
+  packAndUploadSparseRcUniforms(
+    assets,
+    tv.dedicatedRc,
+    camPos,
+    active && !tv.shareRadianceCacheWithOpaque,
+    globalLightingEpoch,
+    localChangeRcFrame,
+    localDirtySphere,
+    localJumpActive,
+    cachedLightingPreExposure,
+  );
 }
 
 export function importTranslucencyVolumeHandles(
@@ -578,6 +733,18 @@ export interface TranslucencyVolumePassContext {
   /** Optional per-frame resolver returning the active view's `SparseRcResources` (P0-9). */
   readonly getActiveRc?: (() => SparseRcResources) | undefined;
   readonly rcHandles: SparseRcGraphHandles;
+  /** Optional dedicated Translucency Volume RC resources (`ShareRadianceCacheWithOpaque = 0`). */
+  readonly dedicatedRc?: SparseRcResources | undefined;
+  readonly getActiveDedicatedRc?: (() => SparseRcResources | undefined) | undefined;
+  readonly dedicatedRcHandles?: SparseRcGraphHandles | undefined;
+  /** Optional dynamic override for sharing opaque RC (defaults to `tv.shareRadianceCacheWithOpaque`). */
+  readonly isSharingOpaqueRc?: (() => boolean) | undefined;
+  /** Optional GBuffer normal handle (only needed when scheduling dedicated TV RC passes). */
+  readonly gbufNormal?: KernelGraphTextureHandle | undefined;
+  /** Optional custom-hit dummy/active buffers for dedicated TV RC `rc-trace` bindings 26-27. */
+  readonly getCustomHitBufs?:
+    | (() => { readonly ctrl: BufferId; readonly hits: BufferId })
+    | undefined;
   /** Optional scalability gate for UE `r.Lumen.TranslucencyVolume.SpatialFilter` (defaults to `tv.spatialFilterEnabled`). */
   readonly isSpatialFilterEnabled?: (() => boolean) | undefined;
   readonly depthView: KernelGraphTextureViewHandle;
@@ -598,23 +765,59 @@ export interface TranslucencyVolumePassContext {
   readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
 }
 
+function resolveTvSharingOpaqueRc(ctx: TranslucencyVolumePassContext): boolean {
+  const activeTv = ctx.getActiveTv !== undefined ? ctx.getActiveTv() : ctx.tv;
+  const activeDedicated =
+    ctx.getActiveDedicatedRc !== undefined
+      ? ctx.getActiveDedicatedRc()
+      : (ctx.dedicatedRc ?? activeTv.dedicatedRc);
+  if (activeDedicated === undefined || ctx.dedicatedRcHandles === undefined) {
+    return true;
+  }
+  if (ctx.isSharingOpaqueRc !== undefined) {
+    return ctx.isSharingOpaqueRc();
+  }
+  return activeTv.shareRadianceCacheWithOpaque;
+}
+
 export function addTranslucencyVolumeMarkRcPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: TranslucencyVolumePassContext,
   indirCurr: KernelGraphBufferHandle,
+  options?: { readonly targetDedicatedRc?: boolean | undefined },
 ): Result<void, KernelError> {
   const { name, tv, h, rc, rcHandles, hzb, getLumenUbo, isActive } = ctx;
+  const targetDedicated = options?.targetDedicatedRc === true;
   const resolveTv = ctx.getActiveTv ?? (() => tv);
-  const resolveRc = ctx.getActiveRc ?? (() => rc);
+  const resolveTargetRc = targetDedicated
+    ? () => {
+        const aTv = resolveTv();
+        return (
+          (ctx.getActiveDedicatedRc !== undefined ? ctx.getActiveDedicatedRc() : undefined) ??
+          ctx.dedicatedRc ??
+          aTv.dedicatedRc ??
+          rc
+        );
+      }
+    : (ctx.getActiveRc ?? (() => rc));
+  const targetRcHandles =
+    targetDedicated && ctx.dedicatedRcHandles !== undefined ? ctx.dedicatedRcHandles : rcHandles;
+  const passName = targetDedicated
+    ? `${name}.tv-rc-mark-used-translucency`
+    : `${name}.rc-mark-used-translucency`;
   let bgId: BindingSetId | 0 = 0;
-  return builder.addComputePass(`${name}.rc-mark-used-translucency`, {
-    when: isActive,
+  return builder.addComputePass(passName, {
+    when: (frame) => {
+      if (!isActive(frame)) return false;
+      const sharing = resolveTvSharingOpaqueRc(ctx);
+      return targetDedicated ? !sharing : sharing;
+    },
     textureReads: [hzb],
-    bufferReads: [rcHandles.ubo, h.ubo],
+    bufferReads: [targetRcHandles.ubo, h.ubo],
     bufferWrites: [indirCurr],
     prepare(_frame, res) {
       const aTv = resolveTv();
-      const aRc = resolveRc();
+      const aRc = resolveTargetRc();
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
@@ -640,6 +843,48 @@ export function addTranslucencyVolumeMarkRcPass(
   });
 }
 
+/**
+ * Schedule the dedicated lightweight Translucency Volume Radiance Cache passes
+ * (`24^3 x 4`, `8x8` probe oct, `2048` probes, `maxFramesAccumulated = 1`) before `tv-trace-hwrt`.
+ * No-ops safely if `ctx.dedicatedRc` / `ctx.dedicatedRcHandles` are not provided.
+ */
+export function addTranslucencyVolumeDedicatedRcGraphPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: TranslucencyVolumePassContext,
+): Result<void, KernelError> {
+  const dedicatedRc = ctx.dedicatedRc ?? ctx.tv.dedicatedRc;
+  if (dedicatedRc === undefined || ctx.dedicatedRcHandles === undefined) {
+    return ok(undefined);
+  }
+  const resolveDedicatedRc = (): SparseRcResources =>
+    (ctx.getActiveDedicatedRc !== undefined ? ctx.getActiveDedicatedRc() : undefined) ??
+    (ctx.getActiveTv !== undefined ? ctx.getActiveTv().dedicatedRc : undefined) ??
+    dedicatedRc;
+  return addSparseRcGraphPasses(builder, {
+    name: `${ctx.name}.tv-rc`,
+    rc: dedicatedRc,
+    getActiveRc: resolveDedicatedRc,
+    h: ctx.dedicatedRcHandles,
+    depthView: ctx.depthView,
+    gbufNormal: ctx.gbufNormal ?? ctx.hzb,
+    linearSampler: ctx.linearSampler,
+    repeatSampler: ctx.repeatSampler,
+    atmoIblCube: ctx.atmoIblCube,
+    lightFunctionAtlas: ctx.lightFunctionAtlas,
+    bindLightMods: ctx.bindLightMods,
+    scDoneDep: ctx.scDoneDep,
+    wlgDep: ctx.wlgDep,
+    getWlgBufferId: ctx.getWlgBufferId,
+    getLumenUbo: ctx.getLumenUbo,
+    getProbeGrid: () => ({ w: 1, h: 1 }),
+    isActive: (frame) => ctx.isActive(frame) && !resolveTvSharingOpaqueRc(ctx),
+    skipOpaqueSurfaceMark: true,
+    markTranslucencyPass: (b, indirCurr) =>
+      addTranslucencyVolumeMarkRcPass(b, ctx, indirCurr, { targetDedicatedRc: true }),
+    ...(ctx.getCustomHitBufs !== undefined ? { getCustomHitBufs: ctx.getCustomHitBufs } : {}),
+  });
+}
+
 function addTvTraceHwrtPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: TranslucencyVolumePassContext,
@@ -659,10 +904,12 @@ function addTvTraceHwrtPass(
   } = ctx;
   const resolveTv = ctx.getActiveTv ?? (() => tv);
   const resolveRc = ctx.getActiveRc ?? (() => rc);
+  const dedH = ctx.dedicatedRcHandles;
   const texReads: readonly KernelGraphTextureHandle[] = [
     rcHandles.finalIrr,
     rcHandles.finalRad,
     rcHandles.occ,
+    ...(dedH !== undefined ? [dedH.finalIrr, dedH.finalRad, dedH.occ] : []),
     hzb,
     ...(ctx.atmoIblCube !== undefined ? [ctx.atmoIblCube] : []),
     ...(ctx.lightFunctionAtlas !== undefined ? [ctx.lightFunctionAtlas] : []),
@@ -671,6 +918,7 @@ function addTvTraceHwrtPass(
     rcHandles.ubo,
     rcHandles.indirCurr,
     rcHandles.meta,
+    ...(dedH !== undefined ? [dedH.ubo, dedH.indirCurr, dedH.meta] : []),
     h.ubo,
     ...(ctx.scDoneDep !== undefined ? [ctx.scDoneDep] : []),
     ...(ctx.wlgDep !== undefined ? [ctx.wlgDep] : []),
@@ -683,7 +931,14 @@ function addTvTraceHwrtPass(
     bufferReads: bufReads,
     prepare(frame, res) {
       const aTv = resolveTv();
-      const aRc = resolveRc();
+      const useDedicated = !resolveTvSharingOpaqueRc(ctx) && dedH !== undefined;
+      const aRc = useDedicated
+        ? ((ctx.getActiveDedicatedRc !== undefined ? ctx.getActiveDedicatedRc() : undefined) ??
+          ctx.dedicatedRc ??
+          aTv.dedicatedRc ??
+          resolveRc())
+        : resolveRc();
+      const activeRcH = useDedicated && dedH !== undefined ? dedH : rcHandles;
       const u = getLumenUbo();
       const bg = res.beginBindingSet();
       bg.bindUniformSlice(0, u.offset, u.length);
@@ -694,9 +949,9 @@ function addTvTraceHwrtPass(
       res.bindSceneRtTriangles(bg, 5);
       bg.bindBuffer(6, getSparseRcCurrIndirId(aRc), 0);
       bg.bindBuffer(7, aRc.buffers.meta, 0);
-      res.bindTexture(bg, 8, rcHandles.finalIrr);
-      res.bindTexture(bg, 9, rcHandles.finalRad);
-      res.bindTexture(bg, 10, rcHandles.occ);
+      res.bindTexture(bg, 8, activeRcH.finalIrr);
+      res.bindTexture(bg, 9, activeRcH.finalRad);
+      res.bindTexture(bg, 10, activeRcH.occ);
       bg.bindSampler(11, linearSampler);
       res.bindTexture(bg, 12, depthView);
       res.bindTexture(bg, 13, hzb);
@@ -860,6 +1115,8 @@ export function addTranslucencyVolumeGraphPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   ctx: TranslucencyVolumePassContext,
 ): Result<void, KernelError> {
+  const rDedRc = addTranslucencyVolumeDedicatedRcGraphPasses(builder, ctx);
+  if (!rDedRc.ok) return rDedRc;
   const rTrace = addTvTraceHwrtPass(builder, ctx);
   if (!rTrace.ok) return rTrace;
   const rFilt = addTvSpatialFilterPasses(builder, ctx);

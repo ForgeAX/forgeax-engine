@@ -1967,7 +1967,7 @@ fn record_idle_as_builds(
     blas_list: &[wgc::ray_tracing::OwnedBlasBuildEntry<PointerReferences>],
     tlas_list: &[wgc::ray_tracing::OwnedTlasPackage<PointerReferences>],
 ) {
-    let (blas_builds, tlas_builds) = translate_as_builds(table, blas_list, tlas_list);
+    let (blas_builds, _) = translate_as_builds(table, blas_list, &[]);
     for (blas_id, _, geoms_val, deps) in blas_builds {
         table.update_as_build(
             blas_id,
@@ -1977,15 +1977,96 @@ fn record_idle_as_builds(
             },
         );
     }
-    for (tlas_id, _, insts_val, deps) in tlas_builds {
-        table.update_as_build(
-            tlas_id,
-            StoredAsBuild {
-                payload: json!({ "instances": insts_val }),
-                build_deps: deps,
-            },
-        );
+    for pkg in tlas_list {
+        let Some(id) = table.lookup_entry_id(ResourceNamespace::Tlas, ptr_raw(pkg.tlas)) else {
+            continue;
+        };
+        update_idle_tlas(table, id, pkg);
     }
+}
+
+// Re-read every submitted row. Validate the entire list before borrowing
+// the previous recipe so an unresolved BLAS leaves it intact.
+fn update_idle_tlas(
+    table: &mut ResourceTable,
+    id: EntryId,
+    pkg: &wgc::ray_tracing::OwnedTlasPackage<PointerReferences>,
+) {
+    let rows = pkg.instances.iter().flatten();
+    let mut deps = Vec::with_capacity(rows.clone().count());
+    for row in rows.clone() {
+        let Some(entry) = table.lookup_entry(ResourceNamespace::Blas, ptr_raw(row.blas)) else {
+            return;
+        };
+        deps.push(entry.entry_id);
+    }
+
+    let previous = table
+        .entries
+        .get_mut(&id)
+        .and_then(|entry| entry.last_as_build.as_mut())
+        .and_then(|build| build.payload.get_mut("instances"))
+        .and_then(Value::as_array_mut);
+    let mut instances = previous.map(std::mem::take).unwrap_or_default();
+    instances.truncate(deps.len());
+    if instances.capacity() > deps.len().saturating_mul(2) {
+        instances.shrink_to_fit();
+    }
+    instances.reserve(deps.len() - instances.len());
+    for (i, (row, dep)) in rows.zip(&deps).enumerate() {
+        // No table edits are allowed between resolving the rows above and
+        // publishing the complete replacement below.
+        let handle = &table.entries[dep].handle_id;
+        if let Some(value) = instances.get(i) {
+            if matches_idle_instance(value, handle, row) {
+                continue;
+            }
+        }
+        let value = json!({
+            "blasHandleId": handle,
+            "transform": row.transform,
+            "customIndex": row.custom_data,
+            "mask": row.mask,
+        });
+        if let Some(slot) = instances.get_mut(i) {
+            *slot = value;
+        } else {
+            instances.push(value);
+        }
+    }
+    let mut payload = Map::new();
+    payload.insert("instances".to_owned(), Value::Array(instances));
+    table.update_as_build(
+        id,
+        StoredAsBuild {
+            payload: Value::Object(payload),
+            build_deps: deps,
+        },
+    );
+}
+
+fn matches_idle_instance(
+    value: &Value,
+    handle: &str,
+    row: &wgc::ray_tracing::OwnedTlasInstance<PointerReferences>,
+) -> bool {
+    let Some(data) = value.as_object() else {
+        return false;
+    };
+    data.len() == 4
+        && data.get("blasHandleId").and_then(Value::as_str) == Some(handle)
+        && data.get("customIndex").and_then(Value::as_u64) == Some(u64::from(row.custom_data))
+        && data.get("mask").and_then(Value::as_u64) == Some(u64::from(row.mask))
+        && data
+            .get("transform")
+            .and_then(Value::as_array)
+            .is_some_and(|values| {
+                values.len() == row.transform.len()
+                    && values.iter().zip(row.transform).all(|(old, next)| {
+                        old.as_f64()
+                            .is_some_and(|n| n.to_bits() == f64::from(next).to_bits())
+                    })
+            })
 }
 
 fn record_submitted_commands(inner: &mut RecorderInner, commands: Vec<Command<PointerReferences>>) {

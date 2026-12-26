@@ -39,5 +39,5 @@ const defaultMaterial = Materials.standard({ baseColor: [0.8, 0.8, 0.8, 1] });
 
 - Built-in library assets are read-only; copy a Pack into a project asset root to customize its source.
 - Missing or invalid `assetLibraries` bindings fail fast with `project-asset-library-unresolved` or `project-asset-library-invalid`.
-- One-off CLI scripts importing `@forgeax/engine/<subpath>` must run in ESM mode via `node --input-type=module -e "..."` (do not use `tsx -e`, which runs inline `-e` snippets in CommonJS mode and triggers `ERR_PACKAGE_PATH_NOT_EXPORTED` against ESM-only package `exports`).
+- Derive Pack/plugin GUIDs directly with `pnpm exec forgeax asset guid <packageId> <sourceKey> --json` or `pnpm exec forgeax asset plugin inspect --json` instead of ad-hoc inline scripts. When running one-off CLI scripts importing `@forgeax/engine/<subpath>`, prefer ESM mode via `node --input-type=module -e "..."` (`@forgeax/engine` `exports` also expose a `"default"` condition so Node >= 22.12 `require(esm)` callers such as `tsx -e` resolve without `ERR_PACKAGE_PATH_NOT_EXPORTED`).
 - Inspect all curated signatures and component fields in `skills/forgeax-engine-authoring/references/api-index.md` (split by domain under `references/api/*.md`).

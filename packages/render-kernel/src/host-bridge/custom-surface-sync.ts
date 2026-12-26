@@ -7,6 +7,8 @@ import {
   RENDER_WGSL_ASSETS,
   type SurfaceV1PreambleSwitches,
   surfaceWgsl,
+  tokenizeWgsl,
+  type WgslToken,
 } from '@forgeax/engine-shader';
 import type {
   KernelResourceKey,
@@ -145,6 +147,8 @@ export interface CustomSurfaceMediumHooks {
 }
 
 export interface CustomSurfaceResolution {
+  readonly rigidOpaqueSurface?: true | undefined;
+  readonly rigidAlphaClip?: true | undefined;
   readonly customShaderKey: KernelResourceKey;
   readonly customShadowShaderKey?: KernelResourceKey | undefined;
   readonly customDepthPrepassShaderKey?: KernelResourceKey | undefined;
@@ -1029,12 +1033,100 @@ function detectSurfaceAssetSkinned(asset: MaterialAsset): boolean {
   return (passes?.[0]?.program?.module ?? '').includes('skin');
 }
 
-function detectReferencedExtraUvs(wgsl: string): readonly number[] {
-  const out: number[] = [];
-  for (let k = 1; k <= 7; k++) {
-    if (new RegExp(`\\binput\\.uv${k}\\b`).test(wgsl)) out.push(k);
+// Only a complete constructor or a known value can prove an unrelated receiver.
+// A chain such as Wrap(input).s can yield SurfaceInput again. Keep the stream
+// for any expression whose result type is unknown.
+function surfaceParentheses(tokens: readonly WgslToken[]) {
+  const stack: number[] = [];
+  const pairs = new Map<number, number>();
+  for (const [i, token] of tokens.entries()) {
+    if (token.text === '(') stack.push(i);
+    if (token.text !== ')') continue;
+    const open = stack.pop();
+    if (open !== undefined) {
+      pairs.set(open, i);
+      pairs.set(i, open);
+    }
   }
-  return out;
+  return pairs;
+}
+
+function otherStructReceivers(tokens: readonly WgslToken[]) {
+  const declarations = surfaceWgsl.topLevelDeclarations(tokens);
+  const structs = new Set(
+    declarations
+      .filter((d) => d.keyword === 'struct' && d.name !== 'SurfaceInput')
+      .map((d) => d.name),
+  );
+  const bindings = surfaceWgsl.analyzeWgslBindings(tokens, declarations);
+  const groups = surfaceParentheses(tokens);
+  const other = new Map<number, Set<string>>();
+  const known = (index: number) => {
+    const name = tokens[index]?.text;
+    if (!name || tokens[index - 1]?.text === '.') return false;
+    let scope = bindings.scopeAt[index] ?? 0;
+    while (scope >= 0) {
+      const visible = bindings.scopes[scope]?.locals.get(name);
+      if (visible !== undefined && visible <= index) return other.get(scope)?.has(name) === true;
+      scope = bindings.scopes[scope]?.parent ?? -1;
+    }
+    // Surface parameters compile to _fx_surface_params().field.
+    return name === 'material';
+  };
+  const unrelated = (begin: number, end: number) => {
+    while (begin < end && tokens[begin]?.text === '(' && groups.get(begin) === end) {
+      begin++;
+      end--;
+    }
+    if (begin === end) return known(begin);
+    return (
+      structs.has(tokens[begin]?.text ?? '') &&
+      tokens[begin + 1]?.text === '(' &&
+      groups.get(begin + 1) === end
+    );
+  };
+  const inferred = (index: number) => {
+    const op = tokens[index + 1]?.text;
+    if (op === ':') return structs.has(tokens[index + 2]?.text ?? '');
+    if (op !== '=') return false;
+    let end = index + 2;
+    while (end < tokens.length && tokens[end]?.text !== ';') end++;
+    return unrelated(index + 2, end - 1);
+  };
+  // Function parameters precede their body but the binding pass collects
+  // them after the locals. Resolve aliases in source order.
+  for (const index of [...bindings.localDeclarations].sort((a, b) => a - b)) {
+    const name = tokens[index]?.text;
+    if (!name || !inferred(index)) continue;
+    let scope = bindings.scopeAt[index] ?? 0;
+    if (!scope) {
+      let body = index;
+      while (body < tokens.length && tokens[body]?.text !== '{') body++;
+      scope = bindings.scopeAt[body + 1] ?? 0;
+    }
+    if (!other.has(scope)) other.set(scope, new Set());
+    other.get(scope)?.add(name);
+  }
+  return (end: number) => {
+    if (tokens[end]?.text !== ')') return known(end);
+    const open = groups.get(end);
+    if (open === undefined) return false;
+    const callee = tokens[open - 1];
+    if (callee?.kind === 'identifier' && callee.text !== 'return') return structs.has(callee.text);
+    return unrelated(open, end);
+  };
+}
+
+function detectReferencedExtraUvs(wgsl: string): readonly number[] {
+  if (!/\.\s*uv[1-7]\b/.test(wgsl)) return [];
+  const tokens = tokenizeWgsl(wgsl);
+  const other = otherStructReceivers(tokens);
+  const channels = new Set<number>();
+  for (const [index, token] of tokens.entries()) {
+    if (tokens[index - 1]?.text === '.' && /^uv[1-7]$/.test(token.text) && !other(index - 2))
+      channels.add(Number(token.text.slice(2)));
+  }
+  return [...channels].sort((a, b) => a - b);
 }
 
 function buildUniformFallbackSurfaceSpec(
@@ -1123,6 +1215,7 @@ function buildDefaultSurfaceDataHelperWgsl(switches: SurfaceV1PreambleSwitches):
   if (switches.hair) extraInit.push('input.tangentWS.xyz');
   if (switches.thinTranslucent) extraInit.push('vec4<f32>(1.0)');
   if (switches.subsurface) extraInit.push('vec4<f32>(1.0)');
+  if (switches.diffuseTransmission) extraInit.push('vec4<f32>(0.0)');
   const extraFieldsStr = extraInit.length > 0 ? `, ${extraInit.join(', ')}` : '';
   return `fn default_surface_data(input: SurfaceInput) -> SurfaceData {
   return SurfaceData(
@@ -1137,6 +1230,102 @@ function buildDefaultSurfaceDataHelperWgsl(switches: SurfaceV1PreambleSwitches):
     0.0${extraFieldsStr}
   );
 }`;
+}
+
+function hasOpaqueCoverage(cleanPreprocessed: string, hasOwnDefaultSurfaceData: boolean) {
+  // Classify the active authored module before the shared fragment template
+  // adds conditional clip, hash and LOD-fade code. Keep unknown constructors
+  // conservative: the positional SurfaceData constructor can set a cutoff.
+  return (
+    !hasOwnDefaultSurfaceData &&
+    /\bdefault_surface_data\s*\(/.test(cleanPreprocessed) &&
+    !/\b(?:alias|discard|alphaClipThreshold)\b|\bSurfaceData\s*\(/.test(cleanPreprocessed)
+  );
+}
+
+function supportsMaskCoverage(asset: MaterialAsset) {
+  const passes = 'passes' in asset ? asset.passes : undefined;
+  // The same authored module can be shared by clipped and opaque materials.
+  // Only the rigid deferred ABI has matching coverage inputs in all three passes.
+  return (
+    asset.staticSwitches?.alphaClipping === true &&
+    asset.staticSwitches.alphaHash !== true &&
+    passes?.some(
+      ({ name, renderState }) =>
+        name === 'deferred' &&
+        renderState?.blend === undefined &&
+        renderState?.depthWriteEnabled !== false &&
+        renderState?.alphaToCoverageEnabled !== true &&
+        !(typeof renderState?.queue === 'number' && renderState.queue >= 3000),
+    ) === true
+  );
+}
+
+function surfaceSwitches(asset: MaterialAsset, rigidAlphaClip: boolean) {
+  const passes = 'passes' in asset ? asset.passes : undefined;
+  const model = readSurfacePreambleSwitches(asset);
+  // The compact custom word has a single owner. Keep the scalar layer and
+  // specialized shading models on their existing material paths.
+  const diffuseTransmission =
+    rigidAlphaClip &&
+    asset.staticSwitches?.diffuseTransmission === true &&
+    !model.subsurface &&
+    !model.thinTranslucent &&
+    !model.eye &&
+    !model.hair &&
+    passes?.some(
+      ({ name, renderState }) => name === 'deferred' && renderState?.cullMode === 'none',
+    ) === true &&
+    !asset.parameters?.some((p) => p.name === 'diffuseTransmission' && p.optional !== true);
+  const switches = { ...model, diffuseTransmission };
+  const switchSig = `${Number(Boolean(switches.eye))}${Number(Boolean(switches.hair))}${Number(Boolean(switches.thinTranslucent))}${Number(Boolean(switches.subsurface))}${rigidAlphaClip ? ':mask' : ''}${diffuseTransmission ? ':dt' : ''}`;
+  return { diffuseTransmission, switches, switchSig };
+}
+
+function rigidCoverageFlags(
+  plan: ReturnType<typeof buildSurfaceV1Plan>,
+  companions: Pick<
+    CustomSurfaceResolution,
+    'customDeferredGbufferShaderKey' | 'customDepthPrepassShaderKey' | 'customShadowShaderKey'
+  >,
+  hasAlphaOrClip: boolean,
+) {
+  if (
+    plan.rigidAlphaClip &&
+    companions.customDeferredGbufferShaderKey !== undefined &&
+    companions.customDepthPrepassShaderKey !== undefined &&
+    companions.customShadowShaderKey !== undefined
+  )
+    return { rigidAlphaClip: true as const };
+  return plan.rigidOpaqueSurface && !hasAlphaOrClip ? { rigidOpaqueSurface: true as const } : {};
+}
+
+function usesCustomCoverage(
+  plan: ReturnType<typeof buildSurfaceV1Plan>,
+  vals: Readonly<Record<string, MaterialValue | null | undefined>>,
+) {
+  return (
+    plan.rigidAlphaClip ||
+    plan.mentionsAlphaClip ||
+    (typeof vals.alphaCutoff === 'number' && vals.alphaCutoff > 0) ||
+    (typeof vals.clippingControl === 'object' && vals.clippingControl !== null)
+  );
+}
+
+function surfaceCoveragePlan(
+  asset: MaterialAsset,
+  rigid: boolean,
+  referencedUvs: readonly number[],
+) {
+  // Rigid depth and shadow passes only carry UV0. Extra UVs require
+  // mesh-specific inputs and must stay on the ordinary Surface path.
+  const eligibleCutout = rigid && supportsMaskCoverage(asset);
+  const rigidAlphaClip = eligibleCutout && referencedUvs.length === 0;
+  // Preserve the declared SurfaceData field when a cutout takes the ordinary path.
+  // Only the matched coverage path may encode the compact transmission word.
+  const { switches, switchSig } = surfaceSwitches(asset, eligibleCutout);
+  const diffuseTransmission = rigidAlphaClip && switches.diffuseTransmission;
+  return { rigidAlphaClip, switches, switchSig, diffuseTransmission };
 }
 
 function buildSurfaceV1Plan(
@@ -1162,9 +1351,13 @@ function buildSurfaceV1Plan(
   const hasFinishSurface = /\bfn\s+finish_surface\s*\(/.test(cleanPreprocessed);
   const hasOwnDefaultSurfaceData = /\bfn\s+default_surface_data\s*\(/.test(cleanPreprocessed);
   const isSkinned = detectSurfaceAssetSkinned(asset);
-  const switches = readSurfacePreambleSwitches(asset);
-  const switchSig = `${Number(Boolean(switches.eye))}${Number(Boolean(switches.hair))}${Number(Boolean(switches.thinTranslucent))}${Number(Boolean(switches.subsurface))}`;
+  const rigid = !isSkinned && !hasDeformVertex && !hasFinishSurface;
   const referencedUvs = detectReferencedExtraUvs(cleanPreprocessed);
+  const { rigidAlphaClip, switches, switchSig, diffuseTransmission } = surfaceCoveragePlan(
+    asset,
+    rigid,
+    referencedUvs,
+  );
   const meshUvMask = hasDeformVertex ? 0 : referencedUvs.reduce((mask, k) => mask | (1 << k), 0);
   const extraUvs = hasDeformVertex ? referencedUvs : [];
   const skinnedBasis = isSkinned && /\bobjectToWorld\b/.test(preprocessed);
@@ -1178,8 +1371,9 @@ function buildSurfaceV1Plan(
     ? ''
     : `${buildDefaultSurfaceDataHelperWgsl(switches)}\n`;
   const fragmentSwitches: SurfaceV1PreambleSwitches = { ...switches, fragmentDerivatives: true };
-  const helperWgsl = `${buildSurfaceV1PreambleWgsl(fragmentSwitches)}\n${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
-  const rtHelperWgsl = `${buildSurfaceV1PreambleWgsl({ ...switches, fragmentDerivatives: false })}\n${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const fragmentBody = `${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const helperWgsl = `${buildSurfaceV1PreambleWgsl(fragmentSwitches, 'scene')}\n${fragmentBody}`;
+  const rtHelperWgsl = `${buildSurfaceV1PreambleWgsl({ ...switches, fragmentDerivatives: false })}\n${fragmentBody}`;
   const vertexOnlyPreprocessed = hasDeformVertex
     ? stripNamedWgslFunctions(preprocessed, ['evaluate_surface', 'finish_surface'])
     : '';
@@ -1192,17 +1386,19 @@ function buildSurfaceV1Plan(
     instancePayload: false,
     fragmentDerivatives: true,
   };
-  const uniformHelperWgsl = `${buildSurfaceV1PreambleWgsl(uniformSwitches)}\n${defaultHelperWgsl}${buildParamsStructAndUnpackerWgsl(slots)}\n${rewritten}`;
+  const uniformHelperWgsl = `${buildSurfaceV1PreambleWgsl(uniformSwitches, 'uniform')}\n${fragmentBody}`;
   const uniformVsDeformWgsl = hasDeformVertex
     ? `  let _fx_vs_in = SurfaceVertexInput(local_pos, local_n, uv, uv, uv, uv, uv, uv, uv, uv, ${uniformTimeExpr}, 0.0, 0u, 0u);\n  let _fx_vs_out = deform_vertex(_fx_vs_in);\n  local_pos = _fx_vs_out.positionOS;\n  local_n = _fx_vs_out.normalOS;`
     : undefined;
-  const visibilitySurfaceSpec = buildEcsVisibilitySurfaceSpec(
-    extraTex,
-    slots,
-    preprocessed,
-    hasFinishSurface,
-    extraVec4Count,
-  );
+  const visibilitySurfaceSpec = switches.diffuseTransmission
+    ? undefined
+    : buildEcsVisibilitySurfaceSpec(
+        extraTex,
+        slots,
+        preprocessed,
+        hasFinishSurface,
+        extraVec4Count,
+      );
   return {
     sig,
     key: `ecs.surface:${sig}`,
@@ -1212,6 +1408,8 @@ function buildSurfaceV1Plan(
     motion,
     timeExpr,
     skinnedBasis,
+    rigidAlphaClip,
+    diffuseTransmission,
     visibilitySurfaceSpec,
     slots,
     extraTex,
@@ -1221,8 +1419,12 @@ function buildSurfaceV1Plan(
     isSkinned,
     timeSlot,
     extraVec4Count,
+    rigidOpaqueSurface: rigid && hasOpaqueCoverage(cleanPreprocessed, hasOwnDefaultSurfaceData),
     mentionsAlphaClip: /alphaClipThreshold/.test(preprocessed),
     helperWgsl,
+    get shadowHelperWgsl() {
+      return `${buildSurfaceV1PreambleWgsl(fragmentSwitches, 'shadow')}\n${fragmentBody}`;
+    },
     rtHelperWgsl,
     vertexHelperWgsl,
     fsHookWgsl: `  let _fx_frame_time = ${timeExpr};\n${buildSurfaceV1FsHookWgsl(extraUvs, skinnedBasis)}`,
@@ -1427,6 +1629,8 @@ export class KernelCustomSurfaceSync {
     const opts = {
       skinned: plan.isSkinned,
       meshUvChannels: plan.meshUvChannels,
+      opaqueAfterCoverage: plan.rigidAlphaClip,
+      surfaceDiffuseTransmission: plan.diffuseTransmission,
       extraVec4Count: plan.extraVec4Count,
       ...(plan.extraTex === undefined ? {} : { extraGroup1BindingsWgsl: plan.extraTex.wgsl }),
       helperWgsl: plan.helperWgsl,
@@ -1534,6 +1738,20 @@ export class KernelCustomSurfaceSync {
     };
   }
 
+  // Card capture and ray tracing are optional. A raster companion that
+  // participates in this material must agree with the main shader.
+  private hasGbufferPrograms(
+    plan: ReturnType<typeof buildSurfaceV1Plan>,
+    keys: ReturnType<KernelCustomSurfaceSync['registerGbufferCompanions']>,
+  ): boolean {
+    return (
+      plan.hasFinishSurface ||
+      (keys.customGBufferShaderKey !== undefined &&
+        keys.customDeferredGbufferShaderKey !== undefined &&
+        keys.customDeferredGbufferCompactShaderKey !== undefined)
+    );
+  }
+
   private registerCompanions(
     source: KernelSceneSource,
     baseKey: string,
@@ -1549,14 +1767,14 @@ export class KernelCustomSurfaceSync {
       const depthOpts = {
         skinned: plan.isSkinned,
         extraVec4Count: plan.extraVec4Count,
+        ...(plan.rigidAlphaClip ? { surfaceCoverage: { timeSlot: plan.timeSlot } } : {}),
         ...(plan.extraTex === undefined ? {} : { extraGroup1BindingsWgsl: plan.extraTex.wgsl }),
-        helperWgsl: plan.helperWgsl,
         ...(plan.vsDeformWgsl === undefined ? {} : { vsDeformWgsl: plan.vsDeformWgsl }),
       };
       shadowKey = this.registerDepthCompanion(
         source,
         `${baseKey}:shadow`,
-        buildKernel4BglCustomShadowCasterWgsl(depthOpts),
+        buildKernel4BglCustomShadowCasterWgsl({ ...depthOpts, helperWgsl: plan.shadowHelperWgsl }),
         plan.isSkinned,
         plan.extraTex?.layout,
         false,
@@ -1564,16 +1782,19 @@ export class KernelCustomSurfaceSync {
       prepassKey = this.registerDepthCompanion(
         source,
         `${baseKey}:prepass`,
-        buildForwardDepthPrepassCustomWgsl(depthOpts),
+        buildForwardDepthPrepassCustomWgsl({ ...depthOpts, helperWgsl: plan.helperWgsl }),
         plan.isSkinned,
         plan.extraTex?.layout,
         true,
       );
     }
+    if (hasDeformOrClip && (shadowKey === undefined || prepassKey === undefined)) return undefined;
+    const colors = this.registerGbufferCompanions(source, baseKey, plan);
+    if (!this.hasGbufferPrograms(plan, colors)) return undefined;
     return {
       ...(shadowKey === undefined ? {} : { customShadowShaderKey: shadowKey }),
       ...(prepassKey === undefined ? {} : { customDepthPrepassShaderKey: prepassKey }),
-      ...this.registerGbufferCompanions(source, baseKey, plan),
+      ...colors,
       ...this.registerRtHitEvalCompanion(source, baseKey, plan),
     };
   }
@@ -1666,7 +1887,10 @@ export class KernelCustomSurfaceSync {
       (source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !== false;
     const customShaderKey = this.ensureMainRegistered(source, plan, forwardExtras);
     if (customShaderKey === undefined) return undefined;
-    return { customShaderKey, ...this.registerGbufferCompanions(source, plan.key, plan) };
+    if (source.supportsScene4Bgl === false) return { customShaderKey };
+    const colors = this.registerGbufferCompanions(source, plan.key, plan);
+    if (!this.hasGbufferPrograms(plan, colors)) return undefined;
+    return { customShaderKey, ...colors };
   }
 
   private resolveWithProvider(
@@ -1679,7 +1903,7 @@ export class KernelCustomSurfaceSync {
     templateSources: MaterialTemplateSourcesLike | undefined,
     vals: Readonly<Record<string, MaterialValue | null | undefined>>,
     passIndex = 0,
-  ): CustomSurfaceResolution | undefined {
+  ): CustomSurfaceResolution | undefined | null {
     const rawWgsl =
       readInlineSurfaceWgsl(asset, passIndex) ??
       templateSources?.project?.[surfaceModule] ??
@@ -1698,22 +1922,21 @@ export class KernelCustomSurfaceSync {
       forwardExtras,
     );
     const shaderKey = this.ensureMainRegistered(source, plan, forwardExtras);
-    if (shaderKey === undefined) return undefined;
-    if (plan.meshUvMask !== 0) this.uvPlans.set(shaderKey, plan);
-    const hasAlphaOrClip =
-      plan.mentionsAlphaClip ||
-      (typeof vals.alphaCutoff === 'number' && vals.alphaCutoff > 0) ||
-      (typeof vals.clippingControl === 'object' && vals.clippingControl !== null);
+    if (shaderKey === undefined) return null;
+    const hasAlphaOrClip = usesCustomCoverage(plan, vals);
     const companions = this.registerCompanions(
       source,
       plan.key,
       plan,
       plan.hasDeformVertex || hasAlphaOrClip,
     );
+    if (companions === undefined) return null;
+    if (plan.meshUvMask !== 0) this.uvPlans.set(shaderKey, plan);
     const extraParams =
       this.repackExtraParams(shaderKey, vals, elapsedSeconds) ?? packParamValues(plan.slots, vals);
     return {
       customShaderKey: shaderKey,
+      ...rigidCoverageFlags(plan, companions, hasAlphaOrClip),
       ...companions,
       ...(plan.isSkinned ? { skinned: true } : {}),
       ...(plan.hasFinishSurface ? { forwardOnlyInDeferred: true } : {}),
@@ -1813,7 +2036,7 @@ export class KernelCustomSurfaceSync {
     templateSources: MaterialTemplateSourcesLike | undefined,
     vals: Readonly<Record<string, MaterialValue | null | undefined>>,
     mediumHooks: CustomSurfaceMediumHooks,
-  ): CustomSurfaceResolution | undefined {
+  ): CustomSurfaceResolution | undefined | null {
     const rawWgsl =
       templateSources?.project?.[surfaceModule] ??
       templateSources?.engine?.[surfaceModule] ??
@@ -1821,7 +2044,7 @@ export class KernelCustomSurfaceSync {
       extractCookedSurfaceModuleWgsl(cookedArtifactKey, provider);
     if (rawWgsl === undefined) return undefined;
     const reg = this.ensureMediumRegistered(source, asset, surfaceModule, rawWgsl, mediumHooks);
-    if (!reg) return undefined;
+    if (!reg) return null;
     const extraParams =
       this.repackExtraParams(reg.shaderKey, vals, elapsedSeconds) ??
       packParamValues(reg.slots, vals);
@@ -1845,7 +2068,7 @@ export class KernelCustomSurfaceSync {
     cookedArtifactKey: string | undefined,
     passIndex: number,
     vals: Readonly<Record<string, MaterialValue | null | undefined>>,
-  ): CustomSurfaceResolution | undefined {
+  ): CustomSurfaceResolution | undefined | null {
     const passes = 'passes' in asset ? asset.passes : undefined;
     const defines = (
       passes?.[passIndex]?.program as
@@ -1875,7 +2098,7 @@ export class KernelCustomSurfaceSync {
     if (shaderKey === undefined) {
       const fullWgsl = plan.buildFullWgsl();
       const key = `ecs.legacy:${plan.sig}`;
-      if (!source.registerCustomShader(key, fullWgsl, plan.shaderOpts).ok) return undefined;
+      if (!source.registerCustomShader(key, fullWgsl, plan.shaderOpts).ok) return null;
       shaderKey = key;
       this.compiledShaders.set(plan.sig, shaderKey);
       this.shaderSlots.set(shaderKey, plan.slots);
@@ -1949,6 +2172,7 @@ export class KernelCustomSurfaceSync {
     return undefined;
   }
 
+  /** Missing sources allow another provider. A rejected shader (null) must retry this exact pass. */
   resolvePass(
     source: KernelSceneSource,
     asset: MaterialAsset,
@@ -1960,7 +2184,7 @@ export class KernelCustomSurfaceSync {
     templateSources?: MaterialTemplateSourcesLike,
     linearValues?: Readonly<Record<string, MaterialValue | null | undefined>>,
     mediumHooks?: CustomSurfaceMediumHooks,
-  ): CustomSurfaceResolution | undefined {
+  ): CustomSurfaceResolution | undefined | null {
     const vals = linearValues ?? asset.values ?? {};
     if (passIndex === 0) {
       const provided = this.resolveViaSurfaceModelProvider(
@@ -1975,8 +2199,11 @@ export class KernelCustomSurfaceSync {
       if (provided !== undefined) return provided;
     }
     const tryBoth = (
-      fn: (p: ShaderSourceProviderLike | undefined) => CustomSurfaceResolution | undefined,
-    ) => fn(shaderRegistry) ?? (fallbackShaderRegistry ? fn(fallbackShaderRegistry) : undefined);
+      fn: (p: ShaderSourceProviderLike | undefined) => CustomSurfaceResolution | undefined | null,
+    ) => {
+      const result = fn(shaderRegistry);
+      return result === undefined && fallbackShaderRegistry ? fn(fallbackShaderRegistry) : result;
+    };
     if (passIndex === 0 && mediumHooks?.isSingleLayerMedium(asset)) {
       const medMod = mediumHooks.readSingleLayerMediumModule(asset);
       if (medMod) {
@@ -2038,17 +2265,19 @@ export class KernelCustomSurfaceSync {
     linearValues?: Readonly<Record<string, MaterialValue | null | undefined>>,
     mediumHooks?: CustomSurfaceMediumHooks,
   ): CustomSurfaceResolution | undefined {
-    return this.resolvePass(
-      source,
-      asset,
-      0,
-      shaderRegistry,
-      fallbackShaderRegistry,
-      cookedArtifactKey,
-      elapsedSeconds,
-      templateSources,
-      linearValues,
-      mediumHooks,
+    return (
+      this.resolvePass(
+        source,
+        asset,
+        0,
+        shaderRegistry,
+        fallbackShaderRegistry,
+        cookedArtifactKey,
+        elapsedSeconds,
+        templateSources,
+        linearValues,
+        mediumHooks,
+      ) ?? undefined
     );
   }
 }
@@ -2171,6 +2400,14 @@ export class KernelCustomVelocityTracker {
     this.pendingSig.clear();
   }
 
+  clearEntityProgram(eNum: number) {
+    if (this.entitySig.has(eNum)) {
+      this.pendingSig.set(eNum, null);
+      return { materialReplaced: true, hasAnimatedMotion: false };
+    }
+    return undefined;
+  }
+
   resolveEntity(params: {
     readonly eNum: number;
     readonly matHandle: number;
@@ -2184,14 +2421,8 @@ export class KernelCustomVelocityTracker {
     readonly readLiveValues: () => Readonly<Record<string, MaterialValue | null | undefined>>;
   }): import('./skin-palette-manager.js').VelocityCustomSurfaceResolution | undefined {
     this.retainedAssets = params.assets;
+    if (!params.prog) return this.clearEntityProgram(params.eNum);
     const prevSig = this.entitySig.get(params.eNum);
-    if (!params.prog) {
-      if (prevSig !== undefined) {
-        this.pendingSig.set(params.eNum, null);
-        return { materialReplaced: true, hasAnimatedMotion: false };
-      }
-      return undefined;
-    }
     const nextSig = `${params.matHandle}|${params.prog.key}`;
     const materialReplaced = prevSig !== undefined && prevSig !== nextSig;
     this.pendingSig.set(params.eNum, nextSig);

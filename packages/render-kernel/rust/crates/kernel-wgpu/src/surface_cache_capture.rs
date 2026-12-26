@@ -18,9 +18,12 @@ use super::executor_types::{
 };
 use super::{create_traceable_buffer, WgpuKernelExecutor};
 use crate::surface_cache::{PendingCardCapture, SurfaceCacheAtlases, SC_CAPTURE_ATLAS_SIZE};
+use crate::types::NativeVertexAttribute;
 use forgeax_render_kernel_core::planner::TEMP_TEXTURE_TAG_BIT;
 use forgeax_render_kernel_core::pso::{
-    PsoKey, LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_GBUFFER, VIEW_UNIFORM_SLOT_STRIDE,
+    PsoKey, LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_GBUFFER, VERTEX_LAYOUT_ID_SKINNED_DEPTH_24,
+    VERTEX_LAYOUT_ID_SKINNED_PACKED_36, VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40,
+    VIEW_UNIFORM_SLOT_STRIDE,
 };
 use std::num::NonZeroU64;
 
@@ -36,6 +39,157 @@ const RESAMPLE_QUAD_STRIDE_BYTES: usize = 48; // 3 x vec4<f32>
 const RESAMPLE_SOURCE_STRIDE_BYTES: usize = 32; // 2 x vec4<f32>
 const BC_BLOCKS_PER_ROW: u32 = SC_CAPTURE_ATLAS_SIZE / 4; // 128 blocks -> 2048 B/row (256B aligned)
 const BC_BUF_BYTES: u64 = (BC_BLOCKS_PER_ROW as u64) * (BC_BLOCKS_PER_ROW as u64) * 16;
+/// Synthetic 24-bit shader ID base for runtime-specialized skinned card capture variants.
+const SC_SKINNED_SHADER_ID_BASE: u32 = 0x00FE_0000;
+
+const CARD_DECODE_TANGENT_FRAME32_WGSL: &str = r#"
+struct CardDecodedFrame {
+  n: vec3<f32>,
+  t: vec4<f32>,
+};
+
+fn decode_card_tangent_frame32(word: u32) -> CardDecodedFrame {
+  let qu = f32(word & 2047u) * (2.0 / 2047.0) - 1.0;
+  let qv = f32((word >> 11u) & 2047u) * (2.0 / 2047.0) - 1.0;
+  var nx = qu;
+  var ny = qv;
+  let nz = 1.0 - abs(nx) - abs(ny);
+  let fold = max(-nz, 0.0);
+  nx += select(fold, -fold, nx >= 0.0);
+  ny += select(fold, -fold, ny >= 0.0);
+  let n = normalize(vec3<f32>(nx, ny, nz));
+  let sign_z = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (sign_z + n.z);
+  let b = n.x * n.y * a;
+  let b1 = vec3<f32>(1.0 + sign_z * n.x * n.x * a, sign_z * b, -sign_z * n.x);
+  let b2 = vec3<f32>(b, sign_z + n.y * n.y * a, -n.y);
+  let diamond = f32((word >> 22u) & 511u) * (1.0 / 512.0);
+  var tx = 0.0;
+  var ty = 0.0;
+  if (diamond < 0.5) {
+    tx = 1.0 - 4.0 * diamond;
+    ty = 1.0 - abs(tx);
+  } else {
+    tx = 4.0 * diamond - 3.0;
+    ty = -(1.0 - abs(tx));
+  }
+  let t = normalize(b1 * tx + b2 * ty);
+  let h = select(1.0, -1.0, (word & 0x80000000u) != 0u);
+  return CardDecodedFrame(n, vec4<f32>(t, h));
+}
+"#;
+
+/// Specializes a standard 4-BGL card-capture WGSL program (`WGSL_KERNEL_4BGL_CARD_CAPTURE`)
+/// to evaluate GPU skeletal skinning from `@group(2) @binding(4) s_skin_joints` (already bound
+/// in `Scene4BglState::mesh_scene_bind_group`), supporting both interleaved `LEGACY_SKINNED_80`
+/// (`vec4<f32>` joints) and packed split-stream `SKINNED_PACKED_36/40` (`vec4<u32>` joints +
+/// optional `@location(14)` packed tangent frame).
+pub(crate) fn specialize_card_capture_wgsl_for_skinning(
+    base_code: &str,
+    joints_is_u32: bool,
+    uses_packed_frame14: bool,
+) -> Option<String> {
+    if base_code.contains("s_skin_joints") {
+        return Some(base_code.to_owned());
+    }
+    const OBJ_ANCHOR: &str = "let obj = s_objects[s_instance_rows[inst]];";
+    const INST_ANCHOR: &str = "@builtin(instance_index) inst: u32,";
+    if !base_code.contains(OBJ_ANCHOR) || !base_code.contains(INST_ANCHOR) {
+        return None;
+    }
+
+    let mut code = base_code.to_owned();
+    // 1. Declare `@group(2) @binding(4) s_skin_joints`.
+    let skin_binding = "@group(2) @binding(4) var<storage, read> s_skin_joints: array<mat4x4<f32>>;\n";
+    if let Some(pos) = code.find("@group(2) @binding(5)") {
+        code.insert_str(pos, skin_binding);
+    } else if let Some(pos) = code.find("@group(3) @binding(0)") {
+        code.insert_str(pos, skin_binding);
+    } else {
+        return None;
+    }
+
+    // 2. Optionally decode `@location(14) packed_frame: u32` for packed split-stream skinned meshes.
+    if uses_packed_frame14 {
+        let vs_out_pos = code.find("struct VsOut")?;
+        code.insert_str(vs_out_pos, CARD_DECODE_TANGENT_FRAME32_WGSL);
+        if code.contains("@location(1) normal: vec3<f32>,") {
+            code = code.replacen(
+                "@location(1) normal: vec3<f32>,",
+                "@location(14) packed_frame: u32,",
+                1,
+            );
+            code = code.replacen("  @location(3) tangent: vec4<f32>,\n", "", 1);
+            code = code.replacen("@location(3) tangent: vec4<f32>,", "", 1);
+        }
+    }
+
+    // 3. Inject `@location(4) joints` and `@location(5) weights` vertex inputs.
+    let joint_inputs = if joints_is_u32 {
+        "@location(4) joints: vec4<u32>,\n  @location(5) weights: vec4<f32>,\n  @builtin(instance_index) inst: u32,"
+    } else {
+        "@location(4) joints: vec4<f32>,\n  @location(5) weights: vec4<f32>,\n  @builtin(instance_index) inst: u32,"
+    };
+    code = code.replacen(INST_ANCHOR, joint_inputs, 1);
+
+    // 4. Inject bounds-safe LBS skinning matrix computation (local & world-space joint support)
+    //    and replace vertex-stage `obj.world` transforms with `skin_mat`.
+    let (jx, jy, jz, jw) = if joints_is_u32 {
+        ("joints.x", "joints.y", "joints.z", "joints.w")
+    } else {
+        (
+            "u32(joints.x + 0.5)",
+            "u32(joints.y + 0.5)",
+            "u32(joints.z + 0.5)",
+            "u32(joints.w + 0.5)",
+        )
+    };
+    let decode_prefix = if uses_packed_frame14 {
+        "  let _card_df = decode_card_tangent_frame32(packed_frame);\n  let normal = _card_df.n;\n  let tangent = _card_df.t;\n  "
+    } else {
+        ""
+    };
+    let skin_body = format!(
+        "{decode_prefix}{OBJ_ANCHOR}
+  let _sc_slot_raw = u32(max(obj.params1.w, 0.0) + 0.5);
+  var skin_mat = obj.world;
+  let _sc_j_len = arrayLength(&s_skin_joints);
+  if (_sc_slot_raw > 0u && _sc_j_len > 0u) {{
+    let _sc_base_j = _sc_slot_raw - 1u;
+    let _sc_max_j = _sc_j_len - 1u;
+    let _sc_ja = s_skin_joints[min(_sc_base_j + {jx}, _sc_max_j)];
+    let _sc_jb = s_skin_joints[min(_sc_base_j + {jy}, _sc_max_j)];
+    let _sc_jc = s_skin_joints[min(_sc_base_j + {jz}, _sc_max_j)];
+    let _sc_jd = s_skin_joints[min(_sc_base_j + {jw}, _sc_max_j)];
+    let _sc_blended = _sc_ja * weights.x + _sc_jb * weights.y + _sc_jc * weights.z + _sc_jd * weights.w;
+    if (obj.params1.z > 0.5) {{
+      let _sc_blended_aff = mat4x4<f32>(
+        vec4<f32>(_sc_blended[0].xyz, 0.0), vec4<f32>(_sc_blended[1].xyz, 0.0),
+        vec4<f32>(_sc_blended[2].xyz, 0.0), vec4<f32>(_sc_blended[3].xyz, 1.0));
+      skin_mat = obj.world * _sc_blended_aff;
+    }} else {{
+      let _sc_trans = obj.world[3].xyz;
+      skin_mat = mat4x4<f32>(
+        vec4<f32>(_sc_blended[0].xyz - _sc_trans * _sc_blended[0].w, 0.0),
+        vec4<f32>(_sc_blended[1].xyz - _sc_trans * _sc_blended[1].w, 0.0),
+        vec4<f32>(_sc_blended[2].xyz - _sc_trans * _sc_blended[2].w, 0.0),
+        vec4<f32>(_sc_blended[3].xyz + _sc_trans * (1.0 - _sc_blended[3].w), 1.0));
+    }}
+  }}"
+    );
+
+    let obj_pos = code.find(OBJ_ANCHOR)?;
+    let after_obj = obj_pos + OBJ_ANCHOR.len();
+    let tail_rel_ret = code[after_obj..].find("return out;")?;
+    let ret_end = after_obj + tail_rel_ret + "return out;".len();
+    let replaced_vs_tail = code[after_obj..ret_end].replace("obj.world", "skin_mat");
+    let mut out = String::with_capacity(code.len() + skin_body.len() + 64);
+    out.push_str(&code[..obj_pos]);
+    out.push_str(&skin_body);
+    out.push_str(&replaced_vs_tail);
+    out.push_str(&code[ret_end..]);
+    Some(out)
+}
 
 const LUMEN_CARD_COPY_WGSL: &str = r#"
 struct CardCopyQuad {
@@ -877,10 +1031,31 @@ impl WgpuKernelExecutor {
         }
 
         // 1. Pre-compile any needed 4-BGL card capture PSOs and custom material bind groups.
+        //    Skinned meshes (`skin_slot != 0`) automatically use a specialized skinned card-capture
+        //    shader reading `@group(2) @binding(4) s_skin_joints` so cards capture posed geometry.
         let mut capture_psos: Vec<[u32; 4]> = Vec::with_capacity(captures.len());
+        let mut capture_use_ext_vb: Vec<bool> = Vec::with_capacity(captures.len());
         for cap in &captures {
+            let ext_vb_vertex = cap.skin_slot != 0
+                && self
+                    .meshes
+                    .external_vb
+                    .get(&cap.mesh_id)
+                    .and_then(|bid| self.buffers.get(bid))
+                    .is_some_and(|b| b.usage().contains(wgpu::BufferUsages::VERTEX));
+            capture_use_ext_vb.push(ext_vb_vertex);
+            let effective_shader_id = if cap.skin_slot != 0 {
+                self.resolve_skinned_card_capture_shader(
+                    cap.card_shader_id,
+                    cap.mesh_id,
+                    cap.vertex_layout_id,
+                    ext_vb_vertex,
+                )
+            } else {
+                cap.card_shader_id
+            };
             let pso_key = PsoKey::pack(
-                cap.card_shader_id,
+                effective_shader_id,
                 cap.vertex_layout_id,
                 0,
                 PASS_TAG_GBUFFER,
@@ -891,7 +1066,7 @@ impl WgpuKernelExecutor {
             .to_u32x4();
             capture_psos.push(pso_key);
 
-            if self.meshes.vertex_streams.contains_key(&cap.mesh_id) {
+            if !ext_vb_vertex && self.meshes.vertex_streams.contains_key(&cap.mesh_id) {
                 self.ensure_split_stream_render_pipeline_for_mesh(
                     pso_key[0],
                     pso_key[1],
@@ -915,7 +1090,7 @@ impl WgpuKernelExecutor {
                     Some(CAP_DEPTH_FORMAT),
                 );
             }
-            self.ensure_card_capture_custom_material_bg(cap.card_shader_id, cap.material_id);
+            self.ensure_card_capture_custom_material_bg(effective_shader_id, cap.material_id);
         }
 
         // 2. Upload per-capture ViewUniforms (2048B stride), instance_rows (`u32[k] = scene_row`),
@@ -1154,9 +1329,11 @@ impl WgpuKernelExecutor {
                 let [w0, w1, w2, w3] = capture_psos[k];
 
                 // Resolve split-stream or interleaved PSO & bind vertex buffer(s).
-                let (has_custom_mat, custom_layout_idx) = if let Some(streams) =
-                    self.meshes.vertex_streams.get(&cap.mesh_id)
+                let use_ext_vb = capture_use_ext_vb[k];
+                let (has_custom_mat, custom_layout_idx) = if !use_ext_vb
+                    && self.meshes.vertex_streams.contains_key(&cap.mesh_id)
                 {
+                    let streams = &self.meshes.vertex_streams[&cap.mesh_id];
                     let Some((variant, bindings, binding_count)) = self.resolve_split_stream_pso(
                         w0,
                         w1,
@@ -1195,7 +1372,16 @@ impl WgpuKernelExecutor {
                         continue;
                     };
                     rpass.set_pipeline(&base.pipeline);
-                    rpass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    let vb_ref = if use_ext_vb {
+                        self.meshes
+                            .external_vb
+                            .get(&cap.mesh_id)
+                            .and_then(|bid| self.buffers.get(bid))
+                            .unwrap_or(&mesh.vb)
+                    } else {
+                        &mesh.vb
+                    };
+                    rpass.set_vertex_buffer(0, vb_ref.slice(..));
                     (base.has_custom_mat_layout, base.custom_mat_layout_idx)
                 };
 
@@ -1283,6 +1469,109 @@ impl WgpuKernelExecutor {
         let new_capture_count = captures.iter().take_while(|c| !c.is_recapture).count() as u32;
         if new_capture_count > 0 {
             encode_copy_lighting_pass(encoder, atlases, new_capture_count);
+        }
+    }
+
+    fn resolve_skinned_card_capture_shader(
+        &mut self,
+        base_shader_id: u32,
+        mesh_id: u32,
+        vertex_layout_id: u16,
+        use_ext_vb: bool,
+    ) -> u32 {
+        let base_key = Self::shader_map_key(base_shader_id);
+        let Some(base_desc) = self.shaders.get(&base_key).map(|s| s.desc.clone()) else {
+            return base_shader_id;
+        };
+        if base_desc.code.contains("s_skin_joints") {
+            return base_shader_id;
+        }
+        let streams = if use_ext_vb {
+            None
+        } else {
+            self.meshes.vertex_streams.get(&mesh_id)
+        };
+        let mut joints_is_u32 = false;
+        let mut uses_packed_frame14 = false;
+        if let Some(ss) = streams {
+            for st in ss {
+                for attr in &st.attributes {
+                    if attr.shader_location == 4 && attr.format.starts_with("uint") {
+                        joints_is_u32 = true;
+                    }
+                    if attr.shader_location == 14 {
+                        uses_packed_frame14 = true;
+                    }
+                }
+            }
+        } else if matches!(
+            vertex_layout_id as u8,
+            VERTEX_LAYOUT_ID_SKINNED_PACKED_36
+                | VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40
+                | VERTEX_LAYOUT_ID_SKINNED_DEPTH_24
+        ) {
+            joints_is_u32 = true;
+        }
+        let variant_bits = u8::from(joints_is_u32) | (u8::from(uses_packed_frame14) << 1);
+        if let Some(&cached_id) = self
+            .surface_cache
+            .skinned_card_shaders
+            .get(&(base_shader_id, variant_bits))
+        {
+            if self.shaders.contains_key(&Self::shader_map_key(cached_id)) {
+                return cached_id;
+            }
+        }
+        let Some(skinned_wgsl) = specialize_card_capture_wgsl_for_skinning(
+            &base_desc.code,
+            joints_is_u32,
+            uses_packed_frame14,
+        ) else {
+            return base_shader_id;
+        };
+        let mut new_desc = base_desc;
+        new_desc.code = skinned_wgsl;
+        new_desc.label = Some(format!(
+            "{}.skinned.v{variant_bits}",
+            new_desc
+                .label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("kernel.sc.card_capture")
+        ));
+        if new_desc.vertex_buffer_layouts.len() == 1
+            && new_desc.vertex_buffer_layouts[0].array_stride == 48
+            && !new_desc.vertex_buffer_layouts[0]
+                .attributes
+                .iter()
+                .any(|a| a.shader_location == 4 || a.shader_location == 5)
+        {
+            let vb0 = &mut new_desc.vertex_buffer_layouts[0];
+            vb0.array_stride = 80;
+            vb0.attributes.push(NativeVertexAttribute {
+                format: if joints_is_u32 {
+                    "uint32x4".to_owned()
+                } else {
+                    "float32x4".to_owned()
+                },
+                offset: 48,
+                shader_location: 4,
+            });
+            vb0.attributes.push(NativeVertexAttribute {
+                format: "float32x4".to_owned(),
+                offset: 64,
+                shader_location: 5,
+            });
+        }
+        let synth_id =
+            SC_SKINNED_SHADER_ID_BASE | (self.surface_cache.skinned_card_shaders.len() as u32 & 0xFFFF);
+        if self.register_shader_program(synth_id, new_desc).is_ok() {
+            self.surface_cache
+                .skinned_card_shaders
+                .insert((base_shader_id, variant_bits), synth_id);
+            synth_id
+        } else {
+            base_shader_id
         }
     }
 
@@ -2521,6 +2810,7 @@ mod tests {
             scene_row: 0,
             batch_offset: None,
             mesh_id: 0,
+            skin_slot: 0,
             material_id: 0,
             material_queue: 2000,
             card_shader_id: 1,
@@ -2714,5 +3004,72 @@ fn main() {
                 && (fin[2] - expected_fin_b).abs() < 0.15,
             "Combined resampled final lighting mismatch: got {fin:?}, expected ({expected_fin_r}, {expected_fin_g}, {expected_fin_b})"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn skinned_card_capture_wgsl_specialization_validates_on_gpu() {
+        let Ok(exec) = WgpuKernelExecutor::new_headless() else {
+            return;
+        };
+        let minimal_card_wgsl = r#"
+struct ViewUniform { view_proj: mat4x4<f32>, };
+struct ObjectRecord { world: mat4x4<f32>, params0: vec4<f32>, params1: vec4<f32>, };
+@group(0) @binding(0) var<uniform> u_view: ViewUniform;
+@group(2) @binding(0) var<storage, read> s_objects: array<ObjectRecord>;
+@group(2) @binding(5) var t_env_cube: texture_cube<f32>;
+@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) world_n: vec3<f32>,
+  @location(1) world_t: vec4<f32>,
+};
+@vertex
+fn vs_main(
+  @location(0) pos: vec3<f32>,
+  @location(1) normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) tangent: vec4<f32>,
+  @builtin(instance_index) inst: u32,
+) -> VsOut {
+  let obj = s_objects[s_instance_rows[inst]];
+  let wp = obj.world * vec4<f32>(pos, 1.0);
+  var out: VsOut;
+  out.pos = u_view.view_proj * wp;
+  let c0 = (obj.world)[0].xyz;
+  let c1 = (obj.world)[1].xyz;
+  let c2 = (obj.world)[2].xyz;
+  out.world_n = normalize(cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z);
+  out.world_t = vec4<f32>(normalize((obj.world * vec4<f32>(tangent.xyz, 0.0)).xyz), tangent.w);
+  let _uv = uv;
+  return out;
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(in.world_n * 0.5 + 0.5, 1.0);
+}
+"#;
+        for (joints_u32, packed14) in [(false, false), (true, true)] {
+            let specialized = specialize_card_capture_wgsl_for_skinning(
+                minimal_card_wgsl,
+                joints_u32,
+                packed14,
+            )
+            .expect("specialize skinned card capture WGSL");
+            assert!(specialized.contains("s_skin_joints"));
+            assert!(specialized.contains("skin_mat"));
+            let scope = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _module = exec
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("test.sc.skinned_card_capture"),
+                    source: wgpu::ShaderSource::Wgsl(specialized.into()),
+                });
+            let err = pollster::block_on(scope.pop());
+            assert!(
+                err.is_none(),
+                "skinned card capture WGSL (u32={joints_u32}, packed14={packed14}) failed validation: {err:?}"
+            );
+        }
     }
 }

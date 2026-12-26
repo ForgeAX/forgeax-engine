@@ -11,6 +11,7 @@ import { failureSummary } from '../failure-summary.js';
 import {
   createDebouncedProjectWatcher,
   deserializeProjectChildError,
+  executeExplicitLiveReload,
   isSourceRevisionConflictError,
   serializeProjectChildError,
 } from '../live-dev-guards.js';
@@ -310,5 +311,34 @@ describe('createDebouncedProjectWatcher', () => {
     } finally {
       watcher.close();
     }
+  });
+});
+
+describe('executeExplicitLiveReload', () => {
+  it('passes coldRebuild: true when --rebuild is requested so warm in-place refresh is bypassed', async () => {
+    const calls: Array<
+      { readonly pageOnly?: boolean; readonly coldRebuild?: boolean } | undefined
+    > = [];
+    const result = await executeExplicitLiveReload(
+      {
+        snapshot: false,
+        isReadyClean: () => true,
+        currentInputs: () => 'v1',
+        reloadInFlight: () => undefined,
+        reloadRequested: () => false,
+        activeReloadReason: () => 'startup',
+        reloadPageOpened: () => true,
+        markCoalesceIfCurrent: () => undefined,
+        checkInputs: async () => 'v1',
+        hasLatchedFault: async () => false,
+        triggerReload: async (options) => {
+          calls.push(options);
+        },
+      },
+      false,
+      true,
+    );
+    expect(result).toEqual({ reused: false });
+    expect(calls).toEqual([{ pageOnly: false, coldRebuild: true }]);
   });
 });

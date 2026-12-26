@@ -38,6 +38,8 @@ export interface ClusterLodBuilderOptions {
   readonly maxGroupClusters?: number;
   /** Protect open mesh silhouette edges across all simplification levels. Default `true`. */
   readonly lockOpenBoundary?: boolean;
+  /** Retry a budget-blocked first level once, requiring locked boundaries and at least 25% fewer triangles overall. Default `false`. */
+  readonly allowPartialReduction?: boolean;
   /** Protect split-attribute hard edges (UV seams / sharp normal creases) inside groups. Default `false`. */
   readonly lockHardEdges?: boolean;
   /** Attribute discontinuity weight relative to local mesh extent in QEM edge collapse. Default `0.05`. */
@@ -56,6 +58,7 @@ export interface NormalizedClusterLodBuilderConfig {
   readonly minGroupClusters: number;
   readonly maxGroupClusters: number;
   readonly lockOpenBoundary: boolean;
+  readonly allowPartialReduction?: boolean;
   readonly lockHardEdges: boolean;
   readonly attributeWeight: number;
   readonly allowMultiMaterial: boolean;

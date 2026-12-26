@@ -42,6 +42,8 @@ fn rad_resolve_sh_probe(
   res_size_in_probes: vec2<u32>,
   nb_probe_in_card: vec2<i32>,
   probe_atlas_w: u32,
+  probe_spacing: u32,
+  probe_shift: u32,
   depth_dims: vec2<u32>,
 ) -> RadProbeShSample {
   let zero = RadProbeShSample(false, 0u, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0));
@@ -76,7 +78,7 @@ fn rad_resolve_sh_probe(
       let uv_span = max(nb_page.card_uv_rect.zw - nb_page.card_uv_rect.xy, vec2<f32>(1e-5));
       let parent_uv = saturate((card_uv - nb_page.card_uv_rect.xy) / uv_span);
       let parent_probes = max(
-        vec2<u32>((nb_page.card_meta.z & 0xffffu) >> 2u, (nb_page.card_meta.z >> 16u) >> 2u),
+        vec2<u32>((nb_page.card_meta.z & 0xffffu) >> probe_shift, (nb_page.card_meta.z >> 16u) >> probe_shift),
         vec2<u32>(1u),
       );
       nb_probe_in_page = min(
@@ -100,19 +102,22 @@ fn rad_resolve_sh_probe(
 
   let nb_phys_x = nb_page.temporal.y & 0xffffu;
   let nb_phys_y = nb_page.temporal.y >> 16u;
-  let nb_probe_ax = (nb_phys_x >> 2u) + nb_probe_in_page.x;
-  let nb_probe_ay = (nb_phys_y >> 2u) + nb_probe_in_page.y;
+  let nb_probe_ax = (nb_phys_x >> probe_shift) + nb_probe_in_page.x;
+  let nb_probe_ay = (nb_phys_y >> probe_shift) + nb_probe_in_page.y;
   let nb_probe_atlas_idx = nb_probe_ay * probe_atlas_w + nb_probe_ax;
   if (nb_probe_atlas_idx >= arrayLength(&s_rad_probe_meta)) {
     return zero;
   }
   let nb_meta = s_rad_probe_meta[nb_probe_atlas_idx];
-  if (!sc_rad_probe_meta_valid(nb_meta, nb_last_rad_frame)) {
+  if (
+    !sc_rad_probe_meta_valid(nb_meta, nb_last_rad_frame) ||
+    !sc_rad_probe_meta_matches_spacing(nb_meta, probe_spacing)
+  ) {
     return zero;
   }
 
   let j = sc_rad_probe_meta_jitter(nb_meta);
-  let nb_texel_in_page = vec2<u32>((nb_probe_in_page.x << 2u) + j.x, (nb_probe_in_page.y << 2u) + j.y);
+  let nb_texel_in_page = vec2<u32>((nb_probe_in_page.x << probe_shift) + j.x, (nb_probe_in_page.y << probe_shift) + j.y);
   let nb_phys_coord = vec2<u32>(nb_phys_x + nb_texel_in_page.x, nb_phys_y + nb_texel_in_page.y);
   if (nb_phys_coord.x >= depth_dims.x || nb_phys_coord.y >= depth_dims.y) {
     return zero;
@@ -170,25 +175,28 @@ fn cs_main(
   let wp = sc_reconstruct_world_pos(card, page, vec2<f32>(texel_in_page_u), d);
 
   let frame_idx = max(u_sc_dir.params0.x, 1u);
+  let probe_spacing = sc_rad_probe_spacing(u_sc_dir);
+  let probe_shift = sc_rad_probe_shift(probe_spacing);
+  let probes_per_tile_axis = 8u >> probe_shift;
   let res_pages = sc_rad_card_res_pages(card, page);
   let cur_page_coord = sc_rad_page_coord_in_card(page, res_pages);
-  let page_size_tex = vec2<u32>(max(page.card_meta.z & 0xffffu, 4u), max(page.card_meta.z >> 16u, 4u));
-  let page_probes = max(page_size_tex >> vec2<u32>(2u), vec2<u32>(1u));
+  let page_size_tex = vec2<u32>(max(page.card_meta.z & 0xffffu, probe_spacing), max(page.card_meta.z >> 16u, probe_spacing));
+  let page_probes = max(page_size_tex >> vec2<u32>(probe_shift), vec2<u32>(1u));
   let res_size_in_probes = res_pages * page_probes;
   let coord_in_card = cur_page_coord * page_size_tex + texel_in_page_u;
 
   // UE 5.9.0 LumenRadiosity.usf:504-525 expanded bilinear in Card probe space (BilinearExpand = 1).
-  let j_seq = ((frame_idx + tile.page_idx) * 5u) & 15u;
-  let jx_tex = f32(j_seq & 3u);
-  let jy_tex = f32((j_seq >> 2u) & 3u);
-  let full_x = max(f32(coord_in_card.x) - jx_tex, 0.0);
-  let full_y = max(f32(coord_in_card.y) - jy_tex, 0.0);
-  let p0x = i32(floor(full_x * 0.25));
-  let p0y = i32(floor(full_y * 0.25));
-  let bx = clamp((full_x - f32(p0x * 4) + 1.0) / 6.0, 0.0, 1.0);
-  let by = clamp((full_y - f32(p0y * 4) + 1.0) / 6.0, 0.0, 1.0);
+  let jit = sc_rad_probe_jitter(frame_idx, tile.page_idx, probe_spacing);
+  let full_x = max(f32(coord_in_card.x) - f32(jit.x), 0.0);
+  let full_y = max(f32(coord_in_card.y) - f32(jit.y), 0.0);
+  let inv_spacing = 1.0 / f32(probe_spacing);
+  let p0x = i32(floor(full_x * inv_spacing));
+  let p0y = i32(floor(full_y * inv_spacing));
+  let bilin_denom = f32(probe_spacing + 2u);
+  let bx = clamp((full_x - f32(p0x * i32(probe_spacing)) + 1.0) / bilin_denom, 0.0, 1.0);
+  let by = clamp((full_y - f32(p0y * i32(probe_spacing)) + 1.0) / bilin_denom, 0.0, 1.0);
 
-  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * probes_per_tile_axis;
   let sh_len = arrayLength(&s_rad_probe_sh);
 
   var irr_sum = vec3<f32>(0.0);
@@ -207,6 +215,8 @@ fn cs_main(
         res_size_in_probes,
         vec2<i32>(p0x + dx, p0y + dy),
         probe_atlas_w,
+        probe_spacing,
+        probe_shift,
         dims,
       );
       if (!nb.valid) {
@@ -234,14 +244,14 @@ fn cs_main(
     new_e = irr_sum / w_sum;
   }
 
-  // UE 5.9.0 LumenRadiosity.usf:490,540: MaxFramesAccumulated = 5, Alpha = 1 / (1 + NumFramesAccumulated)
-  // (with alpha = 1.0 on the very first un-resampled frame hist_count == 1).
+  // UE 5.9.0 LumenRadiosity.cpp:138, LumenRadiosity.usf:489,540: MaxFramesAccumulated = 4,
+  // steady-state Alpha = 1 / (1 + 4) = 0.20 (with alpha = 1.0 on the first un-resampled frame).
   let state_slot = page.temporal.x;
   var hist_count = 1u;
   if (state_slot < arrayLength(&s_page_state)) {
     hist_count = max(s_page_state[state_slot].z & 0xffffu, 1u);
   }
-  let alpha = select(1.0 / (1.0 + min(f32(hist_count), 5.0)), 1.0, hist_count <= 1u);
+  let alpha = select(1.0 / (1.0 + min(f32(hist_count), 4.0)), 1.0, hist_count <= 1u);
 
   let prev_slot = tid * 64u + lidx;
   var prev_e = vec3<f32>(0.0);

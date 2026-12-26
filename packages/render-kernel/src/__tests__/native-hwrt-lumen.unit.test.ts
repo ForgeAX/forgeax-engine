@@ -640,7 +640,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_RC_UPDATE).not.toContain('* 0.85');
     expect(WGSL_LUMEN_RC_FILTER).toContain('c2n_d < c2n_dist * 0.95');
     expect(WGSL_LUMEN_RC_FILTER).toContain('n2c_d < c2n_dist * 0.95');
-    expect(WGSL_LUMEN_RC_SH).toContain('let probe_valid = (num_back < 26u)');
+    expect(WGSL_LUMEN_RC_SH).toContain('let probe_valid = (num_back * 10u < total_texels)');
 
     // Screen Probe gather: UE 5.8.1 Multi-Mip Closest-HZB, Bent-Normal GTAO + 3x3 temporal clamp,
     // Adaptive Screen Probes, 64-thread parallel IS (MinPDFToTrace=0.1), Sparse RC 2*sqrt(3)*CellSize cutoff,
@@ -693,7 +693,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('sp_adaptive_header');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('var t_scene_velocity: texture_2d<u32>;');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('var t_sp_oct_mip: texture_2d<f32>;');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('floor(full_coord / 16.0)');
+    expect(WGSL_LUMEN_GI_RESOLVE).toContain('floor(full_coord / tile_size_f)');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('scene_tlas');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('macro_luma');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('steady_cap');
@@ -2973,7 +2973,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
             .renderWitnessFrame({
               width,
               height,
-              camera: { ...cam, tonemap: 'ue-filmic' as const, exposure: scale },
+              camera: { ...cam, tonemap: 'filmic' as const, exposure: scale },
               objects,
               lights: [
                 {
@@ -3040,7 +3040,7 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
       maxDistance: 40,
     }).unwrap();
     const ae = createAutoExposureKernelFeature(kernel.assets, {
-      mode: 'ue-eye-adaptation',
+      mode: 'auto',
       compensationEv: 0,
       rangeEv: [-12, 16],
       rates: [8, 8],
@@ -3111,10 +3111,10 @@ describe('Native RenderKernel Lumen HWRT GI & Reflections end-to-end', () => {
           deltaSeconds: 1 / 20,
           camera: {
             ...cam,
-            tonemap: 'ue-filmic' as const,
+            tonemap: 'filmic' as const,
             exposure: 1.0,
             autoExposure: {
-              mode: 'ue-eye-adaptation' as const,
+              mode: 'auto' as const,
               compensationEv: 0,
               rangeEv: [-12, 16] as const,
               rates: [8, 8] as const,

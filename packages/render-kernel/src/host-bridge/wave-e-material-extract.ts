@@ -7,6 +7,7 @@ import {
   type CanonicalMaterialTextureSlotName,
   DEFAULT_MATERIAL_SAMPLER_MAX_ANISOTROPY,
   packTier1UvTransformSlot,
+  resolveSceneGroup2FragmentSampledTextureCount,
   resolveStandardMaterialTextureTier,
 } from '@forgeax/engine-shader/kernel-srp';
 import type { AssetHandle, MaterialAsset, MaterialValue } from '@forgeax/engine-types';
@@ -402,7 +403,14 @@ export function extractWaveETextureSlots(
   const tierRes = resolveStandardMaterialTextureTier(rawMask >>> 0, standardReusesOcclusionFromMR);
   const effectiveLimit =
     maxSampledTexturesLimit ?? Math.max(64, WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE);
-  checkMaterialSampledTextureStageBudget(tierRes.activeMaterialSlots.length, 4, effectiveLimit);
+  const group2SceneTextureCount = resolveSceneGroup2FragmentSampledTextureCount({
+    maxSampledTexturesPerShaderStage: effectiveLimit,
+  });
+  checkMaterialSampledTextureStageBudget(
+    tierRes.activeMaterialSlots.length,
+    group2SceneTextureCount,
+    effectiveLimit,
+  );
   const effectiveTier =
     tierRes.tier === 'tier1' || distinctSamplers.size > 1 || usesTransform || usesExtendedUv
       ? 'tier1'
@@ -419,7 +427,7 @@ export function extractWaveETextureSlots(
           tier1CustomMaterialLayout: buildTier1CustomMaterialLayout(
             tierRes.activeMaterialSlots,
             effectiveLimit,
-            4,
+            group2SceneTextureCount,
           ),
         }
       : {}),
@@ -655,6 +663,9 @@ function applyCoverageAndSpaceSwitchFlags(
   if (readBoolSwitchOrValue(values, sw, 'alphaHash')) out.alphaHash = true;
   if (readBoolSwitchOrValue(values, sw, 'alphaToCoverage')) out.alphaToCoverage = true;
   if (readBoolSwitchOrValue(values, undefined, 'vertexColors')) out.vertexColors = true;
+  if (values.twoSidedNormalFlip !== undefined && readNum(values.twoSidedNormalFlip, 1) < 0.5) {
+    out.twoSidedNormalFlip = false;
+  }
 }
 
 export function extractWaveEPhysicalAndSwitchFields(

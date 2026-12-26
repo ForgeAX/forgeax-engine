@@ -34,7 +34,7 @@ pub struct PassTiming {
     slots: Vec<Slot>,
     max_passes: u32,
     active: Option<usize>,
-    next_ticket: u32,
+    pub(super) next_ticket: u32,
     last_ticket: u32,
     period_ns: f32,
 }

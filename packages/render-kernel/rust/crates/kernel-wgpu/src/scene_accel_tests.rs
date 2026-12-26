@@ -464,3 +464,228 @@ fn material_param_dirty_flag_stays_distinct_from_texture_table_invalidation() {
     assert!(state.rt_tex_dirty);
     assert!(!state.rt_material_params_dirty);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn multi_view_tlas_culling_retains_instances_visible_to_any_active_view() {
+    use forgeax_render_kernel_core::scene::{InstanceBatch, RetainedRenderScene};
+
+    // View 0 at (0, 0, 0), View 1 at (500, 0, 0) with max_distance = 300m:
+    // Instance at (510, 0, 0) is culled by View 0 alone, yet MUST be RETAINED when View 1 is active.
+    let single_view = SceneRtCullConfig::ue5_default([0.0, 0.0, 0.0]);
+    let mut multi_view = single_view;
+    multi_view.set_extra_camera_positions(&[[500.0, 0.0, 0.0]]);
+    assert_eq!(multi_view.extra_camera_count, 1);
+    assert_eq!(multi_view.active_extra_camera_positions(), &[[500.0, 0.0, 0.0]]);
+
+    let inst_min = [509.0, -1.0, -1.0];
+    let inst_max = [511.0, 1.0, 1.0];
+    assert!(
+        !passes_aabb_tlas_cull(inst_min, inst_max, &single_view),
+        "single-view at origin must cull instance at (510,0,0) beyond 300m"
+    );
+    assert!(
+        passes_aabb_tlas_cull(inst_min, inst_max, &multi_view),
+        "multi-view with View 1 at (500,0,0) must RETAIN instance at (510,0,0)"
+    );
+
+    // Instance far from BOTH views (e.g. at (1000, 0, 0)) must still be culled.
+    assert!(!passes_aabb_tlas_cull(
+        [999.0, -1.0, -1.0],
+        [1001.0, 1.0, 1.0],
+        &multi_view
+    ));
+
+    // Up to 3 extra views (4 total = LUMEN_MAX_VIEWS): View 3 at (1000, 0, 0) retains (1010, 0, 0),
+    // while a 4th extra view beyond LUMEN_MAX_VIEWS is ignored.
+    let mut four_views = single_view;
+    four_views.set_extra_camera_positions(&[
+        [500.0, 0.0, 0.0],
+        [-500.0, 0.0, 0.0],
+        [1000.0, 0.0, 0.0],
+        [2000.0, 0.0, 0.0],
+    ]);
+    assert_eq!(four_views.extra_camera_count, RT_MAX_EXTRA_VIEWS as u8);
+    assert!(passes_aabb_tlas_cull(
+        [1009.0, -1.0, -1.0],
+        [1011.0, 1.0, 1.0],
+        &four_views
+    ));
+    assert!(!passes_aabb_tlas_cull(
+        [2009.0, -1.0, -1.0],
+        [2011.0, 1.0, 1.0],
+        &four_views
+    ));
+
+    // Mode 1 (BehindCamera): tiny object at (0, 0, -400) behind View 0 (+Z) is culled in
+    // single-view, yet RETAINED when View 1 is at (0, 0, -410).
+    let mut mode1 = SceneRtCullConfig {
+        culling_mode: RT_CULL_MODE_BEHIND_CAMERA,
+        view_dir: [0.0, 0.0, 1.0],
+        ..single_view
+    };
+    let behind_min = [-0.25, -0.25, -400.25];
+    let behind_max = [0.25, 0.25, -399.75];
+    assert!(!passes_aabb_tlas_cull(behind_min, behind_max, &mode1));
+    mode1.set_extra_camera_positions(&[[0.0, 0.0, -410.0]]);
+    assert!(
+        passes_aabb_tlas_cull(behind_min, behind_max, &mode1),
+        "BehindCamera mode 1 must retain instances visible from extra views"
+    );
+
+    // FarField multi-view: instance at (15000, 0, 0) > 10km from View 0 is retained by View 1 at (14500, 0, 0).
+    let ff_min = [14990.0, -10.0, -10.0];
+    let ff_max = [15010.0, 10.0, 10.0];
+    assert!(!passes_far_field_aabb_cull(ff_min, ff_max, &single_view));
+    let mut ff_multi = single_view;
+    ff_multi.set_extra_camera_positions(&[[14500.0, 0.0, 0.0]]);
+    assert!(passes_far_field_aabb_cull(ff_min, ff_max, &ff_multi));
+
+    // Per-instance batch culling retains members near View 0 OR near View 1.
+    let make_translate = |x: f32| -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            x, 0.0, 0.0, 1.0,
+        ]
+    };
+    let mut scene = RetainedRenderScene::new();
+    scene.local_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+    scene.world_aabb_min.push([-1.0, -1.0, -1.0]);
+    scene.world_aabb_max.push([1001.0, 1.0, 1.0]);
+    let batch = InstanceBatch {
+        member_bounds: Some([-1.0, -1.0, -1.0, 1.0, 1.0, 1.0]),
+        count: 3,
+        batch_row_offset: 0,
+        batch_row_capacity: 3,
+        dirty: false,
+        matrices_local: false,
+        write_instance_index: false,
+        param_y: 0.0,
+        param_z: 0.0,
+        matrices: vec![
+            make_translate(10.0),   // near View 0
+            make_translate(510.0),  // near View 1
+            make_translate(1000.0), // far from both
+        ],
+        colors: Vec::new(),
+        num_custom_data_floats: 0,
+        custom_data: Vec::new(),
+        randoms: Vec::new(),
+    };
+    assert_eq!(
+        count_passing_batch_members(&scene, 0, &IDENTITY_MAT4, &batch, &single_view, false),
+        1
+    );
+    assert_eq!(
+        count_passing_batch_members(&scene, 0, &IDENTITY_MAT4, &batch, &multi_view, false),
+        2
+    );
+
+    // Moving View 2 (extra_camera_positions[1]) marks cull_dirty so TLAS membership updates.
+    let mut state = SceneAccelerationState::new();
+    let mut cfg_v2 = single_view;
+    cfg_v2.set_extra_camera_positions(&[[100.0, 0.0, 0.0], [500.0, 0.0, 0.0]]);
+    state.set_cull_config(cfg_v2);
+    assert!(state.cull_dirty);
+    state.cull_dirty = false;
+    state.set_cull_config(cfg_v2);
+    assert!(!state.cull_dirty);
+    cfg_v2.set_extra_camera_positions(&[[100.0, 0.0, 0.0], [550.0, 0.0, 0.0]]);
+    state.set_cull_config(cfg_v2);
+    assert!(
+        state.cull_dirty,
+        "moving extra view camera must set cull_dirty to re-evaluate TLAS membership"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn multi_view_tlas_gpu_executor_updates_membership_when_view1_moves() {
+    use crate::executor::WgpuKernelExecutor;
+    use crate::types::NativeMeshDesc;
+    use forgeax_render_kernel_core::planner::PHYS_DEF_BINDING_SET;
+    use forgeax_render_kernel_core::scene::{RetainedRenderScene, OBJ_FLAG_VISIBLE};
+    const BINDING_KIND_SCENE_TLAS: u32 = 6;
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if !exec.ray_query_supported() {
+        return;
+    }
+    let tri_vb: [f32; 9] = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
+    let mut vb_bytes = Vec::with_capacity(tri_vb.len() * 4);
+    for v in tri_vb {
+        vb_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    exec.create_mesh(
+        94_001,
+        &NativeMeshDesc {
+            vertex_layout_id: 0,
+            vertex_count: 3,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
+            label: Some("test.mv.tri".to_owned()),
+        },
+        &vb_bytes,
+        None,
+    );
+    let mut scene = RetainedRenderScene::new();
+    for (oid, x) in [(1u32, 10.0f32), (2u32, 510.0f32)] {
+        scene.object_ids.push(oid);
+        scene.mesh_ids.push(94_001);
+        scene.material_ids.push(1);
+        scene.layer_masks.push(1);
+        scene.obj_flags.push(OBJ_FLAG_VISIBLE);
+        scene.skin_slots.push(0);
+        scene.submesh_start.push(0);
+        scene.submesh_count.push(0);
+        scene.draw_params.push([0.0; 8]);
+        scene.local_aabb_min.push([-1.0, -1.0, -1.0]);
+        scene.local_aabb_max.push([1.0, 1.0, 1.0]);
+        scene.world_aabb_min.push([x - 1.0, -1.0, -1.0]);
+        scene.world_aabb_max.push([x + 1.0, 1.0, 1.0]);
+        scene.transforms.push([
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            x, 0.0, 0.0, 1.0,
+        ]);
+    }
+    let rt_cmd = [
+        (6u32 << 16) | u32::from(PHYS_DEF_BINDING_SET),
+        1u32,
+        1u32,
+        BINDING_KIND_SCENE_TLAS << 16,
+        0u32,
+        0u32,
+    ];
+
+    // Frame 1: View 0 at (0,0,0) only -> instance at (510,0,0) is culled (TLAS has 1 instance).
+    let mut cfg = SceneRtCullConfig::ue5_default([0.0, 0.0, 0.0]);
+    exec.set_rt_cull_config(cfg);
+    exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+    assert_eq!(exec.scene_accel_stats().tlas_instance_count, 1);
+
+    // Frame 2: Add View 1 at (500,0,0) -> instance at (510,0,0) is RETAINED (TLAS has 2 instances).
+    cfg.set_extra_camera_positions(&[[500.0, 0.0, 0.0]]);
+    exec.set_rt_cull_config(cfg);
+    exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+    assert_eq!(
+        exec.scene_accel_stats().tlas_instance_count,
+        2,
+        "View 1 at (500,0,0) must retain instance at (510,0,0) in TLAS"
+    );
+
+    // Frame 3: Move View 1 away to (-100,0,0) -> instance at (510,0,0) is culled again (TLAS back to 1).
+    cfg.set_extra_camera_positions(&[[-100.0, 0.0, 0.0]]);
+    exec.set_rt_cull_config(cfg);
+    exec.prepare_scene_acceleration(&scene, &rt_cmd, 1).unwrap();
+    assert_eq!(exec.scene_accel_stats().tlas_instance_count, 1);
+}

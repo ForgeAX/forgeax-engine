@@ -2,6 +2,7 @@ import { packStandardViewTailUniforms } from '@forgeax/engine-shader/kernel-srp'
 import { describe, expect, it } from 'vitest';
 import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
 import {
+  applyKernelPreViewTranslation,
   buildCompactVsOutStructWgsl,
   buildTier1CustomMaterialLayout,
   computeCompactVsOutVaryingCount,
@@ -15,6 +16,11 @@ import {
   getCachedBufferU32View,
   KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
   KERNEL_VIEW_FLAG_IS_ORTHO,
+  KernelStableViewOrigin,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  ok,
   packDepthPositionStream12B,
   packFiveStreamSkinned36B,
   packFiveStreamStatic24B,
@@ -24,6 +30,7 @@ import {
   packTier1UvTransformSlot,
   resolveStandardMaterialTextureTier,
   StandardMaterialTextureSlot,
+  shiftKernelUpsertsByTranslation,
   VERTEX_LAYOUT_ID_SKINNED_PACKED_36,
   VERTEX_LAYOUT_ID_STATIC_PACKED_24,
   VERTEX_LAYOUT_ID_STATIC_PACKED_COLOR_40,
@@ -36,6 +43,10 @@ import {
   VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET,
 } from '../index.js';
 import { KernelViewUniform } from '../pipeline/shared-shaders.js';
+import {
+  StandardRendererPasses,
+  type StandardRendererPassHost,
+} from '../pipeline/standard-renderer-passes.js';
 
 describe('Wave E Step 0 & Stream E1 contracts', () => {
   it('verifies Contract A 26+4 texture slots, standardReusesOcclusionFromMR, Tier-0/Tier-1 resolution, and 48B UV tail', () => {
@@ -96,6 +107,7 @@ describe('Wave E Step 0 & Stream E1 contracts', () => {
       {
         width: 1280,
         height: 720,
+        lights: [],
         compactGbuffer: true,
         camera: {
           viewProj: identity,
@@ -148,6 +160,124 @@ describe('Wave E Step 0 & Stream E1 contracts', () => {
     expect(u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 1]).toBe(1);
     expect(u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 2]).toBe(1);
     expect(KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL).toContain('fn kernel_reverse_z_linear_depth(');
+  });
+
+  it('bounds the residual on grid and radius crossings without dropping rotated view motion', () => {
+    const origin = new KernelStableViewOrigin();
+    const proj = kernelMat4Perspective(1, 2, 0.08, 120000, new Float32Array(16));
+    const sample = (x: number, y = 0, z = 0) => {
+      const position = [x, y, z] as const;
+      const view = kernelMat4LookAt(
+        position,
+        [x - 3, y + 1, z - 4],
+        [0, 1, 0],
+        new Float32Array(16),
+      );
+      const viewProj = kernelMat4Multiply(proj, view, new Float32Array(16));
+      return applyKernelPreViewTranslation(
+        { viewHistoryKey: 'eye', view, proj, viewProj, position, clippingPlane: [1, 0, 0, -x] },
+        [{ id: 1, kind: 'point', position: [x + 1, y - 2, z + 3], color: [1, 1, 1], intensity: 1 }],
+        origin,
+      );
+    };
+    expect(sample(16384).camera.preViewTranslation).toBeUndefined();
+    const initial = sample(16384.125).camera;
+    for (const x of [16383.875, 16415.875, 16416.125, 16415.875, 16640]) {
+      const { camera } = sample(x);
+      expect(camera.preViewTranslation).toEqual([-16384, 0, 0]);
+      expect(camera.historyVersion).toBe(initial.historyVersion);
+    }
+    expect(sample(16640.125).camera.historyVersion).not.toBe(initial.historyVersion);
+    expect(sample(16320).camera.preViewTranslation).toBeUndefined();
+    const { camera, lights } = sample(-18713.5, 93, 37);
+    const [x, y, z] = camera.position;
+    expect(camera.position).toEqual([-25.5, 29, -27]);
+    expect(lights[0]?.position).toEqual([x + 1, y - 2, z + 3]);
+    expect(camera.clippingPlane?.[3]).toBe(-x);
+    const view = camera.view;
+    if (!view) throw new Error('missing residual view');
+    const ref = kernelMat4LookAt([x, y, z], [x - 3, y + 1, z - 4], [0, 1, 0], new Float32Array(16));
+    const vp = kernelMat4Multiply(proj, ref, new Float32Array(16));
+    for (let i = 0; i < 16; i++) {
+      expect(view[i]).toBeCloseTo(Number(ref[i]), 4);
+      expect(camera.viewProj[i]).toBeCloseTo(Number(vp[i]), 4);
+    }
+  });
+
+  it.each([
+    false,
+    true,
+  ])('keeps absolute surface and reused CSM origins aligned (stable=%s)', (stable) => {
+    const originState = stable ? new KernelStableViewOrigin() : undefined;
+    const passes = new StandardRendererPasses({
+      assets: { createTexture: () => ok(1), createDynamicTexture: () => ok(1) },
+      supportsScene4Bgl: true,
+      shadowMapSize: 512,
+      hdrFormat: 'rgba16float',
+    } as unknown as StandardRendererPassHost);
+    const sun = {
+      id: 1,
+      kind: 'directional',
+      color: [1, 1, 1],
+      intensity: 1,
+      castShadow: true,
+      cascadeCount: 3,
+    } as const;
+    const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const { cascadeViewUboBytes } = passes as unknown as {
+      readonly cascadeViewUboBytes: readonly Uint8Array[];
+    };
+    const anchor = [7200.5, 18, -17120.25];
+    const model = identity.slice();
+    model.set(anchor, 12);
+    const vu = new KernelViewUniform(VIEW_UNIFORM_BYTES);
+    for (const position of [
+      [0, 0, -16384],
+      [0, 0, -16384.125],
+      [7200, 18, -17120],
+      [12, 3, 4],
+    ] as const) {
+      const { camera } = applyKernelPreViewTranslation(
+        { position, view: identity, proj: identity, viewProj: identity, viewHistoryKey: 'main' },
+        [],
+        originState,
+      );
+      const row = { entityId: 1, meshKey: 2, materialKey: 3, worldMatrix: model };
+      if (camera.preViewTranslation)
+        shiftKernelUpsertsByTranslation([row], camera.preViewTranslation);
+      vu.begin(camera);
+      packStandardViewTailUniforms(
+        vu.f32,
+        { width: 64, height: 64, camera, lights: [sun] },
+        undefined,
+        0,
+        undefined,
+        false,
+      );
+      const enabled = getCachedBufferU32View(vu.f32)[
+        VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 2
+      ];
+      expect(enabled).toBe(Number(Math.hypot(...position) > 16384));
+      const offset = VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET;
+      const translation = enabled ? Array.from(vu.f32.subarray(offset, offset + 3)) : [0, 0, 0];
+      const eye = Array.from(vu.f32.subarray(100, 103));
+      expect(eye.map((v, i) => v - Number(translation[i]))).toEqual(position);
+      vu.fog(
+        { mode: 'exp', color: [1, 1, 1], density: 0.01, heightFalloff: 0.002 },
+        camera.preViewTranslation,
+      );
+      expect(Number(vu.f32[124]) * Math.exp(-0.002 * Number(eye[1]))).toBeCloseTo(
+        0.01 * Math.exp(-0.002 * position[1]),
+        8,
+      );
+      const ws = Array.from(row.worldMatrix.subarray(12, 15));
+      expect(ws.map((v, i) => v - Number(translation[i]))).toEqual(anchor);
+      expect(passes.prepareShadowAtlas(camera, [sun])?.cascadeCount).toBe(3);
+      for (const bytes of cascadeViewUboBytes.slice(0, 3)) {
+        const origin = new Float32Array(bytes.buffer, bytes.byteOffset + 208, 4);
+        expect(Array.from(origin)).toEqual([...translation, 0]);
+      }
+    }
   });
 
   it('verifies Contract C/D VertexLayoutProjectionTable 1..255, tangentFrame32 precision, compact VsOut <= 14, and desktop/core.ts 24B/36B 5-Stream parity', () => {

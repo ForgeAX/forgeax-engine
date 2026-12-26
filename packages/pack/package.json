@@ -22,7 +22,8 @@
     },
     "./guid": {
       "types": "./dist/guid.d.ts",
-      "import": "./dist/guid.mjs"
+      "import": "./dist/guid.mjs",
+      "default": "./dist/guid.mjs"
     },
     "./errors": {
       "types": "./dist/errors.d.ts",
@@ -68,7 +69,8 @@
     },
     "./source": {
       "types": "./dist/scriptable-pack.d.ts",
-      "import": "./dist/scriptable-pack.mjs"
+      "import": "./dist/scriptable-pack.mjs",
+      "default": "./dist/scriptable-pack.mjs"
     },
     "./source-node": {
       "types": "./dist/scriptable-pack-node.d.ts",

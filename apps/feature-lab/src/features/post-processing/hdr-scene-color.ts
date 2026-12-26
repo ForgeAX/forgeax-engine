@@ -1,4 +1,4 @@
-import { Camera, TONEMAP_ACES_FILMIC, TONEMAP_NONE } from '@forgeax/engine/render';
+import { Camera, TONEMAP_FILMIC, TONEMAP_NONE } from '@forgeax/engine/render';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { spawnStage } from '../../lab/stage';
 import { passChecks, spawnHdrRamp } from './shared/scenes';
@@ -10,18 +10,18 @@ export default defineFeature({
   summary:
     'The Standard scene renders into a linear-HDR target and the output transform applies exposure and the curve; with tonemap none the same transform clamps radiance above 1.',
   expect:
-    'ON (HDR + ACES): the five spheres form a visible brightness ramp from dim orange to near-white. OFF (LDR): the three brightest spheres clip to the same flat saturated orange-yellow.',
+    'ON (HDR + Filmic): the five spheres form a visible brightness ramp from dim orange to near-white. OFF (LDR): the three brightest spheres clip to the same flat saturated orange-yellow.',
   setup({ app, world, frames }) {
     const { camera } = spawnStage(world, {
       eye: [0, 1.2, 5],
       target: [0, 0.7, 0],
-      data: { tonemap: TONEMAP_ACES_FILMIC },
+      data: { tonemap: TONEMAP_FILMIC },
     });
     spawnHdrRamp(world);
     return {
       toggle(on) {
         world
-          .set(camera, Camera, { tonemap: on ? TONEMAP_ACES_FILMIC : TONEMAP_NONE } as never)
+          .set(camera, Camera, { tonemap: on ? TONEMAP_FILMIC : TONEMAP_NONE } as never)
           .unwrap();
       },
       async checks() {

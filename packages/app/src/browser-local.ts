@@ -37,7 +37,8 @@ import {
   refreshCanvasDeviceLimit,
   syncCanvasDrawingBuffer,
 } from './canvas-sizing';
-import type { ConfiguredAppOptions } from './configuration-core';
+import { syncRendererStartupProfileForBackend } from './configuration-apply';
+import type { ConfiguredAppOptions, EngineStartupPlan } from './configuration-core';
 import { AppError, makeAppError } from './errors';
 import {
   activateExecutionRoot,
@@ -510,6 +511,7 @@ async function constructKernelBrowserHostWithBootstrap(
   water: AppWater | undefined,
   gpuDeviceObserver?: Parameters<typeof constructKernelBrowserRendererHost>[4],
   assetDecoderContributions?: Parameters<typeof constructKernelBrowserRendererHost>[6],
+  startup?: EngineStartupPlan,
 ): Promise<Result<BrowserRendererHost, EngineEnvironmentError>> {
   markRendererBootstrapStage('renderer-host-start');
   const host = await constructKernelBrowserRendererHost(
@@ -528,6 +530,7 @@ async function constructKernelBrowserHostWithBootstrap(
     return host;
   }
   try {
+    syncRendererStartupProfileForBackend(host.value.renderer, startup);
     if (rendererOpts.standardProfile?.quality === undefined) {
       await preparedExecutionBootstrap?.configureRenderer?.(host.value.renderer);
     }
@@ -591,7 +594,7 @@ function observeBoth(
 /** Renderer realm: renderer options, optional recorder, renderer host and asset runtime. */
 async function constructBrowserRendering(
   canvas: HTMLCanvasElement,
-  opts: CreateAppOptions | undefined,
+  opts: ConfiguredAppOptions | undefined,
   bundler: AppHostAdapter | undefined,
   preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined,
 ): Promise<Result<BrowserRendering, CanvasAppError>> {
@@ -622,6 +625,7 @@ async function constructBrowserRendering(
     appWaterFor(opts, preparedExecutionBootstrap),
     observeBoth(deviceRecorder?.observer, rendererOpts.gpuDeviceObserver),
     explicitDecoderSubset,
+    opts?.startup,
   );
   if (deviceRecorder?.attached() === true) rhiDebug = rhiDebugHostFor(deviceRecorder.attachment);
   if (!host.ok) {

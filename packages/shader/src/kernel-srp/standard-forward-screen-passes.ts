@@ -30,6 +30,7 @@ import {
 import type { CapsuleShadowRouteBProducer } from './features/capsule-shadow-feature.js';
 import {
   addKernelPreOpaqueScreenSsaoPass,
+  addKernelScreenGtaoPasses,
   type KernelHdrpAoShaders,
   writeForwardScreenAoUniform,
 } from './features/gtao-feature.js';
@@ -58,6 +59,7 @@ import type { BindingSetId, BufferId, SamplerId } from './kernel-primitives.js';
 import { type KernelError, ok, type Result } from './kernel-primitives.js';
 import { kernelMat4Invert, resolveRenderScaledExtent } from './math.js';
 import type { KernelStandardGraphTopology } from './standard-graph-passes.js';
+import type { TemporalHistoryPool } from './temporal-history.js';
 import type {
   KernelStandardCameraInput,
   KernelStandardLightInput,
@@ -546,6 +548,8 @@ export interface StandardForwardScreenRuntimeDeps {
   readonly capsuleShadowProducer?: CapsuleShadowRouteBProducer | undefined;
   readonly screenToShadowPacker?: ScreenToShadowPacker | undefined;
   readonly defaultShadowSampler?: SamplerId | undefined;
+  readonly historyPool?: TemporalHistoryPool | undefined;
+  readonly onGtaoHistoryAdvance?: ((frames: number) => void) | undefined;
 }
 
 /**
@@ -606,7 +610,7 @@ function resolveSharedHzbMipLimit(topology: KernelStandardGraphTopology): number
   return resolveKernelViewHzbMipLimit({
     renderPath: topology.deferredPath === true ? 'deferred' : 'forward',
     ambientOcclusion,
-    aoMethod: topology.deferredGtao === true ? 'gtao' : 'ssao',
+    aoMethod: topology.deferredGtao === true || topology.forwardGtao === true ? 'gtao' : 'ssao',
     inlineSsr: topology.forwardInlineSsr === true,
     deferredSsr: topology.deferredSsr === true,
     occlusionCulling: topology.opaqueHzbTwoPhase === true,
@@ -844,16 +848,39 @@ function addForwardScreenVisibility(
     height: scaled.height,
   });
   if (!aoDestRes.ok) return aoDestRes;
-  const aoRes = addKernelPreOpaqueScreenSsaoPass(builder, {
-    mainDepth: input.depthSource,
-    hzb,
-    destination: aoDestRes.value,
-    width: scaled.width,
-    height: scaled.height,
-    shaders,
-    resolutionScale: input.topology.forwardSsaoScale,
-    targets: input.targets,
-  });
+  const { topology, targets, deps } = input;
+  const aoRes =
+    topology.forwardGtao === true
+      ? addKernelScreenGtaoPasses(builder, {
+          mainDepth: input.depthSource,
+          sceneTemporal: targets.extras.sceneTemporal,
+          destination: aoDestRes.value,
+          hzb,
+          hzbEncoding: 'view',
+          width: scaled.width,
+          height: scaled.height,
+          spatialFilter: topology.forwardGtaoSpatialFilter,
+          temporalFilter: topology.forwardGtaoTemporalFilter,
+          downsample: topology.forwardGtaoDownsample,
+          useNormals: false,
+          useCompute:
+            topology.forwardGtaoCompute ?? topology.supportsCompute ?? topology.supportsScene4Bgl,
+          historyPool: deps?.historyPool,
+          shaders,
+          targets,
+          onHistoryAdvance: deps?.onGtaoHistoryAdvance,
+        })
+      : addKernelPreOpaqueScreenSsaoPass(builder, {
+          mainDepth: input.depthSource,
+          hzb,
+          destination: aoDestRes.value,
+          width: scaled.width,
+          height: scaled.height,
+          shaders,
+          levels: topology.forwardAoLevels,
+          resolutionScale: topology.forwardSsaoScale,
+          targets,
+        });
   if (!aoRes.ok) return aoRes;
   return aoDestRes;
 }
@@ -1276,6 +1303,18 @@ function prepareRouteAViewUniforms(
   return preparedOut;
 }
 
+function shouldUseRouteAResolvedAo(
+  topology: KernelStandardGraphTopology,
+  deps: StandardForwardScreenRuntimeDeps,
+): boolean {
+  return (
+    deps.hdrpAoShaders !== undefined &&
+    (topology.forwardSsaoScale !== undefined ||
+      topology.forwardGtao === true ||
+      (topology.forwardAoLevels ?? 1) > 1)
+  );
+}
+
 /**
  * Emits the pre-opaque Fused Forward Screen Pass (`#5368`) for Route A or Route B,
  * strictly honoring Wave A's `compositeOnly` / `hasExternalDepthTarget` guards.
@@ -1315,7 +1354,7 @@ export function addForwardScreenSurfacePhase(
       input.depthIsMsaa,
     );
     if (!hzbRes.ok) return hzbRes;
-    if (topology.forwardSsaoScale !== undefined && deps.hdrpAoShaders !== undefined) {
+    if (shouldUseRouteAResolvedAo(topology, deps) && deps.hdrpAoShaders !== undefined) {
       // Route A reuses binding 16 for either inline HZB or resolved visibility.
       const ao = addForwardScreenVisibility(
         builder,
@@ -1391,13 +1430,19 @@ export function addStandardOpaqueFogAndUnfoggedPhase(
   ) {
     return ok(undefined);
   }
+  const useResolved1xDepth = sampleCount === 4 && !topology.supportsScene4Bgl;
+  const effectiveDepth = useResolved1xDepth ? targets.resolvedDepth : opaqueDepth;
+  if (effectiveDepth === undefined) {
+    return ok(undefined);
+  }
   const atmosphere = readGraphAtmosphereBundle(targets);
   const fogRes = addOpaqueFogPasses(builder, {
     shaders: deps.opaqueFogShaders,
     color: opaqueColor,
     ...(resolveTarget !== undefined ? { resolveTarget } : {}),
-    depth: opaqueDepth,
+    depth: effectiveDepth,
     sampleCount,
+    ...(useResolved1xDepth ? { depthSampleCount: 1 as const } : {}),
     atmosphere,
     analyticFog: true,
     targets,
@@ -1437,7 +1482,6 @@ export function tryAddForwardHdrpScreenSsaoPass(
 ): Result<boolean, KernelError> {
   if (
     compositeOnly ||
-    (topology.forwardInlineSsr === true && (topology.forwardSsaoScale ?? 1) >= 1) ||
     deps?.hdrpAoShaders === undefined ||
     deps?.depthPyramidShaders === undefined
   ) {
@@ -1453,16 +1497,39 @@ export function tryAddForwardHdrpScreenSsaoPass(
   );
   if (!hzbRes.ok) return hzbRes;
   const scaled = forwardScreenExtent(topology);
-  const ssaoRes = addKernelPreOpaqueScreenSsaoPass(builder, {
-    mainDepth: screenDepth,
-    hzb: hzbRes.value,
-    destination,
-    resolutionScale: topology.forwardSsaoScale,
-    hzbEncoding: shouldUseInlineSsrRawDepthHzb(topology) ? 'device' : 'view',
-    width: scaled.width,
-    height: scaled.height,
-    shaders: deps.hdrpAoShaders,
-    targets,
-  });
-  return ssaoRes.ok ? ok(true) : ssaoRes;
+  const hzbEncoding = shouldUseInlineSsrRawDepthHzb(topology) ? 'device' : 'view';
+  const aoRes =
+    topology.forwardGtao === true
+      ? addKernelScreenGtaoPasses(builder, {
+          mainDepth: screenDepth,
+          sceneTemporal: targets.extras.sceneTemporal,
+          destination,
+          hzb: hzbRes.value,
+          hzbEncoding,
+          width: scaled.width,
+          height: scaled.height,
+          spatialFilter: topology.forwardGtaoSpatialFilter,
+          temporalFilter: topology.forwardGtaoTemporalFilter,
+          downsample: topology.forwardGtaoDownsample,
+          useNormals: false,
+          useCompute:
+            topology.forwardGtaoCompute ?? topology.supportsCompute ?? topology.supportsScene4Bgl,
+          historyPool: deps.historyPool,
+          shaders: deps.hdrpAoShaders,
+          targets,
+          onHistoryAdvance: deps.onGtaoHistoryAdvance,
+        })
+      : addKernelPreOpaqueScreenSsaoPass(builder, {
+          mainDepth: screenDepth,
+          hzb: hzbRes.value,
+          destination,
+          levels: topology.forwardAoLevels,
+          resolutionScale: topology.forwardSsaoScale,
+          hzbEncoding,
+          width: scaled.width,
+          height: scaled.height,
+          shaders: deps.hdrpAoShaders,
+          targets,
+        });
+  return aoRes.ok ? ok(true) : aoRes;
 }

@@ -2,12 +2,24 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { AUTO_EXPOSURE_METER_WGSL } from '../index';
+import {
+  AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_MIDDLE_GREY,
+} from '../kernel-srp/features/auto-exposure-feature.js';
 
 const standaloneMeterSource =
   readFileSync(new URL('../auto-exposure-common.wgsl', import.meta.url), 'utf8') +
   readFileSync(fileURLToPath(new URL('../auto-exposure-meter.wgsl', import.meta.url)), 'utf8');
 
 describe('auto exposure shader graph', () => {
+  it('aligns eye adaptation middle grey to 0.18 (kMiddleGrey) and +1.0 EV default bias', () => {
+    expect(AUTO_EXPOSURE_MIDDLE_GREY).toBe(0.18);
+    expect(AUTO_EXPOSURE_DEFAULT_BIAS_EV).toBe(1.0);
+    expect(AUTO_EXPOSURE_METER_WGSL).toContain('const MIDDLE_GREY = 0.18;');
+    expect(AUTO_EXPOSURE_METER_WGSL).toContain('log2(MIDDLE_GREY)');
+    expect(AUTO_EXPOSURE_METER_WGSL).not.toContain('UE_CALIBRATION_CONSTANT');
+  });
+
   it('exposes one fixed-cohort WGSL module without compiler or Naga imports', () => {
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('@compute');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('@workgroup_size(256, 1, 1)');
@@ -31,7 +43,7 @@ describe('auto exposure shader graph', () => {
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('parameters.upRate');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('parameters.deltaTime');
     expect(AUTO_EXPOSURE_METER_WGSL).toContain('validParameters');
-    expect(AUTO_EXPOSURE_METER_WGSL).toContain('previous.x');
+    expect(AUTO_EXPOSURE_METER_WGSL).toContain('previous.w');
     expect(AUTO_EXPOSURE_METER_WGSL).not.toContain('state[0] = candidate[0]');
     expect(AUTO_EXPOSURE_METER_WGSL).not.toContain('fn auto_exposure_meter');
     expect(AUTO_EXPOSURE_METER_WGSL).not.toContain('sampleBins');

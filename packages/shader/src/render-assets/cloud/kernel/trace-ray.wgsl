@@ -105,8 +105,8 @@ fn cloud_apply_fog_and_aerial(
 
 fn cloud_trace_ray(uv: vec2f, range: vec2f, step_phase: f32) -> CloudSampledTraceResult {
   let ray = cloud_view_ray(uv);
-  let settings = CloudSampledTraceSettings(cloud.layer, CLOUD_PLANET_RADIUS_METERS, range.y,
-    15000.0, 2u, u32(cloud.sampling.x), u32(cloud.sampling.y), true, cloud.optical.w > 0.5,
+  let settings = CloudSampledTraceSettings(cloud.layer, cloud_radius_meters(), range.y,
+    cloud.view_sampling.x, u32(cloud.view_sampling.y), u32(cloud.sampling.x), u32(cloud.sampling.y), true, cloud.optical.w > 0.5,
     cloud.probe.w > 0.5, cloud.sampling.z, step_phase);
   let atmosphere = AtmosphereMedium(cloud.atmosphere_origin_radius, cloud.atmosphere_geometry);
   let lighting = CloudTraceLighting(cloud.sun_direction.xyz, cloud.sun_illuminance.rgb,

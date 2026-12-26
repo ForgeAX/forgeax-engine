@@ -713,10 +713,11 @@ export class KernelBridgeRowState {
   collectMirrorFlippedEntities(
     getWorldMatrix: (eNum: number) => ArrayLike<number> | undefined,
     isNonSurface: (eNum: number) => boolean,
+    changed: Iterable<number> = this.trackedSubmeshes.keys(),
   ): number[] {
     const flipped: number[] = [];
-    for (const eNum of this.trackedSubmeshes.keys()) {
-      if (isNonSurface(eNum)) continue;
+    for (const eNum of changed) {
+      if (!this.isTracked(eNum) || isNonSurface(eNum)) continue;
       const m = getWorldMatrix(eNum);
       if (!m) continue;
       if (isMirroredWorldMatrix(m) !== this.mirroredEntities.has(eNum)) flipped.push(eNum);

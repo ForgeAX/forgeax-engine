@@ -633,6 +633,22 @@ describe('newCommand', () => {
     expect(await stagingEntries(dirname(newRoot), newRoot)).toEqual([]);
   });
 
+  it('restores npm-renamed template .npmignore back to .gitignore when creating a project', async () => {
+    const sdk = await sdkFixture(false);
+    await writeFile(resolve(sdk.template, '.npmignore'), 'dist/\nnode_modules/\n.forgeax/\n');
+    const targetRoot = resolve(sdk.root, '..', 'gitignore-restored-game');
+
+    const created = await newCommand({ root: targetRoot, template: 'empty' });
+
+    expect(created.ok).toBe(true);
+    expect(await readFile(resolve(targetRoot, '.gitignore'), 'utf8')).toBe(
+      'dist/\nnode_modules/\n.forgeax/\n',
+    );
+    await expect(readFile(resolve(targetRoot, '.npmignore'), 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
   it('preserves genuinely pre-existing content and refuses a non-empty target', async () => {
     const sdk = await sdkFixture();
     const targetRoot = resolve(sdk.root, '..', 'existing-game');
@@ -682,6 +698,11 @@ describe('newCommand', () => {
             cwd: defaultRoot,
             argv: ['pnpm', 'exec', 'forgeax', 'help', '--tree', '--json'],
           },
+          reopenInProjectRoot: expect.objectContaining({
+            projectRoot: defaultRoot,
+            cdCommand: expect.stringContaining(defaultRoot),
+            hint: expect.stringContaining('reopen your coding CLI'),
+          }),
         },
       }),
     });
@@ -808,10 +829,10 @@ describe('doctorCommand', () => {
       ok: false,
       error: {
         code: 'pack-source-mutation-unsupported',
-        detail: { via: 'pack-malformed-meta' },
       },
     });
     const error = result.ok ? undefined : result.error;
+    expect(error?.detail.via).toBeUndefined();
     expect(error?.hint).toContain(
       'ShadowParticipation from @forgeax/engine/render: not on the live generation list',
     );

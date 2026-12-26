@@ -24,6 +24,7 @@ import type {
 import {
   type BindingSetId,
   type KernelAssetApi,
+  type KernelCustomMaterialLayoutEntry,
   type KernelError,
   type KernelGraphTextureHandle,
   type KernelOwnedAssetApi,
@@ -38,6 +39,7 @@ import {
   kernelErr,
   ok,
   type Result,
+  resolveSceneGroup2FragmentSampledTextureCount,
   type SamplerId,
   type ShaderProgramId,
   TEXTURE_FORMAT_RGBA8_UNORM,
@@ -89,6 +91,7 @@ import type { WaterOceanFftOutput } from './ocean-fft-kernel-feature.js';
 import {
   type CompiledSingleLayerWaterProgramSet,
   compileSingleLayerWaterProgramSet,
+  countSlwSchemaFixedFragmentTextures,
   isSingleLayerWaterMaterialAsset,
   packSingleLayerWaterMaterialParameters,
   type RegisterSingleLayerWaterProgramKeys,
@@ -106,13 +109,16 @@ import {
   WaterRenderWorldCollector,
 } from './water-render-world-collector.js';
 import {
+  hasSlwStorageSupport,
   WATER_EXCLUSION_VOLUME_STRIDE_BYTES,
+  WATER_MATERIAL_GROUP1_SLOTS,
   WATER_MESH_INSTANCE_STRIDE_BYTES,
   type WaterDrawSurfaceTextures,
   type WaterInfoDescriptorInput,
   type WaterKernelMaterialFramePool,
   type WaterMaterialDrawSliceInput,
   type WaterSimDescriptorInput,
+  type WaterSlwOptionalTextureOptions,
 } from './wave-material.js';
 
 export const WATER_PROCEDURAL_BAKE_KERNEL_FEATURE = 'kernel.water-procedural-bake' as const;
@@ -1519,7 +1525,12 @@ export class EcsWaterSurfaceSync {
     readonly zoneSliceIndex: number;
     readonly textures: WaterDrawSurfaceTextures;
     readonly extraBindings: readonly KernelStandardMaterialCustomBinding[];
+    readonly layoutOptions: WaterSlwOptionalTextureOptions;
   }[] = [];
+  private unsupportedBackendReason: string | undefined;
+  private budgetClampedDraws = 0;
+  private budgetDroppedDraws = 0;
+  private lastMaxGroup1FragmentTextures: number | undefined;
 
   constructor(private readonly adapter: WaterSurfaceSyncAdapter) {
     this.boundNativeDevice = adapter.host.assets.nativeGpuDevice?.();
@@ -1543,6 +1554,24 @@ export class EcsWaterSurfaceSync {
 
   get primaryViewIdValue(): string {
     return this.primaryViewId;
+  }
+
+  diagnostics(): Readonly<{
+    readonly unsupportedBackendReason?: string;
+    readonly budgetClampedDraws: number;
+    readonly budgetDroppedDraws: number;
+    readonly maxGroup1FragmentTextures?: number;
+  }> {
+    return {
+      ...(this.unsupportedBackendReason === undefined
+        ? {}
+        : { unsupportedBackendReason: this.unsupportedBackendReason }),
+      budgetClampedDraws: this.budgetClampedDraws,
+      budgetDroppedDraws: this.budgetDroppedDraws,
+      ...(this.lastMaxGroup1FragmentTextures === undefined
+        ? {}
+        : { maxGroup1FragmentTextures: this.lastMaxGroup1FragmentTextures }),
+    };
   }
 
   get primaryCameraPositionValue(): Vec3 {
@@ -1740,6 +1769,19 @@ export class EcsWaterSurfaceSync {
       return;
     }
 
+    if (!hasSlwStorageSupport(this.adapter.host)) {
+      this.unsupportedBackendReason =
+        'Single-Layer Water surface rendering requires 4-BGL and >=4 storage buffers per shader stage; CPU wave/buoyancy queries remain active.';
+      this.retireAllActiveDraws(world, removed);
+      this.hasActiveSurfaces = false;
+      this.hasActiveAnimatedSurfaces = false;
+      return;
+    }
+    this.unsupportedBackendReason = undefined;
+    this.budgetClampedDraws = 0;
+    this.budgetDroppedDraws = 0;
+    this.lastMaxGroup1FragmentTextures = this.resolveSlwMaxGroup1FragmentTextures();
+
     const bakeHandleRes = this.adapter.enableProceduralBake();
     const proceduralTextures = bakeHandleRes.ok ? bakeHandleRes.value.ensureResources() : undefined;
     if (bakeHandleRes.ok) {
@@ -1838,6 +1880,7 @@ export class EcsWaterSurfaceSync {
         entry.zoneSliceIndex,
         updatedTextures,
         entry.extraBindings,
+        entry.layoutOptions,
       );
       if (bindings.length > 0) {
         const instRes = this.adapter.host.source.ensureMaterialBindingInstance(
@@ -2932,6 +2975,88 @@ export class EcsWaterSurfaceSync {
     return entry;
   }
 
+  private resolveSlwLayoutFlags(
+    layout: readonly KernelCustomMaterialLayoutEntry[],
+  ): WaterSlwOptionalTextureOptions {
+    let includeFluidTexture = false;
+    let includeOceanTexture = false;
+    let includeOceanFoamTexture = false;
+    for (const entry of layout) {
+      if (entry.binding === WATER_MATERIAL_GROUP1_SLOTS.fluidTexture) includeFluidTexture = true;
+      else if (entry.binding === WATER_MATERIAL_GROUP1_SLOTS.oceanTexture)
+        includeOceanTexture = true;
+      else if (entry.binding === WATER_MATERIAL_GROUP1_SLOTS.oceanFoamTexture)
+        includeOceanFoamTexture = true;
+    }
+    return { includeFluidTexture, includeOceanTexture, includeOceanFoamTexture };
+  }
+
+  private resolveSlwMaxGroup1FragmentTextures(): number | undefined {
+    const host = this.adapter.host;
+    const limit = host.maxSampledTexturesPerShaderStage;
+    if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return undefined;
+    const sourceCaps = host.source as {
+      readonly supportsForwardExtras?: boolean;
+      readonly supportsExtendedLighting?: boolean;
+    };
+    const group2 = resolveSceneGroup2FragmentSampledTextureCount({
+      maxSampledTexturesPerShaderStage: limit,
+      maxStorageBuffersPerShaderStage: host.maxStorageBuffersPerShaderStage,
+      supportsForwardExtras: sourceCaps.supportsForwardExtras,
+      supportsExtendedLighting: sourceCaps.supportsExtendedLighting,
+      supportsCubeArrayDepth: host.supportsCubeArrayDepth,
+      isGl: !host.supportsScene4Bgl,
+    });
+    return Math.max(0, limit - group2);
+  }
+
+  private countFragmentSampledTextures(layout: readonly KernelCustomMaterialLayoutEntry[]): number {
+    let count = 0;
+    for (const entry of layout) {
+      if (entry.visibility !== 'vertex' && entry.kind.startsWith('texture')) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private clampSlwSwitchesToTextureBudget(
+    baseFixedTextures: number,
+    wantFluidSim: boolean,
+    hasFluidVelocity: boolean,
+    wantOceanPatch: boolean,
+    maxGroup1Tex: number | undefined,
+  ): {
+    readonly wantFluidSim: boolean;
+    readonly hasFluidVelocity: boolean;
+    readonly wantOceanPatch: boolean;
+    readonly clamped: boolean;
+  } {
+    if (maxGroup1Tex === undefined) {
+      return { wantFluidSim, hasFluidVelocity, wantOceanPatch, clamped: false };
+    }
+    let fluid = wantFluidSim;
+    let fluidVel = hasFluidVelocity;
+    let ocean = wantOceanPatch;
+    let clamped = false;
+    let projected = baseFixedTextures + (fluid ? 1 : 0) + (fluidVel ? 1 : 0) + (ocean ? 1 : 0);
+    if (projected > maxGroup1Tex && fluidVel) {
+      fluidVel = false;
+      projected -= 1;
+      clamped = true;
+    }
+    if (projected > maxGroup1Tex && ocean) {
+      ocean = false;
+      projected -= 1;
+      clamped = true;
+    }
+    if (projected > maxGroup1Tex && fluid) {
+      fluid = false;
+      clamped = true;
+    }
+    return { wantFluidSim: fluid, hasFluidVelocity: fluidVel, wantOceanPatch: ocean, clamped };
+  }
+
   private resolveDrawBindingsAndMaterial(
     world: World,
     drawIdx: number,
@@ -2947,13 +3072,13 @@ export class EcsWaterSurfaceSync {
         readonly zoneSliceIndex: number;
         readonly textures: WaterDrawSurfaceTextures;
         readonly extraBindings: readonly KernelStandardMaterialCustomBinding[];
+        readonly layoutOptions: WaterSlwOptionalTextureOptions;
       }
     | undefined {
     const bodyFluidField =
       draw.fluidBodyGuid !== undefined
         ? this.adapter.publishedFluidField(draw.fluidBodyGuid)
         : undefined;
-    const hasFluidVelocity = bodyFluidField?.velocityTexture !== undefined;
     const isFarMesh = draw.presetKind === 'far-mesh';
     const {
       asset: storedMat,
@@ -2965,15 +3090,28 @@ export class EcsWaterSurfaceSync {
       draw.presetKind === 'river' ||
       draw.presetKind === 'river-to-lake-transition' ||
       draw.presetKind === 'river-to-ocean-transition';
-    const wantOceanPatch =
+    const rawOceanPatch =
       oceanValid &&
       (storedMat?.staticSwitches?.waterOceanPatch !== undefined
         ? storedMat.staticSwitches.waterOceanPatch === true
         : defaultRiverOceanPatch);
+    const rawFluidSim = !isFarMesh && bodyFluidField !== undefined;
+    const rawFluidVelocity = rawFluidSim && bodyFluidField?.velocityTexture !== undefined;
+    const maxGroup1Tex = this.resolveSlwMaxGroup1FragmentTextures();
+    const baseFixedTextures = countSlwSchemaFixedFragmentTextures(storedMat);
+    const { wantFluidSim, hasFluidVelocity, wantOceanPatch, clamped } =
+      this.clampSlwSwitchesToTextureBudget(
+        baseFixedTextures,
+        rawFluidSim,
+        rawFluidVelocity,
+        rawOceanPatch,
+        maxGroup1Tex,
+      );
+    if (clamped) this.budgetClampedDraws += 1;
 
     const switches: MaterialStaticSwitches = {
       waterBakedSimulation: storedMat?.staticSwitches?.waterBakedSimulation === true,
-      waterFluidSimulation: !isFarMesh && bodyFluidField !== undefined,
+      waterFluidSimulation: wantFluidSim,
       waterOceanPatch: wantOceanPatch,
     };
 
@@ -2990,13 +3128,23 @@ export class EcsWaterSurfaceSync {
     );
     if (compiledMat === undefined) return undefined;
 
+    const actualFragmentTex = this.countFragmentSampledTextures(
+      compiledMat.programs.customMaterialLayout,
+    );
+    if (maxGroup1Tex !== undefined && actualFragmentTex > maxGroup1Tex) {
+      this.budgetDroppedDraws += 1;
+      return undefined;
+    }
+
+    const layoutOptions = this.resolveSlwLayoutFlags(compiledMat.programs.customMaterialLayout);
     const { textures, extraBindings } = this.buildDrawSurfaceBindings(
       world,
       draw,
       compiledMat,
-      bodyFluidField,
+      wantFluidSim ? bodyFluidField : undefined,
       proceduralTextures,
-      oceanOutput,
+      wantOceanPatch ? oceanOutput : undefined,
+      hasFluidVelocity,
     );
 
     const bindings = this.adapter.framePool.buildMaterialBindings(
@@ -3004,6 +3152,7 @@ export class EcsWaterSurfaceSync {
       draw.zoneSliceIndex,
       textures,
       extraBindings,
+      layoutOptions,
     );
     if (bindings.length === 0) return undefined;
 
@@ -3024,6 +3173,7 @@ export class EcsWaterSurfaceSync {
       zoneSliceIndex: draw.zoneSliceIndex,
       textures,
       extraBindings,
+      layoutOptions,
     };
   }
 
@@ -3034,6 +3184,7 @@ export class EcsWaterSurfaceSync {
     bodyFluidField: WaterFluidField | undefined,
     proceduralTextures: WaterProceduralTextures,
     oceanOutput: WaterOceanFftOutput | undefined,
+    includeFluidVelocity = true,
   ): {
     readonly textures: WaterDrawSurfaceTextures;
     readonly extraBindings: readonly KernelStandardMaterialCustomBinding[];
@@ -3066,7 +3217,7 @@ export class EcsWaterSurfaceSync {
       ...(bodyFluidField !== undefined
         ? {
             fluidTexture: { textureId: bodyFluidField.texture },
-            ...(bodyFluidField.velocityTexture !== undefined
+            ...(includeFluidVelocity && bodyFluidField.velocityTexture !== undefined
               ? { fluidVelocityTexture: { textureId: bodyFluidField.velocityTexture } }
               : {}),
           }

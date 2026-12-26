@@ -23,9 +23,11 @@ import { liveDevBrowserHeadless } from './chromium-sandbox.js';
 import { pruneCompileCache } from './compile-cache.js';
 import { environmentExecutionWorkers } from './execution-workers.js';
 import {
+  compactLiveFailureErrorDetail,
   executionHealth,
   extractRootCause,
   failureSummary,
+  formatLiveNotReadyHint,
   formatRootCauseSummary,
   isGenericWrapperCode,
 } from './failure-summary.js';
@@ -328,6 +330,7 @@ interface LiveDevDaemonState {
   inputWatcher: DebouncedProjectWatcher | undefined;
   reloadInFlight: Promise<void> | undefined;
   reloadRequested: false | 'inputs' | 'coalesce-if-current' | 'explicit';
+  coldRebuildRequested: boolean;
   activeReloadReason: 'startup' | 'inputs' | 'explicit';
   /** True once the active reload cycle has opened its replacement browser page. */
   reloadPageOpened: boolean;
@@ -968,13 +971,13 @@ function failedOwnerBridgeError(state: LiveDevDaemonState) {
   }
   const rootCause = extractRootCause(state.status.errorDetail ?? state.status.error);
   const baseHint = state.status.error ?? 'Project startup failed.';
-  const hoistedLead = rootCause === undefined ? undefined : formatRootCauseSummary(rootCause);
-  const hint =
-    hoistedLead !== undefined && hoistedLead.length > 0 && !baseHint.includes(hoistedLead)
-      ? `${hoistedLead}; ${baseHint}`
-      : baseHint;
+  const hint = formatLiveNotReadyHint(rootCause, baseHint, state.status.phase);
+  const compactErrorDetail =
+    state.status.errorDetail === undefined
+      ? undefined
+      : compactLiveFailureErrorDetail(state.status.errorDetail, rootCause);
   return commandError('live-not-ready', hint, {
-    ...(state.status.errorDetail === undefined ? {} : { errorDetail: state.status.errorDetail }),
+    ...(compactErrorDetail === undefined ? {} : { errorDetail: compactErrorDetail }),
     ...(rootCause === undefined ? {} : { rootCause }),
   });
 }
@@ -1798,6 +1801,7 @@ async function reloadSession(
   state: LiveDevDaemonState,
   options: {
     readonly pageOnly?: boolean;
+    readonly coldRebuild?: boolean;
     readonly reason?: 'startup' | 'inputs' | 'explicit';
     readonly observedInputs?: string;
   } = {},
@@ -1808,8 +1812,11 @@ async function reloadSession(
     // already compiling/booting before its replacement page has opened is
     // satisfied once that reload settles cleanly on the exact latest disk
     // inputs; avoid killing the freshly built server for an identical second
-    // cold reload. Initial startup and already-opened reloads stay explicit.
-    if (incoming === 'inputs') {
+    // cold reload. Initial startup, `--rebuild`, and already-opened reloads stay explicit.
+    if (options.coldRebuild === true) {
+      state.coldRebuildRequested = true;
+      state.reloadRequested = 'explicit';
+    } else if (incoming === 'inputs') {
       state.reloadRequested ||= 'inputs';
     } else {
       const canCoalesce =
@@ -1822,13 +1829,16 @@ async function reloadSession(
   }
   const operation = (async () => {
     let pageOnly = options.pageOnly === true;
+    let coldRebuild = options.coldRebuild === true;
     let reason: 'startup' | 'inputs' | 'explicit' = incoming;
     let observedInputs = options.observedInputs;
     do {
       state.activeReloadReason = reason;
       state.reloadRequested = false;
-      await reloadSessionOwned(state, pageOnly, observedInputs);
+      state.coldRebuildRequested = false;
+      await reloadSessionOwned(state, pageOnly, observedInputs, coldRebuild);
       pageOnly = false;
+      coldRebuild = state.coldRebuildRequested;
       observedInputs = undefined;
       reason = nextReloadReason(state);
     } while (state.reloadRequested && state.status.phase !== 'stopped');
@@ -1969,15 +1979,17 @@ function selectReloadPlan(
   state: LiveDevDaemonState,
   pageOnly: boolean,
   served: string | undefined,
+  coldRebuild: boolean,
 ): {
   readonly keepProject: boolean;
   readonly tryInPlace: boolean;
   readonly canReuseSession: boolean;
 } {
-  const keepProject = pageOnly && projectChildServes(state, served);
+  const keepProject = !coldRebuild && pageOnly && projectChildServes(state, served);
   if (served !== undefined && state.inputs !== served) state.revisionConflictRetries = 0;
-  const tryInPlace = !keepProject && !state.snapshot && projectHostAlive(state);
-  const canReuseSession = canReuseBrowserSessionForReload(state, keepProject, tryInPlace);
+  const tryInPlace = !coldRebuild && !keepProject && !state.snapshot && projectHostAlive(state);
+  const canReuseSession =
+    !coldRebuild && canReuseBrowserSessionForReload(state, keepProject, tryInPlace);
   return { keepProject, tryInPlace, canReuseSession };
 }
 
@@ -1985,12 +1997,18 @@ async function reloadSessionOwned(
   state: LiveDevDaemonState,
   pageOnly = false,
   observedInputs?: string,
+  coldRebuild = false,
 ): Promise<void> {
   if (state.status.phase === 'stopped') return;
   const served = state.inputs;
   setStartupStage(state, 'scanning-inputs');
   if (!(await resolveReloadInputs(state, observedInputs))) return;
-  const { keepProject, tryInPlace, canReuseSession } = selectReloadPlan(state, pageOnly, served);
+  const { keepProject, tryInPlace, canReuseSession } = selectReloadPlan(
+    state,
+    pageOnly,
+    served,
+    coldRebuild,
+  );
   if (isStopped(state)) return;
   state.observation = undefined;
   state.status = {
@@ -3557,6 +3575,7 @@ async function runLiveOperation(
               (await inspectLiveShaderFault(state.session)) !== undefined,
             triggerReload: (options) =>
               reloadSession(state, {
+                ...(options?.coldRebuild === undefined ? {} : { coldRebuild: options.coldRebuild }),
                 pageOnly:
                   options?.pageOnly ??
                   (state.inputSnapshot !== undefined &&
@@ -3845,6 +3864,7 @@ export async function runLiveDevDaemon(
     inputWatcher: undefined,
     reloadInFlight: undefined,
     reloadRequested: false,
+    coldRebuildRequested: false,
     activeReloadReason: 'startup',
     reloadPageOpened: false,
     revisionConflictRetries: 0,

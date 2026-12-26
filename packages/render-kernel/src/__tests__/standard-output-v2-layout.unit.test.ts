@@ -34,13 +34,13 @@ import { describe, expect, it } from 'vitest';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
 import type { MutableKernelPipelineTargets } from '../graph/types.js';
 import type { TextureOrTempId } from '../handles.js';
+import { buildFallbackKernelCamera } from '../host-bridge/scene-helpers.js';
 import {
   createStandardOutputV2ParamsBuffer,
   DIRECT_OUTPUT_FLAG_DISPLAY_P3,
   DIRECT_OUTPUT_FLAG_DITHER,
   DIRECT_OUTPUT_FLAG_PREMULTIPLIED_ALPHA,
   DIRECT_OUTPUT_UNIFORM_FLOATS,
-  directOutputTonemapMode,
   directOutputViewControl,
   encodeDirectOutputColor,
   needsStandardOutputLinearLdrSeam,
@@ -50,8 +50,21 @@ import {
   planStandardOutputV2Route,
   resolvePostSceneColorHalfSource,
   STANDARD_OUTPUT_V2_UBO_FLOATS,
+  tonemapModeToCode,
   unpackDirectOutputFlags,
 } from '../pipeline/output-effects.js';
+import { mapNumericTonemapMode } from '../scene-sync-primitives.js';
+
+it('keeps native defaults separate from Three.js renderer constants', () => {
+  const fallback = buildFallbackKernelCamera(1, false, [0, 0, 0, 1]);
+  expect(fallback.tonemap).toBe('filmic');
+  expect(tonemapModeToCode(fallback.tonemap)).toBe(TONEMAP_SHADER_MODE.filmic);
+  // Three.js CustomToneMapping (5) has no built-in curve. Native ID 8 is not a Three.js mode.
+  const threeCodes = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+  expect(threeCodes.map((id) => tonemapModeToCode(mapNumericTonemapMode(id)))).toEqual([
+    0, 2, 7, 3, 4, 0, 5, 6, 0,
+  ]);
+});
 
 function makeCamera(overrides: Partial<KernelStandardCameraInput> = {}): KernelStandardCameraInput {
   return {
@@ -225,7 +238,7 @@ describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => 
     const buf = new Float32Array(DIRECT_OUTPUT_UNIFORM_FLOATS);
     packDirectOutputUniform(buf, 0, {
       enabled: true,
-      tonemapCode: directOutputTonemapMode('reinhard-extended'),
+      tonemapCode: tonemapModeToCode('reinhard-extended'),
       encodeSrgb: true,
       whitePoint: 2.25,
       outputColorSpace: 'display-p3',
@@ -729,7 +742,7 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       1280,
       720,
       'rg11b10ufloat',
-      TONEMAP_SHADER_MODE.ueFilmic,
+      TONEMAP_SHADER_MODE.filmic,
       prefilterUbo,
       blurBank,
       scratch(),
@@ -752,7 +765,7 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
       1280,
       720,
       'rg11b10ufloat',
-      TONEMAP_SHADER_MODE.ueFilmic,
+      TONEMAP_SHADER_MODE.filmic,
       prefilterUbo,
       blurBank,
       scratch(),
@@ -770,10 +783,34 @@ it('keeps FXAA in the scene domain only ahead of independent spatial upscaling',
   const plan = planStandardOutputV2Route(input);
   expect(plan.finalEntryPoint).toBe('fs_spatial_finish');
   expect(plan.passNames).toEqual(['standard-grade', 'standard-scene-fxaa', 'standard-final']);
-  expect(planStandardOutputV2Route({ ...input, fxaa: false }).passNames).toEqual([
-    'standard-grade',
-  ]);
+  const spatial = planStandardOutputV2Route({ ...input, fxaa: false });
+  expect(spatial.passNames).toEqual(['standard-grade', 'standard-final']);
+  expect(spatial.usesFxaa).toBe(false);
+  expect(spatial.finalEntryPoint).toBe('fs_spatial_finish');
+  expect(spatial.finishInGrade).toBe(false);
+  expect(spatial.ditherPolicy).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding);
+  expect(
+    planStandardOutputV2Route({ ...input, fxaa: false, outputDither: false }).ditherPolicy,
+  ).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.off);
   expect(planStandardOutputV2Route({ ...input, hasLdrReadback: true }).passNames).not.toContain(
     'standard-scene-fxaa',
   );
+});
+
+it('keeps spatial upsampling independent from FXAA and from linear display consumers', () => {
+  const input = { spatialUpscale: true, surfaceFormat: 'bgra8unorm' as const };
+  expect(planStandardOutputV2Route(input).finalEntryPoint).toBe('fs_spatial_finish');
+  for (const extra of [
+    { spatialUpscale: false },
+    { postProcessing: false },
+    { hasLensFlare: true },
+    { surfaceFormat: 'rgba16float' as const },
+  ]) {
+    expect(planStandardOutputV2Route({ ...input, ...extra }).passNames).toEqual(['standard-grade']);
+  }
+  for (const extra of [{ hasLdrReadback: true }, { barrelDistortion: true }]) {
+    const plan = planStandardOutputV2Route({ ...input, ...extra });
+    expect(plan.passNames).toEqual(['standard-grade', 'standard-encode']);
+    expect(plan.usesFxaa).toBe(false);
+  }
 });

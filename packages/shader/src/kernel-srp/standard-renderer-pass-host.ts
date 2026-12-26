@@ -42,6 +42,7 @@ export interface StandardRendererPassHost<TGraphCache = unknown> {
   readonly rg16floatRenderable: boolean;
   readonly rgba16floatRenderable: boolean;
   readonly supportsStorageTexture: boolean;
+  readonly maxColorAttachmentBytesPerSample?: number | undefined;
   readonly headless: boolean;
   readonly shadowMapSize: number;
   readonly staticShadowBudgetBytes: number;

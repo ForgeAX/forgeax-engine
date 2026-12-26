@@ -176,10 +176,6 @@ function LightingPanel({ lighting, draft, assets, error, update }: SettingsProps
               <VectorInput label={t('viewport.lightingColorRGB')} axes={rgb} value={settings.color} onCommit={changeColor} />
               <VectorInput label={t('viewport.lightingKeyColorRGB')} axes={rgb} value={settings.keyColor}
                 onCommit={keyColor => update({ keyColor })} />
-              <VectorInput label={t('viewport.lightingGround')} axes={rgb} value={settings.groundColor}
-                onCommit={value => update({ groundColor: value })} />
-              <VectorInput label={t('viewport.lightingDiffuse')} axes={rgb} value={settings.ambientIrradiance}
-                onCommit={value => update({ ambientIrradiance: value })} />
             </div>
           </CollapsibleSection>
         </div>

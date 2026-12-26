@@ -35,12 +35,28 @@ describe('deferred material validation', () => {
     const read = vi.spyOn(assets, 'read');
     expect(checked()).toEqual([true, true]);
     assets.replace(handle, material(1)).unwrap();
-    expect(checked()).toEqual([false, true]);
+    expect(checked()).toEqual([true, true]);
     assets.replace(handle, material(0, 0.5)).unwrap();
     expect(checked()).toEqual([true, false]);
     assets.replace(handle, material()).unwrap();
     expect(checked()).toEqual([true, true]);
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it('ignores colored subsurface without diffusion profileShapeMm when counting 16 diffusion slots', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    for (let i = 0; i < 20; i++) {
+      const handle = assets
+        .create({
+          kind: 'material',
+          passes: [{ name: 'main', program: { module: 'forgeax::unlit' } }],
+          values: { subsurfaceOpacity: 0.7 },
+        })
+        .unwrap();
+      world.spawn({ component: MeshRenderer, data: { materials: [handle] } }).unwrap();
+    }
+    expect(validateDeferredSubsurfaceScene(world, assets, 'deferred').ok).toBe(true);
   });
 
   it('uses the declared reader when a proxy supplies its own material handles', () => {

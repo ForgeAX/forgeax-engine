@@ -68,7 +68,18 @@ it.each([
     await picture();
     const baseline = configuration.inspect().applied.effectiveGroups;
     phase = 'low-quality';
-    const low = await configuration.setQuality({ base: { kind: 'preset', preset: 'low' }, groups: { textures: 'high' } });
+    const low = await configuration.setQuality({
+      base: { kind: 'device-default' },
+      groups: {
+        resolution: 'low',
+        shadows: 'low',
+        ambientOcclusion: 'low',
+        reflections: 'low',
+        globalIllumination: 'low',
+        volumetrics: 'low',
+        shading: 'low',
+      },
+    });
     if (!low.ok) throw low.error;
     await expect.poll(() => configuration.inspect().rendering.completedRevision, { timeout: 60_000 }).toBe(2);
     expect(canvas.width).toBe(128);

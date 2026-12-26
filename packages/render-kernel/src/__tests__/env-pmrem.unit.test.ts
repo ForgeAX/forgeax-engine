@@ -196,7 +196,9 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
       expect(source).not.toContain('ambient = ambient + eval_ibl_multiscatter');
       expect(source).toContain('env_rad, _spec_irr, env_irr + base_hemi_irr');
       expect(source).toContain('env_irr * multi * ao');
-      expect(source).toContain('base_diff * kd * diffuse_irr * ao');
+      expect(source).toContain(
+        'base_diff * kd * diffuse_irr * kernel_ao_multi_bounce(ao, base_diff)',
+      );
     }
     expect(custom.split(hook)).toHaveLength(2);
   });

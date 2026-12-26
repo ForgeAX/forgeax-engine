@@ -72,6 +72,7 @@ export function buildStandardMaterial4BglWgsl(
     input.surfaceModuleWgsl,
     key.shadingModel,
     input.surfaceSwitches,
+    pass === 'shadow-caster' ? 'shadow' : 'scene',
   );
   const { vs: vertexEntryPoint, fs: fragmentEntryPoint } = resolveStandardMaterialPassEntryPoints(
     pass,

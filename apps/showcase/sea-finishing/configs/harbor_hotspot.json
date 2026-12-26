@@ -1,0 +1,37 @@
+{
+  "H1": {
+    "id": "H1",
+    "npc_id": "npc_han",
+    "name_key": "harbor.h1.name",
+    "blurb_key": "harbor.h1.blurb",
+    "panel_kind": "sell_fish"
+  },
+  "H2": {
+    "id": "H2",
+    "npc_id": "npc_axi",
+    "name_key": "harbor.h2.name",
+    "blurb_key": "harbor.h2.blurb",
+    "panel_kind": "contract_manual"
+  },
+  "H3": {
+    "id": "H3",
+    "npc_id": "npc_liu",
+    "name_key": "harbor.h3.name",
+    "blurb_key": "harbor.h3.blurb",
+    "panel_kind": "shop_tackle"
+  },
+  "H4": {
+    "id": "H4",
+    "npc_id": "sign_dock",
+    "name_key": "harbor.h4.name",
+    "blurb_key": "harbor.h4.blurb",
+    "panel_kind": "boat_depart"
+  },
+  "H5": {
+    "id": "H5",
+    "npc_id": "weather_pole",
+    "name_key": "harbor.h5.name",
+    "blurb_key": "harbor.h5.blurb",
+    "panel_kind": "weather_radio"
+  }
+}

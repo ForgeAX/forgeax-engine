@@ -134,10 +134,8 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
     },
   ).unwrap();
 
-  // 2x-overbright directional light. With the default tonemap='none' path
-  // this would burn highlights to (255,255,255); with the opt-in extended
-  // Reinhard the highlights stay below the integer-white ceiling
-  // (AC-07 + AC-08).
+  // A 2x directional light exercises this fixture's explicit extended
+  // Reinhard curve and white point (AC-07 and AC-08).
   world.spawn({
     component: DirectionalLight,
     data: { castShadow: true,

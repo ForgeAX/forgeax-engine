@@ -13,6 +13,12 @@ export const VolumetricCloudLayer = defineComponent('VolumetricCloudLayer', {
   entryLimitMeters: { type: 'f32', default: 350000 },
   traceLimitMeters: { type: 'f32', default: 200000 },
   viewSampleCountScale: { type: 'f32', default: 1 },
+  /** Main-view evaluations before skipping and early termination. */
+  viewMinSamples: { type: 'u32', default: 2 },
+  /** Zero inherits the volumetrics group. A positive distance overrides its view ramp. */
+  viewDistanceToMaxSamplesMeters: { type: 'f32', default: 0 },
+  /** Trace at one quarter (4) or one half (2) of each internal scene dimension. */
+  viewTraceDownsample: { type: 'u32', default: 4 },
   viewBlueNoise: { type: 'bool', default: true },
   stopTransmittance: { type: 'f32', default: 0.005 },
   layoutWeight: { type: 'f32', default: -1 },

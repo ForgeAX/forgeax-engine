@@ -8,7 +8,7 @@ import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { CASE_FOV, createCaseRenderer, type Rgb } from '../../case/render';
 import { LOW_NORMALS, SLOTS } from '../asset';
-import { fitView, meshPositions, TURRET_AMBIENT } from '../frame';
+import { fitView, meshPositions, TURRET_SKY } from '../frame';
 
 /**
  * C-600 turret asset, dotted-edge diagnosis: one RHI Debug capture of the close frame of the low turret
@@ -57,7 +57,7 @@ describe.skipIf(!READY)('C-600 turret asset: RHI Debug capture of the close fram
       view,
       clearColor: CLEAR,
       far: 400,
-      ambientIrradiance: TURRET_AMBIENT,
+      skyColor: TURRET_SKY,
       ...(NEAR === undefined ? {} : { near: NEAR }),
       ...(CAPTURE
         ? {

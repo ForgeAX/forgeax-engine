@@ -1,6 +1,6 @@
 # ForgeAX Game 3D
 
-This project pins one dependency for the Engine and its authoring tools, `@forgeax/engine`. Start with [AGENTS.md](AGENTS.md).
+This project pins one dependency for the Engine and its authoring tools, `@forgeax/engine`. Start with [AGENTS.md](AGENTS.md). Open your AI coding CLI inside this game root so `AGENTS.md`, `CLAUDE.md`, and project skills load automatically; call `Skye` (`/skye`) whenever you want engine-representative advice or project diagnosis.
 
 A small runnable third-person demo to start your game from, with a transforming red-and-blue
 armored robot built by the native modeling toolchain. Click the game to lock the camera;

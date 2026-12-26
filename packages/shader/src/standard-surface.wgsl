@@ -501,8 +501,9 @@ fn evaluateStandardSurfaceWithNormalMode(
 #else
   let screenAo = 1.0;
 #endif
-  reflectionFallback = reflectionFallback * standardSpecularOcclusion(max(dot(n, v), 0.0), ao * screenAo, iblRoughness);
-  var ambient = ambientDiffuse * ao * screenAo + reflectionFallback;
+  let combinedAo = min(ao, screenAo);
+  reflectionFallback = reflectionFallback * standardSpecularOcclusion(max(dot(n, v), 0.0), combinedAo, iblRoughness);
+  var ambient = ambientDiffuse * combinedAo + reflectionFallback;
   var color = ambient;
   var transmittedContribution=vec3<f32>(0.0);
   var transmittedCoefficient=vec3<f32>(0.0);

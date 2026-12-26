@@ -88,12 +88,22 @@ function normalizeBuilderOptions(
     minGroupClusters: options.minGroupClusters ?? 8,
     maxGroupClusters: options.maxGroupClusters ?? 32,
     lockOpenBoundary: options.lockOpenBoundary !== false,
+    allowPartialReduction: options.allowPartialReduction === true,
     lockHardEdges: options.lockHardEdges === true,
     attributeWeight: options.attributeWeight ?? 0.05,
     allowMultiMaterial: options.allowMultiMaterial !== false,
     rasterBounds: options.rasterBounds === true,
   };
 
+  if (cfg.allowPartialReduction && !cfg.lockOpenBoundary) {
+    return err(
+      makeClusterLodRefusal(
+        'cluster-lod-invalid-input',
+        cfg.sourceKey,
+        'allowPartialReduction requires lockOpenBoundary',
+      ),
+    );
+  }
   if (!isValidBuilderConfigRange(cfg)) {
     return err(
       makeClusterLodRefusal(
@@ -119,6 +129,7 @@ function computeBuilderConfigDigest(
     minG: cfg.minGroupClusters,
     maxG: cfg.maxGroupClusters,
     lockOpen: cfg.lockOpenBoundary,
+    ...(cfg.allowPartialReduction ? { allowPartialReduction: true } : {}),
     lockHard: cfg.lockHardEdges,
     attrW: cfg.attributeWeight,
     // Keep the original digest for unextended assets.
@@ -321,18 +332,27 @@ function splitSimplifiedGeometry(
   return { indicesList, materialsList };
 }
 
+type GroupRejection =
+  | 'noTriangleReductionGroups'
+  | 'noClusterReductionGroups'
+  | 'parentBudgetGroups'
+  | 'vertexBudgetGroups'
+  | 'boundaryRejectedGroups';
+
 function reduceClusterGroup(
   children: readonly WorkingCluster[],
   domain: AnalyzedTopologyDomain,
   openSilhouetteEdges: ReadonlySet<string>,
   cfg: NormalizedClusterLodBuilderConfig,
-): ReducedGroupOutcome | undefined {
+  partial: boolean,
+): ReducedGroupOutcome | GroupRejection {
   const limit = cfg.maxClusterTriangles;
   const { mergedIndices: merged, mergedMaterials } = concatenateClusterGeometry(children);
   const childTriangles = merged.length / 3;
   const maxParents = Math.max(1, Math.ceil(childTriangles / (2 * limit)));
   const step = Math.max(1, Math.min(2, Math.floor(limit / 8)));
   const minTarget = Math.max(1, Math.floor(limit / 2));
+  let rejection: GroupRejection = 'noTriangleReductionGroups';
 
   for (let target = limit - step; target >= minTarget; target -= step) {
     const cp = domain.pool.checkpoint();
@@ -355,9 +375,16 @@ function reduceClusterGroup(
       meshDiagonal: domain.diagonal,
     });
 
+    // Above target the deterministic collapse heap is exhausted. A lower target
+    // would repeat the same candidate, including the same protected edges.
+    const stalled = simplified.indices.length > targetTriangles * 3;
     if (simplified.indices.length < 3 || simplified.indices.length >= merged.length) {
       domain.pool.restore(cp);
-      continue;
+      return 'noTriangleReductionGroups';
+    }
+    if (partial && domain.pool.vertexCount > 2 * domain.pool.baseVertexCount) {
+      domain.pool.restore(cp);
+      return 'vertexBudgetGroups';
     }
 
     const { indicesList: parentSlices, materialsList: parentMatSlices } = splitSimplifiedGeometry(
@@ -366,8 +393,11 @@ function reduceClusterGroup(
       domain.pool,
       cfg,
     );
-    if (parentSlices.length > maxParents) {
+    if (parentSlices.length >= children.length || (!partial && parentSlices.length > maxParents)) {
       domain.pool.restore(cp);
+      rejection =
+        parentSlices.length >= children.length ? 'noClusterReductionGroups' : 'parentBudgetGroups';
+      if (stalled) break;
       continue;
     }
 
@@ -385,6 +415,8 @@ function reduceClusterGroup(
     });
     if (!verified.ok) {
       domain.pool.restore(cp);
+      rejection = 'boundaryRejectedGroups';
+      if (stalled) break;
       continue;
     }
 
@@ -404,7 +436,7 @@ function reduceClusterGroup(
     };
   }
 
-  return undefined;
+  return rejection;
 }
 
 export interface ScanPartition {
@@ -441,6 +473,119 @@ interface HierarchyAccumulator {
   extraProtectedTriangles: number;
 }
 
+function reduceClusterLevel(
+  active: readonly WorkingCluster[],
+  acc: HierarchyAccumulator,
+  domain: AnalyzedTopologyDomain,
+  openSilhouetteEdges: ReadonlySet<string>,
+  cfg: NormalizedClusterLodBuilderConfig,
+  levelIndex: number,
+  partial: boolean,
+  scan?: ScanPartition,
+) {
+  const groupingItems: ActiveClusterGroupingItem[] = active.map((c) => ({
+    clusterId: c.clusterId,
+    producer: c.producer,
+    indices: c.indices,
+    center: [c.visibilitySphere[0], c.visibilitySphere[1], c.visibilitySphere[2]],
+  }));
+
+  const batches = scan
+    ? groupScanClusters(groupingItems, domain, cfg.minGroupClusters, cfg.maxGroupClusters)
+    : groupActiveClusters(
+        groupingItems,
+        domain.pool.posOfVertex,
+        cfg.minGroupClusters,
+        cfg.maxGroupClusters,
+      );
+  if (batches.length === 0) return undefined;
+
+  const firstGroup = acc.groups.length;
+  const nextActive: WorkingCluster[] = [];
+  const graduatedRoots: WorkingCluster[] = [];
+  let levelInClusters = 0;
+  let levelOutClusters = 0;
+  let levelInTris = 0;
+  let levelOutTris = 0;
+  let levelMaxError = 0;
+  const rejected: Record<GroupRejection, number> = {
+    noTriangleReductionGroups: 0,
+    noClusterReductionGroups: 0,
+    parentBudgetGroups: 0,
+    vertexBudgetGroups: 0,
+    boundaryRejectedGroups: 0,
+  };
+
+  for (const batch of batches) {
+    if (batch.length === 1) {
+      nextActive.push(active[batch[0] as number] as WorkingCluster);
+      continue;
+    }
+    const children = batch.map((idx) => active[idx] as WorkingCluster);
+    const outcome = scan
+      ? reduceScanGroup(children, scan)
+      : reduceClusterGroup(children, domain, openSilhouetteEdges, cfg, partial);
+    if (outcome === undefined || typeof outcome === 'string') {
+      if (typeof outcome === 'string') rejected[outcome]++;
+      // A failed scan batch may have different neighbours after other groups reduce.
+      for (const ch of children) graduatedRoots.push(ch);
+      continue;
+    }
+
+    const groupSlot = acc.groups.length + 1;
+    const inputFirst = acc.inputs.length;
+    for (const ch of children) {
+      ch.consumer = groupSlot;
+      acc.inputs.push(ch.clusterId);
+      levelInTris += ch.indices.length / 3;
+    }
+    levelInClusters += children.length;
+
+    acc.groups.push({
+      sphere: outcome.groupSphere,
+      error: outcome.groupError,
+      inputFirst,
+      inputCount: children.length,
+      flags: packClusterLodGroupFlags(levelIndex, 0),
+    });
+
+    for (let pi = 0; pi < outcome.parentIndicesList.length; pi++) {
+      const pSlice = outcome.parentIndicesList[pi] as Uint32Array;
+      const pMats = outcome.parentMaterialsList[pi] as Uint16Array;
+      const parentCluster = createWorkingCluster(
+        acc.allClusters.length,
+        groupSlot,
+        pSlice,
+        pMats,
+        domain.materialSlots.length,
+        domain.pool,
+        outcome.groupSphere,
+        outcome.groupError,
+      );
+      acc.allClusters.push(parentCluster);
+      nextActive.push(parentCluster);
+      levelOutTris += pSlice.length / 3;
+    }
+    levelOutClusters += outcome.parentIndicesList.length;
+    if (outcome.groupError > levelMaxError) levelMaxError = outcome.groupError;
+    acc.extraProtectedTriangles += outcome.extraProtectedTriangles;
+  }
+
+  const addedGroups = acc.groups.length - firstGroup;
+  return {
+    firstGroup,
+    addedGroups,
+    nextActive,
+    graduatedRoots,
+    rejected,
+    levelInClusters,
+    levelOutClusters,
+    levelInTris,
+    levelOutTris,
+    levelMaxError,
+  };
+}
+
 function runReductionLevels(
   initialActive: WorkingCluster[],
   domain: AnalyzedTopologyDomain,
@@ -461,6 +606,7 @@ function runReductionLevels(
   let active = scan ? initialActive.slice(0, scan.reducibleCount) : initialActive;
   let levelIndex = 0;
   const maxLevels = 32;
+  let partial = false;
 
   while (active.length > 1) {
     if (levelIndex >= maxLevels) {
@@ -473,99 +619,65 @@ function runReductionLevels(
       );
     }
 
-    const groupingItems: ActiveClusterGroupingItem[] = active.map((c) => ({
-      clusterId: c.clusterId,
-      producer: c.producer,
-      indices: c.indices,
-      center: [c.visibilitySphere[0], c.visibilitySphere[1], c.visibilitySphere[2]],
-    }));
-
-    const batches = scan
-      ? groupScanClusters(groupingItems, domain, cfg.minGroupClusters, cfg.maxGroupClusters)
-      : groupActiveClusters(
-          groupingItems,
-          domain.pool.posOfVertex,
-          cfg.minGroupClusters,
-          cfg.maxGroupClusters,
-        );
-    if (batches.length === 0) break;
-
-    const firstGroup = acc.groups.length;
-    const nextActive: WorkingCluster[] = [];
-    const graduatedRoots: WorkingCluster[] = [];
-    let levelInClusters = 0;
-    let levelOutClusters = 0;
-    let levelInTris = 0;
-    let levelOutTris = 0;
-    let levelMaxError = 0;
-
-    for (const batch of batches) {
-      if (batch.length === 1) {
-        nextActive.push(active[batch[0] as number] as WorkingCluster);
-        continue;
-      }
-      const children = batch.map((idx) => active[idx] as WorkingCluster);
-      const outcome = scan
-        ? reduceScanGroup(children, scan)
-        : reduceClusterGroup(children, domain, openSilhouetteEdges, cfg);
-      if (outcome === undefined) {
-        // A failed scan batch may have different neighbours after other groups reduce.
-        for (const ch of children) graduatedRoots.push(ch);
-        continue;
-      }
-
-      const groupSlot = acc.groups.length + 1;
-      const inputFirst = acc.inputs.length;
-      for (const ch of children) {
-        ch.consumer = groupSlot;
-        acc.inputs.push(ch.clusterId);
-        levelInTris += ch.indices.length / 3;
-      }
-      levelInClusters += children.length;
-
-      acc.groups.push({
-        sphere: outcome.groupSphere,
-        error: outcome.groupError,
-        inputFirst,
-        inputCount: children.length,
-        flags: packClusterLodGroupFlags(levelIndex, 0),
-      });
-
-      for (let pi = 0; pi < outcome.parentIndicesList.length; pi++) {
-        const pSlice = outcome.parentIndicesList[pi] as Uint32Array;
-        const pMats = outcome.parentMaterialsList[pi] as Uint16Array;
-        const parentCluster = createWorkingCluster(
-          acc.allClusters.length,
-          groupSlot,
-          pSlice,
-          pMats,
-          domain.materialSlots.length,
-          domain.pool,
-          outcome.groupSphere,
-          outcome.groupError,
-        );
-        acc.allClusters.push(parentCluster);
-        nextActive.push(parentCluster);
-        levelOutTris += pSlice.length / 3;
-      }
-      levelOutClusters += outcome.parentIndicesList.length;
-      if (outcome.groupError > levelMaxError) levelMaxError = outcome.groupError;
-      acc.extraProtectedTriangles += outcome.extraProtectedTriangles;
-    }
-
-    const addedGroups = acc.groups.length - firstGroup;
+    const level = reduceClusterLevel(
+      active,
+      acc,
+      domain,
+      openSilhouetteEdges,
+      cfg,
+      levelIndex,
+      partial,
+      scan,
+    );
+    if (!level) break;
+    const {
+      firstGroup,
+      addedGroups,
+      nextActive,
+      graduatedRoots,
+      rejected,
+      levelInClusters,
+      levelOutClusters,
+      levelInTris,
+      levelOutTris,
+      levelMaxError,
+    } = level;
     if (addedGroups === 0) {
       if (acc.groups.length === 0) {
+        // The first attempt published no groups and restored every vertex checkpoint.
+        if (!partial && cfg.allowPartialReduction && rejected.parentBudgetGroups > 0) {
+          partial = true;
+          continue;
+        }
         return err(
           makeClusterLodRefusal(
             'cluster-lod-non-convergent-hierarchy',
             cfg.sourceKey,
             'no boundary-preserving edge collapses converged at level 0',
+            scan ? undefined : rejected,
           ),
         );
       }
       active = [...graduatedRoots, ...nextActive];
       break;
+    }
+
+    if (partial) {
+      // Count unchanged roots too. Require at least half of the usual 50% saving
+      // across the whole mesh before paying for another set of indices.
+      const sourceTriangles = domain.triangleCount;
+      const savedTriangles = levelInTris - levelOutTris;
+      const minimumSavedTriangles = Math.ceil(sourceTriangles / 4);
+      if (savedTriangles < minimumSavedTriangles) {
+        return err(
+          makeClusterLodRefusal(
+            'cluster-lod-non-convergent-hierarchy',
+            cfg.sourceKey,
+            'partial reduction saved less than a quarter of the source triangles',
+            { ...rejected, sourceTriangles, savedTriangles, minimumSavedTriangles },
+          ),
+        );
+      }
     }
 
     acc.levels.push({ firstGroup, groupCount: addedGroups });
@@ -578,6 +690,10 @@ function runReductionLevels(
       outputTriangleCount: levelOutTris,
       maxGroupError: levelMaxError,
     });
+
+    // A partial replacement is terminal. Disjoint groups each strictly shrink,
+    // so the hierarchy stores fewer than twice the original indices and clusters.
+    if (partial) break;
 
     // Carry intact scan children into the smaller frontier. Only successful
     // replacements advance the level or publish errors.

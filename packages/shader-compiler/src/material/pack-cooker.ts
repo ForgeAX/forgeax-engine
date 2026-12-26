@@ -36,6 +36,8 @@ import {
 import { ENGINE_MODULE_ALIASES } from './engine-material-contract.js';
 import {
   LIGHT_FUNCTION_FRAGMENT_ENTRY,
+  LIGHT_FUNCTION_SCREEN_PASS_NAME,
+  LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE,
   LIGHT_FUNCTION_TEMPLATE_MODULE,
   LIGHT_FUNCTION_VERTEX_ENTRY,
   lightFunctionBakePassName,
@@ -882,6 +884,45 @@ async function cookLightFunctionPack(
       },
     };
   });
+  if (lf.screenVariant !== undefined) {
+    lfPasses.push({
+      name: LIGHT_FUNCTION_SCREEN_PASS_NAME,
+      program: {
+        module: LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE,
+        vertexEntry: LIGHT_FUNCTION_VERTEX_ENTRY,
+        fragmentEntry: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+      },
+      outputs: [{ name: 'color', format: 'rgba16float' }],
+      renderState: {
+        cullMode: 'none',
+        depthWriteEnabled: false,
+        tags: { LightMode: 'LightFunctionScreen' },
+      },
+    });
+    const screenBaseAbi = createMaterialProgramArtifactReceipt({
+      schema: lf.paramSchema,
+      directEntry: lf.screenVariant.vertexEntry,
+      vertexInputs: [],
+    });
+    cookedPasses.push({
+      pass: LIGHT_FUNCTION_SCREEN_PASS_NAME,
+      module: LIGHT_FUNCTION_SCREEN_TEMPLATE_MODULE,
+      context: DEFAULT_MATERIAL_VARIANT_CONTEXT,
+      parameters: lf.parameters,
+      paramSchema: lf.paramSchema,
+      generatedModule: lf.generatedModule,
+      sourceClosure: lf.screenVariant.sourceClosure,
+      sourceClosureDigest: lf.screenVariant.sourceClosureDigest,
+      compile: lf.screenVariant.compile,
+      layoutIdentity: lf.layoutIdentity,
+      abi: {
+        ...screenBaseAbi,
+        ...(lf.screenVariant.compile.reflection.entryPoints === undefined
+          ? {}
+          : { entryPoints: lf.screenVariant.compile.reflection.entryPoints }),
+      },
+    });
+  }
   if (lf.resolved.asset.parent !== undefined) {
     throw new Error('material resolution retained a parent');
   }
@@ -895,6 +936,7 @@ async function cookLightFunctionPack(
   const sourceClosure = unique([
     ...(input.sourcePath === undefined ? [] : [input.sourcePath]),
     ...lf.sourceClosure,
+    ...(lf.screenVariant?.sourceClosure ?? []),
   ]);
   const record = cookedRecord(
     profile !== undefined ? { ...input, profile: `${profile}-validation/v1` } : input,

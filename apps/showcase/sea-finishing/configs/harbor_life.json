@@ -1,0 +1,510 @@
+{
+  "default": {
+    "id": "default",
+    "boat_heave_m": 1.0,
+    "boat_roll_rad": 1.15,
+    "boat_pitch_rad": 0.95,
+    "boat_hz": 1.0,
+    "ocean_radius_m": 32000.0,
+    "ocean_segments": 360.0,
+    "worker_sway_rad": 0.012,
+    "worker_breathe_m": 0.003,
+    "worker_hz": 1.4,
+    "body_parts": [
+      {
+        "key": "torso",
+        "mesh": "npc_torso",
+        "material": "uniform",
+        "pos": [
+          0,
+          1.12,
+          0
+        ],
+        "scale": [
+          1,
+          0.85,
+          0.65
+        ]
+      },
+      {
+        "key": "vest",
+        "mesh": "slab",
+        "material": "safety_yellow",
+        "pos": [
+          0,
+          1.18,
+          -0.13
+        ],
+        "scale": [
+          0.32,
+          0.35,
+          0.035
+        ]
+      },
+      {
+        "key": "stripe",
+        "mesh": "slab",
+        "material": "frp_white",
+        "pos": [
+          0,
+          1.18,
+          -0.153
+        ],
+        "scale": [
+          0.33,
+          0.035,
+          0.012
+        ]
+      },
+      {
+        "key": "neck",
+        "mesh": "npc_neck",
+        "material": "npc_skin",
+        "pos": [
+          0,
+          1.48,
+          0
+        ],
+        "scale": [
+          1,
+          0.13,
+          1
+        ]
+      },
+      {
+        "key": "head",
+        "mesh": "npc_head",
+        "material": "npc_skin",
+        "pos": [
+          0,
+          1.64,
+          0
+        ],
+        "scale": [
+          0.85,
+          1.22,
+          0.95
+        ]
+      },
+      {
+        "key": "helmet",
+        "mesh": "npc_cap",
+        "material": "safety_yellow",
+        "pos": [
+          0,
+          1.74,
+          0
+        ],
+        "scale": [
+          1.1,
+          0.65,
+          1.1
+        ]
+      },
+      {
+        "key": "brim",
+        "mesh": "slab",
+        "material": "safety_yellow",
+        "pos": [
+          0,
+          1.72,
+          -0.055
+        ],
+        "scale": [
+          0.28,
+          0.025,
+          0.24
+        ]
+      },
+      {
+        "key": "eye_l",
+        "mesh": "npc_hand",
+        "material": "npc_hair",
+        "pos": [
+          -0.04,
+          1.67,
+          -0.102
+        ],
+        "scale": [
+          0.13,
+          0.11,
+          0.1
+        ]
+      },
+      {
+        "key": "eye_r",
+        "mesh": "npc_hand",
+        "material": "npc_hair",
+        "pos": [
+          0.04,
+          1.67,
+          -0.102
+        ],
+        "scale": [
+          0.13,
+          0.11,
+          0.1
+        ]
+      },
+      {
+        "key": "leg_l",
+        "mesh": "npc_limb",
+        "material": "apron",
+        "pos": [
+          -0.11,
+          0.47,
+          0
+        ],
+        "scale": [
+          1.2,
+          0.8,
+          1.2
+        ]
+      },
+      {
+        "key": "leg_r",
+        "mesh": "npc_limb",
+        "material": "apron",
+        "pos": [
+          0.11,
+          0.47,
+          0
+        ],
+        "scale": [
+          1.2,
+          0.8,
+          1.2
+        ]
+      },
+      {
+        "key": "boot_l",
+        "mesh": "npc_shoe",
+        "material": "rubber",
+        "pos": [
+          -0.11,
+          0.07,
+          -0.04
+        ],
+        "scale": [
+          1.15,
+          1.5,
+          1.2
+        ]
+      },
+      {
+        "key": "boot_r",
+        "mesh": "npc_shoe",
+        "material": "rubber",
+        "pos": [
+          0.11,
+          0.07,
+          -0.04
+        ],
+        "scale": [
+          1.15,
+          1.5,
+          1.2
+        ]
+      },
+      {
+        "key": "arm_l",
+        "mesh": "npc_forelimb",
+        "material": "uniform",
+        "pos": [
+          -0.26,
+          1.16,
+          -0.1
+        ],
+        "scale": [
+          1.1,
+          1.05,
+          1.1
+        ],
+        "pitch": 0.5
+      },
+      {
+        "key": "arm_r",
+        "mesh": "npc_forelimb",
+        "material": "uniform",
+        "pos": [
+          0.26,
+          1.16,
+          -0.1
+        ],
+        "scale": [
+          1.1,
+          1.05,
+          1.1
+        ],
+        "pitch": 0.5
+      },
+      {
+        "key": "hand_l",
+        "mesh": "npc_hand",
+        "material": "npc_skin",
+        "pos": [
+          -0.26,
+          0.96,
+          -0.21
+        ],
+        "scale": [
+          0.8,
+          1.1,
+          0.8
+        ]
+      },
+      {
+        "key": "hand_r",
+        "mesh": "npc_hand",
+        "material": "npc_skin",
+        "pos": [
+          0.26,
+          0.96,
+          -0.21
+        ],
+        "scale": [
+          0.8,
+          1.1,
+          0.8
+        ]
+      },
+      {
+        "key": "crate",
+        "mesh": "slab",
+        "material": "harbor_crate",
+        "pos": [
+          0,
+          0.94,
+          -0.33
+        ],
+        "scale": [
+          0.5,
+          0.29,
+          0.34
+        ]
+      }
+    ],
+    "boat_berth_clearance_m": 2.4,
+    "departure_wake": {
+      "row_spacing_m": 1.45,
+      "max_length_m": 29.0,
+      "stern_offset_m": 3.65,
+      "wake_spread_deg": 12.0,
+      "center_width_m": [
+        1.55,
+        2.5
+      ],
+      "center_length_m": [
+        2.05,
+        3.15
+      ],
+      "crest_width_m": [
+        0.85,
+        1.5
+      ],
+      "crest_length_m": [
+        1.9,
+        2.8
+      ],
+      "crest_yaw_deg": 72.0,
+      "yaw_jitter_deg": 64.0,
+      "clearance_m": 0.14,
+      "fade_start_ratio": 0.32,
+      "formation_distance_m": 1.0,
+      "texture_size": 256,
+      "foam_tint": [
+        0.95,
+        0.98,
+        0.99
+      ],
+      "foam_opacity": 0.88,
+      "spray_opacity": 0.42,
+      "rooster_length_m": [
+        1.35,
+        2.5
+      ],
+      "rooster_height_scale": 0.36,
+      "rooster_width_scale": 0.57,
+      "foam_roughness": 0.88,
+      "foam_emissive": [
+        0.12,
+        0.15,
+        0.16
+      ],
+      "foam_pattern_scales": [
+        5,
+        13,
+        31
+      ],
+      "foam_threshold": 0.27,
+      "foam_softness": 0.29,
+      "patches_per_row": 6,
+      "wake_start_half_width_m": 1.5,
+      "crest_curve_m": 1.35,
+      "crest_spacing_m": 3.9,
+      "crest_strength_variation": 0.32,
+      "edge_fade": 0.68,
+      "near_extra_patches_per_row": 2,
+      "near_dense_length_m": 9.0,
+      "near_dense_width_ratio": 0.65,
+      "near_dense_fade_start_ratio": 0.3,
+      "foam_alpha_cutoff": 0.08
+    },
+    "departure_route": {
+      "unmoor_seconds": 1.8,
+      "channel_clearance_m": 3.0,
+      "unmoor_forward_m": 0.65,
+      "acceleration_seconds": 0.9,
+      "acceleration_mps2": 19.5,
+      "throttle_ramp_seconds": 0.85,
+      "unmoor_propwash_throttle": 0.18
+    },
+    "ocean_grid_profile": {
+      "near_extent_m": 230,
+      "near_fraction": 0.74,
+      "near_exponent": 2.6,
+      "near_linear_fraction": 0.16,
+      "outer_exponent": 5.0
+    },
+    "ambient_fish_swimming": {
+      "offshore_depth_range_m": [
+        5.0,
+        32.0
+      ],
+      "offshore_depth_fraction_range": [
+        0.26,
+        0.62
+      ],
+      "offshore_surface_clearance_m": 2.0,
+      "offshore_bob_amplitude_m": 0.3,
+      "offshore_bob_frequency_rad_s": 0.7,
+      "shore_depth_range_m": [
+        0.9,
+        1.65
+      ],
+      "shore_surface_clearance_m": 0.3,
+      "shore_wave_margin_m": 0.35,
+      "shore_bob_amplitude_m": 0.1,
+      "shore_bob_frequency_rad_s": 1.1,
+      "seabed_clearance_m": 0.25,
+      "body_vertical_extent_per_m": 0.62
+    },
+    "boat_water_exclusion": {
+      "profile_texture_size": [
+        256,
+        128
+      ],
+      "hull_inset_m": 0.008
+    },
+    "boat_overtopping": {
+      "contact_samples_per_side": 7,
+      "stern_contact_samples": 3,
+      "contact_sample_interval_s": 0.075,
+      "contact_outside_m": 0.12,
+      "contact_reset_distance_m": 12.0,
+      "impact_band_m": 0.28,
+      "impact_min_rise_mps": 0.85,
+      "impact_full_rise_mps": 2.6,
+      "impact_bounce_velocity_factor": 0.85,
+      "spill_discharge_coefficient": 0.44,
+      "splash_capture_fraction": 0.18,
+      "drain_area_m2": 0.026,
+      "drain_discharge_coefficient": 0.68,
+      "max_cockpit_depth_m": 0.12,
+      "slosh_response_s": 0.38,
+      "slosh_max_slope": 0.22,
+      "pool_grid_samples": [
+        8,
+        24
+      ],
+      "pool_surface_offset_m": 0.005,
+      "pool_tint": [
+        0.035,
+        0.19,
+        0.23
+      ],
+      "pool_reflection_tint": [
+        0.48,
+        0.71,
+        0.82
+      ],
+      "pool_opacity_depth_m": 0.035,
+      "pool_max_opacity": 0.46,
+      "pool_ripple_amplitude_m": 0.004,
+      "pool_ripple_scale": 22.0,
+      "pool_ripple_speed": 5.2,
+      "splash_pool_size": 56,
+      "splash_droplets_per_burst": 6,
+      "splash_cooldown_s": 0.22,
+      "splash_size_range_m": [
+        0.018,
+        0.055
+      ],
+      "splash_speed_range_mps": [
+        1.0,
+        2.8
+      ],
+      "splash_lifetime_range_s": [
+        0.5,
+        0.95
+      ],
+      "splash_horizontal_fraction": 0.65,
+      "splash_inward_fraction": 0.58,
+      "splash_shrink_fraction": 0.65,
+      "splash_tint": [
+        0.69,
+        0.87,
+        0.94
+      ],
+      "splash_opacity": 0.83,
+      "splash_seed": 20261222
+    },
+    "boat_voyage": {
+      "camera_lead_seconds": 0.8,
+      "raise_seconds": 1.9,
+      "travel_seconds": 2.7,
+      "return_turn_seconds": 1.35,
+      "fade_seconds": 0.65,
+      "black_seconds": 0.6,
+      "lower_seconds": 2.35,
+      "camera_return_seconds": 1.15,
+      "arrival_caption_seconds": 2.5,
+      "anchor_camera_offset_m": [
+        2.65,
+        1.38,
+        0.65
+      ],
+      "anchor_look_below_m": 0.56,
+      "chase_camera_offset_m": [
+        3.8,
+        4.4,
+        8.4
+      ],
+      "chase_look_ahead_m": 2.8,
+      "chase_blend_seconds": 1.2,
+      "anchor_stow_length_m": 0.14,
+      "chain_scale": 0.7,
+      "anchor_size_m": 0.66,
+      "anchor_material": "stainless",
+      "chain_material": "boat_motor_accent",
+      "anchor_roller_height_m": 0.03,
+      "anchor_roller_length_m": 0.24,
+      "anchor_roller_station": 0.985,
+      "anchor_roller_radius_m": 0.03,
+      "anchor_roller_width_m": 0.07,
+      "anchor_roller_bracket_size_m": [
+        0.09,
+        0.055,
+        0.36
+      ],
+      "anchor_roller_bracket_offset_m": 0.12,
+      "anchor_roller_bracket_height_m": 0.025,
+      "player_deck_position_m": [
+        0.22,
+        0.46,
+        -1.62
+      ],
+      "anchor_heading_deg": 90
+    }
+  }
+}

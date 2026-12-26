@@ -500,6 +500,16 @@ struct CompositorQuadInstance {
 impl CompositorQuadInstance {
     const STRIDE: u64 = 128;
 
+    fn is_plain(&self, width: u32, height: u32) -> bool {
+        self.params[..3] == [1.0, 0.0, 0.0]
+            && self.radii == [0.0; 4]
+            && self.clip_radii == [0.0; 4]
+            && self.clip_box[0] <= 0.0
+            && self.clip_box[1] <= 0.0
+            && self.clip_box[2] >= width as f32
+            && self.clip_box[3] >= height as f32
+    }
+
     fn write_le_bytes(&self, out: &mut Vec<u8>) {
         for group in [
             self.affine_row0,
@@ -527,10 +537,18 @@ struct InstanceIn {
   @location(1) affine_row1: vec4<f32>,
   @location(2) local_rect: vec4<f32>,
   @location(3) uv_rect: vec4<f32>,
+};
+
+struct MaskIn {
   @location(4) radii: vec4<f32>,
   @location(5) clip_box: vec4<f32>,
   @location(6) clip_radii: vec4<f32>,
   @location(7) params: vec4<f32>,
+};
+
+struct RectOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
 };
 
 struct VsOut {
@@ -558,8 +576,7 @@ fn sd_rounded_box_4(p_center: vec2<f32>, half_ext: vec2<f32>, radii_tl_tr_br_bl:
   return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r_clamped;
 }
 
-@vertex
-fn vs_main(@builtin(vertex_index) v_idx: u32, inst: InstanceIn) -> VsOut {
+fn corner(v_idx: u32) -> vec2<f32> {
   var corners = array<vec2<f32>, 6>(
     vec2<f32>(0.0, 0.0),
     vec2<f32>(1.0, 0.0),
@@ -568,7 +585,10 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: InstanceIn) -> VsOut {
     vec2<f32>(1.0, 0.0),
     vec2<f32>(1.0, 1.0)
   );
-  let c = corners[v_idx];
+  return corners[v_idx];
+}
+
+fn rect_vertex(c: vec2<f32>, inst: InstanceIn) -> RectOut {
   let lx = mix(inst.local_rect.x, inst.local_rect.z, c.x);
   let ly = mix(inst.local_rect.y, inst.local_rect.w, c.y);
   let sx = inst.affine_row0.x * lx + inst.affine_row0.y * ly + inst.affine_row0.z;
@@ -576,18 +596,46 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: InstanceIn) -> VsOut {
   let ndc_x = sx * inst.affine_row0.w - 1.0;
   let ndc_y = 1.0 - sy * inst.affine_row1.w;
 
-  var o: VsOut;
+  var o: RectOut;
   o.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
   o.uv = vec2<f32>(
     mix(inst.uv_rect.x, inst.uv_rect.z, c.x),
     mix(inst.uv_rect.y, inst.uv_rect.w, c.y)
   );
+  return o;
+}
+
+@vertex
+fn vs_rect(@builtin(vertex_index) v_idx: u32, inst: InstanceIn) -> RectOut {
+  return rect_vertex(corner(v_idx), inst);
+}
+
+fn visible_color(rgb: vec3<f32>, alpha: f32, scale: f32) -> vec4<f32> {
+  if (alpha <= 0.00001 && all(rgb <= vec3<f32>(0.00001))) {
+    discard;
+  }
+  return vec4<f32>(rgb * scale, alpha);
+}
+
+@fragment
+fn fs_rect(in: RectOut) -> @location(0) vec4<f32> {
+  let texel = textureSample(t_src, s_src, in.uv);
+  return visible_color(texel.rgb, texel.a, 1.0);
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) v_idx: u32, inst: InstanceIn, mask: MaskIn) -> VsOut {
+  let c = corner(v_idx);
+  let rect = rect_vertex(c, inst);
+  var o: VsOut;
+  o.pos = rect.pos;
+  o.uv = rect.uv;
   o.local_size = max(inst.local_rect.zw - inst.local_rect.xy, vec2<f32>(0.0));
   o.local_pos = c * o.local_size;
-  o.radii = inst.radii;
-  o.clip_box = inst.clip_box;
-  o.clip_radii = inst.clip_radii;
-  o.params = inst.params.xyz;
+  o.radii = mask.radii;
+  o.clip_box = mask.clip_box;
+  o.clip_radii = mask.clip_radii;
+  o.params = mask.params.xyz;
   return o;
 }
 
@@ -626,14 +674,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let is_straight = in.params.y > 0.5;
   let premul_rgb = select(texel.rgb, texel.rgb * texel.a, is_straight);
   let out_a = texel.a * eff;
-  if (out_a <= 0.00001 && all(premul_rgb <= vec3<f32>(0.00001))) {
-    discard;
-  }
-  return vec4<f32>(premul_rgb * eff, out_a);
+  return visible_color(premul_rgb, out_a, eff);
 }
 "#;
 
-pub(crate) type QuadDraws = Vec<(wgpu::BindGroup, u32, u32)>;
+// Each uninterrupted stage uses one pipeline. A mixed stage keeps the general
+// shader so changing clip state never splits a pass or reorders translucent quads.
+#[derive(Clone)]
+pub(crate) struct QuadDraws {
+    items: Vec<(wgpu::BindGroup, u32, u32)>,
+    plain: bool,
+}
 
 enum ScheduledStage {
     Quads(QuadDraws),
@@ -655,7 +706,7 @@ pub struct UiCompositorHost {
     bgl: Option<wgpu::BindGroupLayout>,
     linear_sampler: Option<wgpu::Sampler>,
     nearest_sampler: Option<wgpu::Sampler>,
-    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pipelines: HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
     instance_buf: Option<wgpu::Buffer>,
     instance_cap_bytes: u64,
     instance_scratch: Vec<u8>,
@@ -889,7 +940,7 @@ impl UiCompositorHost {
         }
     }
 
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, target_format: wgpu::TextureFormat) {
+    fn ensure_bindings(&mut self, device: &wgpu::Device) {
         if self.bgl.is_none() {
             self.bgl = Some(
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -939,7 +990,15 @@ impl UiCompositorHost {
                 ..Default::default()
             }));
         }
-        if self.pipelines.contains_key(&target_format) {
+    }
+
+    fn ensure_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        plain: bool,
+    ) {
+        if self.pipelines.contains_key(&(target_format, plain)) {
             return;
         }
         let module = self.shader_module.get_or_insert_with(|| {
@@ -997,21 +1056,25 @@ impl UiCompositorHost {
             },
         ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kernel.ui-compositor.pso"),
+            label: Some(if plain {
+                "kernel.ui-compositor.rect"
+            } else {
+                "kernel.ui-compositor.pso"
+            }),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module,
-                entry_point: Some("vs_main"),
+                entry_point: Some(if plain { "vs_rect" } else { "vs_main" }),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: CompositorQuadInstance::STRIDE,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &ATTRS,
+                    attributes: if plain { &ATTRS[..4] } else { &ATTRS },
                 })],
             },
             fragment: Some(wgpu::FragmentState {
                 module,
-                entry_point: Some("fs_main"),
+                entry_point: Some(if plain { "fs_rect" } else { "fs_main" }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
@@ -1028,7 +1091,7 @@ impl UiCompositorHost {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.insert(target_format, pipeline);
+        self.pipelines.insert((target_format, plain), pipeline);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1514,7 +1577,7 @@ impl UiCompositorHost {
         for stage in stages {
             match stage {
                 ScheduledStage::Quads(draws) => {
-                    if draws.is_empty() {
+                    if draws.items.is_empty() {
                         continue;
                     }
                     let load = if clear_first && !cleared_standalone {
@@ -1631,10 +1694,10 @@ impl UiCompositorHost {
         draws: QuadDraws,
     ) {
         let vb = self.instance_buf.as_ref().expect("prepared UI instances");
-        let pso = &self.pipelines[&format];
+        let pso = &self.pipelines[&(format, draws.plain)];
         pass.set_pipeline(pso);
         pass.set_vertex_buffer(0, vb.slice(0..self.instance_scratch.len() as u64));
-        for (bg, start, end) in draws {
+        for (bg, start, end) in draws.items {
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..6, start..end);
         }
@@ -1655,7 +1718,7 @@ impl UiCompositorHost {
         let target_w = target_tex.width().max(1);
         let target_h = target_tex.height().max(1);
         let target_fmt = target_tex.format();
-        self.ensure_pipeline(device, target_fmt);
+        self.ensure_bindings(device);
 
         let ui_w = plan_snapshot.ui_width.max(1) as f32;
         let ui_h = plan_snapshot.ui_height.max(1) as f32;
@@ -1684,10 +1747,14 @@ impl UiCompositorHost {
             *inst_counter += 1;
             match stages.last_mut() {
                 Some(ScheduledStage::Quads(draws)) => {
-                    draws.push((bg, start, start + 1));
+                    draws.plain = draws.plain && inst.is_plain(target_w, target_h);
+                    draws.items.push((bg, start, start + 1));
                 }
                 _ => {
-                    stages.push(ScheduledStage::Quads(vec![(bg, start, start + 1)]));
+                    stages.push(ScheduledStage::Quads(QuadDraws {
+                        items: vec![(bg, start, start + 1)],
+                        plain: inst.is_plain(target_w, target_h),
+                    }));
                 }
             }
         };
@@ -2080,6 +2147,11 @@ impl UiCompositorHost {
             );
         }
 
+        for stage in &stages {
+            if let ScheduledStage::Quads(draws) = stage {
+                self.ensure_pipeline(device, target_fmt, draws.plain);
+            }
+        }
         stages
     }
 
@@ -2096,10 +2168,11 @@ impl UiCompositorHost {
         let target_w = target_tex.width().max(1);
         let target_h = target_tex.height().max(1);
         let target_fmt = target_tex.format();
-        self.ensure_pipeline(device, target_fmt);
+        self.ensure_bindings(device);
+        self.ensure_pipeline(device, target_fmt, false);
         let bgl = self.bgl.as_ref().unwrap();
         let linear_smp = self.linear_sampler.as_ref().unwrap();
-        let Some(pso) = self.pipelines.get(&target_fmt) else {
+        let Some(pso) = self.pipelines.get(&(target_fmt, false)) else {
             return;
         };
         let tw = target_w as f32;

@@ -79,6 +79,7 @@ import {
   type VsmPageRect,
   type VsmProjectionResult,
 } from './vsm-math.js';
+import { resolveOpaqueRasterLayout } from './vsm-opaque-layout.js';
 import {
   buildVsmAllocatePagesWgsl,
   buildVsmClearDirtySlotsWgsl,
@@ -2318,6 +2319,12 @@ export class VirtualShadowMapController {
     const cached = this.rasterShaders.get(spec.key);
     if (cached !== undefined) return cached;
 
+    const program = this.registerRasterShader(spec);
+    if (program !== 0) this.rasterShaders.set(spec.key, program);
+    return program;
+  }
+
+  private registerRasterShader(spec: VsmRasterMeshLayoutSpec): ShaderProgramId {
     const isSkinned = spec.skinned === true && !spec.cluster;
     const isCustom = spec.customAdapter === true && !spec.cluster;
     const res = this.assets.registerShaderProgram({
@@ -2365,9 +2372,7 @@ export class VirtualShadowMapController {
       colorTargets: [{ format: 'r8unorm', blendMode: 'none', writeMask: 0 }],
       label: `vsm.raster.${spec.key}`,
     });
-    if (!res.ok) return 0 as ShaderProgramId;
-    this.rasterShaders.set(spec.key, res.value);
-    return res.value;
+    return res.ok ? res.value : (0 as ShaderProgramId);
   }
 
   private computeActiveBufferBytes(): number {
@@ -2578,7 +2583,8 @@ export class VirtualShadowMapController {
     obj: DirectRowIndirectObjectInfo,
     input: PrepareVirtualShadowMapFrameInput,
     proj: VsmProjectionResult,
-    levelAcceptMask = 7,
+    levelAcceptMask: number,
+    prior: VsmRasterMeshLayoutSpec | undefined,
   ): CandidateRegularCaster | undefined {
     const mesh = input.meshesById.get(obj.meshId);
     const mat = input.materialsById.get(obj.materialId);
@@ -2612,7 +2618,11 @@ export class VirtualShadowMapController {
     const useTier2Custom =
       mat.input.customShadowShaderKey !== undefined &&
       !canUseStandardVsmRasterForCustomShadow(mat.input, customRec);
-    const baseLayout = resolveVsmMeshRasterLayout(mesh, matState.masked || useTier2Custom, skinned);
+    const masked = matState.masked || useTier2Custom;
+    const baseLayout =
+      masked || skinned
+        ? resolveVsmMeshRasterLayout(mesh, masked, skinned)
+        : resolveOpaqueRasterLayout(mesh, prior);
     const rasterLayout: VsmRasterMeshLayoutSpec = useTier2Custom
       ? {
           ...baseLayout,
@@ -2679,6 +2689,7 @@ export class VirtualShadowMapController {
         input,
         proj,
         levelAcceptMask,
+        out[out.length - 1]?.rasterLayout,
       );
       if (candidate !== undefined) out.push(candidate);
     }

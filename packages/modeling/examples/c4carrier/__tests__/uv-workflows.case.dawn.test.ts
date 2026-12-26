@@ -6,7 +6,7 @@ import { measureUv } from '@forgeax/engine-modeling/recipes';
 import { type Model, model, sel } from '@forgeax/engine-modeling';
 import { CASE_FOV, CHECKER_SLOT, checkerMesh, checkerTexture, createCaseRenderer, layoutView, type Rgb, uvLayoutMesh } from '../../case/render';
 import { buildTurretAsset, UV_ATLAS, unwrapLow } from '../asset';
-import { fitView, meshPositions, TURRET_AMBIENT } from '../frame';
+import { fitView, meshPositions, TURRET_SKY } from '../frame';
 import { check } from '../kit';
 
 /**
@@ -82,7 +82,7 @@ describe('C-600 turret UV workflow variants (Dawn)', () => {
     const shaded = first.toMesh({ normals: { mode: 'autoSmooth', angle: 45 } });
     if (!shaded.ok) throw shaded.error;
     const main = fitView(meshPositions(shaded.value.mesh), DIRECTION, ASPECT, CASE_FOV, 0.84);
-    const r = await createCaseRenderer({ width: WIDTH, height: HEIGHT, slots: { ...SHADE, [CHECKER_SLOT]: [1, 1, 1] }, metallic: [], view: main, clearColor: CLEAR, far: 400, ambientIrradiance: TURRET_AMBIENT, checker: checkerTexture(2048, 256) });
+    const r = await createCaseRenderer({ width: WIDTH, height: HEIGHT, slots: { ...SHADE, [CHECKER_SLOT]: [1, 1, 1] }, metallic: [], view: main, clearColor: CLEAR, far: 400, skyColor: TURRET_SKY, checker: checkerTexture(2048, 256) });
     log('renderer');
     try {
       if (OUT !== undefined) mkdirSync(OUT, { recursive: true });

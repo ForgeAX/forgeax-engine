@@ -18,16 +18,15 @@ export async function stageViewConsumerSkills(viewRoot, skillsRoot, engineGuideR
         );
         continue;
       }
-      const source = await readFile(resolve(owner, name), 'utf8');
+      const source = (await readFile(resolve(owner, name), 'utf8')).replace(/\r\n/g, '\n');
       const anchor = source.indexOf('../forgeax-view-start/SKILL');
       const start = source.lastIndexOf('\n\n', anchor);
       const end = source.indexOf('> [!IMPORTANT]', anchor);
       if (anchor < 0 || start < 0 || end < 0)
         throw new Error('engine-view-cli-guide-sections-missing');
-      const intro = await readFile(
-        resolve(engineGuideRoot, name.replace('SKILL', 'VIEW-CLI-INTRO')),
-        'utf8',
-      );
+      const intro = (
+        await readFile(resolve(engineGuideRoot, name.replace('SKILL', 'VIEW-CLI-INTRO')), 'utf8')
+      ).replace(/\r\n/g, '\n');
       await writeFile(
         resolve(destination, name),
         (

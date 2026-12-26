@@ -104,6 +104,7 @@ export interface StandardMaterialShaderBuildInput {
   readonly specularAa?: boolean | undefined;
   readonly mobileBrdf?: boolean | undefined;
   readonly flatShading?: boolean | undefined;
+  readonly twoSidedNormalFlip?: boolean | undefined;
   readonly pass?: StandardMaterialShaderPass | undefined;
   readonly shadingModel?: KernelShadingModel | undefined;
   /** Omit Deferred companions for a surface explicitly assigned to forward shading. */
@@ -329,6 +330,7 @@ export function deriveStandardMaterialProgramKey(
     ...(input.specularAa === false ? { specularAa: false } : {}),
     ...(pass === 'forward' && usesMobileBrdf(input, textureMask) ? { mobileBrdf: true } : {}),
     ...(input.flatShading === undefined ? {} : { flatShading: input.flatShading }),
+    ...(input.twoSidedNormalFlip === false ? { twoSidedNormalFlip: false as const } : {}),
     hasVertexColor: input.vertexColors === true,
     tangentFrame32: input.tangentFrame32 === true,
     uvPairCount,

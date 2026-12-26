@@ -185,7 +185,7 @@ fn lumen_eval_composite(in: VsOut, separate_sss: bool) -> CompositeEval {
   let sao_p = clamp(vec2<i32>(in.uv * vec2<f32>(sao_dims)), vec2<i32>(0), sao_dims - vec2<i32>(1));
   let sao_tex = select(vec4<f32>(0.0, 0.0, gi_val.a, 0.0), textureLoad(t_short_ao, sao_p, 0), has_sao);
   let raw_short_ao = clamp(select(gi_val.a, sao_tex.z, has_sao), 0.03, 1.0);
-  let bent_n_unit = select(wn, oct_decode(sao_tex.xy), has_sao);
+  let bent_n_unit = select(wn, oct_decode(sao_tex.xy), has_sao && u_lumen.ao_scalability.z >= 0.5);
   let bent_normal_occ = bent_n_unit * raw_short_ao;
 
   let is_clearcoat = shading_model == LUMEN_SM_CLEAR_COAT && aux.x > 0.001;

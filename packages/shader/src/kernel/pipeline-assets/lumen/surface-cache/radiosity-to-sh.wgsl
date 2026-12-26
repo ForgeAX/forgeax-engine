@@ -31,12 +31,19 @@ fn rad_onb(n: vec3<f32>) -> mat3x3<f32> {
   return mat3x3<f32>(t, bt, n);
 }
 
-fn rad_hemisphere_dir(wn: vec3<f32>, rx: u32, ry: u32, frame_idx: u32) -> vec3<f32> {
+fn rad_hemisphere_dir(
+  wn: vec3<f32>,
+  rx: u32,
+  ry: u32,
+  hemi_res: u32,
+  frame_idx: u32,
+) -> vec3<f32> {
   let f = f32(frame_idx & 63u);
   let jx = fract(0.5 + f * 0.7548776662);
   let jy = fract(0.5 + f * 0.5698402909);
-  let u = clamp((f32(rx) + jx) * 0.25, 0.02, 0.999);
-  let v = fract((f32(ry) + jy) * 0.25);
+  let inv_hemi = 1.0 / f32(hemi_res);
+  let u = clamp((f32(rx) + jx) * inv_hemi, 0.02, 0.999);
+  let v = fract((f32(ry) + jy) * inv_hemi);
   let sin_t = sqrt(max(1.0 - u * u, 0.0));
   let phi = 2.0 * SC_PI * v;
   let local_d = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), u);
@@ -79,22 +86,28 @@ fn cs_main(
     );
   }
 
-  // 2. Threads 0..3 project each of the 4 probes in this 8x8 tile onto persistent physical-atlas 2-Band SH.
-  if (lidx >= 4u) {
+  // 2. Threads 0..probes_per_tile-1 project each probe in this 8x8 tile onto persistent physical-atlas 2-Band SH.
+  let probe_spacing = sc_rad_probe_spacing(u_sc_dir);
+  let probe_shift = sc_rad_probe_shift(probe_spacing);
+  let probes_per_tile_axis = 8u >> probe_shift;
+  let probes_per_tile = probes_per_tile_axis * probes_per_tile_axis;
+  if (lidx >= probes_per_tile) {
     return;
   }
+  let hemi_res = sc_rad_hemi_res(u_sc_dir);
+  let rays_per_probe = hemi_res * hemi_res;
   let probe_idx = lidx;
-  let px = probe_idx & 1u;
-  let py = probe_idx >> 1u;
-  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * 2u;
-  let probe_atlas_idx = ((pty << 1u) + py) * probe_atlas_w + ((ptx << 1u) + px);
+  let px = select(probe_idx & 1u, 0u, probe_spacing >= 8u);
+  let py = select(probe_idx >> 1u, 0u, probe_spacing >= 8u);
+  let probe_atlas_w = max(u_sc_dir.params1.z, 1u) * probes_per_tile_axis;
+  let probe_atlas_idx = (pty * probes_per_tile_axis + py) * probe_atlas_w + (ptx * probes_per_tile_axis + px);
   let sh_base = probe_atlas_idx * 6u;
   if (sh_base + 5u >= arrayLength(&s_rad_probe_sh) || probe_atlas_idx >= arrayLength(&s_rad_probe_meta)) {
     return;
   }
 
   let pmeta = s_rad_probe_meta[probe_atlas_idx];
-  if ((pmeta & 1u) == 0u) {
+  if ((pmeta & 1u) == 0u || !sc_rad_probe_meta_matches_config(pmeta, probe_spacing, hemi_res)) {
     for (var w = 0u; w < 6u; w = w + 1u) {
       s_rad_probe_sh[sh_base + w] = 0u;
     }
@@ -104,7 +117,10 @@ fn cs_main(
   let page = s_card_pages[tile.page_idx];
   let card = s_cards[page.card_meta.x];
   let j = sc_rad_probe_meta_jitter(pmeta);
-  let probe_phys = vec2<i32>(i32((ptx << 3u) + (px << 2u) + j.x), i32((pty << 3u) + (py << 2u) + j.y));
+  let probe_phys = vec2<i32>(
+    i32((ptx << 3u) + (px << probe_shift) + j.x),
+    i32((pty << 3u) + (py << probe_shift) + j.y),
+  );
   let nrm_dims = textureDimensions(t_sc_normal, 0);
   if (probe_phys.x >= i32(nrm_dims.x) || probe_phys.y >= i32(nrm_dims.y)) {
     for (var w = 0u; w < 6u; w = w + 1u) {
@@ -114,7 +130,7 @@ fn cs_main(
   }
   let wn = sc_decode_card_normal_world(card, textureLoad(t_sc_normal, probe_phys, 0).rg);
   let frame_idx = max(u_sc_dir.params0.x, 1u);
-  let dw = (2.0 * SC_PI) / 16.0;
+  let dw = (2.0 * SC_PI) / f32(rays_per_probe);
 
   var sh_r = vec4<f32>(0.0);
   var sh_g = vec4<f32>(0.0);
@@ -122,10 +138,10 @@ fn cs_main(
   let trace_base = tid * 64u + probe_idx * 16u;
   let filt_len = arrayLength(&s_rad_trace_filt);
 
-  for (var r = 0u; r < 16u; r = r + 1u) {
-    let rx = r & 3u;
-    let ry = r >> 2u;
-    let dir = rad_hemisphere_dir(wn, rx, ry, frame_idx);
+  for (var r = 0u; r < rays_per_probe; r = r + 1u) {
+    let rx = r % hemi_res;
+    let ry = r / hemi_res;
+    let dir = rad_hemisphere_dir(wn, rx, ry, hemi_res, frame_idx);
     let basis = vec4<f32>(SH2_Y0, SH2_Y1 * dir.x, SH2_Y1 * dir.y, SH2_Y1 * dir.z) * dw;
     var rad = vec3<f32>(0.0);
     if (trace_base + r < filt_len) {

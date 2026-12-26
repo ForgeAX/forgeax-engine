@@ -1290,6 +1290,7 @@ fn ue59_per_page_eviction_respects_max_frames_since_last_used_guard() {
             scene_row: 0,
             mesh_id: 1,
             mesh_version: 1,
+            skin_slot: 0,
             material_id: 1,
             material_struct_sig: 1,
             material_param_sig: 1,
@@ -1428,6 +1429,7 @@ fn ue59_hires_eviction_respects_256_frame_retention_guard() {
             scene_row: 0,
             mesh_id: 1,
             mesh_version: 1,
+            skin_slot: 0,
             material_id: 1,
             material_struct_sig: 1,
             material_param_sig: 1,
@@ -2074,5 +2076,413 @@ fn ue59_locked_mip_realloc_preserves_state_slot_and_sets_resampled_flag() {
         f2_flags & SC_PAGE_FLAG_RESAMPLED,
         0,
         "resampled mip reallocation must set SC_PAGE_FLAG_RESAMPLED so build-update-list preserves history",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn skeletal_mesh_cards_generate_six_bounds_cards_when_enabled_and_skip_when_disabled() {
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::<NativeMesh>::new();
+    let mut scene = build_test_scene_range(1..2, 0.0);
+    scene.skin_slots[0] = 1; // Skeletal mesh using skin slot 1
+    let req = SurfaceCachePrepareRequest {
+        atlas_size: 1024,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 5.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 64,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    let caps = SurfaceCacheFormatCaps::uncompressed(true);
+
+    // 1. Default (`skeletal_mesh_cards = true`): emits 6 SetCardsFromBounds cards with mostly_two_sided.
+    assert!(exec.surface_cache.should_generate_skeletal_mesh_cards());
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    let rmc = exec
+        .surface_cache
+        .resident_by_object
+        .get(&single_owner(1))
+        .expect("skeletal mesh must generate resident MeshCards when enabled");
+    assert_eq!(rmc.cards.len(), 6, "skeletal mesh must emit 6 bounds cards");
+    assert!(
+        rmc.mostly_two_sided,
+        "UE SkeletalMeshSceneProxy marks skeletal mesh cards mostly_two_sided = true"
+    );
+    assert_eq!(rmc.skin_slot, 1);
+    assert_eq!(exec.surface_cache.pending_captures().len(), 6);
+    assert!(exec
+        .surface_cache
+        .pending_captures()
+        .iter()
+        .all(|c| c.skin_slot == 1));
+    exec.surface_cache.clear_pending_captures();
+
+    // Advancing skin_joints generation marks skeletal mesh pages dirty for in-place recapture.
+    exec.surface_cache.notify_skin_joints_generation(1);
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    assert_eq!(exec.surface_cache.pending_captures().len(), 6);
+    assert!(exec
+        .surface_cache
+        .pending_captures()
+        .iter()
+        .all(|c| c.is_recapture && c.skin_slot == 1));
+    exec.surface_cache.clear_pending_captures();
+
+    // 2. Disable `skeletal_mesh_cards = false`: skips skeletal mesh and retires its cards.
+    exec.surface_cache.set_scalability_config(SurfaceCacheScalabilityConfig {
+        skeletal_mesh_cards: false,
+        ..SurfaceCacheScalabilityConfig::default()
+    });
+    assert!(!exec.surface_cache.should_generate_skeletal_mesh_cards());
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        caps,
+        &mut exec.frame_batch,
+    );
+    assert!(
+        !exec
+            .surface_cache
+            .resident_by_object
+            .contains_key(&single_owner(1)),
+        "skeletal mesh must be skipped when skeletal_mesh_cards = false"
+    );
+}
+
+#[test]
+fn card_build_hollow_box_sealed_interior_cavity_discards_trapped_surfels() {
+    use crate::surface_cache_card_build::{
+        build_mesh_card_templates, compute_adaptive_voxel_grid, CardBuildScratch,
+        SC_MAX_VOXEL_GRID_DIM,
+    };
+
+    let append_box = |verts: &mut Vec<[f32; 3]>,
+                      indices: &mut Vec<u32>,
+                      hx: f32,
+                      hy: f32,
+                      hz: f32,
+                      flip_winding: bool| {
+        let faces: [[[f32; 3]; 4]; 6] = [
+            [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]],
+            [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]],
+            [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]],
+            [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]],
+            [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]],
+            [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]],
+        ];
+        for quad in faces {
+            let base = verts.len() as u32;
+            verts.extend_from_slice(&quad);
+            if flip_winding {
+                indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+            } else {
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+    };
+    let to_bytes = |verts: &[[f32; 3]]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(verts.len() * 12);
+        for v in verts {
+            for c in v {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        out
+    };
+
+    // 1. Hollow box with sealed trapped interior core: outer shell [-2, 2]^3 (outward normals)
+    //    completely encloses inner box [-1, 1]^3 (outward normals). Every hemisphere ray from
+    //    the inner box hits back-faces of the outer shell -> trapped surfels MUST be discarded!
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    append_box(&mut verts, &mut indices, 2.0, 2.0, 2.0, false);
+    append_box(&mut verts, &mut indices, 1.0, 1.0, 1.0, false);
+    let vb = to_bytes(&verts);
+    let mut scratch = CardBuildScratch::new();
+    let tpls =
+        build_mesh_card_templates(&mut scratch, &vb, verts.len() as u32, 0, 12, Some(&indices), &[]);
+    assert_eq!(tpls.len(), 1);
+    assert_eq!(
+        tpls[0].cards.len(),
+        6,
+        "sealed interior cavity surfels must be culled by hemisphere visibility, leaving only 6 exterior cards"
+    );
+    assert!(tpls[0].cards.iter().all(|c| !c.is_split_layer));
+
+    // 2. Inward-facing room [-2, 2]^3 (flipped normals facing interior air): rays hit opposing
+    //    walls' FRONT faces (dot(ray_dir, hit_n) < 0 -> 0 back-face hits), so all 6 interior
+    //    room walls MUST be retained!
+    let mut room_verts = Vec::new();
+    let mut room_indices = Vec::new();
+    append_box(&mut room_verts, &mut room_indices, 2.0, 2.0, 2.0, true);
+    let room_vb = to_bytes(&room_verts);
+    let room_tpls = build_mesh_card_templates(
+        &mut scratch,
+        &room_vb,
+        room_verts.len() as u32,
+        0,
+        12,
+        Some(&room_indices),
+        &[],
+    );
+    assert_eq!(
+        room_tpls[0].cards.len(),
+        6,
+        "inward-facing room walls hit front faces and must retain all 6 cards"
+    );
+
+    // 3. Adaptive voxel resolution scales with mesh extent (~0.20m) and caps cleanly at 32x32x32.
+    let (dims_med, vox_med) = compute_adaptive_voxel_grid([-2.0, -1.0, -2.0], [2.0, 1.0, 2.0]);
+    assert_eq!(dims_med, [20, 10, 20]);
+    assert!((vox_med - 0.20).abs() < 1e-4);
+
+    let (dims_large, vox_large) =
+        compute_adaptive_voxel_grid([-20.0, -5.0, -20.0], [20.0, 5.0, 20.0]);
+    assert_eq!(dims_large[0], SC_MAX_VOXEL_GRID_DIM);
+    assert_eq!(dims_large[2], SC_MAX_VOXEL_GRID_DIM);
+    assert!(dims_large[1] <= SC_MAX_VOXEL_GRID_DIM && dims_large[1] >= 4);
+    assert!((vox_large - 1.25).abs() < 1e-4);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_sided_foliage_uses_six_card_bounds_fallback_and_min_size_culls_slivers() {
+    use crate::surface_cache_card_build::{
+        build_mesh_card_templates, build_mesh_card_templates_with_options,
+        card_min_surface_area_m2, card_passes_min_size_cull, CardBuildScratch,
+    };
+    use forgeax_render_kernel_core::scene::MaterialMeta;
+
+    // Build a multi-layer colonnade / foliage cluster (4 separated boxes along Z) that emits 12
+    // cards for single-sided opaque geometry, then verify two-sided foliage falls back to 6 bounds cards!
+    let mut verts = Vec::<[f32; 3]>::new();
+    let mut indices = Vec::<u32>::new();
+    for i in 0..4 {
+        let cz = -4.5 + i as f32 * 3.0;
+        let (hx, hy, hz) = (0.4f32, 2.0f32, 0.4f32);
+        let faces: [[[f32; 3]; 4]; 6] = [
+            [[-hx, -hy, cz + hz], [hx, -hy, cz + hz], [hx, hy, cz + hz], [-hx, hy, cz + hz]],
+            [[hx, -hy, cz - hz], [-hx, -hy, cz - hz], [-hx, hy, cz - hz], [hx, hy, cz - hz]],
+            [[-hx, hy, cz + hz], [hx, hy, cz + hz], [hx, hy, cz - hz], [-hx, hy, cz - hz]],
+            [[-hx, -hy, cz - hz], [hx, -hy, cz - hz], [hx, -hy, cz + hz], [-hx, -hy, cz + hz]],
+            [[hx, -hy, cz + hz], [hx, -hy, cz - hz], [hx, hy, cz - hz], [hx, hy, cz + hz]],
+            [[-hx, -hy, cz - hz], [-hx, -hy, cz + hz], [-hx, hy, cz + hz], [-hx, hy, cz - hz]],
+        ];
+        for quad in faces {
+            let base = verts.len() as u32;
+            verts.extend_from_slice(&quad);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    let mut vb = Vec::with_capacity(verts.len() * 12);
+    for v in &verts {
+        for c in v {
+            vb.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut scratch = CardBuildScratch::new();
+    let single_sided =
+        build_mesh_card_templates(&mut scratch, &vb, verts.len() as u32, 0, 12, Some(&indices), &[]);
+    assert_eq!(single_sided[0].cards.len(), 12);
+
+    let foliage_tpl = build_mesh_card_templates_with_options(
+        &mut scratch,
+        &vb,
+        verts.len() as u32,
+        0,
+        12,
+        Some(&indices),
+        &[],
+        true,
+    );
+    assert_eq!(
+        foliage_tpl[0].cards.len(),
+        6,
+        "bMostlyTwoSided foliage must emit 6 clean bounding-box cards instead of depth-peeling"
+    );
+    assert!(foliage_tpl[0].cards.iter().all(|c| !c.is_split_layer));
+
+    // MeshCardsMinSize pure predicate checks (UE 5.9.0: 0.10m => 0.01 m^2, emissive 0.2x => 0.002 m^2).
+    assert!((card_min_surface_area_m2(false) - 0.01).abs() < 1e-6);
+    assert!((card_min_surface_area_m2(true) - 0.002).abs() < 1e-6);
+    // 2.0m x 2.0m x 0.004m thin panel: ±Z (4.0 m^2) pass, ±X/±Y slivers (0.008 m^2 <= 0.01) culled!
+    let panel_min = [-1.0, -1.0, -0.002];
+    let panel_max = [1.0, 1.0, 0.002];
+    assert!(card_passes_min_size_cull(panel_min, panel_max, 4, [1.0; 3], false));
+    assert!(card_passes_min_size_cull(panel_min, panel_max, 5, [1.0; 3], false));
+    assert!(!card_passes_min_size_cull(panel_min, panel_max, 0, [1.0; 3], false));
+    assert!(!card_passes_min_size_cull(panel_min, panel_max, 2, [1.0; 3], false));
+    // 6cm x 6cm cube (0.0036 m^2): culled non-emissive, KEPT when emissive (0.0036 > 0.002)!
+    let small_min = [-0.03, -0.03, -0.03];
+    let small_max = [0.03, 0.03, 0.03];
+    assert!(!card_passes_min_size_cull(small_min, small_max, 5, [1.0; 3], false));
+    assert!(card_passes_min_size_cull(small_min, small_max, 5, [1.0; 3], true));
+    // 3cm x 3cm cube (0.0009 m^2 <= 0.002): culled even when emissive!
+    assert!(!card_passes_min_size_cull([-0.015; 3], [0.015; 3], 5, [1.0; 3], true));
+
+    // End-to-end SurfaceCacheState checks for foliage fallback + MeshCardsMinSize face culling.
+    let Ok(mut exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let meshes = SlotVec::<NativeMesh>::new();
+    let mut scene = build_test_scene_range(1..4, 0.0);
+    // Object 1: thin panel (2m x 2m x 4mm) -> keeps only 2 front/back cards, culls 4 slivers.
+    scene.local_aabb_min[0] = panel_min;
+    scene.local_aabb_max[0] = panel_max;
+    // Object 2: 6cm non-emissive cube -> all 6 faces <= 0.01 m^2 -> culled completely.
+    scene.local_aabb_min[1] = small_min;
+    scene.local_aabb_max[1] = small_max;
+    // Object 3: 6cm emissive cube (emissive > 0) -> 0.2x relaxation keeps 6 cards!
+    scene.local_aabb_min[2] = small_min;
+    scene.local_aabb_max[2] = small_max;
+    let mut emissive_params = vec![0u8; 96];
+    emissive_params[32..36].copy_from_slice(&5.0f32.to_le_bytes()); // emissive.r = 5.0
+    let emissive_mat_id = scene
+        .materials
+        .insert(MaterialMeta {
+            shader_program_id: 1,
+            layout_family_id: 2,
+            render_state_bits: RENDER_STATE_CULL_BACK,
+            variant_flags: 0,
+            queue: 1000,
+            bind_group_generation: 1,
+            param_bytes: emissive_params,
+            dynamic_tex_refs: Vec::new(),
+            param_dirty: false,
+        })
+        .expect("insert emissive material");
+    scene.material_ids[2] = emissive_mat_id;
+
+    // Object 4: Two-Sided Foliage material (`shading_model == 6`) on a mesh that carries a
+    // 12-card multi-layer template -> MUST fall back to 6 clean bounds cards (`bMostlyTwoSided`).
+    let mut foliage_params = vec![0u8; 96];
+    foliage_params[92..96].copy_from_slice(&6.0f32.to_le_bytes()); // shading_model = 6 (TwoSidedFoliage)
+    let foliage_mat_id = scene
+        .materials
+        .insert(MaterialMeta {
+            shader_program_id: 1,
+            layout_family_id: 2,
+            render_state_bits: RENDER_STATE_CULL_BACK,
+            variant_flags: 0,
+            queue: 1000,
+            bind_group_generation: 1,
+            param_bytes: foliage_params,
+            dynamic_tex_refs: Vec::new(),
+            param_dirty: false,
+        })
+        .expect("insert foliage material");
+    let obj4 = build_test_scene_range(4..5, 6.0);
+    scene.object_ids.extend(obj4.object_ids);
+    scene.mesh_ids.push(77);
+    scene.submesh_start.push(0);
+    scene.submesh_count.push(0);
+    scene.material_ids.push(foliage_mat_id);
+    scene.layer_masks.extend(obj4.layer_masks);
+    scene.obj_flags.extend(obj4.obj_flags);
+    scene.skin_slots.extend(obj4.skin_slots);
+    scene.queues.extend(obj4.queues);
+    scene.entity_orders.extend(obj4.entity_orders);
+    scene.local_aabb_min.extend(obj4.local_aabb_min);
+    scene.local_aabb_max.extend(obj4.local_aabb_max);
+    scene.transforms.extend(obj4.transforms);
+    scene.world_aabb_min.extend(obj4.world_aabb_min);
+    scene.world_aabb_max.extend(obj4.world_aabb_max);
+    scene.draw_params.extend(obj4.draw_params);
+
+    let mut meshes = meshes;
+    let dummy_vb = exec.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test.foliage.vb"),
+        size: 16,
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    meshes.insert(
+        77,
+        NativeMesh {
+            vb: dummy_vb,
+            ib: None,
+            vertex_count: verts.len() as u32,
+            vertex_pos_offset: 0,
+            vertex_stride: 12,
+            raw_vertex_stride: 12,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            version: 1,
+            rt_indices: None,
+            rt_triangles: None,
+            submesh_local_bounds: None,
+            submesh_card_templates: Some(single_sided),
+        },
+    );
+
+    let req = SurfaceCachePrepareRequest {
+        atlas_size: 1024,
+        default_card_shader_id: 1,
+        camera_pos: [0.0, 0.0, 2.0],
+        cached_pre_exposure: 1.0,
+        max_captures_per_frame: 64,
+        custom_shader_by_queue: HashMap::new(),
+        custom_wpo_shader_by_material: HashMap::new(),
+    };
+    exec.surface_cache.stage_from_scene(
+        &exec.device,
+        &exec.queue,
+        &meshes,
+        &scene,
+        &req,
+        1,
+        SurfaceCacheFormatCaps::uncompressed(true),
+        &mut exec.frame_batch,
+    );
+    assert_eq!(
+        exec.surface_cache.resident_by_object[&single_owner(1)].cards.len(),
+        2,
+        "thin 2m x 2m x 4mm panel must cull its 4 sub-10cm sliver edge cards and retain 2 face cards"
+    );
+    assert!(
+        !exec
+            .surface_cache
+            .resident_by_object
+            .contains_key(&single_owner(2)),
+        "6cm non-emissive cube must be culled by MeshCardsMinSize"
+    );
+    assert_eq!(
+        exec.surface_cache.resident_by_object[&single_owner(3)].cards.len(),
+        6,
+        "6cm emissive cube must retain all 6 cards under UE 0.2x emissive area relaxation"
+    );
+    let foliage_rmc = &exec.surface_cache.resident_by_object[&single_owner(4)];
+    assert!(foliage_rmc.mostly_two_sided);
+    assert_eq!(
+        foliage_rmc.cards.len(),
+        6,
+        "TwoSidedFoliage material must fall back to 6 clean bounds cards instead of 12 depth-peeled cards"
     );
 }

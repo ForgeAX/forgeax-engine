@@ -141,13 +141,14 @@ impl Scene4BglState {
     pub(crate) fn prepare_instance_frustum(
         &mut self,
         device: &wgpu::Device,
+        indirect_first_instance: bool,
         stream: &[u32],
         uploads: &mut FrameUploadStaging,
     ) {
         let Some(mut plan) = self.instance_frustum.take() else {
             return;
         };
-        plan.prepare(device, self, stream, uploads);
+        plan.prepare(device, indirect_first_instance, self, stream, uploads);
         self.instance_frustum = Some(plan);
     }
 
@@ -212,6 +213,7 @@ impl InstanceFrustum {
     fn prepare(
         &mut self,
         device: &wgpu::Device,
+        indirect_first_instance: bool,
         scene: &Scene4BglState,
         stream: &[u32],
         uploads: &mut FrameUploadStaging,
@@ -230,9 +232,7 @@ impl InstanceFrustum {
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size as u64)
             & !3;
-        if !device
-            .features()
-            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+        if !indirect_first_instance
             || limits.max_compute_invocations_per_workgroup < 32
             || limits.max_storage_buffers_per_shader_stage < 4
             || scene.scene_objects_buf.size() > limit
@@ -329,16 +329,20 @@ impl InstanceFrustum {
 #[cfg(all(test, feature = "rhi-debug", not(target_arch = "wasm32")))]
 #[test]
 fn translated_batch_keeps_absolute_rows_per_view() {
-    let Ok(exec) = crate::executor::WgpuKernelExecutor::new_headless() else {
-        return;
+    let exec = match crate::executor::WgpuKernelExecutor::new_headless() {
+        Ok(exec) => exec,
+        Err(crate::types::NativeKernelError::AdapterUnavailable) => {
+            eprintln!("SKIP: no headless adapter for translated instance frustum");
+            return;
+        }
+        Err(err) => panic!("headless executor failed: {err:?}"),
     };
     let (device, queue) = (&exec.device, &exec.queue);
-    if !device
-        .features()
-        .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
-    {
+    if !exec.supports_indirect_first_instance() {
+        eprintln!("SKIP: translated instance frustum requires INDIRECT_FIRST_INSTANCE");
         return;
     }
+    eprintln!("RUN: translated instance frustum with INDIRECT_FIRST_INSTANCE");
     let mut scene = Scene4BglState::new(device, queue, false, false, false, false);
     scene.get_or_create_visible_surface_layout_index(device, None);
     scene.ensure_visible_surface_instances_bg(device);
@@ -370,7 +374,7 @@ fn translated_batch_keeps_absolute_rows_per_view() {
         draw[12..16].copy_from_slice(&plane.map(f32::to_bits));
         stream.extend_from_slice(&draw);
     }
-    scene.prepare_instance_frustum(device, &stream, &mut uploads);
+    scene.prepare_instance_frustum(device, true, &stream, &mut uploads);
     let mut encoder = device.create_command_encoder(&Default::default());
     let slot = uploads.encode_into(device, queue, &mut encoder);
     scene.encode_instance_frustum(&mut encoder);
@@ -411,7 +415,7 @@ fn translated_batch_keeps_absolute_rows_per_view() {
     let original = scene.visible_surface_instances_bg().unwrap().clone();
     scene.invalidate_visible_surface_bgs();
     scene.ensure_visible_surface_instances_bg(device);
-    scene.prepare_instance_frustum(device, &stream, &mut uploads);
+    scene.prepare_instance_frustum(device, true, &stream, &mut uploads);
     let storage = scene
         .instance_frustum
         .as_ref()
@@ -426,7 +430,7 @@ fn translated_batch_keeps_absolute_rows_per_view() {
     let old_bytes = scene.instance_frustum_bytes();
     uploads.discard_batch();
     stream[2] = 17;
-    scene.prepare_instance_frustum(device, &stream, &mut uploads);
+    scene.prepare_instance_frustum(device, true, &stream, &mut uploads);
     let storage = scene
         .instance_frustum
         .as_ref()
@@ -442,8 +446,13 @@ fn translated_batch_keeps_absolute_rows_per_view() {
     scene.trim_transient_caches();
     assert_eq!(scene.instance_frustum_bytes(), 0);
     stream[2] = 3;
-    scene.prepare_instance_frustum(device, &stream, &mut uploads);
+    scene.prepare_instance_frustum(device, false, &stream, &mut uploads);
+    assert_eq!(scene.instance_frustum_bytes(), 0);
+    scene.prepare_instance_frustum(device, true, &stream, &mut uploads);
     assert_eq!(scene.instance_frustum_bytes(), old_bytes);
-    scene.prepare_instance_frustum(device, &[], &mut uploads);
+    scene.prepare_instance_frustum(device, false, &stream, &mut uploads);
+    assert!(scene.instance_frustum.as_ref().unwrap().offsets.is_empty());
+    scene.prepare_instance_frustum(device, true, &stream, &mut uploads);
+    scene.prepare_instance_frustum(device, true, &[], &mut uploads);
     assert!(scene.instance_frustum.as_ref().unwrap().offsets.is_empty());
 }

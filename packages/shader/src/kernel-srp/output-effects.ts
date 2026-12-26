@@ -179,7 +179,11 @@ export interface StandardOutputV2RouteInput {
   readonly postProcessing?: boolean | undefined;
 }
 
-export type StandardOutputV2RouteCase = 'direct-grade' | 'grade-final-fxaa' | 'linear-ldr-seam';
+export type StandardOutputV2RouteCase =
+  | 'direct-grade'
+  | 'grade-spatial'
+  | 'grade-final-fxaa'
+  | 'linear-ldr-seam';
 
 export interface StandardOutputV2RoutePlan {
   readonly caseKind: StandardOutputV2RouteCase;
@@ -190,7 +194,7 @@ export interface StandardOutputV2RoutePlan {
   readonly finishInGrade: boolean;
   readonly ditherPolicy: 0 | 1 | 2;
   readonly gradeEntryPoint: StandardOutputV2EntryPoint;
-  readonly gradeTargetKind: 'surface' | 'fxaa-intermediate' | 'linear-ldr-seam';
+  readonly gradeTargetKind: 'surface' | 'scene-encoded' | 'fxaa-intermediate' | 'linear-ldr-seam';
   readonly linearSeamFormat: GPUTextureFormat | undefined;
   readonly fxaaIntermediateFormat: GPUTextureFormat | undefined;
   readonly encodePassName: 'standard-encode' | undefined;
@@ -224,9 +228,12 @@ export function nativeGradeOverlaysLinearImage(
   );
 }
 
-function resolveV2DitherPolicy(outputDither: boolean, compactFxaaIntermediate: boolean): 0 | 1 | 2 {
+function resolveV2DitherPolicy(
+  outputDither: boolean,
+  compactEncodedIntermediate: boolean,
+): 0 | 1 | 2 {
   if (!outputDither) return STANDARD_OUTPUT_V2_DITHER_POLICY.off;
-  return compactFxaaIntermediate
+  return compactEncodedIntermediate
     ? STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding
     : STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish;
 }
@@ -272,11 +279,21 @@ function buildLinearSeamRoutePlan(
   };
 }
 
+function canFinishSpatially(input: StandardOutputV2RouteInput, unorm: boolean): boolean {
+  return (
+    input.postProcessing !== false &&
+    input.spatialUpscale === true &&
+    input.hasLensFlare !== true &&
+    (input.fxaa === true || unorm)
+  );
+}
+
 /**
  * Resolves the exact `standard-output-v2` pass topology:
- * - Case A (`direct-grade`): 1 pass (`standard-grade`) directly to output surface.
- * - Case B (`grade-final-fxaa`): grade and final, with a scene FXAA pass before spatial upscaling.
- * - Case C (`linear-ldr-seam`): `standard-grade` -> linear-LDR seam -> `standard-encode` (+ optional `standard-final`).
+ * - `direct-grade`: 1 pass (`standard-grade`) directly to output surface.
+ * - An encoded scene target can feed spatial upscaling with or without FXAA.
+ * - Native-size FXAA combines filtering and finishing in the final pass.
+ * - `linear-ldr-seam`: `standard-grade` -> linear-LDR seam -> `standard-encode` (+ optional `standard-final`).
  */
 export function planStandardOutputV2Route(
   input: StandardOutputV2RouteInput,
@@ -285,8 +302,13 @@ export function planStandardOutputV2Route(
   const needsLinearLdrSeam = needsStandardOutputLinearLdrSeam(input);
   const usesFxaa = post && input.fxaa === true;
   const rgba16f = input.rgba16floatRenderable !== false;
-  const compactFxaaIntermediate = usesFxaa && isUnorm8DisplayFormat(input.surfaceFormat);
-  const ditherPolicy = resolveV2DitherPolicy(input.outputDither !== false, compactFxaaIntermediate);
+  const unorm = isUnorm8DisplayFormat(input.surfaceFormat);
+  const spatial = !needsLinearLdrSeam && canFinishSpatially(input, unorm);
+  const compactFxaaIntermediate = usesFxaa && unorm;
+  const ditherPolicy = resolveV2DitherPolicy(
+    input.outputDither !== false,
+    unorm && (usesFxaa || spatial),
+  );
   const gradeEntryPoint = selectStandardOutputV2EntryPoint({
     kind: 'grade',
     bloom: post && (input.hasBloom === true || input.hasLensFlare === true),
@@ -304,7 +326,7 @@ export function planStandardOutputV2Route(
       fxaaIntermediateFormat,
     );
   }
-  if (!usesFxaa) {
+  if (!usesFxaa && !spatial) {
     return {
       caseKind: 'direct-grade',
       needsLinearLdrSeam: false,
@@ -326,25 +348,26 @@ export function planStandardOutputV2Route(
     };
   }
   return {
-    caseKind: 'grade-final-fxaa',
+    caseKind: usesFxaa ? 'grade-final-fxaa' : 'grade-spatial',
     needsLinearLdrSeam: false,
-    usesFxaa: true,
+    usesFxaa,
     compactFxaaIntermediate,
     linearGrade: false,
     finishInGrade: false,
     ditherPolicy,
     gradeEntryPoint,
-    gradeTargetKind: 'fxaa-intermediate',
+    gradeTargetKind: usesFxaa ? 'fxaa-intermediate' : 'scene-encoded',
     linearSeamFormat: undefined,
     fxaaIntermediateFormat,
     encodePassName: undefined,
     encodeEntryPoint: undefined,
     encodeTargetKind: undefined,
     finalPassName: 'standard-final',
-    finalEntryPoint: input.spatialUpscale ? 'fs_spatial_finish' : 'fs_final_fxaa',
-    passNames: input.spatialUpscale
-      ? ['standard-grade', 'standard-scene-fxaa', 'standard-final']
-      : ['standard-grade', 'standard-final'],
+    finalEntryPoint: spatial ? 'fs_spatial_finish' : 'fs_final_fxaa',
+    passNames:
+      spatial && usesFxaa
+        ? ['standard-grade', 'standard-scene-fxaa', 'standard-final']
+        : ['standard-grade', 'standard-final'],
   };
 }
 
@@ -503,6 +526,7 @@ export interface DirectOutputViewControl {
 }
 
 const TONEMAP_MODE_BY_NAME: Readonly<Record<KernelTonemapMode, number>> = {
+  filmic: TONEMAP_SHADER_MODE.filmic,
   none: TONEMAP_SHADER_MODE.none,
   reinhard: TONEMAP_SHADER_MODE.reinhard,
   'reinhard-extended': TONEMAP_SHADER_MODE.reinhardExtended,
@@ -511,15 +535,14 @@ const TONEMAP_MODE_BY_NAME: Readonly<Record<KernelTonemapMode, number>> = {
   aces: TONEMAP_SHADER_MODE.acesFilmic,
   agx: TONEMAP_SHADER_MODE.agx,
   neutral: TONEMAP_SHADER_MODE.neutral,
-  'ue-filmic': TONEMAP_SHADER_MODE.ueFilmic,
 };
 
-/** Resolve numeric `TONEMAP_SHADER_MODE` for a `KernelTonemapMode` string. */
-export function directOutputTonemapMode(
-  mode: KernelTonemapMode | 'aces-filmic' | undefined,
-): number {
+/** Shared curve selector for Standard grading and direct output. */
+export function tonemapModeToCode(mode: KernelTonemapMode | 'aces-filmic' | undefined): number {
   if (mode === 'aces-filmic') return TONEMAP_SHADER_MODE.acesFilmic;
-  if (mode === undefined) return TONEMAP_SHADER_MODE.none;
+  // Omission inherits the native Filmic curve. Render targets and compatibility
+  // cameras pass an explicit mode, including 'none' for untonemapped output.
+  if (mode === undefined) return TONEMAP_SHADER_MODE.filmic;
   return TONEMAP_MODE_BY_NAME[mode] ?? TONEMAP_SHADER_MODE.none;
 }
 
@@ -533,7 +556,7 @@ export function directOutputViewControl(
   effectiveColorSpace: 'srgb' | 'display-p3' | undefined,
 ): DirectOutputViewControl {
   return {
-    tonemapMode: directOutputTonemapMode(camera.tonemap),
+    tonemapMode: tonemapModeToCode(camera.tonemap),
     exposure: camera.exposure ?? 1.0,
     whitePoint: resolvePositiveWhitePoint(camera.whitePoint, 4.0),
     outputGamut: effectiveColorSpace === 'display-p3' ? 1 : 0,
@@ -648,7 +671,7 @@ function tonemapAcesFilmicCpu(c: Rgb): Rgb {
     dot3(0.0284, 0.13383, 0.83777, s),
   ];
   const curve = (x: number) =>
-    (x * (x + 0.0245786) - 0.000090537) / (x * ((x + 0.432951) * 0.983729) + 0.238081);
+    (x * (x + 0.0245786) - 0.000090537) / (x * (0.983729 * x + 0.432951) + 0.238081);
   const m: Rgb = [curve(inp[0]), curve(inp[1]), curve(inp[2])];
   return clampRgb01(
     dot3(1.60475, -0.53108, -0.07367, m),
@@ -714,7 +737,7 @@ function tonemapNeutralCpu(c: Rgb): Rgb {
   return [mixScalar(r, newPeak, blend), mixScalar(g, newPeak, blend), mixScalar(b, newPeak, blend)];
 }
 
-function ueFilmCurveCpu(v: number): number {
+function filmCurveCpu(v: number): number {
   const toeScale = 0.45;
   const shoulderScale = 0.78;
   const bt = 0.18 / toeScale - 1;
@@ -740,7 +763,7 @@ function ueFilmCurveCpu(v: number): number {
   return mixScalar(toeC, shoulderC, t);
 }
 
-function tonemapUeFilmicCpu(c: Rgb): Rgb {
+function tonemapFilmicCpu(c: Rgb): Rgb {
   const ap1Raw: Rgb = [
     dot3(0.6130974024, 0.3395231461, 0.0473794514, c),
     dot3(0.0701937225, 0.9163538791, 0.0134523986, c),
@@ -805,9 +828,9 @@ function tonemapUeFilmicCpu(c: Rgb): Rgb {
   ];
   const wy = dot3(0.2722287168, 0.6740817658, 0.0536895174, wr);
   const tr: Rgb = [
-    ueFilmCurveCpu(mixScalar(wy, wr[0], 0.96)),
-    ueFilmCurveCpu(mixScalar(wy, wr[1], 0.96)),
-    ueFilmCurveCpu(mixScalar(wy, wr[2], 0.96)),
+    filmCurveCpu(mixScalar(wy, wr[0], 0.96)),
+    filmCurveCpu(mixScalar(wy, wr[1], 0.96)),
+    filmCurveCpu(mixScalar(wy, wr[2], 0.96)),
   ];
   const ty = dot3(0.2722287168, 0.6740817658, 0.0536895174, tr);
   const filmed: Rgb = [
@@ -852,8 +875,8 @@ function mapToneCpu(sample: Rgb, control: DirectOutputViewControl): Rgb {
         exposed[1] / (exposed[1] + 1),
         exposed[2] / (exposed[2] + 1),
       );
-    case TONEMAP_SHADER_MODE.ueFilmic:
-      return tonemapUeFilmicCpu(exposed);
+    case TONEMAP_SHADER_MODE.filmic:
+      return tonemapFilmicCpu(exposed);
     default:
       return clampToOutputGamutCpu(sample, control.outputGamut);
   }
@@ -876,6 +899,34 @@ export function encodeDirectOutputColor(
   const b = clamp01(encode ? linearToSrgbChannelCpu(gamutRgb[2]) : gamutRgb[2]);
   const a = rgba[3];
   return options?.premultipliedAlpha === true ? [r * a, g * a, b * a, a] : [r, g, b, a];
+}
+
+export function encodeDirectOutputClearColor(
+  color: readonly [number, number, number, number],
+  exposure: number,
+  tonemapCode: number,
+  encodeSrgb: boolean,
+  output?: Pick<
+    KernelStandardCameraInput,
+    'whitePoint' | 'outputColorSpace' | 'premultipliedAlpha'
+  >,
+): readonly [number, number, number, number] {
+  // Match the forward fragment's non-negative input for film curves. Linear and
+  // untonemapped samples retain signed working-space channels until gamut conversion.
+  const signed =
+    tonemapCode === TONEMAP_SHADER_MODE.none || tonemapCode === TONEMAP_SHADER_MODE.linear;
+  return encodeDirectOutputColor(
+    signed
+      ? color
+      : [Math.max(0, color[0]), Math.max(0, color[1]), Math.max(0, color[2]), color[3]],
+    {
+      tonemapMode: tonemapCode,
+      exposure: Number.isFinite(exposure) ? exposure : 1,
+      whitePoint: resolvePositiveWhitePoint(output?.whitePoint),
+      outputGamut: output?.outputColorSpace === 'display-p3' ? 1 : 0,
+    },
+    { encodeSrgb, premultipliedAlpha: output?.premultipliedAlpha ?? false },
+  );
 }
 
 // === Shared `post-scene-color-half` Producer Priority Chain (§2.2) ===

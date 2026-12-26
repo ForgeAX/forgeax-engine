@@ -1,0 +1,46 @@
+{
+  "boat_t1": {
+    "id": "boat_t1",
+    "tier": 1,
+    "name_key": "boat.t1.name",
+    "desc_key": "boat.t1.desc",
+    "unlock_layer": "L0",
+    "coin_price": 0,
+    "min_encyclopedia": 0,
+    "sway_scale": 1.0,
+    "stability_bonus": 0.0
+  },
+  "boat_t2": {
+    "id": "boat_t2",
+    "tier": 2,
+    "name_key": "boat.t2.name",
+    "desc_key": "boat.t2.desc",
+    "unlock_layer": "L1",
+    "coin_price": 260,
+    "min_encyclopedia": 2,
+    "sway_scale": 0.78,
+    "stability_bonus": 0.08
+  },
+  "boat_t3": {
+    "id": "boat_t3",
+    "tier": 3,
+    "name_key": "boat.t3.name",
+    "desc_key": "boat.t3.desc",
+    "unlock_layer": "L2",
+    "coin_price": 680,
+    "min_encyclopedia": 4,
+    "sway_scale": 0.62,
+    "stability_bonus": 0.14
+  },
+  "boat_t4": {
+    "id": "boat_t4",
+    "tier": 4,
+    "name_key": "boat.t4.name",
+    "desc_key": "boat.t4.desc",
+    "unlock_layer": "L3",
+    "coin_price": 1450,
+    "min_encyclopedia": 6,
+    "sway_scale": 0.48,
+    "stability_bonus": 0.22
+  }
+}

@@ -48,6 +48,44 @@ describe('live generation isolation imports', () => {
     }
   });
 
+  it('admits Filmic, explicit bypass and existing ACES camera packs through both render entries', () => {
+    for (const entry of ['@forgeax/engine/render', '@forgeax/engine-render']) {
+      const text = source(entry).replace(
+        'model, sel',
+        'ANTIALIAS_INHERIT, TONEMAP_FILMIC, TONEMAP_NONE, TONEMAP_ACES_FILMIC',
+      );
+      expect(() => project(text)).not.toThrow();
+      expect(() => project(text.replace('TONEMAP_FILMIC', 'createRenderer'))).toThrow();
+    }
+  });
+
+  it('admits Bloom quality and sibling Camera / ReflectionProbe enum constants through both render entries', () => {
+    const constants = [
+      'BLOOM_QUALITY_LOW',
+      'BLOOM_QUALITY_MEDIUM',
+      'BLOOM_QUALITY_HIGH',
+      'ANTIALIAS_NONE',
+      'ANTIALIAS_SMAA',
+      'ANTIALIAS_TSR',
+      'ANTIALIAS_MSAA',
+      'ANTIALIAS_MSAA_FXAA',
+      'TONEMAP_LINEAR',
+      'TONEMAP_REINHARD',
+      'TONEMAP_REINHARD_EXTENDED',
+      'TONEMAP_CINEON',
+      'TONEMAP_AGX',
+      'TONEMAP_NEUTRAL',
+      'TRANSPARENCY_SORTED',
+      'TRANSPARENCY_WEIGHTED_BLENDED',
+      'REFLECTION_PROBE_UPDATE_ONCE',
+    ].join(', ');
+    for (const entry of ['@forgeax/engine/render', '@forgeax/engine-render']) {
+      const text = source(entry).replace('model, sel', constants);
+      expect(() => project(text)).not.toThrow();
+      expect(() => project(text.replace('BLOOM_QUALITY_HIGH', 'createRenderer'))).toThrow();
+    }
+  });
+
   it('admits reflection probe authoring without admitting renderer execution', () => {
     for (const specifier of ['@forgeax/engine/render', '@forgeax/engine-render']) {
       const text = source(specifier).replace(

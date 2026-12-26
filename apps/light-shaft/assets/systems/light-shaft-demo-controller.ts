@@ -2,7 +2,7 @@ import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import type { World } from '@forgeax/engine/ecs';
 import {
   ANTIALIAS_FXAA, ANTIALIAS_MSAA, ANTIALIAS_NONE, ANTIALIAS_TAA, ANTIALIAS_TSR,
-  Atmosphere, Camera, CAMERA_EXPOSURE_MODE_AUTO_UE, CAMERA_EXPOSURE_MODE_MANUAL,
+  Atmosphere, Camera, CAMERA_EXPOSURE_MODE_AUTO, CAMERA_EXPOSURE_MODE_MANUAL,
   DEFAULT_STANDARD_PROFILE, DirectionalLight, Fog,
   VolumetricFog, VolumetricFogSamplingValue, type Renderer,
 } from '@forgeax/engine/render';
@@ -223,7 +223,7 @@ export function createDemoController(
     if (mode !== 'auto' && mode !== 'manual') throw new Error('曝光模式无效');
     const exposure = clamp(value, 0.01, 100);
     world.set(active!.camera, Camera, {
-      exposureMode: mode === 'auto' ? CAMERA_EXPOSURE_MODE_AUTO_UE : CAMERA_EXPOSURE_MODE_MANUAL,
+      exposureMode: mode === 'auto' ? CAMERA_EXPOSURE_MODE_AUTO : CAMERA_EXPOSURE_MODE_MANUAL,
       exposure, compensationEv: -0.3,
     }).unwrap();
     exposureMode = mode;

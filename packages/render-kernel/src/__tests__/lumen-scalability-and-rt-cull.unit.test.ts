@@ -124,7 +124,7 @@ function createMockNativeKernel(options: {
 }
 
 describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
-  it('resolves complete UE 5.9.0 GI + Reflections scalability tiers across off/low/medium/high/ultra', () => {
+  it('resolves complete UE 5.9.0 GI + Reflections scalability tiers across off/low/medium/high/epic/cinematic/ultra', () => {
     const off = resolveLumenScalabilityBudgets('off', 'high');
     expect(off).toMatchObject({
       gather: 'off',
@@ -139,7 +139,20 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
     });
 
     const low = resolveLumenScalabilityBudgets('low', 'low');
-    expect(low).toEqual({
+    expect(low).toMatchObject({
+      gather: 'off',
+      radiosityEnabled: false,
+      reflectionsEnabled: false,
+      secondaryReflectionsAllowed: false,
+      hitLightingAllowed: false,
+      rtSkinningEnabled: false,
+      reflFrontLayerEnable: false,
+      tlasBuildMode: 'fast-build',
+      skeletalMeshCards: false,
+    });
+
+    const medium = resolveLumenScalabilityBudgets('medium', 'medium');
+    expect(medium).toEqual({
       gather: 'irradiance-field',
       surfaceCacheAtlasSize: 2048,
       surfaceCacheMaxLightsPerTile: 4,
@@ -178,8 +191,8 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       skeletalMeshCards: false,
     });
 
-    const medium = resolveLumenScalabilityBudgets('medium', 'medium');
-    expect(medium).toEqual({
+    const high = resolveLumenScalabilityBudgets('high', 'high');
+    expect(high).toEqual({
       gather: 'screen-probe',
       surfaceCacheAtlasSize: 3584,
       surfaceCacheMaxLightsPerTile: 4,
@@ -218,8 +231,8 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       skeletalMeshCards: true,
     });
 
-    const high = resolveLumenScalabilityBudgets('high', 'high');
-    expect(high).toEqual({
+    const epic = resolveLumenScalabilityBudgets('epic', 'epic');
+    expect(epic).toEqual({
       gather: 'screen-probe',
       surfaceCacheAtlasSize: 4096,
       surfaceCacheMaxLightsPerTile: 8,
@@ -258,7 +271,9 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       skeletalMeshCards: true,
     });
 
+    const cinematic = resolveLumenScalabilityBudgets('cinematic', 'cinematic');
     const ultra = resolveLumenScalabilityBudgets('ultra', 'ultra');
+    expect(cinematic).toEqual(ultra);
     expect(ultra).toEqual({
       gather: 'screen-probe',
       surfaceCacheAtlasSize: 4096,
@@ -300,7 +315,7 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
   });
 
   it('embeds validated & frozen Lumen budgets inside RenderQualityBudgets and RenderProfile', () => {
-    for (const tier of ['low', 'medium', 'high'] as const) {
+    for (const tier of ['low', 'medium', 'high', 'epic', 'cinematic'] as const) {
       const groups = {
         resolution: tier,
         shadows: tier,
@@ -322,8 +337,12 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
       expect(validateRenderProfile(resolved)).toBeUndefined();
       const frozen = freezeRenderProfile(resolved);
       expect(Object.isFrozen(frozen.quality?.lumen)).toBe(true);
-      if (frozen.gi?.mode === 'lumen-hwrt') {
-        expect(frozen.gi.lightingMode).toBe(tier === 'high' ? 'hit-lighting' : 'surface-cache');
+      if (tier === 'low') {
+        expect(frozen.gi?.mode).toBe('off');
+      } else if (frozen.gi?.mode === 'lumen-hwrt') {
+        expect(frozen.gi.lightingMode).toBe(
+          tier === 'epic' || tier === 'cinematic' ? 'hit-lighting' : 'surface-cache',
+        );
       }
     }
 
@@ -337,7 +356,7 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
   });
 
   it('gives explicit user overrides on enableLumenHwrt strict precedence over scalability defaults', () => {
-    const lowBudget = resolveLumenScalabilityBudgets('low', 'low');
+    const mediumBudget = resolveLumenScalabilityBudgets('medium', 'medium');
     const merged = applyLumenScalabilityToOptions(
       {
         mode: 'screen-probe',
@@ -347,7 +366,7 @@ describe('UE 5.9.0 Lumen HWRT Scalability Matrix (quality.ts)', () => {
         rtSkinningEnabled: true,
         radiosityUpdateFactor: undefined,
       },
-      lowBudget,
+      mediumBudget,
     );
     expect(merged).toMatchObject({
       mode: 'screen-probe',
@@ -551,17 +570,53 @@ describe('P0-9 Per-View FLumenViewState Isolation & P0-10 RC/TV Scalability Help
     expect(resolveLumenViewKey({})).toBe(DEFAULT_LUMEN_VIEW_KEY);
   });
 
-  it('wires rcProbeResolution safely and scales Translucency Volume extent by tvGridPixelSize', () => {
+  it('wires rcProbeResolution 16 and 32 cleanly and scales Translucency Volume extent by tvGridPixelSize', () => {
     const rc16 = createSparseRcState(2048, 100, 16);
     expect(rc16.requestedProbeResolution).toBe(16);
     expect(rc16.effectiveProbeResolution).toBe(16);
     const rc32 = createSparseRcState(2048, 150, 32);
     expect(rc32.requestedProbeResolution).toBe(32);
-    expect(rc32.effectiveProbeResolution).toBe(16);
+    expect(rc32.effectiveProbeResolution).toBe(32);
 
     const tv64 = deriveTranslucencyVolumeExtent(1920, 1080, 64);
     expect(tv64).toEqual({ gridW: 30, gridH: 17, gridZ: 32 });
     const tv32 = deriveTranslucencyVolumeExtent(1920, 1080, 32);
     expect(tv32).toEqual({ gridW: 60, gridH: 34, gridZ: 32 });
+  });
+
+  it('resolveGiQuality preserves all 19 UE 5.9.0 scalability fields on RenderProfile["gi"]', () => {
+    const high = resolveGiQuality({ mode: 'lumen-hwrt' }, 'high', 'high');
+    expect(high.mode).toBe('lumen-hwrt');
+    if (high.mode === 'lumen-hwrt') {
+      expect(high.spDownsampleFactor).toBe(32);
+      expect(high.spTracingOctahedronResolution).toBe(8);
+      expect(high.spNumAdaptiveProbes).toBe(16);
+      expect(high.rcProbeResolution).toBe(16);
+      expect(high.radiosityProbeSpacing).toBe(8);
+      expect(high.radiosityHemisphereProbeResolution).toBe(3);
+      expect(high.shortRangeAoDownsampleFactor).toBe(2);
+      expect(high.shortRangeAoSliceCount).toBe(2);
+      expect(high.shortRangeAoBentNormal).toBe(false);
+      expect(high.directLightingUpdateFactor).toBe(64);
+      expect(high.reflectionsDownsampleFactor).toBe(2);
+      expect(high.reflMaxRoughnessForFoliage).toBe(0.2);
+      expect(high.reflFrontLayerEnable).toBe(false);
+      expect(high.tlasBuildMode).toBe('fast-build');
+      expect(high.skeletalMeshCards).toBe(true);
+    }
+    const ultra = resolveGiQuality({ mode: 'lumen-hwrt' }, 'ultra', 'ultra');
+    expect(ultra.mode).toBe('lumen-hwrt');
+    if (ultra.mode === 'lumen-hwrt') {
+      expect(ultra.spDownsampleFactor).toBe(8);
+      expect(ultra.spTracingOctahedronResolution).toBe(16);
+      expect(ultra.spNumAdaptiveProbes).toBe(4);
+      expect(ultra.rcProbeResolution).toBe(32);
+      expect(ultra.radiosityProbeSpacing).toBe(4);
+      expect(ultra.radiosityHemisphereProbeResolution).toBe(4);
+      expect(ultra.shortRangeAoDownsampleFactor).toBe(1);
+      expect(ultra.shortRangeAoBentNormal).toBe(true);
+      expect(ultra.reflFrontLayerEnable).toBe(true);
+      expect(ultra.tlasBuildMode).toBe('fast-trace');
+    }
   });
 });

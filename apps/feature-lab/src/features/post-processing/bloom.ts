@@ -1,11 +1,6 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { createPrimitiveMesh } from '@forgeax/engine/geometry';
-import {
-  BLOOM_DISABLED,
-  BLOOM_ENABLED,
-  Camera,
-  TONEMAP_REINHARD_EXTENDED,
-} from '@forgeax/engine/render';
+import { BLOOM_DISABLED, BLOOM_ENABLED, Camera } from '@forgeax/engine/render';
 import { defineFeature } from '../../lab/feature';
 import { spawnMesh, spawnStage, standard } from '../../lab/stage';
 
@@ -26,7 +21,6 @@ export default defineFeature({
 
     const { camera } = spawnStage(world, {
       data: {
-        tonemap: TONEMAP_REINHARD_EXTENDED,
         bloom: BLOOM_ENABLED,
         bloomThreshold: 1,
         bloomIntensity: 1.5,

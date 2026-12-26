@@ -44,7 +44,7 @@ import { captureHostGrid } from '../../__tests__/tsr-occlusion-reprojection.fixt
 import {
   ANTIALIAS_NONE,
   ANTIALIAS_TSR,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
   orthographic,
   perspective,
@@ -655,7 +655,7 @@ describe('Stage 23.6 Blocks D & E: Custom Inputs, Complete VRAM/Format Ledger, M
     // Shared non-TSR feature (GTAO) must survive when TSR or one camera is disabled
     world.spawn({ component: AmbientOcclusion, data: { radius: 0.6, intensity: 1.0 } }).unwrap();
 
-    const spawnTsrCamera = (xOffset: number, exposureMode = CAMERA_EXPOSURE_MODE_AUTO_UE) =>
+    const spawnTsrCamera = (xOffset: number, exposureMode = CAMERA_EXPOSURE_MODE_AUTO) =>
       world
         .spawn(
           {

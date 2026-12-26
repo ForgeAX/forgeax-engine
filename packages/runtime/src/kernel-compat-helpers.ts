@@ -36,8 +36,17 @@ import type {
   PendingFrameSubmission,
 } from '@forgeax/engine-render-kernel';
 import {
+  clampAmbientOcclusionIntensity,
   decodeGeometryRoutingPixelReadback,
   qualityAllowsAmbientOcclusion,
+  resolveAmbientOcclusionEffectiveQuality,
+  resolveAmbientOcclusionPassCount,
+  resolveAmbientOcclusionShaderLevel,
+  SSAO_DEFAULT_BIAS,
+  SSAO_DEFAULT_INTENSITY,
+  SSAO_DEFAULT_MIP_LEVEL_FACTOR,
+  SSAO_DEFAULT_QUALITY,
+  SSAO_DEFAULT_RADIUS,
 } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 
@@ -70,6 +79,11 @@ import type {
   KernelCompatTargetRegistry,
   OffscreenTargetCameraPass,
 } from './kernel-compat-targets';
+import {
+  MATERIAL_SHADER_ATMOSPHERE_MIN_SAMPLED_TEXTURES,
+  MATERIAL_SHADER_EXTENDED_LIGHTING_MIN_SAMPLED_TEXTURES,
+  MATERIAL_SHADER_PROJECTOR_MIN_SAMPLED_TEXTURES,
+} from './publication/prepared-mesh-source';
 export type CompatObservationDomain = FrameDomainObservation['domain'];
 export type CompatObservationInclude = FrameReceiptObservation['include'][number];
 
@@ -332,6 +346,7 @@ export interface InternalBuilderPassDecl {
       readonly id?: number;
       readonly texture?: { readonly id: number };
     }[];
+    readonly destination?: { readonly id?: number; readonly texture?: { readonly id: number } };
   };
 }
 
@@ -359,6 +374,7 @@ export function collectWrittenBuilderTextureIds(
         recordRef(w);
       }
     }
+    recordRef(pass.desc?.destination);
   }
   return written;
 }
@@ -1110,6 +1126,9 @@ function queryEcsAmbientOcclusion(world: World | undefined, allowed: boolean) {
         readonly quality?: number | undefined;
         readonly radius?: number | undefined;
         readonly bias?: number | undefined;
+        readonly power?: number | undefined;
+        readonly fadeDistance?: number | undefined;
+        readonly fadeRadius?: number | undefined;
       }
     | undefined;
   if (allowed && world !== undefined) {
@@ -1124,49 +1143,120 @@ function queryEcsAmbientOcclusion(world: World | undefined, allowed: boolean) {
   return ecsAo;
 }
 
-export function readEffectiveAmbientOcclusion(world: World | undefined, profile: RenderProfile) {
-  const aoProfile = profile.ambientOcclusion;
-  const allowed = qualityAllowsAmbientOcclusion(profile.quality);
-  const ecsAo = queryEcsAmbientOcclusion(world, allowed);
-  const intensity =
-    typeof ecsAo?.intensity === 'number' && Number.isFinite(ecsAo.intensity) && ecsAo.intensity >= 0
-      ? ecsAo.intensity
-      : typeof aoProfile?.intensity === 'number' && Number.isFinite(aoProfile.intensity)
-        ? aoProfile.intensity
-        : 0.5;
-  const quality =
+function resolveFiniteNonNegative(
+  ecsValue: number | undefined,
+  profileValue: number | undefined,
+  fallback: number,
+  strictlyPositive = false,
+): number {
+  const minCheck = (v: number) => (strictlyPositive ? v > 0 : v >= 0);
+  if (typeof ecsValue === 'number' && Number.isFinite(ecsValue) && minCheck(ecsValue)) {
+    return ecsValue;
+  }
+  if (typeof profileValue === 'number' && Number.isFinite(profileValue) && minCheck(profileValue)) {
+    return profileValue;
+  }
+  return fallback;
+}
+
+function resolveEffectiveAoQualityAndLevels(
+  ecsAo: ReturnType<typeof queryEcsAmbientOcclusion>,
+  aoProfile: RenderProfile['ambientOcclusion'],
+  postProcess: NonNullable<RenderProfile['quality']>['postProcess'],
+  qualityAllowed: boolean,
+) {
+  const tierMaxQuality = postProcess?.ambientOcclusionMaxQuality ?? 100;
+  const authoredMaxQuality = aoProfile?.maxQuality;
+  const effectiveMaxQuality =
+    tierMaxQuality === 0
+      ? 0
+      : authoredMaxQuality !== undefined && authoredMaxQuality < 0
+        ? authoredMaxQuality
+        : Math.min(tierMaxQuality, authoredMaxQuality ?? 100);
+  const rawQuality =
     typeof ecsAo?.quality === 'number' && Number.isFinite(ecsAo.quality) && ecsAo.quality >= 0
       ? ecsAo.quality
-      : typeof aoProfile?.quality === 'number' && Number.isFinite(aoProfile.quality)
-        ? aoProfile.quality
-        : 80;
-  const radius =
-    typeof ecsAo?.radius === 'number' && Number.isFinite(ecsAo.radius) && ecsAo.radius >= 0
-      ? ecsAo.radius
-      : typeof aoProfile?.radius === 'number' && Number.isFinite(aoProfile.radius)
-        ? aoProfile.radius
-        : 2.0;
-  const bias =
-    typeof ecsAo?.bias === 'number' && Number.isFinite(ecsAo.bias) && ecsAo.bias >= 0
-      ? ecsAo.bias
-      : typeof aoProfile?.bias === 'number' && Number.isFinite(aoProfile.bias)
-        ? aoProfile.bias
-        : 3;
-  const method: 'ssao' | 'gtao' = aoProfile?.method === 'gtao' ? 'gtao' : 'ssao';
-  const spatialFilter = aoProfile?.gtao?.spatialFilter !== false;
-  const temporalFilter = aoProfile?.gtao?.temporalFilter !== false;
-  const useNormals = aoProfile?.gtao?.useNormals !== false;
+      : (aoProfile?.quality ?? SSAO_DEFAULT_QUALITY);
+  const quality = resolveAmbientOcclusionEffectiveQuality(rawQuality, effectiveMaxQuality);
+  const qualityPermutation = resolveAmbientOcclusionShaderLevel(quality);
+  const levelsOverride = postProcess?.ambientOcclusionLevels === 0 ? 0 : aoProfile?.levels;
+  const levels = resolveAmbientOcclusionPassCount(quality, levelsOverride);
   return {
-    allowed,
+    allowed: qualityAllowed && levels > 0,
+    quality,
+    qualityPermutation,
+    levels,
+  };
+}
+
+function resolveEffectiveAoGtaoOptions(
+  aoProfile: RenderProfile['ambientOcclusion'],
+  postProcess: NonNullable<RenderProfile['quality']>['postProcess'],
+  radius: number,
+) {
+  const gtao = aoProfile?.gtao;
+  return {
+    spatialFilter: gtao?.spatialFilter !== false,
+    temporalFilter: gtao?.temporalFilter !== false,
+    downsample: gtao?.downsample === true,
+    useNormals: gtao?.useNormals === true,
+    falloffEnd: gtao?.falloffEnd ?? radius,
+    thicknessBlend: gtao?.thicknessBlend ?? 0.5,
+    numAngles: gtao?.numAngles ?? postProcess?.gtaoNumAngles ?? 2,
+    filterWidth: gtao?.filterWidth ?? 5,
+    temporalBlendWeight: gtao?.temporalBlendWeight ?? 0.1,
+  };
+}
+
+export function readEffectiveAmbientOcclusion(world: World | undefined, profile: RenderProfile) {
+  const aoProfile = profile.ambientOcclusion;
+  const postProcess = profile.quality?.postProcess;
+  const qualityAllowed = qualityAllowsAmbientOcclusion(profile.quality);
+  const ecsAo = queryEcsAmbientOcclusion(world, qualityAllowed);
+  const tierState = resolveEffectiveAoQualityAndLevels(
+    ecsAo,
+    aoProfile,
+    postProcess,
+    qualityAllowed,
+  );
+
+  const radiusScale = postProcess?.ambientOcclusionRadiusScale ?? 1.0;
+  const rawRadius = resolveFiniteNonNegative(
+    ecsAo?.radius,
+    aoProfile?.radius,
+    SSAO_DEFAULT_RADIUS,
+    true,
+  );
+  const radius = rawRadius * radiusScale;
+  const intensity = clampAmbientOcclusionIntensity(
+    resolveFiniteNonNegative(ecsAo?.intensity, aoProfile?.intensity, SSAO_DEFAULT_INTENSITY),
+  );
+  const bias = resolveFiniteNonNegative(ecsAo?.bias, aoProfile?.bias, SSAO_DEFAULT_BIAS);
+  const power = resolveFiniteNonNegative(ecsAo?.power, aoProfile?.power, 2.0, true);
+  const fadeDistance = resolveFiniteNonNegative(
+    ecsAo?.fadeDistance,
+    aoProfile?.fadeDistance,
+    80.0,
+    true,
+  );
+  const fadeRadius = resolveFiniteNonNegative(ecsAo?.fadeRadius, aoProfile?.fadeRadius, 50.0, true);
+
+  return {
+    ...tierState,
     ecsAo,
     intensity,
-    quality,
     radius,
     bias,
-    method,
-    spatialFilter,
-    temporalFilter,
-    useNormals,
+    power,
+    fadeDistance,
+    fadeRadius,
+    radiusInWorldSpace: aoProfile?.radiusInWorldSpace === true,
+    mipBlend: aoProfile?.mipBlend ?? 0.6,
+    mipScale: aoProfile?.mipScale ?? 1.7,
+    mipThreshold: aoProfile?.mipThreshold ?? 0.01,
+    mipLevelFactor: postProcess?.ambientOcclusionMipLevelFactor ?? SSAO_DEFAULT_MIP_LEVEL_FACTOR,
+    method: (aoProfile?.method === 'gtao' ? 'gtao' : 'ssao') as 'ssao' | 'gtao',
+    ...resolveEffectiveAoGtaoOptions(aoProfile, postProcess, radius),
   };
 }
 
@@ -2046,6 +2136,25 @@ const BOOT_DEFAULT_FALSE_AXES = new Set<string>([
   'WATER_WAVES_AVAILABLE',
 ]);
 
+export function resolveBootMaterialShaderCapValues(
+  caps: KernelDeviceCaps | undefined,
+): Record<string, boolean> {
+  const webgl2 = caps?.backendKind === 'wgpu-webgl2';
+  const storageCapable = !webgl2 && caps?.storageBuffer !== false;
+  const maxSampled = caps?.limits?.maxSampledTexturesPerShaderStage ?? 16;
+  return {
+    STORAGE_BUFFER_AVAILABLE: storageCapable,
+    WEBGL2_COMPAT: webgl2,
+    ATMOSPHERE_AVAILABLE:
+      storageCapable && maxSampled >= MATERIAL_SHADER_ATMOSPHERE_MIN_SAMPLED_TEXTURES,
+    EXTENDED_LIGHTING_AVAILABLE:
+      storageCapable && maxSampled >= MATERIAL_SHADER_EXTENDED_LIGHTING_MIN_SAMPLED_TEXTURES,
+    PROJECTOR_AVAILABLE:
+      storageCapable && maxSampled >= MATERIAL_SHADER_PROJECTOR_MIN_SAMPLED_TEXTURES,
+    SKINNING_DISABLED: true,
+  };
+}
+
 export function installBootMaterialShaderManifest(
   registry: AssetRegistry['shaderRegistry'] | undefined,
   caps: KernelDeviceCaps | undefined,
@@ -2053,17 +2162,7 @@ export function installBootMaterialShaderManifest(
   if (registry === undefined || typeof registry.materialShaderManifestEntries !== 'function') {
     return;
   }
-  const webgl2 = caps?.backendKind === 'wgpu-webgl2';
-  const storageCapable = !webgl2 && caps?.storageBuffer !== false;
-  const maxSampled = caps?.limits?.maxSampledTexturesPerShaderStage ?? 16;
-  const capValues: Record<string, boolean> = {
-    STORAGE_BUFFER_AVAILABLE: storageCapable,
-    WEBGL2_COMPAT: webgl2,
-    ATMOSPHERE_AVAILABLE: storageCapable && maxSampled >= 16,
-    EXTENDED_LIGHTING_AVAILABLE: storageCapable,
-    PROJECTOR_AVAILABLE: maxSampled >= 16,
-    SKINNING_DISABLED: true,
-  };
+  const capValues = resolveBootMaterialShaderCapValues(caps);
   for (const msEntry of registry.materialShaderManifestEntries()) {
     if (
       msEntry.identifier.startsWith('forgeax::engine-') ||

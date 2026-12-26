@@ -7,7 +7,7 @@ import {
   DirectionalLight,
   DirectionalShadowFilterValue,
   Skylight,
-  TONEMAP_ACES_FILMIC,
+  TONEMAP_FILMIC,
 } from '@forgeax/engine/render';
 import { createFullscreenRenderFeature } from '@forgeax/engine/render/authoring';
 import { createRenderer } from '@forgeax/engine/runtime';
@@ -23,7 +23,7 @@ export function spawnCameraAndLights(world: World) {
           fov: (50 * Math.PI) / 180,
           near: 0.1,
           far: 1000,
-          tonemap: TONEMAP_ACES_FILMIC,
+          tonemap: TONEMAP_FILMIC,
           antialias: ANTIALIAS_FXAA,
           bloom: BLOOM_ENABLED,
           bloomThreshold: 1,

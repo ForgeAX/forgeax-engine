@@ -12,8 +12,10 @@ import {
   isEngineMaterial,
   LIGHT_FUNCTION_ATLAS_BAKE_WGSL,
   LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL,
+  LIGHT_FUNCTION_SCREEN_WGSL,
   LIGHT_FUNCTION_V1_WGSL,
 } from '../index.js';
+import { buildKernelDeferredLightingWgsl } from '../kernel/deferred-lighting-wgsl.js';
 import lightingLightFunctionSource from '../lighting-light-function.wgsl?raw';
 import lightingPunctualSource from '../lighting-punctual.wgsl?raw';
 import singleLayerMediumSource from '../single-layer-medium.wgsl?raw';
@@ -400,5 +402,50 @@ fn fs_main(@location(0) worldPos : vec3<f32>) -> @location(0) vec4<f32> {
         lightFunction: { module: 'project::clouds' },
       } as Parameters<typeof isEngineMaterial>[0]),
     ).toBe(false);
+  });
+
+  it('validates UE 5.9 4x bake supersample flag, light-function-screen.wgsl, and single-light Deferred WGSL with Naga', async () => {
+    // 1. Path B bake shader carries UE 5.9 4x supersample branch on uniform flag 0x100u.
+    expect(LIGHT_FUNCTION_ATLAS_BAKE_WGSL).toContain('LF_BAKE_FLAG_SUPERSAMPLE : u32 = 0x100u');
+    expect(LIGHT_FUNCTION_ATLAS_BAKE_WGSL).toContain(
+      '0.25 * lightFunctionBake.texelSizeTimeFlags.xy',
+    );
+
+    // 2. Path A full-resolution screen-space template validates and reflects 176B UBO + depth texture.
+    const screenWgsl = await composeShader(
+      stripMaterialSlotPragmaLines(LIGHT_FUNCTION_SCREEN_WGSL),
+      {
+        'forgeax_material::light_function_v1': LIGHT_FUNCTION_V1_WGSL,
+        'forgeax_material::slot::light_function': MOCK_LIGHT_FUNCTION_IMPL,
+      },
+      {},
+    );
+    const screenRefl = await validateAndReflect(screenWgsl);
+    const screenUbo = screenRefl.boundGlobals.find((g) => g.group === 0 && g.binding === 0);
+    const screenDepth = screenRefl.boundGlobals.find((g) => g.group === 0 && g.binding === 1);
+    expect(screenUbo?.addressSpace).toBe('uniform');
+    expect(screenUbo?.typeDescriptor?.byteSize).toBe(176);
+    expect(screenDepth?.resourceKind).toBe('texture');
+    expect(screenRefl.entryPoints.map((e) => e.name)).toEqual(
+      expect.arrayContaining(['vs_main', 'fs_main']),
+    );
+
+    // 3. Deferred single-light Path A shader compiles cleanly for cascaded, VSM, and SSS variants.
+    for (const opts of [
+      { directionalShadow: 'cascaded' as const, withSubsurface: false },
+      { directionalShadow: 'cascaded' as const, withSubsurface: true },
+      { directionalShadow: 'virtual' as const, withSubsurface: false },
+    ]) {
+      const deferredWgsl = buildKernelDeferredLightingWgsl({
+        ...opts,
+        singleLightScreenMask: true,
+      });
+      const refl = await validateAndReflect(deferredWgsl);
+      const entryNames = refl.entryPoints.map((e) => e.name);
+      expect(entryNames).toContain('vs_standard_deferred_single');
+      expect(entryNames).toContain(
+        opts.withSubsurface ? 'fs_standard_deferred_sss' : 'fs_standard_deferred',
+      );
+    }
   });
 });

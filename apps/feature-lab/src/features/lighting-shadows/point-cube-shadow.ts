@@ -1,6 +1,6 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { createPrimitiveMesh } from '@forgeax/engine/geometry';
-import { PointLightShadow, Skylight, TONEMAP_ACES_FILMIC } from '@forgeax/engine/render';
+import { PointLightShadow, Skylight } from '@forgeax/engine/render';
 import { defineFeature } from '../../lab/feature';
 import { spawnCamera, spawnGround, spawnMesh, standard, unlit } from '../../lab/stage';
 import { spawnPointLight } from './support/scene';
@@ -26,7 +26,6 @@ export default defineFeature({
     spawnCamera(world, {
       eye: [0, 5, 5],
       target: [0, 0, 0],
-      data: { tonemap: TONEMAP_ACES_FILMIC },
     });
     world
       .spawn({ component: Skylight, data: { color: [0.5, 0.5, 0.6], intensity: 0.05 } as never })

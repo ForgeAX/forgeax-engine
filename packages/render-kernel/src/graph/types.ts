@@ -562,6 +562,8 @@ export interface KernelRenderFeature<Frame> {
   readonly consumesUnblittedSceneColor?: boolean | undefined;
   /** When true on a post/after-tonemap feature, requests an unjittered output-domain depth pass (`output-depth`). */
   readonly needsOutputDepth?: boolean | undefined;
+  /** Whether this feature requires a separate 1x depth texture for a multisampled view. */
+  readonly needsResolvedDepth?: boolean | undefined;
   /**
    * True when the feature only samples `targets.sceneColor` and writes its own attachment
    * (handed on through `setCurrentColor`). Such a feature never renders into `sceneColor`,

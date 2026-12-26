@@ -513,7 +513,8 @@ fn evaluateDirectionalEffects(in : FullscreenOutput) -> vec4<f32> {
   let aoSource = screenToShadow.effects.w;
   if (aoSource == 1.0) {
     let surface = screenSsaoReconstruct(sceneDepth, pixel, depth);
-    ao = screenSsaoResolvedDepth(SsaoVsOut(in.position, in.uv),
+    let ray = SsaoVsOut(in.position, (vec2<f32>(pixel) + 0.5) / vec2<f32>(textureDimensions(sceneDepth)));
+    ao = screenSsaoResolvedDepth(ray,
       vec4<f32>(surface.normal, -surface.position.z), valid);
     if (contact && valid && shadow > 0.0) {
       let hit = traceDirectionalContactShadow(

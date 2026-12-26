@@ -21,6 +21,7 @@ import { hostAudioBindingError } from './host-audio';
 export type { BrowserFrameProgress } from './browser-frame-signal';
 export type { AppHostAdapter } from './types';
 
+import { detectBrowserHostPlatform } from './browser-platform';
 import {
   measureCanvasDrawingBufferAtRatio,
   resetCanvasDeviceLimit,
@@ -165,23 +166,12 @@ export function createBrowserConfigurationHost(
 }
 
 function browserDeviceFacts(): HostDeviceFacts {
-  const agent = globalThis.navigator?.userAgent ?? '';
-  const platform = /iPhone|iPad|iPod/.test(agent)
-    ? 'ios'
-    : /Android/.test(agent)
-      ? 'android'
-      : /Windows/.test(agent)
-        ? 'windows'
-        : /Macintosh|Mac OS/.test(agent)
-          ? 'macos'
-          : /Linux/.test(agent)
-            ? 'linux'
-            : 'unknown';
+  const nav = globalThis.navigator as (Navigator & { readonly deviceMemory?: number }) | undefined;
+  const platform = detectBrowserHostPlatform(nav);
   if (platform !== 'android' && platform !== 'ios') return { platform, runtime: 'browser' };
-  const nav = globalThis.navigator as Navigator & { deviceMemory?: number };
   const gpuFamily = platform === 'android' ? androidGpuFamily() : undefined;
-  const memoryGiB = nav.deviceMemory;
-  const logicalCores = nav.hardwareConcurrency;
+  const memoryGiB = nav?.deviceMemory;
+  const logicalCores = nav?.hardwareConcurrency;
   return {
     platform,
     runtime: 'browser',
@@ -189,7 +179,9 @@ function browserDeviceFacts(): HostDeviceFacts {
     ...(memoryGiB !== undefined && Number.isFinite(memoryGiB) && memoryGiB > 0
       ? { memoryGiB }
       : {}),
-    ...(Number.isSafeInteger(logicalCores) && logicalCores > 0 ? { logicalCores } : {}),
+    ...(logicalCores !== undefined && Number.isSafeInteger(logicalCores) && logicalCores > 0
+      ? { logicalCores }
+      : {}),
   };
 }
 

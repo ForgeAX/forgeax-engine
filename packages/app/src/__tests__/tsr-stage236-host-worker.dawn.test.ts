@@ -28,13 +28,14 @@ import {
   ANTIALIAS_NONE,
   BLOOM_DISABLED,
   BLOOM_ENABLED,
-  CAMERA_EXPOSURE_MODE_AUTO_UE,
+  CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
   DynamicResolution,
 } from '../../../render/src/index';
 import { offscreenCanvas } from '../../../runtime/src/__tests__/hdr-evidence.fixture';
 import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
 import { resolveEngineStartup } from '../configuration';
+import { syncRendererStartupProfileForBackend } from '../configuration-apply';
 import type { EngineToHostMessage } from '../execution/protocol';
 import type { RenderWorkerInput, RenderWorkerOutput } from '../execution/render-worker-protocol';
 import { SourceRenderWorker } from '../execution/source-render-worker';
@@ -179,6 +180,7 @@ describe('Local and MessageChannel TSR host integration [dawn]', () => {
       });
       if (!hostRes.ok) throw new Error(hostRes.error.message);
       const baseHost = hostRes.value;
+      syncRendererStartupProfileForBackend(baseHost.renderer, sharedStartup);
       const identity = { source: `tsr236-${mode}`, epoch: 1 } as const;
       const adapter =
         mode === 'same-thread-adapter'
@@ -664,13 +666,13 @@ describe('Local and MessageChannel TSR host integration [dawn]', () => {
       expect(entries1).not.toContain('auto_exposure_histogram_half');
       expect(hasFusedHalfResOutput(step1.model)).toBe(true);
 
-      // 3. Turn Auto-Exposure ON (`CAMERA_EXPOSURE_MODE_AUTO_UE`) with Bloom OFF -> AE passes + fused half-res input active
+      // 3. Turn Auto-Exposure ON (`CAMERA_EXPOSURE_MODE_AUTO`) with Bloom OFF -> AE passes + fused half-res input active
       const camRow2 = scene.world.get(scene.camera, Camera);
       scene.world
         .set(scene.camera, Camera, {
           ...camRow2,
           bloom: BLOOM_DISABLED,
-          exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
+          exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
         })
         .unwrap();
       const step2 = await captureStep();

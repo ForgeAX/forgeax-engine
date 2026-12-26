@@ -105,11 +105,15 @@ fn evaluate_surface(input : SurfaceInput) -> SurfaceData {
       'hairTangentWS',
       'thinSheet',
       'subsurface',
+      'diffuseTransmission',
     ]);
     const withoutComments = body.replace(/\/\/[^\n]*/g, '');
     expect(withoutComments).toMatch(/#ifdef EYE_SHADING_MODEL\s+iris : vec4f,\s+#endif/);
     expect(withoutComments).toMatch(/#ifdef HAIR_SHADING_MODEL\s+hairTangentWS : vec3f,\s+#endif/);
     expect(withoutComments).toMatch(/#ifdef THIN_TRANSLUCENT\s+thinSheet : vec4<f32>,\s+#endif/);
+    expect(withoutComments).toMatch(
+      /#ifdef SURFACE_DIFFUSE_TRANSMISSION\s+diffuseTransmission : vec4<f32>,\s+#endif/,
+    );
     expect(withoutComments).toMatch(
       /#ifdef SUBSURFACE_SHADING_MODEL\s+subsurface : vec4<f32>,\s+#endif/,
     );

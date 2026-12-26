@@ -9,6 +9,7 @@ import {
   WGSL_LUMEN_REFL_DENOISE,
   WGSL_LUMEN_REFL_RESOLVE,
   WGSL_LUMEN_REFL_SPATIAL,
+  WGSL_LUMEN_REFL_TRACE_HWRT,
   WGSL_LUMEN_REFL_TRACE_V2,
   WGSL_LUMEN_SP_SETUP_INDIRECT,
 } from '../../kernel/lumen-wgsl.js';
@@ -40,9 +41,482 @@ import {
 
 export type LumenReflectionDownsampleFactor = 1 | 2;
 
+export const LUMEN_REFL_PBR_HIT_BOOKMARK_STRIDE_BYTES = 64;
+
 const STORAGE_BUF_USAGE = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
 const INDIRECT_BUF_USAGE = 0x100 | STORAGE_BUF_USAGE;
 const INDIRECT_ARGS_BYTES = 16;
+
+export const WGSL_LUMEN_REFL_PBR_HIT_CLEAR = /* wgsl */ `
+@group(0) @binding(0) var<storage, read_write> s_pbr_hit_ctrl: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read> s_pbr_hit_queue_raw: array<vec4<u32>>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_main() {
+  atomicStore(&s_pbr_hit_ctrl[0], 0u);
+  atomicStore(&s_pbr_hit_ctrl[1], arrayLength(&s_pbr_hit_queue_raw) >> 2u);
+  atomicStore(&s_pbr_hit_ctrl[2], 0u);
+  atomicStore(&s_pbr_hit_ctrl[3], 0u);
+}
+`;
+
+export const WGSL_LUMEN_REFL_PBR_HIT_SETUP_INDIRECT = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> s_pbr_hit_ctrl: array<u32>;
+@group(0) @binding(1) var<storage, read_write> s_pbr_hit_indirect: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_main() {
+  let raw_cnt = s_pbr_hit_ctrl[0];
+  let cap = s_pbr_hit_ctrl[1];
+  let hit_cnt = min(raw_cnt, cap);
+  let wgs = (hit_cnt + 63u) >> 6u;
+  s_pbr_hit_indirect[0] = wgs;
+  s_pbr_hit_indirect[1] = select(0u, 1u, wgs > 0u);
+  s_pbr_hit_indirect[2] = select(0u, 1u, wgs > 0u);
+  s_pbr_hit_indirect[3] = hit_cnt;
+}
+`;
+
+export interface LumenReflPbrHitShaders {
+  readonly clearCtrl: ShaderProgramId;
+  readonly traceStage1: ShaderProgramId;
+  readonly setupIndirect: ShaderProgramId;
+  readonly shadeStage2: ShaderProgramId;
+}
+
+export function registerLumenReflPbrHitShaders(
+  assets: KernelAssetApi,
+  name: string,
+): Result<LumenReflPbrHitShaders, KernelError> {
+  const created: ShaderProgramId[] = [];
+  const cleanup = () => {
+    for (const id of created) assets.destroyShaderProgram(id);
+  };
+  const specs = [
+    ['clearCtrl', WGSL_LUMEN_REFL_PBR_HIT_CLEAR, 'cs_main', 'clear'],
+    ['traceStage1', WGSL_LUMEN_REFL_TRACE_HWRT, 'cs_trace_stage1', 'stage1'],
+    ['setupIndirect', WGSL_LUMEN_REFL_PBR_HIT_SETUP_INDIRECT, 'cs_main', 'setupIndirect'],
+    ['shadeStage2', WGSL_LUMEN_REFL_TRACE_HWRT, 'cs_shade_pbr_hits', 'stage2'],
+  ] as const;
+  const out: Record<string, ShaderProgramId> = {};
+  for (const [key, code, entry, tag] of specs) {
+    const r = assets.registerShaderProgram({
+      code,
+      computeEntryPoint: entry,
+      layoutFamilyId: 0,
+      label: `${name}.reflPbrHit.${tag}`,
+    });
+    if (!r.ok) {
+      cleanup();
+      return r;
+    }
+    created.push(r.value);
+    out[key] = r.value;
+  }
+  return ok(out as unknown as LumenReflPbrHitShaders);
+}
+
+export function destroyLumenReflPbrHitShaders(
+  assets: KernelAssetApi,
+  shaders: LumenReflPbrHitShaders,
+): void {
+  assets.destroyShaderProgram(shaders.clearCtrl);
+  assets.destroyShaderProgram(shaders.traceStage1);
+  assets.destroyShaderProgram(shaders.setupIndirect);
+  assets.destroyShaderProgram(shaders.shadeStage2);
+}
+
+export interface LumenReflPbrHitBuffers {
+  capacity: number;
+  ctrl: BufferId;
+  indirectArgs: BufferId;
+  queue: BufferId;
+}
+
+export interface LumenReflPbrHitGraphHandles {
+  readonly ctrl: KernelGraphBufferHandle;
+  readonly indirectArgs: KernelGraphBufferHandle;
+  readonly queue: KernelGraphBufferHandle;
+}
+
+export function createLumenReflPbrHitBuffers(): LumenReflPbrHitBuffers {
+  const z = 0 as BufferId;
+  return { capacity: 0, ctrl: z, indirectArgs: z, queue: z };
+}
+
+export function destroyLumenReflPbrHitBuffers(
+  assets: KernelAssetApi,
+  bufs: LumenReflPbrHitBuffers,
+): void {
+  const z = 0 as BufferId;
+  if (bufs.ctrl !== 0) assets.destroyBuffer(bufs.ctrl);
+  if (bufs.indirectArgs !== 0) assets.destroyBuffer(bufs.indirectArgs);
+  if (bufs.queue !== 0) assets.destroyBuffer(bufs.queue);
+  bufs.ctrl = z;
+  bufs.indirectArgs = z;
+  bufs.queue = z;
+  bufs.capacity = 0;
+}
+
+export function ensureLumenReflPbrHitBuffers(
+  assets: KernelAssetApi,
+  name: string,
+  bufs: LumenReflPbrHitBuffers,
+  maxHits: number,
+): boolean {
+  const safeCap = Math.max(64, Math.floor(maxHits));
+  if (bufs.capacity === safeCap && bufs.queue !== 0 && bufs.ctrl !== 0 && bufs.indirectArgs !== 0) {
+    return true;
+  }
+  destroyLumenReflPbrHitBuffers(assets, bufs);
+  const ctrlRes = assets.createBuffer({
+    size: 16,
+    usage: STORAGE_BUF_USAGE,
+    label: `${name}.refl.pbrHitCtrl`,
+  });
+  if (!ctrlRes.ok) return false;
+  const indRes = assets.createBuffer({
+    size: INDIRECT_ARGS_BYTES,
+    usage: INDIRECT_BUF_USAGE,
+    label: `${name}.refl.pbrHitIndirect`,
+  });
+  if (!indRes.ok) {
+    assets.destroyBuffer(ctrlRes.value);
+    return false;
+  }
+  const qRes = assets.createBuffer({
+    size: safeCap * LUMEN_REFL_PBR_HIT_BOOKMARK_STRIDE_BYTES,
+    usage: STORAGE_BUF_USAGE,
+    label: `${name}.refl.pbrHitQueue`,
+  });
+  if (!qRes.ok) {
+    assets.destroyBuffer(ctrlRes.value);
+    assets.destroyBuffer(indRes.value);
+    return false;
+  }
+  bufs.ctrl = ctrlRes.value;
+  bufs.indirectArgs = indRes.value;
+  bufs.queue = qRes.value;
+  bufs.capacity = safeCap;
+  return true;
+}
+
+export function importLumenReflPbrHitHandles(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  name: string,
+  ensureFrameResources: (frame: KernelStandardPipelineFrame) => void,
+  bufs: LumenReflPbrHitBuffers,
+  dummyBuf: BufferId,
+): Result<LumenReflPbrHitGraphHandles, KernelError> {
+  const ctrl = builder.importBuffer(`${name}.refl.pbrHitCtrl`, (f) => {
+    ensureFrameResources(f);
+    return (bufs.ctrl || dummyBuf) as BufferId;
+  });
+  if (!ctrl.ok) return ctrl;
+  const indirectArgs = builder.importBuffer(`${name}.refl.pbrHitIndirect`, (f) => {
+    ensureFrameResources(f);
+    return (bufs.indirectArgs || dummyBuf) as BufferId;
+  });
+  if (!indirectArgs.ok) return indirectArgs;
+  const queue = builder.importBuffer(`${name}.refl.pbrHitQueue`, (f) => {
+    ensureFrameResources(f);
+    return (bufs.queue || dummyBuf) as BufferId;
+  });
+  if (!queue.ok) return queue;
+  return ok({ ctrl: ctrl.value, indirectArgs: indirectArgs.value, queue: queue.value });
+}
+
+export interface LumenReflPbrHitPassContext {
+  readonly isHitLightingActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly shaders: LumenReflPbrHitShaders;
+  readonly bufs: LumenReflPbrHitBuffers;
+  readonly graphBufs: LumenReflPbrHitGraphHandles;
+}
+
+export interface LumenReflHwrtPassSpec {
+  readonly prefix: string;
+  readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly getUbo: (
+    frame: KernelStandardPipelineFrame,
+    res: {
+      readonly writeUniform: (bytes: Uint8Array) => {
+        readonly offset: number;
+        readonly length: number;
+      };
+    },
+  ) => { readonly offset: number; readonly length: number };
+  readonly reflTraceHwrtShader: ShaderProgramId;
+  readonly linearSampler: SamplerId;
+  readonly repeatSampler: SamplerId;
+  readonly reflRaw: KernelGraphTextureHandle;
+  readonly rcFinalIrr: KernelGraphTextureHandle;
+  readonly rcOcc: KernelGraphTextureHandle;
+  readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
+  readonly lightFunctionAtlas?: KernelGraphTextureHandle | undefined;
+  readonly reflCtrl: KernelGraphBufferHandle;
+  readonly reflHwrtRays: KernelGraphBufferHandle;
+  readonly reflIndirectArgs: KernelGraphBufferHandle;
+  readonly rcUbo: KernelGraphBufferHandle;
+  readonly rcIndir: KernelGraphBufferHandle;
+  readonly rcMeta: KernelGraphBufferHandle;
+  readonly scUpdateCtx: KernelGraphBufferHandle;
+  readonly wlgBuf: KernelGraphBufferHandle;
+  readonly customHitWriteBufs?: readonly KernelGraphBufferHandle[] | undefined;
+  readonly getBuffers: (frame: KernelStandardPipelineFrame) => {
+    readonly rcUbo: BufferId;
+    readonly rcIndir: BufferId;
+    readonly rcMeta: BufferId;
+    readonly wlg: BufferId;
+    readonly reflCtrl: BufferId;
+    readonly reflHwrtRays: BufferId;
+    readonly reflIndirectArgs: BufferId;
+    readonly customCtrl: BufferId;
+    readonly customHits: BufferId;
+  };
+  readonly bindLightMods: (
+    frame: KernelStandardPipelineFrame,
+    b: BindingSetBuilder,
+    startSlot: number,
+  ) => void;
+  readonly pbrHit?: LumenReflPbrHitPassContext | undefined;
+}
+
+/**
+ * Installs reflection HWRT trace plus optional UE 5.9.0 two-stage Standard PBR Hit Lighting
+ * bookmark/compaction passes (`clear -> stage1 -> setup-indirect -> stage2`).
+ * When `lightingMode === 'surface-cache'` (`isHitLightingActive === false`), Stage 2 passes
+ * are skipped (`when: false`) and `refl-trace-hwrt` dispatches single-pass `cs_main` with zero
+ * extra pass overhead.
+ */
+export function addLumenReflHwrtAndPbrHitPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  spec: LumenReflHwrtPassSpec,
+): Result<void, KernelError> {
+  const { prefix, isActive, pbrHit } = spec;
+  const isPbrActive = (frame: KernelStandardPipelineFrame) =>
+    pbrHit !== undefined && isActive(frame) && pbrHit.isHitLightingActive(frame);
+
+  if (pbrHit !== undefined) {
+    let pbrClearBg: BindingSetId | 0 = 0;
+    const pClear = builder.addComputePass(`${prefix}.refl-pbr-hit-clear`, {
+      when: isPbrActive,
+      bufferReads: [pbrHit.graphBufs.queue],
+      bufferWrites: [pbrHit.graphBufs.ctrl],
+      prepare(_frame, res) {
+        if (pbrHit.bufs.ctrl === 0 || pbrHit.bufs.queue === 0) {
+          pbrClearBg = 0;
+          return;
+        }
+        const b = res.beginBindingSet();
+        b.bindBuffer(0, pbrHit.bufs.ctrl, 0);
+        b.bindBuffer(1, pbrHit.bufs.queue, 0);
+        pbrClearBg = b.finish();
+      },
+      encode(pass) {
+        if (pbrClearBg !== 0) {
+          pass.dispatch(pbrHit.shaders.clearCtrl, pbrClearBg, 0, 0, 1, 1, 1);
+        }
+      },
+    });
+    if (!pClear.ok) return pClear;
+  }
+
+  let hwrtBg: BindingSetId | 0 = 0;
+  let hwrtShader: ShaderProgramId = spec.reflTraceHwrtShader;
+  const hwrtTexR: KernelGraphTextureHandle[] = [
+    spec.rcFinalIrr,
+    spec.rcOcc,
+    ...(spec.atmoIblCube !== undefined ? [spec.atmoIblCube] : []),
+    ...(spec.lightFunctionAtlas !== undefined ? [spec.lightFunctionAtlas] : []),
+  ];
+  const hwrtBufW: KernelGraphBufferHandle[] = [
+    ...(spec.customHitWriteBufs ?? []),
+    ...(pbrHit !== undefined ? [pbrHit.graphBufs.ctrl, pbrHit.graphBufs.queue] : []),
+  ];
+  const pHwrt = builder.addComputePass(`${prefix}.refl-trace-hwrt`, {
+    when: isActive,
+    textureReads: hwrtTexR,
+    bufferReads: [
+      spec.reflCtrl,
+      spec.reflHwrtRays,
+      spec.reflIndirectArgs,
+      spec.rcUbo,
+      spec.rcIndir,
+      spec.rcMeta,
+      spec.scUpdateCtx,
+      spec.wlgBuf,
+    ],
+    ...(hwrtBufW.length > 0 ? { bufferWrites: hwrtBufW } : {}),
+    textureWrites: [spec.reflRaw],
+    prepare(frame, res) {
+      const bufs = spec.getBuffers(frame);
+      const u = spec.getUbo(frame, res);
+      const useStage1 =
+        pbrHit?.isHitLightingActive(frame) === true &&
+        pbrHit.bufs.ctrl !== 0 &&
+        pbrHit.bufs.queue !== 0;
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindSceneTlas(b, 1);
+      res.bindSceneRtInstances(b, 2);
+      res.bindSceneRtTriangles(b, 3);
+      b.bindBuffer(4, bufs.reflCtrl, 0);
+      b.bindBuffer(5, bufs.reflHwrtRays, 0);
+      if (useStage1) {
+        // Stage 1 minimal binding set (`cs_trace_stage1`): zero light/WLG/RC/modifier bindings.
+        b.bindSampler(11, spec.linearSampler);
+        res.bindTexture(b, 12, spec.reflRaw);
+        res.bindSceneRtTexTable(b, 13);
+        b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+          dimension: 'cube',
+          baseArrayLayer: 0,
+        });
+        b.bindSceneScMeshCards(18);
+        b.bindSceneScCards(19);
+        b.bindSceneScPageTable(20);
+        b.bindSceneScDepthAtlas(21);
+        b.bindSceneScFinalAtlas(22);
+        b.bindSampler(23, spec.repeatSampler);
+        b.bindSceneScFeedbackRaw(24);
+        b.bindSceneFarFieldTlas(26);
+        b.bindSceneFarFieldRtInstances(27);
+        b.bindBuffer(28, bufs.customCtrl, 0);
+        b.bindBuffer(29, bufs.customHits, 0);
+        b.bindBuffer(37, pbrHit.bufs.ctrl, 0);
+        b.bindBuffer(38, pbrHit.bufs.queue, 0);
+        hwrtShader = pbrHit.shaders.traceStage1;
+      } else {
+        b.bindBuffer(6, bufs.rcUbo, 0);
+        b.bindBuffer(7, bufs.rcIndir, 0);
+        b.bindBuffer(8, bufs.rcMeta, 0);
+        res.bindTexture(b, 9, spec.rcFinalIrr);
+        res.bindTexture(b, 10, spec.rcOcc);
+        b.bindSampler(11, spec.linearSampler);
+        res.bindTexture(b, 12, spec.reflRaw);
+        res.bindSceneRtTexTable(b, 13);
+        res.bindSceneLights(b, 14);
+        res.bindSceneLightTree(b, 15);
+        b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+          dimension: 'cube',
+          baseArrayLayer: 0,
+        });
+        b.bindSceneScMeshCards(18);
+        b.bindSceneScCards(19);
+        b.bindSceneScPageTable(20);
+        b.bindSceneScDepthAtlas(21);
+        b.bindSceneScFinalAtlas(22);
+        b.bindSampler(23, spec.repeatSampler);
+        b.bindSceneScFeedbackRaw(24);
+        b.bindBuffer(25, bufs.wlg, 0);
+        b.bindSceneFarFieldTlas(26);
+        b.bindSceneFarFieldRtInstances(27);
+        b.bindBuffer(28, bufs.customCtrl, 0);
+        b.bindBuffer(29, bufs.customHits, 0);
+        spec.bindLightMods(frame, b, 30);
+        b.bindSceneScIndirectAtlas(36);
+        hwrtShader = spec.reflTraceHwrtShader;
+      }
+      hwrtBg = b.finish();
+    },
+    encode(pass, frame) {
+      const ind = spec.getBuffers(frame).reflIndirectArgs;
+      if (hwrtBg !== 0 && ind !== 0) {
+        pass.dispatchIndirect(hwrtShader, hwrtBg, ind, 0);
+      }
+    },
+  });
+  if (!pHwrt.ok) return pHwrt;
+
+  if (pbrHit !== undefined) {
+    let pbrIndBg: BindingSetId | 0 = 0;
+    const pInd = builder.addComputePass(`${prefix}.refl-pbr-hit-setup-indirect`, {
+      when: isPbrActive,
+      bufferReads: [pbrHit.graphBufs.ctrl],
+      bufferWrites: [pbrHit.graphBufs.indirectArgs],
+      prepare(_frame, res) {
+        if (pbrHit.bufs.ctrl === 0 || pbrHit.bufs.indirectArgs === 0) {
+          pbrIndBg = 0;
+          return;
+        }
+        const b = res.beginBindingSet();
+        b.bindBuffer(0, pbrHit.bufs.ctrl, 0);
+        b.bindBuffer(1, pbrHit.bufs.indirectArgs, 0);
+        pbrIndBg = b.finish();
+      },
+      encode(pass) {
+        if (pbrIndBg !== 0) {
+          pass.dispatch(pbrHit.shaders.setupIndirect, pbrIndBg, 0, 0, 1, 1, 1);
+        }
+      },
+    });
+    if (!pInd.ok) return pInd;
+
+    let shadeBg: BindingSetId | 0 = 0;
+    const pShade = builder.addComputePass(`${prefix}.refl-pbr-hit-shade`, {
+      when: isPbrActive,
+      textureReads: hwrtTexR,
+      bufferReads: [
+        pbrHit.graphBufs.queue,
+        pbrHit.graphBufs.indirectArgs,
+        spec.rcUbo,
+        spec.rcIndir,
+        spec.rcMeta,
+        spec.scUpdateCtx,
+        spec.wlgBuf,
+      ],
+      textureWrites: [spec.reflRaw],
+      prepare(frame, res) {
+        if (pbrHit.bufs.queue === 0 || pbrHit.bufs.indirectArgs === 0) {
+          shadeBg = 0;
+          return;
+        }
+        const bufs = spec.getBuffers(frame);
+        const u = spec.getUbo(frame, res);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, u.offset, u.length);
+        res.bindSceneTlas(b, 1);
+        res.bindSceneRtInstances(b, 2);
+        res.bindSceneRtTriangles(b, 3);
+        b.bindBuffer(6, bufs.rcUbo, 0);
+        b.bindBuffer(7, bufs.rcIndir, 0);
+        b.bindBuffer(8, bufs.rcMeta, 0);
+        res.bindTexture(b, 9, spec.rcFinalIrr);
+        res.bindTexture(b, 10, spec.rcOcc);
+        b.bindSampler(11, spec.linearSampler);
+        res.bindTexture(b, 12, spec.reflRaw);
+        res.bindSceneRtTexTable(b, 13);
+        res.bindSceneLights(b, 14);
+        res.bindSceneLightTree(b, 15);
+        b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+          dimension: 'cube',
+          baseArrayLayer: 0,
+        });
+        b.bindSceneScMeshCards(18);
+        b.bindSceneScCards(19);
+        b.bindSceneScPageTable(20);
+        b.bindSceneScDepthAtlas(21);
+        b.bindSceneScFinalAtlas(22);
+        b.bindSampler(23, spec.repeatSampler);
+        b.bindBuffer(25, bufs.wlg, 0);
+        b.bindSceneFarFieldTlas(26);
+        b.bindSceneFarFieldRtInstances(27);
+        spec.bindLightMods(frame, b, 30);
+        b.bindSceneScIndirectAtlas(36);
+        b.bindBuffer(38, pbrHit.bufs.queue, 0);
+        b.bindBuffer(39, pbrHit.bufs.indirectArgs, 0);
+        shadeBg = b.finish();
+      },
+      encode(pass) {
+        if (shadeBg !== 0 && pbrHit.bufs.indirectArgs !== 0) {
+          pass.dispatchIndirect(pbrHit.shaders.shadeStage2, shadeBg, pbrHit.bufs.indirectArgs, 0);
+        }
+      },
+    });
+    if (!pShade.ok) return pShade;
+  }
+
+  return ok(undefined);
+}
 
 export const WGSL_LUMEN_REFL_CLEAR_TRACE_TILES = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> s_clear_trace_tiles: array<u32>;
@@ -403,6 +877,8 @@ export interface LumenTiledReflectionPassContext {
     readonly customHitBufs: LumenCustomHitBuffers;
   };
   readonly customHitCtx?: CustomHitPassContext | undefined;
+  /** Optional UE 5.9.0 two-stage Standard PBR Hit Lighting bookmark/compaction split. */
+  readonly pbrHit?: LumenReflPbrHitPassContext | undefined;
   readonly bindLightMods: (
     frame: KernelStandardPipelineFrame,
     b: BindingSetBuilder,
@@ -649,76 +1125,45 @@ function addTiledTraceAndHwrtPasses(
     if (!pClear.ok) return pClear;
   }
 
-  let hwrtBg: BindingSetId | 0 = 0;
-  const hwrtTexR: KernelGraphTextureHandle[] = [
-    h.rcFinalIrr,
-    h.rcOcc,
-    ...(h.atmoIblCube !== undefined ? [h.atmoIblCube] : []),
-    ...(h.lightFunctionAtlas !== undefined ? [h.lightFunctionAtlas] : []),
-  ];
-  const pHwrt = builder.addComputePass(`${name}.refl-trace-hwrt`, {
-    when: isReflActive,
-    textureReads: hwrtTexR,
-    bufferReads: [
-      h.reflCtrl,
-      h.reflHwrtRays,
-      h.reflIndirectArgs,
-      h.rcUbo,
-      h.rcIndir,
-      h.rcMeta,
-      h.scUpdateCtx,
-      h.wlgBuf,
-    ],
-    bufferWrites: [h.customHit.ctrl, h.customHit.hits],
-    textureWrites: [h.reflRaw],
-    prepare(frame, res) {
+  const pHwrt = addLumenReflHwrtAndPbrHitPasses(builder, {
+    prefix: name,
+    isActive: isReflActive,
+    getUbo: () => ctx.getUbo(),
+    reflTraceHwrtShader: ctx.reflTraceHwrtShader,
+    linearSampler: ctx.linearSampler,
+    repeatSampler: ctx.repeatSampler,
+    reflRaw: h.reflRaw,
+    rcFinalIrr: h.rcFinalIrr,
+    rcOcc: h.rcOcc,
+    atmoIblCube: h.atmoIblCube,
+    lightFunctionAtlas: h.lightFunctionAtlas,
+    reflCtrl: h.reflCtrl,
+    reflHwrtRays: h.reflHwrtRays,
+    reflIndirectArgs: h.reflIndirectArgs,
+    rcUbo: h.rcUbo,
+    rcIndir: h.rcIndir,
+    rcMeta: h.rcMeta,
+    scUpdateCtx: h.scUpdateCtx,
+    wlgBuf: h.wlgBuf,
+    customHitWriteBufs: [h.customHit.ctrl, h.customHit.hits],
+    getBuffers: (frame) => {
       const bufs = ctx.getBuffers();
-      const u = ctx.getUbo();
       const ch = bufs.customHitBufs;
       const useCustom = ctx.isCustomHitActive(frame) && ch.ctrl !== 0 && ch.hits !== 0;
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, u.offset, u.length);
-      res.bindSceneTlas(b, 1);
-      res.bindSceneRtInstances(b, 2);
-      res.bindSceneRtTriangles(b, 3);
-      b.bindBuffer(4, bufs.reflCtrl, 0);
-      b.bindBuffer(5, bufs.reflHwrtRays, 0);
-      b.bindBuffer(6, bufs.rcUbo, 0);
-      b.bindBuffer(7, bufs.rcIndir, 0);
-      b.bindBuffer(8, bufs.rcMeta, 0);
-      res.bindTexture(b, 9, h.rcFinalIrr);
-      res.bindTexture(b, 10, h.rcOcc);
-      b.bindSampler(11, ctx.linearSampler);
-      res.bindTexture(b, 12, h.reflRaw);
-      res.bindSceneRtTexTable(b, 13);
-      res.bindSceneLights(b, 14);
-      res.bindSceneLightTree(b, 15);
-      b.bindTextureView(17, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
-        dimension: 'cube',
-        baseArrayLayer: 0,
-      });
-      b.bindSceneScMeshCards(18);
-      b.bindSceneScCards(19);
-      b.bindSceneScPageTable(20);
-      b.bindSceneScDepthAtlas(21);
-      b.bindSceneScFinalAtlas(22);
-      b.bindSampler(23, ctx.repeatSampler);
-      b.bindSceneScFeedbackRaw(24);
-      b.bindBuffer(25, bufs.wlg, 0);
-      b.bindSceneFarFieldTlas(26);
-      b.bindSceneFarFieldRtInstances(27);
-      b.bindBuffer(28, useCustom ? ch.ctrl : ch.dummyCtrl, 0);
-      b.bindBuffer(29, useCustom ? ch.hits : ch.dummyHits, 0);
-      ctx.bindLightMods(frame, b, 30);
-      b.bindSceneScIndirectAtlas(36);
-      hwrtBg = b.finish();
+      return {
+        rcUbo: bufs.rcUbo,
+        rcIndir: bufs.rcIndir,
+        rcMeta: bufs.rcMeta,
+        wlg: bufs.wlg,
+        reflCtrl: bufs.reflCtrl,
+        reflHwrtRays: bufs.reflHwrtRays,
+        reflIndirectArgs: bufs.reflIndirectArgs,
+        customCtrl: useCustom ? ch.ctrl : ch.dummyCtrl,
+        customHits: useCustom ? ch.hits : ch.dummyHits,
+      };
     },
-    encode(pass) {
-      const ind = ctx.getBuffers().reflIndirectArgs;
-      if (hwrtBg !== 0 && ind !== 0) {
-        pass.dispatchIndirect(ctx.reflTraceHwrtShader, hwrtBg, ind, 0);
-      }
-    },
+    bindLightMods: ctx.bindLightMods,
+    pbrHit: ctx.pbrHit,
   });
   if (!pHwrt.ok) return pHwrt;
 

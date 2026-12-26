@@ -138,10 +138,8 @@ export type EnvironmentEntitySnapshot = Readonly<
   readonly rotation: readonly [number, number, number, number];
 };
 export type SkylightSnapshot = EnvironmentEntitySnapshot & {
-  readonly [K in 'ambientIrradiance']?: readonly [number, number, number];
-} & { readonly [K in 'capturePosition']?: readonly [number, number, number] } & {
+  readonly capturePosition?: readonly [number, number, number];
   readonly targetEnvironment?: import('@forgeax/engine-render').RenderTargetEnvironmentSource;
-  readonly groundColor?: readonly [number, number, number];
   readonly color: readonly [number, number, number];
   readonly intensity: number;
 };
@@ -395,7 +393,7 @@ export type ExtractedFrame = Readonly<Record<'skylightCount' | 'skyboxCount', nu
     readonly [k: string]: unknown;
   }[];
   readonly lightFunctionAtlasSettings?:
-    | import('@forgeax/engine-render').LightFunctionAtlasSettingsData
+    | import('@forgeax/engine-render').LightFunctionAtlasSettingsPatch
     | undefined;
   readonly activeCamera?: import('@forgeax/engine-render/internal').ActiveCamera | undefined;
   readonly waterBodies?: readonly {

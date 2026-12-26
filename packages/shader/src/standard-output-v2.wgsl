@@ -2,7 +2,7 @@
 
 // Native Grade / Final output. The V1 TonemapParams ABI remains independent.
 #import forgeax_view::common::{FullscreenOutput, fullscreen_triangle, ditherNoise, ditherUnorm8}
-#import forgeax_view::output_encoding::{toOutputGamut}
+#import forgeax_view::output_encoding::{OUTPUT_GAMUT_SRGB, toOutputGamut}
 #import forgeax_view::tone_mapping::{mapTone}
 #import forgeax_view::smaa_blend::{smaaBlend}
 
@@ -70,18 +70,21 @@ fn sampleBloom(uv: vec2<f32>) -> vec3<f32> {
   return output.bloom.x * textureSampleLevel(secondaryImage, sourceSampler, uv, 0.0).rgb;
 }
 
+fn exposeScene(scene: vec3<f32>) -> vec3<f32> {
+  // Working Rec.709 can be negative for valid wide-gamut colors. Bound
+  // binary16 magnitude here; the selected output gamut owns the LDR clamp.
+  // Multiply by `candidate.x * oneOverPreExposure` so `SceneColor = L * P_N` cancels `P_N` algebraically.
+  let oneOverPreExposure = select(1.0, output.exposureTone.x, output.exposureTone.x > 0.0);
+  let bounded = clamp(scene, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+  return bounded * (max(candidate.x, 0.0) * oneOverPreExposure);
+}
+
 fn gradeToneMode() -> u32 {
   return u32(output.exposureTone.w);
 }
 
 fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
-  // Working Rec.709 can be negative for valid wide-gamut colors. Bound
-  // binary16 magnitude here; the selected output gamut owns the LDR clamp.
-  // Multiply by `candidate.x * oneOverPreExposure` so `SceneColor = L * P_N` cancels `P_N` algebraically.
-  let oneOverPreExposure = select(1.0, output.exposureTone.x, output.exposureTone.x > 0.0);
-  let exposed =
-    clamp(scene + bloom, vec3<f32>(-65504.0), vec3<f32>(65504.0)) *
-    (max(candidate.x, 0.0) * oneOverPreExposure);
+  let exposed = exposeScene(scene + bloom);
   let balanced = vec3<f32>(
     dot(output.whiteBalanceR.xyz, exposed),
     dot(output.whiteBalanceG.xyz, exposed),
@@ -143,6 +146,12 @@ fn finishGrade(color: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f3
   return encodeGrade(linear, alpha, input);
 }
 
+fn ditherFilmic(encoded: vec3<f32>, alpha: f32, position: vec2<f32>) -> vec4<f32> {
+  let u = 2.0 * ditherNoise(position) - 1.0;
+  let noise = sign(u) * (1.0 - sqrt(saturate(1.0 - abs(u))));
+  return vec4<f32>(encoded + noise * output.bloom.z, alpha);
+}
+
 fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
   var encoded = vec4<f32>(saturate(encodeSrgb(toOutputGamut(linear, output.policy.x))), alpha);
   if (output.policy.z == DITHER_AT_ENCODING) {
@@ -156,9 +165,7 @@ fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f
   // CDF gives one signed code of support and a shared offset for neutral RGB.
   if (output.policy.z == DITHER_AT_FINISH && output.bloom.z > 0.0 &&
       output.bloom.w == 0.0 && output.finish.x == 0.0) {
-    let u = 2.0 * ditherNoise(input.position.xy) - 1.0;
-    let noise = sign(u) * (1.0 - sqrt(saturate(1.0 - abs(u))));
-    return vec4<f32>(encoded.rgb + noise * output.bloom.z, alpha);
+    return ditherFilmic(encoded.rgb, alpha, input.position.xy);
   }
   let hasFinishNoise = output.finish.x > 0.0 || output.policy.z == DITHER_AT_FINISH;
   if (output.policy.w != 0u && (output.bloom.w == 0.0 || hasFinishNoise)) {
@@ -186,6 +193,36 @@ fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f
 @fragment fn fs_smaa_encode(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let linear = smaaBlend(source, secondaryImage, vec2<i32>(input.position.xy));
   return encodeGrade(linear.rgb, saturate(linear.a), input);
+}
+
+// Opaque sRGB outputs share the exposure, curve and alpha contract with fs_grade.
+fn gradeSrgb(input: FullscreenOutput) -> vec4<f32> {
+  let scene = textureSampleLevel(source, sourceSampler, input.uv, 0.0);
+  let linear = mapTone(exposeScene(scene.rgb), output.exposureTone.y,
+    output.exposureTone.z, gradeToneMode(), OUTPUT_GAMUT_SRGB);
+  return vec4<f32>(saturate(encodeSrgb(linear)), saturate(scene.a));
+}
+
+// Bounded scene-linear input only. Match the inverse lattice in bakeFilmicLut.
+// Exposure precedes the lookup. Dither stays on the output pixel grid.
+@fragment fn fs_grade_filmic_lut(input: FullscreenOutput) -> @location(0) vec4<f32> {
+  let scene = textureSampleLevel(source, sourceSampler, input.uv, 0.0);
+  let exposed = exposeScene(scene.rgb) * output.exposureTone.y;
+  let coord = log2(vec3<f32>(1.0) + exposed * 63.0) * (1.0 / 6.0);
+  let size = f32(textureDimensions(outputLut).x);
+  let uvw = (coord * (size - 1.0) + 0.5) / size;
+  let encoded = textureSampleLevel(outputLut, outputLutSampler, uvw, 0.0).rgb;
+  return vec4<f32>(ditherUnorm8(encoded, input.position.xy), saturate(scene.a));
+}
+
+@fragment fn fs_grade_srgb(input: FullscreenOutput) -> @location(0) vec4<f32> {
+  let encoded = gradeSrgb(input);
+  return vec4<f32>(ditherUnorm8(encoded.rgb, input.position.xy), encoded.a);
+}
+
+@fragment fn fs_grade_srgb_filmic(input: FullscreenOutput) -> @location(0) vec4<f32> {
+  let encoded = gradeSrgb(input);
+  return ditherFilmic(encoded.rgb, encoded.a, input.position.xy);
 }
 
 @fragment fn fs_grade(input: FullscreenOutput) -> @location(0) vec4<f32> {

@@ -8,6 +8,7 @@ export default defineConfig({
     'src/inspector-client.ts',
     'src/internal/rhi.ts',
     'src/internal/material-static-switches.ts',
+    'src/internal/random-uuid.ts',
   ],
   // Keep ws as an external runtime import in the inspector-client sub-export
   // so Node consumers resolve it at import time; main entry no longer traces
